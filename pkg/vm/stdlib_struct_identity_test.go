@@ -48,6 +48,37 @@ assert not errs, errs
 `)
 }
 
+func TestStructErrorIsExceptionSubclass(t *testing.T) {
+	runSnippet(t, `
+import struct
+assert issubclass(struct.error, Exception)
+assert isinstance(struct.error("boom"), Exception)
+try:
+    raise struct.error("boom")
+except struct.error:
+    pass
+try:
+    raise struct.error("boom")
+except Exception:
+    pass
+else:
+    raise AssertionError("struct.error not caught by except Exception")
+# struct.error raised from internal failure paths is catchable
+try:
+    struct.unpack("<I", b"\x01")
+except struct.error:
+    pass
+else:
+    raise AssertionError("short buffer did not raise struct.error")
+try:
+    struct.calcsize("<Z")
+except struct.error:
+    pass
+else:
+    raise AssertionError("bad char did not raise struct.error")
+`)
+}
+
 func TestStructBytearrayFormatRevalidates(t *testing.T) {
 	// Mutable bytearray formats must never hit a stale identity entry.
 	runSnippet(t, `

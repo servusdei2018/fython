@@ -383,11 +383,20 @@ func initArrayType() {
 				ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
 				return val.NoneVal()
 			}
-			items := make([]val.Value, 0, length)
-			for i := range length {
-				items = append(items, arrayGetElement(a.data, (start+i*step)*size, a.typecode))
+			out := &pyArray{
+				inst:     val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: arrayType}, Shape: arrayType.RootShape},
+				typecode: a.typecode,
+				data:     make([]byte, length*size),
 			}
-			return val.NewListVal(items...)
+			if step == 1 {
+				copy(out.data, a.data[start*size:(start+length)*size])
+			} else {
+				for i := range length {
+					off := (start + i*step) * size
+					copy(out.data[i*size:(i+1)*size], a.data[off:off+size])
+				}
+			}
+			return val.ObjectVal(&out.inst.Header)
 		}
 		if !args[1].IsInt64() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "array indices must be integers"))

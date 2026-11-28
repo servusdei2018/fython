@@ -662,12 +662,14 @@ func initStructTypes() {
 			pa := posArgs(args, kwnames)
 			if len(pa) < 1 {
 				exc := val.NewException(structErrorType, "Struct() takes at least 1 argument")
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			pf, err := parseStructFormatVal(pa[0])
 			if err != nil {
 				exc := val.NewException(structErrorType, err.Error())
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			ps := &pyStruct{
 				inst: val.PyInstance{
@@ -700,7 +702,8 @@ func initStructTypes() {
 			buf := make([]byte, ps.pf.size)
 			if err := packValues(ps.pf, args[1:], buf); err != nil {
 				exc := val.NewException(structErrorType, err.Error())
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			return val.NewBytesVal(buf)
 		}))
@@ -719,11 +722,13 @@ func initStructTypes() {
 			offset := int(args[2].AsInt64())
 			if offset < 0 || offset+ps.pf.size > len(b) {
 				exc := val.NewException(structErrorType, "pack_into: buffer too small")
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			if err := packValues(ps.pf, args[3:], b[offset:]); err != nil {
 				exc := val.NewException(structErrorType, err.Error())
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			return val.NoneVal()
 		}))
@@ -742,7 +747,8 @@ func initStructTypes() {
 			tv, err := tupleFromUnpack(ps.pf, b)
 			if err != nil {
 				exc := val.NewException(structErrorType, err.Error())
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			return tv
 		}))
@@ -764,12 +770,14 @@ func initStructTypes() {
 			}
 			if offset < 0 || offset > len(b) {
 				exc := val.NewException(structErrorType, "unpack_from requires buffer of at least required size")
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			tv, err := tupleFromUnpack(ps.pf, b[offset:])
 			if err != nil {
 				exc := val.NewException(structErrorType, err.Error())
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			return tv
 		}))
@@ -787,11 +795,13 @@ func initStructTypes() {
 			}
 			if ps.pf.size == 0 {
 				exc := val.NewException(structErrorType, "cannot iter_unpack with zero size")
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			if len(b)%ps.pf.size != 0 {
 				exc := val.NewException(structErrorType, "iter_unpack requires a buffer of a multiple of size")
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			curOffset := 0
 			return val.NewIterValWithNext(func() (val.Value, bool) {
@@ -833,12 +843,14 @@ func (e *Engine) createStructModule() val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 1 {
 			exc := val.NewException(structErrorType, "calcsize() takes at least 1 argument")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pf, err := parseStructFormatVal(pa[0])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return val.Int64Val(int64(pf.size))
 	})
@@ -848,17 +860,20 @@ func (e *Engine) createStructModule() val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 1 {
 			exc := val.NewException(structErrorType, "pack() takes at least 1 argument")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pf, err := parseStructFormatVal(pa[0])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		buf := make([]byte, pf.size)
 		if err := packValues(pf, pa[1:], buf); err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return val.NewBytesVal(buf)
 	})
@@ -868,12 +883,14 @@ func (e *Engine) createStructModule() val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 3 {
 			exc := val.NewException(structErrorType, "pack_into() takes at least 3 arguments")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pf, err := parseStructFormatVal(pa[0])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		b, ok := getBytesFromValue(pa[1])
 		if !ok {
@@ -883,11 +900,13 @@ func (e *Engine) createStructModule() val.Value {
 		offset := int(pa[2].AsInt64())
 		if offset < 0 || offset+pf.size > len(b) {
 			exc := val.NewException(structErrorType, "pack_into: buffer too small")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		if err := packValues(pf, pa[3:], b[offset:]); err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return val.NoneVal()
 	})
@@ -897,12 +916,14 @@ func (e *Engine) createStructModule() val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 2 {
 			exc := val.NewException(structErrorType, "unpack() takes at least 2 arguments")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pf, err := parseStructFormatVal(pa[0])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		b, ok := getBytesFromValue(pa[1])
 		if !ok {
@@ -912,7 +933,8 @@ func (e *Engine) createStructModule() val.Value {
 		tv, err := tupleFromUnpack(pf, b)
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return tv
 	})
@@ -922,12 +944,14 @@ func (e *Engine) createStructModule() val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 2 {
 			exc := val.NewException(structErrorType, "unpack_from() takes at least 2 arguments")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pf, err := parseStructFormatVal(pa[0])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		b, ok := getBytesFromValue(pa[1])
 		if !ok {
@@ -940,12 +964,14 @@ func (e *Engine) createStructModule() val.Value {
 		}
 		if offset < 0 || offset > len(b) {
 			exc := val.NewException(structErrorType, "unpack_from requires buffer of at least required size")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		tv, err := tupleFromUnpack(pf, b[offset:])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return tv
 	})
@@ -955,12 +981,14 @@ func (e *Engine) createStructModule() val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 2 {
 			exc := val.NewException(structErrorType, "iter_unpack() takes at least 2 arguments")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pf, err := parseStructFormatVal(pa[0])
 		if err != nil {
 			exc := val.NewException(structErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		b, ok := getBytesFromValue(pa[1])
 		if !ok {
@@ -969,11 +997,13 @@ func (e *Engine) createStructModule() val.Value {
 		}
 		if pf.size == 0 {
 			exc := val.NewException(structErrorType, "cannot iter_unpack with zero size")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		if len(b)%pf.size != 0 {
 			exc := val.NewException(structErrorType, "iter_unpack requires a buffer of a multiple of size")
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		curOffset := 0
 		return val.NewIterValWithNext(func() (val.Value, bool) {
