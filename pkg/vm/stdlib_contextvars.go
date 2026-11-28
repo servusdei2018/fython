@@ -267,18 +267,20 @@ func asContext(v val.Value) *pyContext {
 	return (*pyContext)(unsafe.Pointer(v.HeaderPtr()))
 }
 
-func requireContext(v val.Value) *pyContext {
+func requireContext(ctx *val.ExecContext, v val.Value) (*pyContext, bool) {
 	if v.Type() != contextType {
-		panic(val.NewTypeError("expected a Context"))
+		ctx.Raise(val.NewTypeError("expected a Context"))
+		return nil, false
 	}
-	return asContext(v)
+	return asContext(v), true
 }
 
-func requireVar(v val.Value) *pyContextVar {
+func requireVar(ctx *val.ExecContext, v val.Value) (*pyContextVar, bool) {
 	if v.Type() != contextVarType {
-		panic(val.NewTypeError("a ContextVar was expected"))
+		ctx.Raise(val.NewTypeError("a ContextVar was expected"))
+		return nil, false
 	}
-	return asContextVar(v)
+	return asContextVar(v), true
 }
 
 func contextRun(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -286,7 +288,10 @@ func contextRun(ctx *val.ExecContext, callable val.Value, args []val.Value, kwna
 		ctx.Raise(val.NewTypeError("run() missing required argument: 'callable'"))
 		return val.NoneVal()
 	}
-	self := requireContext(args[0])
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
 	vm := ctx.VM.(*VM)
 	prev := vm.context
 	vm.context = self.Ctx
@@ -299,7 +304,11 @@ func contextCopy(ctx *val.ExecContext, callable val.Value, args []val.Value, kwn
 		ctx.Raise(val.NewTypeError("copy() takes no arguments"))
 		return val.NoneVal()
 	}
-	return wrapContext(requireContext(args[0]).Ctx.ShallowCopy())
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	return wrapContext(self.Ctx.ShallowCopy())
 }
 
 func contextGet(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -307,8 +316,14 @@ func contextGet(ctx *val.ExecContext, callable val.Value, args []val.Value, kwna
 		ctx.Raise(val.NewTypeError("get() missing required argument"))
 		return val.NoneVal()
 	}
-	self := requireContext(args[0])
-	cv := requireVar(args[1])
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	cv, ok := requireVar(ctx, args[1])
+	if !ok {
+		return val.NoneVal()
+	}
 	if v, ok := self.Ctx.Get(cv.Key); ok {
 		return v
 	}
@@ -323,8 +338,14 @@ func contextGetItem(ctx *val.ExecContext, callable val.Value, args []val.Value, 
 		ctx.Raise(val.NewTypeError("__getitem__() takes exactly one argument"))
 		return val.NoneVal()
 	}
-	self := requireContext(args[0])
-	cv := requireVar(args[1])
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	cv, ok := requireVar(ctx, args[1])
+	if !ok {
+		return val.NoneVal()
+	}
 	if v, ok := self.Ctx.Get(cv.Key); ok {
 		return v
 	}
@@ -337,11 +358,14 @@ func contextContains(ctx *val.ExecContext, callable val.Value, args []val.Value,
 		ctx.Raise(val.NewTypeError("__contains__() takes exactly one argument"))
 		return val.NoneVal()
 	}
-	self := requireContext(args[0])
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
 	if args[1].Type() != contextVarType {
 		return val.BoolVal(false)
 	}
-	_, ok := self.Ctx.Get(asContextVar(args[1]).Key)
+	_, ok = self.Ctx.Get(asContextVar(args[1]).Key)
 	return val.BoolVal(ok)
 }
 
@@ -350,7 +374,11 @@ func contextLen(ctx *val.ExecContext, callable val.Value, args []val.Value, kwna
 		ctx.Raise(val.NewTypeError("__len__() takes no arguments"))
 		return val.NoneVal()
 	}
-	return val.Int64Val(int64(requireContext(args[0]).Ctx.Len()))
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	return val.Int64Val(int64(self.Ctx.Len()))
 }
 
 func contextIter(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -358,6 +386,10 @@ func contextIter(ctx *val.ExecContext, callable val.Value, args []val.Value, kwn
 		ctx.Raise(val.NewTypeError("__iter__() takes no arguments"))
 		return val.NoneVal()
 	}
-	vars := requireContext(args[0]).Ctx.Vars()
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	vars := self.Ctx.Vars()
 	return val.NewIterVal(val.NewTupleVal(vars...))
 }

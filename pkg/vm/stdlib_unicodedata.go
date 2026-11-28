@@ -9,20 +9,23 @@ import (
 )
 
 // unicodedataChar validates a one-character str argument.
-func unicodedataChar(fn string, args []val.Value, i int) rune {
+func unicodedataChar(ctx *val.ExecContext, fn string, args []val.Value, i int) (rune, bool) {
 	if len(args) <= i {
-		panic("TypeError: " + fn + "() missing required argument 'chr' (pos " + strconv.Itoa(i+1) + ")")
+		ctx.Raise(val.NewException(val.TypeErrorType, fn+"() missing required argument 'chr' (pos "+strconv.Itoa(i+1)+")"))
+		return 0, false
 	}
 	a := args[i]
 	if !a.IsAnyString() {
-		panic("TypeError: " + fn + "() argument " + strconv.Itoa(i+1) + " must be a unicode character, not " + a.Type().Name)
+		ctx.Raise(val.NewException(val.TypeErrorType, fn+"() argument "+strconv.Itoa(i+1)+" must be a unicode character, not "+a.Type().Name))
+		return 0, false
 	}
 	s := a.AsString()
 	if utf8.RuneCountInString(s) != 1 {
-		panic("TypeError: " + fn + "() argument " + strconv.Itoa(i+1) + " must be a unicode character, not a string of length " + strconv.Itoa(utf8.RuneCountInString(s)))
+		ctx.Raise(val.NewException(val.TypeErrorType, fn+"() argument "+strconv.Itoa(i+1)+" must be a unicode character, not a string of length "+strconv.Itoa(utf8.RuneCountInString(s))))
+		return 0, false
 	}
 	r, _ := utf8.DecodeRuneInString(s)
-	return r
+	return r, true
 }
 
 func (e *Engine) createUnicodedataModule() val.Value {
@@ -48,7 +51,10 @@ func (e *Engine) createUnicodedataModule() val.Value {
 		return val.InternString(string(r))
 	})
 	def("name", func(ctx *val.ExecContext, args []val.Value) val.Value {
-		r := unicodedataChar("name", args, 0)
+		r, ok := unicodedataChar(ctx, "name", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
 		if n, ok := unicodedata.Name(r); ok {
 			return val.InternString(n)
 		}
@@ -58,11 +64,18 @@ func (e *Engine) createUnicodedataModule() val.Value {
 		return val.RaiseValueError(ctx, "no such name")
 	})
 	def("category", func(ctx *val.ExecContext, args []val.Value) val.Value {
-		return val.InternString(unicodedata.Category(unicodedataChar("category", args, 0)))
+		r, ok := unicodedataChar(ctx, "category", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.InternString(unicodedata.Category(r))
 	})
 	numeric := func(fn string) func(ctx *val.ExecContext, args []val.Value) val.Value {
 		return func(ctx *val.ExecContext, args []val.Value) val.Value {
-			r := unicodedataChar(fn, args, 0)
+			r, ok := unicodedataChar(ctx, fn, args, 0)
+			if !ok {
+				return val.NoneVal()
+			}
 			if d, ok := unicodedata.Decimal(r); ok {
 				if fn == "numeric" {
 					return val.Float64Val(float64(d))

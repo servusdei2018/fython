@@ -83,7 +83,10 @@ func (e *Engine) createTestPackage() (val.Value, val.Value) {
 			vmInstance := ctx.VM.(*VM)
 			unittestMod, err := vmInstance.ImportModule("unittest", 0, true, nil)
 			if err != nil {
-				panic(err)
+				if !ctx.HasException() {
+					ctx.Raise(val.NewException(val.ImportErrorType, err.Error()))
+				}
+				return val.NoneVal()
 			}
 			suiteCls, _ := vmInstance.ImportFrom(unittestMod, "TestSuite", nil)
 			suiteVal := ctx.Invoke0(suiteCls)
@@ -127,7 +130,10 @@ func (e *Engine) createTestPackage() (val.Value, val.Value) {
 		vmInstance := ctx.VM.(*VM)
 		mod, err := vmInstance.ImportModule(modName, 0, true, nil)
 		if err != nil {
-			panic(err.Error())
+			if ctx != nil && !ctx.HasException() {
+				ctx.Raise(val.NewException(val.ImportErrorType, err.Error()))
+			}
+			return val.NoneVal()
 		}
 		return mod
 	}))

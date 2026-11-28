@@ -262,17 +262,18 @@ func computeAdler32(data []byte, initial uint32) uint32 {
 	return (s2 << 16) | s1
 }
 
-func getBytesFromVal(v val.Value) []byte {
+func getBytesFromVal(ctx *val.ExecContext, v val.Value) ([]byte, bool) {
 	if v.IsBytes() {
-		return v.AsBytes().Data
+		return v.AsBytes().Data, true
 	}
 	if v.IsByteArray() {
-		return v.AsByteArray().Data
+		return v.AsByteArray().Data, true
 	}
 	if v.IsAnyString() {
-		return []byte(v.AsString())
+		return []byte(v.AsString()), true
 	}
-	panic(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+	ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+	return nil, false
 }
 
 func initZlibTypes() {
@@ -290,8 +291,15 @@ func initZlibTypes() {
 				return val.NoneVal()
 			}
 			c := (*pyZlibCompress)(val.AsPointer(args[0]))
-			data := getBytesFromVal(args[1])
-			out := c.compress(data)
+			data, ok := getBytesFromVal(ctx, args[1])
+			if !ok {
+				return val.NoneVal()
+			}
+			out, err := c.compress(data)
+			if err != nil {
+				ctx.Raise(val.NewException(zlibErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			return val.NewBytesVal(out)
 		}))
 
@@ -305,7 +313,11 @@ func initZlibTypes() {
 			if len(args) > 1 && args[1].IsInt64() {
 				mode = int(args[1].AsInt64())
 			}
-			out := c.flush(mode)
+			out, err := c.flush(mode)
+			if err != nil {
+				ctx.Raise(val.NewException(zlibErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			return val.NewBytesVal(out)
 		}))
 
@@ -352,12 +364,19 @@ func initZlibTypes() {
 				return val.NoneVal()
 			}
 			d := (*pyZlibDecompress)(val.AsPointer(args[0]))
-			data := getBytesFromVal(args[1])
+			data, ok := getBytesFromVal(ctx, args[1])
+			if !ok {
+				return val.NoneVal()
+			}
 			maxLen := 0
 			if len(args) > 2 && args[2].IsInt64() {
 				maxLen = int(args[2].AsInt64())
 			}
-			out := d.decompress(data, maxLen)
+			out, err := d.decompress(data, maxLen)
+			if err != nil {
+				ctx.Raise(val.NewException(zlibErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			return val.NewBytesVal(out)
 		}))
 
@@ -402,9 +421,9 @@ func initZlibTypes() {
 	})
 }
 
-func (c *pyZlibCompress) compress(data []byte) []byte {
+func (c *pyZlibCompress) compress(data []byte) ([]byte, error) {
 	if len(data) == 0 {
-		return []byte{}
+		return []byte{}, nil
 	}
 	lvl := c.level
 	if lvl < -1 || lvl > 9 {
@@ -415,93 +434,93 @@ func (c *pyZlibCompress) compress(data []byte) []byte {
 		if c.fw == nil {
 			fw, err := flate.NewWriter(&c.buf, lvl)
 			if err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 			c.fw = fw
 		}
 		if _, err := c.fw.Write(data); err != nil {
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 		if err := c.fw.Flush(); err != nil {
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 	case c.wbits > 15:
 		if c.gw == nil {
 			gw, err := gzip.NewWriterLevel(&c.buf, lvl)
 			if err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 			c.gw = gw
 		}
 		if _, err := c.gw.Write(data); err != nil {
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 		if err := c.gw.Flush(); err != nil {
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 	default:
 		if c.zw == nil {
 			zw, err := zlib.NewWriterLevel(&c.buf, lvl)
 			if err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 			c.zw = zw
 		}
 		if _, err := c.zw.Write(data); err != nil {
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 		if err := c.zw.Flush(); err != nil {
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 	}
 	out := append([]byte(nil), c.buf.Bytes()...)
 	c.buf.Reset()
-	return out
+	return out, nil
 }
 
-func (c *pyZlibCompress) flush(mode int) []byte {
+func (c *pyZlibCompress) flush(mode int) ([]byte, error) {
 	if mode == 4 /* Z_FINISH */ {
 		if c.fw != nil {
 			if err := c.fw.Close(); err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 			c.fw = nil
 		}
 		if c.gw != nil {
 			if err := c.gw.Close(); err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 			c.gw = nil
 		}
 		if c.zw != nil {
 			if err := c.zw.Close(); err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 			c.zw = nil
 		}
 	} else {
 		if c.fw != nil {
 			if err := c.fw.Flush(); err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 		}
 		if c.gw != nil {
 			if err := c.gw.Flush(); err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 		}
 		if c.zw != nil {
 			if err := c.zw.Flush(); err != nil {
-				panic(val.NewException(zlibErrorType, err.Error()))
+				return nil, err
 			}
 		}
 	}
 	out := append([]byte(nil), c.buf.Bytes()...)
 	c.buf.Reset()
-	return out
+	return out, nil
 }
 
-func (d *pyZlibDecompress) decompress(data []byte, maxLen int) []byte {
+func (d *pyZlibDecompress) decompress(data []byte, maxLen int) ([]byte, error) {
 	if len(data) > 0 {
 		d.inBuf = append(d.inBuf, data...)
 	}
@@ -577,7 +596,7 @@ func (d *pyZlibDecompress) decompress(data []byte, maxLen int) []byte {
 				d.totalDecodedSoFar = len(decoded)
 			}
 		default:
-			panic(val.NewException(zlibErrorType, err.Error()))
+			return nil, err
 		}
 	}
 
@@ -606,7 +625,7 @@ func (d *pyZlibDecompress) decompress(data []byte, maxLen int) []byte {
 	if res == nil {
 		res = []byte{}
 	}
-	return res
+	return res, nil
 }
 
 func (d *pyZlibDecompress) flush(length int) []byte {
@@ -722,7 +741,10 @@ func (e *Engine) createZlibModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "crc32() requires data argument"))
 			return val.NoneVal()
 		}
-		data := getBytesFromVal(pa[0])
+		data, ok := getBytesFromVal(ctx, pa[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		initial := uint32(0)
 		if len(pa) > 1 && pa[1].IsInt64() {
 			initial = uint32(pa[1].AsInt64())
@@ -738,7 +760,10 @@ func (e *Engine) createZlibModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "adler32() requires data argument"))
 			return val.NoneVal()
 		}
-		data := getBytesFromVal(pa[0])
+		data, ok := getBytesFromVal(ctx, pa[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		initial := uint32(1)
 		if len(pa) > 1 && pa[1].IsInt64() {
 			initial = uint32(pa[1].AsInt64())
@@ -754,7 +779,10 @@ func (e *Engine) createZlibModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "compress() requires data argument"))
 			return val.NoneVal()
 		}
-		b := getBytesFromVal(pa[0])
+		b, ok := getBytesFromVal(ctx, pa[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		level := -1
 		if len(pa) > 1 && pa[1].IsInt64() {
 			level = int(pa[1].AsInt64())
@@ -791,7 +819,10 @@ func (e *Engine) createZlibModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "decompress() requires data argument"))
 			return val.NoneVal()
 		}
-		b := getBytesFromVal(pa[0])
+		b, ok := getBytesFromVal(ctx, pa[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		wbits := 15
 		if len(pa) > 1 && pa[1].IsInt64() {
 			wbits = int(pa[1].AsInt64())

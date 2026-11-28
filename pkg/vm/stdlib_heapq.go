@@ -4,15 +4,17 @@ import (
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
-func getHeapList(args []val.Value, name string) *val.PyList {
+func getHeapList(ctx *val.ExecContext, args []val.Value, name string) (*val.PyList, bool) {
 	if len(args) == 0 {
-		panic("TypeError: " + name + "() takes at least 1 argument (0 given)")
+		ctx.Raise(val.NewException(val.TypeErrorType, name+"() takes at least 1 argument (0 given)"))
+		return nil, false
 	}
 	v := args[0]
 	if !v.IsList() {
-		panic("TypeError: heap argument must be a list")
+		ctx.Raise(val.NewException(val.TypeErrorType, "heap argument must be a list"))
+		return nil, false
 	}
-	return v.AsList()
+	return v.AsList(), true
 }
 
 func heapqSiftdown(ctx *val.ExecContext, heap []val.Value, startpos, pos int) {
@@ -90,7 +92,10 @@ func (e *Engine) createHeapQModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "heappush() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		lst := getHeapList(args, "heappush")
+		lst, ok := getHeapList(ctx, args, "heappush")
+		if !ok {
+			return val.NoneVal()
+		}
 		item := args[1]
 		lst.Items = append(lst.Items, item)
 		heapqSiftdown(ctx, lst.Items, 0, len(lst.Items)-1)
@@ -98,7 +103,10 @@ func (e *Engine) createHeapQModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("heappop"), val.NewBuiltinFuncVal("heappop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		lst := getHeapList(args, "heappop")
+		lst, ok := getHeapList(ctx, args, "heappop")
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(lst.Items) == 0 {
 			ctx.Raise(val.NewException(val.IndexErrorType, "index out of range"))
 			return val.NoneVal()
@@ -119,7 +127,10 @@ func (e *Engine) createHeapQModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "heapreplace() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		lst := getHeapList(args, "heapreplace")
+		lst, ok := getHeapList(ctx, args, "heapreplace")
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(lst.Items) == 0 {
 			ctx.Raise(val.NewException(val.IndexErrorType, "index out of range"))
 			return val.NoneVal()
@@ -136,7 +147,10 @@ func (e *Engine) createHeapQModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "heappushpop() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		lst := getHeapList(args, "heappushpop")
+		lst, ok := getHeapList(ctx, args, "heappushpop")
+		if !ok {
+			return val.NoneVal()
+		}
 		item := args[1]
 		if len(lst.Items) > 0 && val.RichCompare(ctx, lst.Items[0], item, val.CmpLT).IsTruthy() {
 			item, lst.Items[0] = lst.Items[0], item
@@ -146,7 +160,10 @@ func (e *Engine) createHeapQModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("heapify"), val.NewBuiltinFuncVal("heapify", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		lst := getHeapList(args, "heapify")
+		lst, ok := getHeapList(ctx, args, "heapify")
+		if !ok {
+			return val.NoneVal()
+		}
 		n := len(lst.Items)
 		for i := (n >> 1) - 1; i >= 0; i-- {
 			heapqSiftup(ctx, lst.Items, i)
@@ -155,7 +172,10 @@ func (e *Engine) createHeapQModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("_heapify_max"), val.NewBuiltinFuncVal("_heapify_max", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		lst := getHeapList(args, "_heapify_max")
+		lst, ok := getHeapList(ctx, args, "_heapify_max")
+		if !ok {
+			return val.NoneVal()
+		}
 		n := len(lst.Items)
 		for i := (n >> 1) - 1; i >= 0; i-- {
 			heapqSiftupMax(ctx, lst.Items, i)
@@ -164,7 +184,10 @@ func (e *Engine) createHeapQModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("_heappop_max"), val.NewBuiltinFuncVal("_heappop_max", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		lst := getHeapList(args, "_heappop_max")
+		lst, ok := getHeapList(ctx, args, "_heappop_max")
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(lst.Items) == 0 {
 			ctx.Raise(val.NewException(val.IndexErrorType, "index out of range"))
 			return val.NoneVal()
@@ -185,7 +208,10 @@ func (e *Engine) createHeapQModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "_heapreplace_max() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		lst := getHeapList(args, "_heapreplace_max")
+		lst, ok := getHeapList(ctx, args, "_heapreplace_max")
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(lst.Items) == 0 {
 			ctx.Raise(val.NewException(val.IndexErrorType, "index out of range"))
 			return val.NoneVal()

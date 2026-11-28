@@ -194,20 +194,21 @@ func (e *Engine) createTypingModule() val.Value {
 	return modVal
 }
 
-func splitKeywords(args, kwnames []val.Value) (pos []val.Value, kw map[string]val.Value) {
+func splitKeywords(ctx *val.ExecContext, args, kwnames []val.Value) (pos []val.Value, kw map[string]val.Value, ok bool) {
 	nkw := len(kwnames)
 	if nkw == 0 {
-		return args, nil
+		return args, nil, true
 	}
 	if nkw > len(args) {
-		panic("TypeError: too many keyword arguments")
+		ctx.Raise(val.NewException(val.TypeErrorType, "too many keyword arguments"))
+		return nil, nil, false
 	}
 	pos = args[:len(args)-nkw]
 	kw = make(map[string]val.Value, nkw)
 	for i, name := range kwnames {
 		kw[name.AsString()] = args[len(pos)+i]
 	}
-	return pos, kw
+	return pos, kw, true
 }
 
 func kwOr(kw map[string]val.Value, name string, fallback val.Value) val.Value {
@@ -338,7 +339,10 @@ func installTypeVarMethods() {
 }
 
 func typeVarTpCall(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-	pos, kw := splitKeywords(args, kwnames)
+	pos, kw, ok := splitKeywords(ctx, args, kwnames)
+	if !ok {
+		return val.NoneVal()
+	}
 	if len(pos) < 1 || !pos[0].IsAnyString() {
 		ctx.Raise(val.NewException(val.TypeErrorType, "TypeVar() requires a string name"))
 		return val.NoneVal()
@@ -483,7 +487,10 @@ func installParamSpecMethods() {
 }
 
 func paramSpecTpCall(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-	pos, kw := splitKeywords(args, kwnames)
+	pos, kw, ok := splitKeywords(ctx, args, kwnames)
+	if !ok {
+		return val.NoneVal()
+	}
 	if len(pos) < 1 || !pos[0].IsAnyString() {
 		ctx.Raise(val.NewException(val.TypeErrorType, "ParamSpec() requires a string name"))
 		return val.NoneVal()
@@ -559,7 +566,10 @@ func paramSpecGetAttr(ctx *val.ExecContext, obj, name val.Value) val.Value {
 
 func installTypeVarTupleMethods() {
 	val.TypeVarTupleType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		pos, kw := splitKeywords(args, kwnames)
+		pos, kw, ok := splitKeywords(ctx, args, kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(pos) < 1 || !pos[0].IsAnyString() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "TypeVarTuple() requires a string name"))
 			return val.NoneVal()
@@ -966,7 +976,10 @@ func genericAliasRepr(ctx *val.ExecContext, ga *pyGenericAlias) string {
 
 func installGenericAliasMethods() {
 	GenericAliasType.Dict.Set(val.InternString("__new__"), val.NewBuiltinFuncVal("GenericAlias.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		pos, _ := splitKeywords(args, kwnames)
+		pos, _, ok := splitKeywords(ctx, args, kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(pos) < 3 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "GenericAlias.__new__() takes at least 2 arguments (cls, origin, args)"))
 			return val.NoneVal()
@@ -1052,7 +1065,10 @@ func installGenericAliasMethods() {
 	GenericAliasType.Dict.Set(val.InternString("__unpacked__"), val.NewPropertyVal(unpackedGetter, val.NoneVal(), val.NoneVal()))
 
 	GenericAliasType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		pos, _ := splitKeywords(args, kwnames)
+		pos, _, ok := splitKeywords(ctx, args, kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(pos) < 2 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "GenericAlias expected 2 arguments"))
 			return val.NoneVal()
@@ -1152,7 +1168,10 @@ func installGenericAliasMethods() {
 func installParamSpecArgsMethods() {
 	newEnd := func(tp *val.PyType, kwargs bool) func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			pos, _ := splitKeywords(args, kwnames)
+			pos, _, ok := splitKeywords(ctx, args, kwnames)
+			if !ok {
+				return val.NoneVal()
+			}
 			if len(pos) < 1 {
 				ctx.Raise(val.NewException(val.TypeErrorType, "missing origin argument"))
 				return val.NoneVal()

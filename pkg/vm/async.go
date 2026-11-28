@@ -332,6 +332,14 @@ func (l *EventLoop) ScheduleCallback(callable val.Value, args ...val.Value) {
 }
 
 // RunUntilComplete runs the EventLoop until the specified awaitable (coroutine, future, or task) completes.
+type asyncPyError struct {
+	exc val.Value
+}
+
+func (e *asyncPyError) Error() string {
+	return e.exc.String()
+}
+
 func (l *EventLoop) RunUntilComplete(target val.Value) (val.Value, error) {
 	return l.RunUntilCompleteIn(target, nil)
 }
@@ -369,7 +377,7 @@ func (l *EventLoop) RunUntilCompleteIn(target val.Value, parent *val.PyContext) 
 		<-fut.DoneChan()
 		res, exc := fut.Result()
 		if !exc.IsNone() && exc.HeaderPtr() != nil {
-			return val.NoneVal(), fmt.Errorf("%s", exc.String())
+			return val.NoneVal(), &asyncPyError{exc: exc}
 		}
 		return res, nil
 	default:
@@ -386,14 +394,29 @@ func (l *EventLoop) RunUntilCompleteIn(target val.Value, parent *val.PyContext) 
 
 func (l *EventLoop) runSingleThread(rootTask *val.PyTask) (val.Value, error) {
 	for !rootTask.IsDone() {
+		// Step all tasks currently ready in this turn before draining call_soon
+		// callbacks scheduled during the turn (matching CPython's _run_once batching).
+		ranAny := false
+		for !rootTask.IsDone() {
+			task := l.queue.Pop()
+			if task == nil {
+				break
+			}
+			ranAny = true
+			l.stepTask(l.vm, task)
+		}
+		if rootTask.IsDone() {
+			break
+		}
 		l.drainCallSoon()
 		if rootTask.IsDone() {
 			break
 		}
-		task := l.queue.Pop()
-		if task == nil {
-			if rootTask.IsDone() {
-				break
+		if !ranAny {
+			// Check if drainCallSoon pushed any tasks before blocking.
+			if task := l.queue.Pop(); task != nil {
+				l.stepTask(l.vm, task)
+				continue
 			}
 			select {
 			case <-l.queue.wake:
@@ -404,14 +427,11 @@ func (l *EventLoop) runSingleThread(rootTask *val.PyTask) (val.Value, error) {
 				break
 			}
 		}
-		if task != nil {
-			l.stepTask(l.vm, task)
-		}
 	}
 
 	res, exc := rootTask.Result()
 	if !exc.IsNone() && exc.HeaderPtr() != nil {
-		return val.NoneVal(), fmt.Errorf("%s", exc.String())
+		return val.NoneVal(), &asyncPyError{exc: exc}
 	}
 	return res, nil
 }
@@ -466,7 +486,7 @@ func (l *EventLoop) runMultiCore(rootTask *val.PyTask) (val.Value, error) {
 
 	res, exc := rootTask.Result()
 	if !exc.IsNone() && exc.HeaderPtr() != nil {
-		return val.NoneVal(), fmt.Errorf("%s", exc.String())
+		return val.NoneVal(), &asyncPyError{exc: exc}
 	}
 	return res, nil
 }

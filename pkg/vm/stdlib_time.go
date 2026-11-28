@@ -27,7 +27,10 @@ func (e *Engine) createTimeModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "sleep() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		secs := toFloat(args[0])
+		secs, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if secs > 0 {
 			d := time.Duration(secs * float64(time.Second))
 			if vm, ok := ctx.VM.(*VM); ok && vm.engine.signals.owner.Load() == vm {
@@ -59,14 +62,17 @@ func (e *Engine) createTimeModule() val.Value {
 		return val.Int64Val(elapsed.Nanoseconds())
 	}))
 
-	parseTimeArg := func(args []val.Value) time.Time {
+	parseTimeArg := func(ctx *val.ExecContext, args []val.Value) (time.Time, bool) {
 		if len(args) == 0 || args[0].IsNone() {
-			return time.Now()
+			return time.Now(), true
 		}
-		secs := toFloat(args[0])
+		secs, ok := toFloat(ctx, args[0])
+		if !ok {
+			return time.Time{}, false
+		}
 		secInt := int64(secs)
 		nsec := int64((secs - float64(secInt)) * 1e9)
-		return time.Unix(secInt, nsec)
+		return time.Unix(secInt, nsec), true
 	}
 
 	timeToStructTime := func(t time.Time) val.Value {
@@ -87,13 +93,19 @@ func (e *Engine) createTimeModule() val.Value {
 	}
 
 	mod.Dict.Set(val.InternString("localtime"), val.NewBuiltinFuncVal("localtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		t := parseTimeArg(args).Local()
-		return timeToStructTime(t)
+		t, ok := parseTimeArg(ctx, args)
+		if !ok {
+			return val.NoneVal()
+		}
+		return timeToStructTime(t.Local())
 	}))
 
 	mod.Dict.Set(val.InternString("gmtime"), val.NewBuiltinFuncVal("gmtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		t := parseTimeArg(args).UTC()
-		return timeToStructTime(t)
+		t, ok := parseTimeArg(ctx, args)
+		if !ok {
+			return val.NoneVal()
+		}
+		return timeToStructTime(t.UTC())
 	}))
 
 	return modVal

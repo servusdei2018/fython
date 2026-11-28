@@ -582,7 +582,8 @@ func initCsvTypes() {
 			_, err := resolveDialect(args[0], nil)
 			if err != nil {
 				exc := val.NewException(val.TypeErrorType, err.Error())
-				panic(exc)
+				ctx.Raise(exc)
+				return val.NoneVal()
 			}
 			return val.NewInstanceOfType(csvDialectType)
 		}
@@ -688,8 +689,9 @@ func (e *Engine) createCsvModule() val.Value {
 		pa := posArgs(args, kwnames)
 		kw := extractKwArgs(args, kwnames)
 		if len(pa) < 1 {
-			exc := val.NewException(csvErrorType, "register_dialect takes at least 1 argument")
-			panic(exc)
+			exc := val.NewException(val.TypeErrorType, "register_dialect takes at least 1 argument")
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		name := pa[0].AsString()
 		diagVal := val.NoneVal()
@@ -699,7 +701,8 @@ func (e *Engine) createCsvModule() val.Value {
 		d, err := resolveDialect(diagVal, kw)
 		if err != nil {
 			exc := val.NewException(csvErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		d.name = name
 		csvDialectsMu.Lock()
@@ -711,8 +714,9 @@ func (e *Engine) createCsvModule() val.Value {
 	set("unregister_dialect", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 1 {
-			exc := val.NewException(csvErrorType, "unregister_dialect takes 1 argument")
-			panic(exc)
+			exc := val.NewException(val.TypeErrorType, "unregister_dialect takes 1 argument")
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		name := pa[0].AsString()
 		csvDialectsMu.Lock()
@@ -724,8 +728,9 @@ func (e *Engine) createCsvModule() val.Value {
 	set("get_dialect", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 1 {
-			exc := val.NewException(csvErrorType, "get_dialect takes 1 argument")
-			panic(exc)
+			exc := val.NewException(val.TypeErrorType, "get_dialect takes 1 argument")
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		name := pa[0].AsString()
 		csvDialectsMu.RLock()
@@ -733,7 +738,8 @@ func (e *Engine) createCsvModule() val.Value {
 		csvDialectsMu.RUnlock()
 		if !ok {
 			exc := val.NewException(csvErrorType, fmt.Sprintf("unknown dialect '%s'", name))
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		inst := val.NewInstanceOfType(csvDialectType).AsInstance()
 		inst.SetAttr(val.InternString("delimiter"), val.NewStringVal(d.delimiter))
@@ -769,8 +775,9 @@ func (e *Engine) createCsvModule() val.Value {
 		pa := posArgs(args, kwnames)
 		kw := extractKwArgs(args, kwnames)
 		if len(pa) < 1 {
-			exc := val.NewException(csvErrorType, "writer() takes at least 1 argument")
-			panic(exc)
+			exc := val.NewException(val.TypeErrorType, "writer() takes at least 1 argument")
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		dVal := val.NoneVal()
 		if len(pa) > 1 {
@@ -779,7 +786,8 @@ func (e *Engine) createCsvModule() val.Value {
 		d, err := resolveDialect(dVal, kw)
 		if err != nil {
 			exc := val.NewException(csvErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		pw := &pyCsvWriter{
 			inst: val.PyInstance{
@@ -796,8 +804,9 @@ func (e *Engine) createCsvModule() val.Value {
 		pa := posArgs(args, kwnames)
 		kw := extractKwArgs(args, kwnames)
 		if len(pa) < 1 {
-			exc := val.NewException(csvErrorType, "reader() takes at least 1 argument")
-			panic(exc)
+			exc := val.NewException(val.TypeErrorType, "reader() takes at least 1 argument")
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		dVal := val.NoneVal()
 		if len(pa) > 1 {
@@ -806,7 +815,8 @@ func (e *Engine) createCsvModule() val.Value {
 		d, err := resolveDialect(dVal, kw)
 		if err != nil {
 			exc := val.NewException(csvErrorType, err.Error())
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		it := val.NewIterVal(pa[0])
 		pr := &pyCsvReader{

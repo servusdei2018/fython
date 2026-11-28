@@ -60,7 +60,19 @@ func (e *Engine) createStatisticsExtModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "_normal_dist_inv_cdf() takes 3 arguments"))
 			return val.NoneVal()
 		}
-		return val.Float64Val(normalDistInvCDF(toFloat(args[0]), toFloat(args[1]), toFloat(args[2])))
+		p, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		mu, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
+		sigma, ok := toFloat(ctx, args[2])
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.Float64Val(normalDistInvCDF(p, mu, sigma))
 	}))
 	return modVal
 }

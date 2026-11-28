@@ -2029,7 +2029,11 @@ func (vm *VM) opAwait(st *loopState, ip, sp int) (int, int, loopCtl) {
 			}
 		}
 	} else if tpIterNext := aw.Type().Slots.TpIterNext; tpIterNext != nil {
+		st.stack = stack
+		st.ip = ip
+		vm.execCtx.SP = sp
 		nextVal, status := tpIterNext(&vm.execCtx, aw)
+		stack = st.syncStackFromVM(vm, stack)
 		switch status {
 		case val.IterExhausted:
 			if st.activeAsyncGen != nil {

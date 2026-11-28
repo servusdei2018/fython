@@ -524,8 +524,9 @@ func callCFuncPtr(ctx *val.ExecContext, fp val.Value, args []val.Value, kwnames 
 		}
 	}
 	if cptr.Addr == 0 {
-		exc := val.NewException(argumentErrorTyp, "NULL function pointer")
-		panic(exc)
+		exc := val.NewException(val.ValueErrorType, "NULL function pointer")
+		ctx.Raise(exc)
+		return val.NoneVal()
 	}
 	// Intercept sentinel addresses for _string_at etc. handled in Python layer via CFUNCTYPE:
 	// If addr is -2 etc., Python already defines string_at via CFUNCTYPE; the _cast machinery will fail.
@@ -685,9 +686,9 @@ func readCStringAt(ptr uintptr, size int64) []byte {
 func callCFuncFloat(ctx *val.ExecContext, cptr *pyCFuncPtr, args []val.Value) val.Value {
 	// Limited float support: handle up to 8 args via RegisterFunc with a generic
 	// all-float/integer mixed signature is not supported by purego's fixed types.
-	// Fallback: panic with clear error (tests do not use floats).
 	exc := val.NewException(argumentErrorTyp, "ctypes: floating-point arguments not supported in this build")
-	panic(exc)
+	ctx.Raise(exc)
+	return val.NoneVal()
 }
 
 // _SimpleCData helpers exported for val? No, VM-only.

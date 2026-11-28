@@ -165,7 +165,10 @@ func (e *Engine) createTermiosModule() val.Value {
 			return val.NoneVal()
 		}
 		fd := pyFD(ctx, args[0])
-		when := pyInt(args, 1, "tcsetattr")
+		when, ok := pyInt(ctx, args, 1, "tcsetattr")
+		if !ok {
+			return val.NoneVal()
+		}
 		items := pySeqItems(args[2])
 		if items == nil {
 			ctx.Raise(val.NewException(val.TypeErrorType, "tcsetattr() attribute list must be a list or a tuple"))
@@ -214,8 +217,16 @@ func (e *Engine) createTermiosModule() val.Value {
 			return val.NoneVal()
 		}
 		fd := pyFD(ctx, args[0])
-		rows := uint16(pyInt(args, 1, "tcsetwinsize"))
-		cols := uint16(pyInt(args, 2, "tcsetwinsize"))
+		rowsI, ok := pyInt(ctx, args, 1, "tcsetwinsize")
+		if !ok {
+			return val.NoneVal()
+		}
+		colsI, ok := pyInt(ctx, args, 2, "tcsetwinsize")
+		if !ok {
+			return val.NoneVal()
+		}
+		rows := uint16(rowsI)
+		cols := uint16(colsI)
 		if err := winsizeSet(fd, rows, cols); err != nil {
 			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 			return val.NoneVal()
@@ -258,7 +269,10 @@ func (e *Engine) createFcntlModule() val.Value {
 			return val.NoneVal()
 		}
 		fd := pyFD(ctx, args[0])
-		op := pyInt(args, 1, "fcntl")
+		op, ok := pyInt(ctx, args, 1, "fcntl")
+		if !ok {
+			return val.NoneVal()
+		}
 		switch op {
 		case unix.F_GETFD:
 			res, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
@@ -272,7 +286,11 @@ func (e *Engine) createFcntlModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, "fcntl() missing argument"))
 				return val.NoneVal()
 			}
-			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, pyInt(args, 2, "fcntl")); err != nil {
+			arg, ok := pyInt(ctx, args, 2, "fcntl")
+			if !ok {
+				return val.NoneVal()
+			}
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, arg); err != nil {
 				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 				return val.NoneVal()
 			}
@@ -289,7 +307,11 @@ func (e *Engine) createFcntlModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, "fcntl() missing argument"))
 				return val.NoneVal()
 			}
-			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, pyInt(args, 2, "fcntl")); err != nil {
+			arg, ok := pyInt(ctx, args, 2, "fcntl")
+			if !ok {
+				return val.NoneVal()
+			}
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, arg); err != nil {
 				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 				return val.NoneVal()
 			}
@@ -299,7 +321,11 @@ func (e *Engine) createFcntlModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, "fcntl() missing argument"))
 				return val.NoneVal()
 			}
-			res, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD, pyInt(args, 2, "fcntl"))
+			arg, ok := pyInt(ctx, args, 2, "fcntl")
+			if !ok {
+				return val.NoneVal()
+			}
+			res, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD, arg)
 			if err != nil {
 				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 				return val.NoneVal()
@@ -374,8 +400,12 @@ func (e *Engine) createResourceModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "getrlimit() takes 1 argument"))
 			return val.NoneVal()
 		}
+		resID, ok := pyInt(ctx, args, 0, "getrlimit")
+		if !ok {
+			return val.NoneVal()
+		}
 		var res unix.Rlimit
-		if err := unix.Getrlimit(pyInt(args, 0, "getrlimit"), &res); err != nil {
+		if err := unix.Getrlimit(resID, &res); err != nil {
 			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 			return val.NoneVal()
 		}
@@ -392,8 +422,12 @@ func (e *Engine) createResourceModule() val.Value {
 			ctx.Raise(val.NewException(val.ValueErrorType, "setrlimit() limit must be a 2-tuple"))
 			return val.NoneVal()
 		}
+		resID, ok := pyInt(ctx, args, 0, "setrlimit")
+		if !ok {
+			return val.NoneVal()
+		}
 		lim := unix.Rlimit{Cur: uint64(items[0].AsInt64()), Max: uint64(items[1].AsInt64())}
-		if err := unix.Setrlimit(pyInt(args, 0, "setrlimit"), &lim); err != nil {
+		if err := unix.Setrlimit(resID, &lim); err != nil {
 			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 			return val.NoneVal()
 		}
@@ -403,7 +437,11 @@ func (e *Engine) createResourceModule() val.Value {
 	mod.Dict.Set(val.InternString("getrusage"), val.NewBuiltinFuncVal("getrusage", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		who := 0
 		if len(args) > 0 {
-			who = pyInt(args, 0, "getrusage")
+			var ok bool
+			who, ok = pyInt(ctx, args, 0, "getrusage")
+			if !ok {
+				return val.NoneVal()
+			}
 		}
 		var ru unix.Rusage
 		if err := unix.Getrusage(who, &ru); err != nil {
@@ -495,7 +533,10 @@ func (e *Engine) createSyslogModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "syslog() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		priority := pyInt(args, 0, "syslog")
+		priority, ok := pyInt(ctx, args, 0, "syslog")
+		if !ok {
+			return val.NoneVal()
+		}
 		message := ""
 		if len(args) > 1 && args[1].IsAnyString() {
 			message = args[1].AsString()
@@ -567,7 +608,10 @@ func (e *Engine) createGrpModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "getgrgid() takes 1 argument"))
 			return val.NoneVal()
 		}
-		gid := pyInt(args, 0, "getgrgid")
+		gid, ok := pyInt(ctx, args, 0, "getgrgid")
+		if !ok {
+			return val.NoneVal()
+		}
 		for _, e := range readGroups() {
 			items := e.AsTuple().Items
 			if items[2].IsInt64() && int(items[2].AsInt64()) == gid {
@@ -647,7 +691,10 @@ func (e *Engine) createPwdModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "getpwuid() takes 1 argument"))
 			return val.NoneVal()
 		}
-		uid := pyInt(args, 0, "getpwuid")
+		uid, ok := pyInt(ctx, args, 0, "getpwuid")
+		if !ok {
+			return val.NoneVal()
+		}
 		for _, e := range readEntries() {
 			items := e.AsTuple().Items
 			if items[2].IsInt64() && int(items[2].AsInt64()) == uid {

@@ -228,7 +228,8 @@ func (e *Engine) createSignalModule() val.Value {
 		}
 		sg := syscall.Signal(n)
 		if sg == syscall.SIGKILL || sg == extraSigStop {
-			panic(newOSError(syscall.EINVAL, "", false))
+			ctx.Raise(newOSError(syscall.EINVAL, "", false))
+			return val.NoneVal()
 		}
 		vm := ctx.VM.(*VM)
 		s.pumpOnce.Do(func() { go s.pump() })

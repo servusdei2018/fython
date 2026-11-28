@@ -540,18 +540,22 @@ func (st *astState) getField(v val.Value, name string) (val.Value, bool) {
 	return val.NoneVal(), false
 }
 
-func astErr(msg string) { panic("TypeError: " + msg) }
+func astErr(ctx *val.ExecContext, msg string) {
+	ctx.Raise(val.NewException(val.TypeErrorType, msg))
+}
 
 // toNode converts an `ast.AST` object into a pyast.Node, validating shapes like
 // CPython's obj2ast. expect is the ASDL class the value must be an instance of.
-func (st *astState) toNode(ctx *val.ExecContext, v val.Value, expect string) *pyast.Node {
+func (st *astState) toNode(ctx *val.ExecContext, v val.Value, expect string) (*pyast.Node, bool) {
 	exp := st.byName[expect]
 	if !v.IsInstance() || exp == nil || !val.IsSubclass(v.Type(), exp) {
-		astErr("expected some sort of " + expect + ", but got " + val.PyRepr(ctx, v))
+		astErr(ctx, "expected some sort of "+expect+", but got "+val.PyRepr(ctx, v))
+		return nil, false
 	}
 	sp := st.specOf(v.Type())
 	if sp == nil || !sp.Concrete {
-		astErr("expected some sort of " + expect + ", but got " + val.PyRepr(ctx, v))
+		astErr(ctx, "expected some sort of "+expect+", but got "+val.PyRepr(ctx, v))
+		return nil, false
 	}
 	n := pyast.NewEmpty(sp)
 	for i, f := range sp.Fields {
@@ -564,12 +568,14 @@ func (st *astState) toNode(ctx *val.ExecContext, v val.Value, expect string) *py
 				n.F[i] = pyast.New("Load")
 				continue
 			}
-			if fv.IsNone() && ok {
-				astErr("required field \"" + f.Name + "\" missing from " + sp.Name)
-			}
-			astErr("required field \"" + f.Name + "\" missing from " + sp.Name)
+			astErr(ctx, "required field \""+f.Name+"\" missing from "+sp.Name)
+			return nil, false
 		}
-		n.F[i] = st.convertField(ctx, sp, f, fv)
+		valField, ok := st.convertField(ctx, sp, f, fv)
+		if !ok {
+			return nil, false
+		}
+		n.F[i] = valField
 	}
 	for i, a := range sp.Attrs {
 		av, ok := st.getField(v, a)
@@ -580,13 +586,16 @@ func (st *astState) toNode(ctx *val.ExecContext, v val.Value, expect string) *py
 			n.Pos[i] = int(x)
 			n.HasPos |= 1 << uint(i)
 		} else {
-			astErr("field \"" + a + "\" must be an int, not " + astTypeName(av))
+			if !ctx.HasException() {
+				astErr(ctx, "field \""+a+"\" must be an int, not "+astTypeName(av))
+			}
+			return nil, false
 		}
 	}
-	return n
+	return n, true
 }
 
-func (st *astState) convertField(ctx *val.ExecContext, sp *pyast.Spec, f pyast.Field, v val.Value) any {
+func (st *astState) convertField(ctx *val.ExecContext, sp *pyast.Spec, f pyast.Field, v val.Value) (any, bool) {
 	if f.List {
 		var items []val.Value
 		switch {
@@ -595,88 +604,103 @@ func (st *astState) convertField(ctx *val.ExecContext, sp *pyast.Spec, f pyast.F
 		case v.IsTuple():
 			items = v.AsTuple().Items
 		default:
-			astErr(sp.Name + " field \"" + f.Name + "\" must be a list, not a " + astTypeName(v))
+			astErr(ctx, sp.Name+" field \""+f.Name+"\" must be a list, not a "+astTypeName(v))
+			return nil, false
 		}
 		if f.Type == "str" {
 			out := make([]string, len(items))
 			for i, it := range items {
 				if !it.IsAnyString() {
-					astErr("AST identifier must be of type str")
+					astErr(ctx, "AST identifier must be of type str")
+					return nil, false
 				}
 				out[i] = it.AsString()
 			}
-			return out
+			return out, true
 		}
 		out := make([]*pyast.Node, len(items))
 		for i, it := range items {
 			if it.IsNone() && (sp.Name == "Dict" && f.Name == "keys" || sp.Name == "arguments" && f.Name == "kw_defaults") {
 				continue
 			}
-			out[i] = st.toNode(ctx, it, f.Type)
+			node, ok := st.toNode(ctx, it, f.Type)
+			if !ok {
+				return nil, false
+			}
+			out[i] = node
 		}
-		return out
+		return out, true
 	}
 	if v.IsNone() {
 		if f.Opt {
-			return nil
+			return nil, true
 		}
 		if sp.Name == "Constant" && f.Name == "value" {
-			return pyast.NoneT{}
+			return pyast.NoneT{}, true
 		}
 	}
 	switch f.Type {
 	case "str":
 		if !v.IsAnyString() {
-			astErr("AST identifier must be of type str")
+			astErr(ctx, "AST identifier must be of type str")
+			return nil, false
 		}
-		return v.AsString()
+		return v.AsString(), true
 	case "int":
 		x, ok := intOf(ctx, v)
 		if !ok {
-			astErr("field \"" + f.Name + "\" must be an int, not " + astTypeName(v))
+			if !ctx.HasException() {
+				astErr(ctx, "field \""+f.Name+"\" must be an int, not "+astTypeName(v))
+			}
+			return nil, false
 		}
-		return int(x)
+		return int(x), true
 	case "object":
 		return st.toConst(ctx, sp, v)
 	}
 	return st.toNode(ctx, v, f.Type)
 }
 
-func (st *astState) toConst(ctx *val.ExecContext, sp *pyast.Spec, v val.Value) any {
+func (st *astState) toConst(ctx *val.ExecContext, sp *pyast.Spec, v val.Value) (any, bool) {
 	switch {
 	case v.IsNone():
-		return pyast.NoneT{}
+		return pyast.NoneT{}, true
 	case v.IsBool():
-		return v.IsTruthy()
+		return v.IsTruthy(), true
 	case v.IsInt64():
-		return v.AsInt64()
+		return v.AsInt64(), true
 	case v.IsBigInt():
 		b := new(big.Int).Set(&v.AsBigInt().Val)
-		return pyast.BigOrInt(b)
+		return pyast.BigOrInt(b), true
 	case v.IsFloat64():
-		return v.AsFloat64()
+		return v.AsFloat64(), true
 	case v.IsAnyString():
-		return v.AsString()
+		return v.AsString(), true
 	case v.IsBytes():
-		return append([]byte(nil), v.AsBytes().Data...)
+		return append([]byte(nil), v.AsBytes().Data...), true
 	case v.Kind() == val.KindEllipsis:
-		return pyast.EllipsisT{}
+		return pyast.EllipsisT{}, true
 	case v.IsComplex():
 		c := v.AsComplex()
-		return complex(c.Real, c.Imag)
+		return complex(c.Real, c.Imag), true
 	case v.IsTuple():
 		items := v.AsTuple().Items
 		out := make(pyast.TupleT, len(items))
 		for i, it := range items {
-			out[i] = st.toConst(ctx, sp, it)
+			c, ok := st.toConst(ctx, sp, it)
+			if !ok {
+				return nil, false
+			}
+			out[i] = c
 		}
-		return out
+		return out, true
 	}
 	if sp.Name == "MatchSingleton" {
-		astErr("MatchSingleton can only contain True, False and None")
+		astErr(ctx, "MatchSingleton can only contain True, False and None")
+		return nil, false
 	}
-	astErr("got an invalid type in Constant: " + astTypeName(v))
-	return nil
+	astErr(ctx, "got an invalid type in Constant: "+astTypeName(v))
+	return nil, false
 }
 
 // ---- module ---------------------------------------------------------------
@@ -778,7 +802,10 @@ func sourceBytes(v val.Value) ([]byte, bool) {
 // builtinCompile implements compile(source, filename, mode, flags=0,
 // dont_inherit=False, optimize=-1, *, _feature_version=-1, module=None).
 func builtinCompile(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-	a := bindArgs("compile", args, kwnames, "source", "filename", "mode", "flags", "dont_inherit", "optimize", "_feature_version", "module")
+	a, ok := bindArgs(ctx, "compile", args, kwnames, "source", "filename", "mode", "flags", "dont_inherit", "optimize", "_feature_version", "module")
+	if !ok {
+		return val.NoneVal()
+	}
 	for i, name := range []string{"source", "filename", "mode"} {
 		if a[i].IsUnbound() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "compile() missing required argument '"+name+"' (pos "+strconv.Itoa(i+1)+")"))
@@ -818,7 +845,10 @@ func builtinCompile(ctx *val.ExecContext, callable val.Value, args []val.Value, 
 	st := astInit()
 	if srcVal.IsInstance() && isASTType(st, srcVal.Type()) {
 		want := astModForMode(mode)
-		node := st.toNode(ctx, srcVal, "mod")
+		node, ok := st.toNode(ctx, srcVal, "mod")
+		if !ok {
+			return val.NoneVal()
+		}
 		if node.Spec.Name != want {
 			ctx.Raise(val.NewException(val.TypeErrorType, "expected"+want+" node, got "+srcVal.Type().Name))
 			return val.NoneVal()

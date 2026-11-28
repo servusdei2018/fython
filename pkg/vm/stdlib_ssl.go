@@ -218,25 +218,29 @@ func (e *Engine) createSSLModule() val.Value {
 	mod.Dict.Set(val.InternString("_SSLContext"), val.TypeVal(sslContextType))
 
 	// Helper to extract *sslContextState
-	getContextState := func(inst val.Value) *sslContextState {
+	getContextState := func(ctx *val.ExecContext, inst val.Value) (*sslContextState, bool) {
 		if !inst.IsInstance() {
-			panic("TypeError: descriptor requires a '_SSLContext' object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a '_SSLContext' object"))
+			return nil, false
 		}
 		if v, ok := sslContextMap.Load(inst.AsInstance()); ok {
-			return v.(*sslContextState)
+			return v.(*sslContextState), true
 		}
-		panic("ValueError: uninitialized _SSLContext")
+		ctx.Raise(val.NewException(val.ValueErrorType, "uninitialized _SSLContext"))
+		return nil, false
 	}
 
 	// Helper to extract *sslSocketState
-	getSSLSocketState := func(inst val.Value) *sslSocketState {
+	getSSLSocketState := func(ctx *val.ExecContext, inst val.Value) (*sslSocketState, bool) {
 		if !inst.IsInstance() {
-			panic("TypeError: descriptor requires a '_SSLSocket' object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a '_SSLSocket' object"))
+			return nil, false
 		}
 		if v, ok := sslSocketMap.Load(inst.AsInstance()); ok {
-			return v.(*sslSocketState)
+			return v.(*sslSocketState), true
 		}
-		panic("ValueError: uninitialized _SSLSocket")
+		ctx.Raise(val.NewException(val.ValueErrorType, "uninitialized _SSLSocket"))
+		return nil, false
 	}
 
 	// _SSLContext.__init__(protocol)
@@ -274,7 +278,10 @@ func (e *Engine) createSSLModule() val.Value {
 					ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '"+name+"' setter requires value"))
 					return val.NoneVal()
 				}
-				st := getContextState(args[0])
+				st, ok := getContextState(ctx, args[0])
+				if !ok {
+					return val.NoneVal()
+				}
 				setter(st, args[1])
 				return val.NoneVal()
 			})
@@ -284,7 +291,10 @@ func (e *Engine) createSSLModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '"+name+"' getter requires self"))
 				return val.NoneVal()
 			}
-			st := getContextState(args[0])
+			st, ok := getContextState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			return getter(st)
 		})
 		sslContextTypeDict.Set(val.InternString(name), val.NewPropertyVal(getFn, setFn, val.NoneVal()))
@@ -346,7 +356,10 @@ func (e *Engine) createSSLModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "load_cert_chain() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		st := getContextState(args[0])
+		st, ok := getContextState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		certfile := args[1].AsString()
 		keyfile := certfile
 		if len(args) > 2 && !args[2].IsNone() {
@@ -354,14 +367,18 @@ func (e *Engine) createSSLModule() val.Value {
 		}
 		cert, err := tls.LoadX509KeyPair(certfile, keyfile)
 		if err != nil {
-			panic("SSLError: " + err.Error())
+			ctx.Raise(val.NewException(sslErrorType, err.Error()))
+			return val.NoneVal()
 		}
 		st.certificates = append(st.certificates, cert)
 		return val.NoneVal()
 	}))
 
 	sslContextTypeDict.Set(val.InternString("load_verify_locations"), val.NewBuiltinFuncVal("load_verify_locations", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getContextState(args[0])
+		st, ok := getContextState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if st.certPool == nil {
 			st.certPool = x509.NewCertPool()
 		}
@@ -379,7 +396,8 @@ func (e *Engine) createSSLModule() val.Value {
 		if cafile != "" {
 			pemData, err := os.ReadFile(cafile)
 			if err != nil {
-				panic("SSLError: " + err.Error())
+				ctx.Raise(val.NewException(sslErrorType, err.Error()))
+				return val.NoneVal()
 			}
 			st.certPool.AppendCertsFromPEM(pemData)
 		}
@@ -390,7 +408,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslContextTypeDict.Set(val.InternString("set_default_verify_paths"), val.NewBuiltinFuncVal("set_default_verify_paths", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getContextState(args[0])
+		st, ok := getContextState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		pool, err := x509.SystemCertPool()
 		if err == nil && pool != nil {
 			st.certPool = pool
@@ -405,7 +426,10 @@ func (e *Engine) createSSLModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "_set_alpn_protocols() takes 1 argument"))
 			return val.NoneVal()
 		}
-		st := getContextState(args[0])
+		st, ok := getContextState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.alpnProtocols = nil
 		if args[1].IsList() {
 			for _, item := range args[1].AsList().Items {
@@ -420,7 +444,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslContextTypeDict.Set(val.InternString("set_ciphers"), val.NewBuiltinFuncVal("set_ciphers", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getContextState(args[0])
+		st, ok := getContextState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(args) > 1 {
 			st.ciphers = args[1].AsString()
 		}
@@ -451,7 +478,10 @@ func (e *Engine) createSSLModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "_wrap_socket() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		ctxState := getContextState(args[0])
+		ctxState, ok := getContextState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		sock := args[1]
 		serverSide := args[2].IsTruthy()
 		serverHostname := ""
@@ -511,13 +541,17 @@ func (e *Engine) createSSLModule() val.Value {
 
 	// _SSLSocket methods
 	sslSocketTypeDict.Set(val.InternString("do_handshake"), val.NewBuiltinFuncVal("do_handshake", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		if !st.handshakeDone {
 			err := st.tlsConn.Handshake()
 			if err != nil {
-				panic("SSLError: " + err.Error())
+				ctx.Raise(val.NewException(sslErrorType, err.Error()))
+				return val.NoneVal()
 			}
 			st.handshakeDone = true
 		}
@@ -525,13 +559,17 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.mu.Lock()
 		if !st.handshakeDone {
 			st.mu.Unlock()
 			err := st.tlsConn.Handshake()
 			if err != nil {
-				panic("SSLError: " + err.Error())
+				ctx.Raise(val.NewException(sslErrorType, err.Error()))
+				return val.NoneVal()
 			}
 			st.mu.Lock()
 			st.handshakeDone = true
@@ -553,7 +591,8 @@ func (e *Engine) createSSLModule() val.Value {
 			}
 			readN, err := st.tlsConn.Read(target)
 			if err != nil && err != io.EOF {
-				panic("SSLError: " + err.Error())
+				ctx.Raise(val.NewException(sslErrorType, err.Error()))
+				return val.NoneVal()
 			}
 			return val.Int64Val(int64(readN))
 		}
@@ -561,19 +600,24 @@ func (e *Engine) createSSLModule() val.Value {
 		buf := make([]byte, n)
 		readN, err := st.tlsConn.Read(buf)
 		if err != nil && err != io.EOF {
-			panic("SSLError: " + err.Error())
+			ctx.Raise(val.NewException(sslErrorType, err.Error()))
+			return val.NoneVal()
 		}
 		return val.NewBytesVal(buf[:readN])
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("write"), val.NewBuiltinFuncVal("write", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.mu.Lock()
 		if !st.handshakeDone {
 			st.mu.Unlock()
 			err := st.tlsConn.Handshake()
 			if err != nil {
-				panic("SSLError: " + err.Error())
+				ctx.Raise(val.NewException(sslErrorType, err.Error()))
+				return val.NoneVal()
 			}
 			st.mu.Lock()
 			st.handshakeDone = true
@@ -596,13 +640,17 @@ func (e *Engine) createSSLModule() val.Value {
 
 		writtenN, err := st.tlsConn.Write(data)
 		if err != nil {
-			panic("SSLError: " + err.Error())
+			ctx.Raise(val.NewException(sslErrorType, err.Error()))
+			return val.NoneVal()
 		}
 		return val.Int64Val(int64(writtenN))
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("cipher"), val.NewBuiltinFuncVal("cipher", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		cs := st.tlsConn.ConnectionState()
 		cName := tls.CipherSuiteName(cs.CipherSuite)
 		if cName == "" {
@@ -620,7 +668,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("version"), val.NewBuiltinFuncVal("version", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		cs := st.tlsConn.ConnectionState()
 		if cs.Version == tls.VersionTLS12 {
 			return val.NewStringVal("TLSv1.2")
@@ -629,7 +680,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("selected_alpn_protocol"), val.NewBuiltinFuncVal("selected_alpn_protocol", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		proto := st.tlsConn.ConnectionState().NegotiatedProtocol
 		if proto == "" {
 			return val.NoneVal()
@@ -638,7 +692,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("getpeercert"), val.NewBuiltinFuncVal("getpeercert", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		binaryForm := len(args) > 1 && args[1].IsTruthy()
 		certs := st.tlsConn.ConnectionState().PeerCertificates
 		if len(certs) == 0 {
@@ -681,7 +738,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("shutdown"), val.NewBuiltinFuncVal("shutdown", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		if !st.closed {
@@ -692,7 +752,10 @@ func (e *Engine) createSSLModule() val.Value {
 	}))
 
 	sslSocketTypeDict.Set(val.InternString("unwrap"), val.NewBuiltinFuncVal("unwrap", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSSLSocketState(args[0])
+		st, ok := getSSLSocketState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return st.rawSock
 	}))
 

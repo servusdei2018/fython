@@ -98,7 +98,8 @@ func (e *Engine) createSqlite3Module() val.Value {
 		path := args[0].AsString()
 		db, err := sqlite.Open(path)
 		if err != nil {
-			panic("OperationalError: " + err.Error())
+			ctx.Raise(val.NewException(sqliteOperationalErrorType, err.Error()))
+			return val.NoneVal()
 		}
 
 		connInst := val.NewInstanceOfType(sqliteConnType)
@@ -133,6 +134,28 @@ func (e *Engine) createSqlite3Module() val.Value {
 	return modVal
 }
 
+func raiseSqliteError(ctx *val.ExecContext, err error) {
+	msg := err.Error()
+	switch {
+	case strings.HasPrefix(msg, "IntegrityError: "):
+		ctx.Raise(val.NewException(sqliteIntegrityErrorType, strings.TrimPrefix(msg, "IntegrityError: ")))
+	case strings.HasPrefix(msg, "ProgrammingError: "):
+		ctx.Raise(val.NewException(sqliteProgrammingErrorType, strings.TrimPrefix(msg, "ProgrammingError: ")))
+	case strings.HasPrefix(msg, "InterfaceError: "):
+		ctx.Raise(val.NewException(sqliteInterfaceErrorType, strings.TrimPrefix(msg, "InterfaceError: ")))
+	case strings.HasPrefix(msg, "DataError: "):
+		ctx.Raise(val.NewException(sqliteDataErrorType, strings.TrimPrefix(msg, "DataError: ")))
+	case strings.HasPrefix(msg, "NotSupportedError: "):
+		ctx.Raise(val.NewException(sqliteNotSupportedErrorType, strings.TrimPrefix(msg, "NotSupportedError: ")))
+	case strings.HasPrefix(msg, "InternalError: "):
+		ctx.Raise(val.NewException(sqliteInternalErrorType, strings.TrimPrefix(msg, "InternalError: ")))
+	case strings.HasPrefix(msg, "OperationalError: "):
+		ctx.Raise(val.NewException(sqliteOperationalErrorType, strings.TrimPrefix(msg, "OperationalError: ")))
+	default:
+		ctx.Raise(val.NewException(sqliteOperationalErrorType, msg))
+	}
+}
+
 func initSqliteTypes() {
 	sqliteConnType = val.MustNewType("Connection", []*val.PyType{val.ObjectType}, nil)
 	sqliteCursorType = val.MustNewType("Cursor", []*val.PyType{val.ObjectType}, nil)
@@ -164,7 +187,8 @@ func initSqliteTypes() {
 		self := args[0]
 		st, ok := getConnState(self)
 		if !ok || st.closed {
-			panic("ProgrammingError: Cannot operate on a closed database.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
+			return val.NoneVal()
 		}
 
 		curInst := val.NewInstanceOfType(sqliteCursorType)
@@ -187,6 +211,9 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		curVal := cursorFn.AsBuiltinFunc().Fn(ctx, cursorFn, []val.Value{self}, nil)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
 		curArgs := append([]val.Value{curVal}, args[1:]...)
 		return cursorExecFn.AsBuiltinFunc().Fn(ctx, cursorExecFn, curArgs, kwnames)
 	}))
@@ -198,6 +225,9 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		curVal := cursorFn.AsBuiltinFunc().Fn(ctx, cursorFn, []val.Value{self}, nil)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
 		curArgs := append([]val.Value{curVal}, args[1:]...)
 		return cursorExecManyFn.AsBuiltinFunc().Fn(ctx, cursorExecManyFn, curArgs, kwnames)
 	}))
@@ -209,6 +239,9 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		curVal := cursorFn.AsBuiltinFunc().Fn(ctx, cursorFn, []val.Value{self}, nil)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
 		curArgs := append([]val.Value{curVal}, args[1:]...)
 		return cursorExecScriptFn.AsBuiltinFunc().Fn(ctx, cursorExecScriptFn, curArgs, kwnames)
 	}))
@@ -217,10 +250,12 @@ func initSqliteTypes() {
 		self := args[0]
 		st, ok := getConnState(self)
 		if !ok || st.closed {
-			panic("ProgrammingError: Cannot operate on a closed database.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
+			return val.NoneVal()
 		}
 		if err := st.db.Commit(); err != nil {
-			panic("OperationalError: " + err.Error())
+			ctx.Raise(val.NewException(sqliteOperationalErrorType, err.Error()))
+			return val.NoneVal()
 		}
 		return val.NoneVal()
 	}))
@@ -229,10 +264,12 @@ func initSqliteTypes() {
 		self := args[0]
 		st, ok := getConnState(self)
 		if !ok || st.closed {
-			panic("ProgrammingError: Cannot operate on a closed database.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
+			return val.NoneVal()
 		}
 		if err := st.db.Rollback(); err != nil {
-			panic("OperationalError: " + err.Error())
+			ctx.Raise(val.NewException(sqliteOperationalErrorType, err.Error()))
+			return val.NoneVal()
 		}
 		return val.NoneVal()
 	}))
@@ -251,7 +288,8 @@ func initSqliteTypes() {
 		self := args[0]
 		st, ok := getConnState(self)
 		if !ok || st.closed {
-			panic("ProgrammingError: Cannot operate on a closed database.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
+			return val.NoneVal()
 		}
 		if !st.db.InTransaction() {
 			_ = st.db.Begin()
@@ -314,7 +352,8 @@ func initSqliteTypes() {
 		self := args[0]
 		cst, ok := getCursorState(self)
 		if !ok || cst.closed || cst.connState.closed {
-			panic("ProgrammingError: Cannot operate on a closed cursor.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
+			return val.NoneVal()
 		}
 
 		sqlStr := args[1].AsString()
@@ -346,7 +385,8 @@ func initSqliteTypes() {
 
 		res, err := cst.connState.db.Execute(sqlStr, params, named)
 		if err != nil {
-			panic(err.Error())
+			raiseSqliteError(ctx, err)
+			return val.NoneVal()
 		}
 
 		cst.lastRowID = res.LastInsertID
@@ -396,7 +436,8 @@ func initSqliteTypes() {
 		self := args[0]
 		cst, ok := getCursorState(self)
 		if !ok || cst.closed || cst.connState.closed {
-			panic("ProgrammingError: Cannot operate on a closed cursor.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
+			return val.NoneVal()
 		}
 
 		sqlStr := args[1].AsString()
@@ -422,6 +463,9 @@ func initSqliteTypes() {
 		var totalAffected int64
 		for _, paramItem := range items {
 			_ = cursorExecFn.AsBuiltinFunc().Fn(ctx, cursorExecFn, []val.Value{self, val.NewStringVal(sqlStr), paramItem}, nil)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
 			if cst.rowCount > 0 {
 				totalAffected += cst.rowCount
 			}
@@ -439,11 +483,13 @@ func initSqliteTypes() {
 		self := args[0]
 		cst, ok := getCursorState(self)
 		if !ok || cst.closed || cst.connState.closed {
-			panic("ProgrammingError: Cannot operate on a closed cursor.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
+			return val.NoneVal()
 		}
 		script := args[1].AsString()
 		if err := cst.connState.db.ExecuteScript(script); err != nil {
-			panic(err.Error())
+			raiseSqliteError(ctx, err)
+			return val.NoneVal()
 		}
 		return self
 	})
@@ -453,7 +499,8 @@ func initSqliteTypes() {
 		self := args[0]
 		cst, ok := getCursorState(self)
 		if !ok || cst.closed {
-			panic("ProgrammingError: Cannot operate on a closed cursor.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
+			return val.NoneVal()
 		}
 		if cst.fetchIdx >= len(cst.rows) {
 			return val.NoneVal()
@@ -468,7 +515,8 @@ func initSqliteTypes() {
 		self := args[0]
 		cst, ok := getCursorState(self)
 		if !ok || cst.closed {
-			panic("ProgrammingError: Cannot operate on a closed cursor.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
+			return val.NoneVal()
 		}
 		if cst.fetchIdx >= len(cst.rows) {
 			return val.NewListVal()
@@ -482,7 +530,8 @@ func initSqliteTypes() {
 		self := args[0]
 		cst, ok := getCursorState(self)
 		if !ok || cst.closed {
-			panic("ProgrammingError: Cannot operate on a closed cursor.")
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
+			return val.NoneVal()
 		}
 		size := cst.arraySize
 		if len(args) > 1 && args[1].IsInt64() {

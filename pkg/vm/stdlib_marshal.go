@@ -3,8 +3,11 @@ package vm
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math"
+	"strings"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -333,6 +336,16 @@ func unmarshalValue(r *bytes.Reader) (val.Value, error) {
 	}
 }
 
+func raiseMarshalError(ctx *val.ExecContext, err error) val.Value {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		ctx.Raise(val.NewException(val.EOFErrorType, "EOF read where object expected"))
+		return val.NoneVal()
+	}
+	msg := strings.TrimPrefix(err.Error(), "ValueError: ")
+	ctx.Raise(val.NewException(val.ValueErrorType, msg))
+	return val.NoneVal()
+}
+
 func (e *Engine) createMarshalModule() val.Value {
 	modVal := val.NewModuleVal("marshal", "This module contains functions that can read and write Python values in binary format.")
 	mod := modVal.AsModule()
@@ -346,7 +359,7 @@ func (e *Engine) createMarshalModule() val.Value {
 		}
 		var buf bytes.Buffer
 		if err := marshalValue(&buf, args[0]); err != nil {
-			panic(err.Error())
+			return raiseMarshalError(ctx, err)
 		}
 		return val.NewBytesVal(buf.Bytes())
 	}))
@@ -369,7 +382,7 @@ func (e *Engine) createMarshalModule() val.Value {
 		r := bytes.NewReader(b)
 		v, err := unmarshalValue(r)
 		if err != nil {
-			panic(err.Error())
+			return raiseMarshalError(ctx, err)
 		}
 		return v
 	}))
@@ -381,7 +394,7 @@ func (e *Engine) createMarshalModule() val.Value {
 		}
 		var buf bytes.Buffer
 		if err := marshalValue(&buf, args[0]); err != nil {
-			panic(err.Error())
+			return raiseMarshalError(ctx, err)
 		}
 		bytesVal := val.NewBytesVal(buf.Bytes())
 		writeMeth, ok := getAttrOrNone(ctx, args[1], val.InternString("write"))
@@ -404,6 +417,9 @@ func (e *Engine) createMarshalModule() val.Value {
 			return val.NoneVal()
 		}
 		content := ctx.Invoke0(readMeth)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
 		var b []byte
 		switch {
 		case content.IsBytes():
@@ -417,7 +433,7 @@ func (e *Engine) createMarshalModule() val.Value {
 		r := bytes.NewReader(b)
 		v, err := unmarshalValue(r)
 		if err != nil {
-			panic(err.Error())
+			return raiseMarshalError(ctx, err)
 		}
 		return v
 	}))

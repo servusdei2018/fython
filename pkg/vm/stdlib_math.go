@@ -7,20 +7,21 @@ import (
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
-func toBigInt(v val.Value) *big.Int {
+func toBigInt(ctx *val.ExecContext, v val.Value) (*big.Int, bool) {
 	if v.IsInt64() {
-		return big.NewInt(v.AsInt64())
+		return big.NewInt(v.AsInt64()), true
 	}
 	if v.Kind() == val.KindBigInt {
-		return new(big.Int).Set(&v.AsBigInt().Val)
+		return new(big.Int).Set(&v.AsBigInt().Val), true
 	}
 	if v.IsBool() {
 		if v.AsBool() {
-			return big.NewInt(1)
+			return big.NewInt(1), true
 		}
-		return big.NewInt(0)
+		return big.NewInt(0), true
 	}
-	panic("TypeError: 'float' object cannot be interpreted as an integer")
+	ctx.Raise(val.NewException(val.TypeErrorType, "'"+typeNameOf(v)+"' object cannot be interpreted as an integer"))
+	return nil, false
 }
 
 func bigIntToVal(bi *big.Int) val.Value {
@@ -30,20 +31,21 @@ func bigIntToVal(bi *big.Int) val.Value {
 	return val.NewBigIntVal(bi)
 }
 
-func toFloat(v val.Value) float64 {
+func toFloat(ctx *val.ExecContext, v val.Value) (float64, bool) {
 	if v.IsFloat64() {
-		return v.AsFloat64()
+		return v.AsFloat64(), true
 	}
 	if v.IsInt64() {
-		return float64(v.AsInt64())
+		return float64(v.AsInt64()), true
 	}
 	if v.IsBool() {
 		if v.AsBool() {
-			return 1.0
+			return 1.0, true
 		}
-		return 0.0
+		return 0.0, true
 	}
-	panic("TypeError: must be real number, not " + v.Type().Name)
+	ctx.Raise(val.NewException(val.TypeErrorType, "must be real number, not "+typeNameOf(v)))
+	return 0, false
 }
 
 func (e *Engine) createMathModule() val.Value {
@@ -64,7 +66,10 @@ func (e *Engine) createMathModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, name+"() takes exactly one argument"))
 				return val.NoneVal()
 			}
-			x := toFloat(args[0])
+			x, ok := toFloat(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			return val.Float64Val(fn(x))
 		}))
 	}
@@ -86,7 +91,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "floor() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Int64Val(int64(math.Floor(x)))
 	}))
 	mod.Dict.Set(val.InternString("ceil"), val.NewBuiltinFuncVal("ceil", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -94,7 +102,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "ceil() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Int64Val(int64(math.Ceil(x)))
 	}))
 	mod.Dict.Set(val.InternString("trunc"), val.NewBuiltinFuncVal("trunc", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -102,7 +113,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "trunc() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Int64Val(int64(math.Trunc(x)))
 	}))
 	registerUnary("lgamma", func(x float64) float64 {
@@ -119,7 +133,15 @@ func (e *Engine) createMathModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, name+"() takes exactly 2 arguments"))
 				return val.NoneVal()
 			}
-			return val.Float64Val(fn(toFloat(args[0]), toFloat(args[1])))
+			a, ok := toFloat(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := toFloat(ctx, args[1])
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.Float64Val(fn(a, b))
 		}))
 	}
 	registerUnary("cosh", math.Cosh)
@@ -140,7 +162,11 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "fsum() takes at least one argument"))
 			return val.NoneVal()
 		}
-		return val.Float64Val(mathFsum(ctx, args[0]))
+		res, ok := mathFsum(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.Float64Val(res)
 	}))
 
 	// sumprod sums the products of the values taken from the iterables.
@@ -149,7 +175,11 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "sumprod() takes at least one argument"))
 			return val.NoneVal()
 		}
-		return val.Float64Val(mathSumprod(ctx, args))
+		res, ok := mathSumprod(ctx, args)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.Float64Val(res)
 	}))
 
 	// log(x[, base])
@@ -158,11 +188,17 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "log() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(args) == 1 {
 			return val.Float64Val(math.Log(x))
 		}
-		base := toFloat(args[1])
+		base, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Log(x) / math.Log(base))
 	}))
 
@@ -172,8 +208,14 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "pow() takes exactly 2 arguments"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
-		y := toFloat(args[1])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		y, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Pow(x, y))
 	}))
 
@@ -183,8 +225,14 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "atan2() takes exactly 2 arguments"))
 			return val.NoneVal()
 		}
-		y := toFloat(args[0])
-		x := toFloat(args[1])
+		y, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		x, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Atan2(y, x))
 	}))
 
@@ -194,8 +242,14 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "copysign() takes exactly 2 arguments"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
-		y := toFloat(args[1])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		y, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Copysign(x, y))
 	}))
 
@@ -205,8 +259,14 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "fmod() takes exactly 2 arguments"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
-		y := toFloat(args[1])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		y, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Mod(x, y))
 	}))
 
@@ -216,8 +276,14 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "hypot() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
-		y := toFloat(args[1])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		y, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Hypot(x, y))
 	}))
 
@@ -227,7 +293,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "radians() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		deg := toFloat(args[0])
+		deg, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(deg * (math.Pi / 180.0))
 	}))
 
@@ -236,7 +305,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "degrees() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		rad := toFloat(args[0])
+		rad, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(rad * (180.0 / math.Pi))
 	}))
 
@@ -246,7 +318,11 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "isinf() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		return val.BoolVal(math.IsInf(toFloat(args[0]), 0))
+		f, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.BoolVal(math.IsInf(f, 0))
 	}))
 
 	mod.Dict.Set(val.InternString("isnan"), val.NewBuiltinFuncVal("isnan", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -254,7 +330,11 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "isnan() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		return val.BoolVal(math.IsNaN(toFloat(args[0])))
+		f, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.BoolVal(math.IsNaN(f))
 	}))
 
 	mod.Dict.Set(val.InternString("isfinite"), val.NewBuiltinFuncVal("isfinite", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -262,7 +342,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "isfinite() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		f := toFloat(args[0])
+		f, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.BoolVal(!math.IsNaN(f) && !math.IsInf(f, 0))
 	}))
 
@@ -271,10 +354,16 @@ func (e *Engine) createMathModule() val.Value {
 		if len(args) == 0 {
 			return val.Int64Val(0)
 		}
-		g := toBigInt(args[0])
+		g, ok := toBigInt(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		g = new(big.Int).Abs(g)
 		for i := 1; i < len(args); i++ {
-			b := toBigInt(args[i])
+			b, ok := toBigInt(ctx, args[i])
+			if !ok {
+				return val.NoneVal()
+			}
 			g.GCD(nil, nil, g, b)
 		}
 		return bigIntToVal(g)
@@ -285,11 +374,17 @@ func (e *Engine) createMathModule() val.Value {
 		if len(args) == 0 {
 			return val.Int64Val(1)
 		}
-		l := toBigInt(args[0])
+		l, ok := toBigInt(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		l = new(big.Int).Abs(l)
 		zero := big.NewInt(0)
 		for i := 1; i < len(args); i++ {
-			b := toBigInt(args[i])
+			b, ok := toBigInt(ctx, args[i])
+			if !ok {
+				return val.NoneVal()
+			}
 			b = new(big.Int).Abs(b)
 			if l.Cmp(zero) == 0 || b.Cmp(zero) == 0 {
 				l = big.NewInt(0)
@@ -308,7 +403,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "isqrt() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		n := toBigInt(args[0])
+		n, ok := toBigInt(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if n.Sign() < 0 {
 			ctx.Raise(val.NewException(val.ValueErrorType, "isqrt() argument must be nonnegative"))
 			return val.NoneVal()
@@ -323,7 +421,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "frexp() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		m, e := math.Frexp(x)
 		return val.NewTupleVal(val.Float64Val(m), val.Int64Val(int64(e)))
 	}))
@@ -334,7 +435,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "ldexp() takes exactly 2 arguments"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		e := args[1].AsInt64()
 		return val.Float64Val(math.Ldexp(x, int(e)))
 	}))
@@ -345,7 +449,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "modf() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		intPart, fracPart := math.Modf(x)
 		return val.NewTupleVal(val.Float64Val(fracPart), val.Float64Val(intPart))
 	}))
@@ -356,8 +463,14 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "nextafter() takes exactly 2 arguments"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
-		y := toFloat(args[1])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		y, ok := toFloat(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Float64Val(math.Nextafter(x, y))
 	}))
 
@@ -367,7 +480,10 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "ulp() takes exactly one argument"))
 			return val.NoneVal()
 		}
-		x := toFloat(args[0])
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if math.IsNaN(x) {
 			return val.Float64Val(math.NaN())
 		}
@@ -533,40 +649,56 @@ func mathGammaQContinuedFraction(a, x float64) float64 {
 }
 
 // mathFsum sums the values of an iterable with a compensated summation.
-func mathFsum(ctx *val.ExecContext, v val.Value) float64 {
+func mathFsum(ctx *val.ExecContext, v val.Value) (float64, bool) {
 	it := iterFor(ctx, v)
+	if ctx.HasException() || it == nil {
+		return 0, false
+	}
 	total := 0.0
 	comp := 0.0
 	for {
 		item, ok := it.Next()
 		if !ok {
+			if ctx.HasException() {
+				return 0, false
+			}
 			break
 		}
-		x := toFloat(item)
+		x, ok := toFloat(ctx, item)
+		if !ok {
+			return 0, false
+		}
 		y := x - comp
 		t := total + y
 		comp = (t - total) - y
 		total = t
 	}
-	return total
+	return total, true
 }
 
 // mathSumprod sums the products of the values taken from the iterables.
-func mathSumprod(ctx *val.ExecContext, args []val.Value) float64 {
+func mathSumprod(ctx *val.ExecContext, args []val.Value) (float64, bool) {
 	iterables := make([][]val.Value, 0, len(args))
 	length := -1
 	for _, a := range args {
 		it := iterFor(ctx, a)
+		if ctx.HasException() || it == nil {
+			return 0, false
+		}
 		items := make([]val.Value, 0, 8)
 		for {
 			item, ok := it.Next()
 			if !ok {
+				if ctx.HasException() {
+					return 0, false
+				}
 				break
 			}
 			items = append(items, item)
 		}
 		if length >= 0 && len(items) != length {
-			panic("ValueError: sumprod() arguments have different lengths")
+			ctx.Raise(val.NewException(val.ValueErrorType, "sumprod() arguments have different lengths"))
+			return 0, false
 		}
 		length = len(items)
 		iterables = append(iterables, items)
@@ -575,9 +707,13 @@ func mathSumprod(ctx *val.ExecContext, args []val.Value) float64 {
 	for i := range length {
 		product := 1.0
 		for _, items := range iterables {
-			product *= toFloat(items[i])
+			f, ok := toFloat(ctx, items[i])
+			if !ok {
+				return 0, false
+			}
+			product *= f
 		}
 		total += product
 	}
-	return total
+	return total, true
 }

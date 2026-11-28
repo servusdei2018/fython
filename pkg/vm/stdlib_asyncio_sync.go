@@ -2014,6 +2014,12 @@ func initAsyncIOSyncTypes() {
 			tg.tasks[task] = struct{}{}
 			tg.mu.Unlock()
 			task.AddDoneCallback(func(val.Value) {
+				if tg.loop != nil && tg.loop.running.Load() {
+					tg.loop.CallSoonThreadsafe(func() {
+						tg.onTaskDone(task)
+					})
+					return
+				}
 				tg.onTaskDone(task)
 			})
 			return taskVal

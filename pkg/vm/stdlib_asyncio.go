@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -431,7 +432,16 @@ func (e *Engine) createAsyncioModule() val.Value {
 		loop := NewEventLoopWithVM(e, e.asyncMode, currentVM)
 		res, err := loop.RunUntilCompleteIn(target, parent)
 		if err != nil {
-			panic(err.Error())
+			if ctx != nil && !ctx.HasException() {
+				if pyErr, ok := err.(*asyncPyError); ok {
+					ctx.Raise(pyErr.exc)
+				} else if msg, ok := strings.CutPrefix(err.Error(), "TypeError: "); ok {
+					ctx.Raise(val.NewException(val.TypeErrorType, msg))
+				} else {
+					ctx.Raise(val.NewException(val.RuntimeErrorType, err.Error()))
+				}
+			}
+			return val.NoneVal()
 		}
 		return res
 	}))

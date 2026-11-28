@@ -75,7 +75,7 @@ func arrayFormat(code byte) string {
 }
 
 // arraySetElement writes a value into the backing store of the array.
-func arraySetElement(data []byte, offset int, code byte, v val.Value) {
+func arraySetElement(ctx *val.ExecContext, data []byte, offset int, code byte, v val.Value) bool {
 	switch code {
 	case 'b':
 		data[offset] = byte(int8(v.AsInt64()))
@@ -94,12 +94,21 @@ func arraySetElement(data []byte, offset int, code byte, v val.Value) {
 	case 'Q':
 		binary.LittleEndian.PutUint64(data[offset:], uint64(v.AsInt64()))
 	case 'f':
-		binary.LittleEndian.PutUint32(data[offset:], math.Float32bits(float32(toFloat(v))))
+		f, ok := toFloat(ctx, v)
+		if !ok {
+			return false
+		}
+		binary.LittleEndian.PutUint32(data[offset:], math.Float32bits(float32(f)))
 	case 'd':
-		binary.LittleEndian.PutUint64(data[offset:], math.Float64bits(toFloat(v)))
+		f, ok := toFloat(ctx, v)
+		if !ok {
+			return false
+		}
+		binary.LittleEndian.PutUint64(data[offset:], math.Float64bits(f))
 	case 'u', 'w':
 		binary.LittleEndian.PutUint32(data[offset:], uint32(v.AsInt64()))
 	}
+	return true
 }
 
 // arrayGetElement reads a value from the backing store of the array.
@@ -148,7 +157,7 @@ func initArrayType() {
 	arrayType = val.MustNewType("array", []*val.PyType{val.ObjectType}, nil)
 	arrayType.Dict.Set(val.InternString("__module__"), val.InternString("array"))
 
-	newArray := func(code byte, initial []val.Value) val.Value {
+	newArray := func(ctx *val.ExecContext, code byte, initial []val.Value) val.Value {
 		size, _ := arrayItemSize(code)
 		a := &pyArray{
 			inst:     val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: arrayType}, Shape: arrayType.RootShape},
@@ -157,7 +166,9 @@ func initArrayType() {
 		}
 		for _, v := range initial {
 			a.data = a.data[:len(a.data)+size]
-			arraySetElement(a.data, len(a.data)-size, code, v)
+			if !arraySetElement(ctx, a.data, len(a.data)-size, code, v) {
+				return val.NoneVal()
+			}
 		}
 		return val.ObjectVal(&a.inst.Header)
 	}
@@ -181,6 +192,9 @@ func initArrayType() {
 			initial = pySeqItems(args[1])
 			if initial == nil {
 				it := iterFor(ctx, args[1])
+				if ctx.HasException() || it == nil {
+					return val.NoneVal()
+				}
 				for {
 					item, ok := it.Next()
 					if !ok {
@@ -190,7 +204,7 @@ func initArrayType() {
 				}
 			}
 		}
-		return newArray(code, initial)
+		return newArray(ctx, code, initial)
 	}
 
 	arrayType.Slots.TpAsBuffer = func(ctx *val.ExecContext, obj val.Value, view *val.PyBuffer, flags int) error {
@@ -224,7 +238,10 @@ func initArrayType() {
 		off := len(a.data)
 		var zero [8]byte
 		a.data = append(a.data, zero[:size]...)
-		arraySetElement(a.data, off, a.typecode, args[1])
+		if !arraySetElement(ctx, a.data, off, a.typecode, args[1]) {
+			a.data = a.data[:off]
+			return val.NoneVal()
+		}
 		return val.NoneVal()
 	})
 
@@ -250,6 +267,9 @@ func initArrayType() {
 			}
 		}
 		it := iterFor(ctx, args[1])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		var zero [8]byte
 		for {
 			item, ok := it.Next()
@@ -258,7 +278,10 @@ func initArrayType() {
 			}
 			off := len(a.data)
 			a.data = append(a.data, zero[:size]...)
-			arraySetElement(a.data, off, a.typecode, item)
+			if !arraySetElement(ctx, a.data, off, a.typecode, item) {
+				a.data = a.data[:off]
+				return val.NoneVal()
+			}
 		}
 		return val.NoneVal()
 	})
@@ -287,7 +310,10 @@ func initArrayType() {
 		for _, item := range items {
 			off := len(a.data)
 			a.data = append(a.data, zero[:size]...)
-			arraySetElement(a.data, off, a.typecode, item)
+			if !arraySetElement(ctx, a.data, off, a.typecode, item) {
+				a.data = a.data[:off]
+				return val.NoneVal()
+			}
 		}
 		return val.NoneVal()
 	})
@@ -430,7 +456,9 @@ func initArrayType() {
 			ctx.Raise(val.NewException(val.IndexErrorType, "array index out of range"))
 			return val.NoneVal()
 		}
-		arraySetElement(a.data, idx*size, a.typecode, args[2])
+		if !arraySetElement(ctx, a.data, idx*size, a.typecode, args[2]) {
+			return val.NoneVal()
+		}
 		return val.NoneVal()
 	}))
 

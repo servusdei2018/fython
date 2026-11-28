@@ -61,18 +61,19 @@ func getCurrentThreadIdent(ctx *val.ExecContext) int64 {
 
 func initThreadModule() {
 	threadOnce.Do(func() {
-		getLockState := func(self val.Value) *lockState {
+		getLockState := func(ctx *val.ExecContext, self val.Value) (*lockState, bool) {
 			if !self.IsInstance() {
-				panic("TypeError: descriptor requires a 'Lock' object")
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'Lock' object"))
+				return nil, false
 			}
 			inst := self.AsInstance()
 			if v, ok := lockStateMap.Load(inst); ok {
-				return v.(*lockState)
+				return v.(*lockState), true
 			}
 			st := &lockState{sem: make(chan struct{}, 1)}
 			st.sem <- struct{}{}
 			lockStateMap.Store(inst, st)
-			return st
+			return st, true
 		}
 
 		threadLockType = val.MustNewType("LockType", []*val.PyType{val.ObjectType}, nil)
@@ -89,7 +90,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "acquire() requires at least 0 arguments"))
 				return val.NoneVal()
 			}
-			st := getLockState(args[0])
+			st, ok := getLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			blocking := true
 			var timeout time.Duration = -1
 			if len(args) > 1 {
@@ -145,7 +149,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "release() requires at least 0 arguments"))
 				return val.NoneVal()
 			}
-			st := getLockState(args[0])
+			st, ok := getLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			select {
 			case st.sem <- struct{}{}:
 				return val.NoneVal()
@@ -160,7 +167,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "locked() requires at least 0 arguments"))
 				return val.NoneVal()
 			}
-			st := getLockState(args[0])
+			st, ok := getLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			return val.BoolVal(len(st.sem) == 0)
 		}))
 
@@ -170,7 +180,10 @@ func initThreadModule() {
 				return val.NoneVal()
 			}
 			self := args[0]
-			st := getLockState(self)
+			st, ok := getLockState(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
 			<-st.sem
 			return self
 		}))
@@ -180,7 +193,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__exit__' requires at least 1 argument"))
 				return val.NoneVal()
 			}
-			st := getLockState(args[0])
+			st, ok := getLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			select {
 			case st.sem <- struct{}{}:
 				return val.NoneVal()
@@ -191,18 +207,19 @@ func initThreadModule() {
 		}))
 
 		// RLock
-		getRLockState := func(self val.Value) *rlockState {
+		getRLockState := func(ctx *val.ExecContext, self val.Value) (*rlockState, bool) {
 			if !self.IsInstance() {
-				panic("TypeError: descriptor requires an 'RLock' object")
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires an 'RLock' object"))
+				return nil, false
 			}
 			inst := self.AsInstance()
 			if v, ok := rlockStateMap.Load(inst); ok {
-				return v.(*rlockState)
+				return v.(*rlockState), true
 			}
 			st := &rlockState{}
 			st.cond = sync.NewCond(&st.mu)
 			rlockStateMap.Store(inst, st)
-			return st
+			return st, true
 		}
 
 		threadRLockType = val.MustNewType("RLock", []*val.PyType{val.ObjectType}, nil)
@@ -219,7 +236,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "acquire() requires at least 0 arguments"))
 				return val.NoneVal()
 			}
-			st := getRLockState(args[0])
+			st, ok := getRLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			ident := getCurrentThreadIdent(ctx)
 			blocking := true
 			var timeout time.Duration = -1
@@ -296,7 +316,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "release() requires at least 0 arguments"))
 				return val.NoneVal()
 			}
-			st := getRLockState(args[0])
+			st, ok := getRLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			ident := getCurrentThreadIdent(ctx)
 
 			st.mu.Lock()
@@ -320,7 +343,10 @@ func initThreadModule() {
 				return val.NoneVal()
 			}
 			self := args[0]
-			st := getRLockState(self)
+			st, ok := getRLockState(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
 			ident := getCurrentThreadIdent(ctx)
 			st.mu.Lock()
 			if st.owner == ident {
@@ -342,7 +368,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__exit__' requires at least 1 argument"))
 				return val.NoneVal()
 			}
-			st := getRLockState(args[0])
+			st, ok := getRLockState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			ident := getCurrentThreadIdent(ctx)
 			st.mu.Lock()
 			if st.owner != ident {
@@ -360,18 +389,19 @@ func initThreadModule() {
 		}))
 
 		// Condition
-		getCondState := func(self val.Value) *condState {
+		getCondState := func(ctx *val.ExecContext, self val.Value) (*condState, bool) {
 			if !self.IsInstance() {
-				panic("TypeError: descriptor requires a 'Condition' object")
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'Condition' object"))
+				return nil, false
 			}
 			inst := self.AsInstance()
 			if v, ok := condStateMap.Load(inst); ok {
-				return v.(*condState)
+				return v.(*condState), true
 			}
 			st := &condState{}
 			st.cond = sync.NewCond(&st.mu)
 			condStateMap.Store(inst, st)
-			return st
+			return st, true
 		}
 
 		threadCondDict := val.NewDictVal(16).AsDict()
@@ -400,7 +430,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "acquire() requires self"))
 				return val.NoneVal()
 			}
-			st := getCondState(args[0])
+			st, ok := getCondState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			if fn, _, ok := st.lock.Type().LookupMRO(val.InternString("acquire")); ok {
 				passArgs := append([]val.Value{st.lock}, args[1:]...)
 				if tpCall := fn.Type().Slots.TpCall; tpCall != nil {
@@ -415,7 +448,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "release() requires self"))
 				return val.NoneVal()
 			}
-			st := getCondState(args[0])
+			st, ok := getCondState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			if fn, _, ok := st.lock.Type().LookupMRO(val.InternString("release")); ok {
 				return ctx.Invoke1(fn, st.lock)
 			}
@@ -427,7 +463,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "wait() requires self"))
 				return val.NoneVal()
 			}
-			st := getCondState(args[0])
+			st, ok := getCondState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			var timeout time.Duration = -1
 			if len(args) > 1 && !args[1].IsNone() {
 				if args[1].IsFloat64() {
@@ -477,7 +516,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "notify() requires self"))
 				return val.NoneVal()
 			}
-			st := getCondState(args[0])
+			st, ok := getCondState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			st.mu.Lock()
 			st.cond.Broadcast()
 			st.mu.Unlock()
@@ -493,7 +535,10 @@ func initThreadModule() {
 				return val.NoneVal()
 			}
 			self := args[0]
-			st := getCondState(self)
+			st, ok := getCondState(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
 			if fn, _, ok := st.lock.Type().LookupMRO(val.InternString("acquire")); ok {
 				ctx.Invoke1(fn, st.lock)
 			}
@@ -505,7 +550,10 @@ func initThreadModule() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__exit__' requires at least 1 argument"))
 				return val.NoneVal()
 			}
-			st := getCondState(args[0])
+			st, ok := getCondState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			if fn, _, ok := st.lock.Type().LookupMRO(val.InternString("release")); ok {
 				ctx.Invoke1(fn, st.lock)
 			}
@@ -524,14 +572,16 @@ func initThreadModule() {
 			return inst
 		}
 
-		getThreadState := func(self val.Value) *threadState {
+		getThreadState := func(ctx *val.ExecContext, self val.Value) (*threadState, bool) {
 			if !self.IsInstance() {
-				panic("TypeError: descriptor requires a 'Thread' object")
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'Thread' object"))
+				return nil, false
 			}
 			if v, ok := threadStateMap.Load(self.AsInstance()); ok {
-				return v.(*threadState)
+				return v.(*threadState), true
 			}
-			panic("RuntimeError: Thread.__init__() not called")
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "Thread.__init__() not called"))
+			return nil, false
 		}
 
 		threadTypeDict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("Thread.__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -596,7 +646,10 @@ func initThreadModule() {
 
 		threadTypeDict.Set(val.InternString("start"), val.NewBuiltinFuncVal("start", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			val.SetMultiThreaded(true)
-			st := getThreadState(args[0])
+			st, ok := getThreadState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			st.mu.Lock()
 			if st.started {
 				st.mu.Unlock()
@@ -639,7 +692,10 @@ func initThreadModule() {
 		}))
 
 		threadTypeDict.Set(val.InternString("join"), val.NewBuiltinFuncVal("join", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			st := getThreadState(args[0])
+			st, ok := getThreadState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			if !st.started {
 				ctx.Raise(val.NewException(val.RuntimeErrorType, "cannot join thread before it is started"))
 				return val.NoneVal()
@@ -665,7 +721,10 @@ func initThreadModule() {
 		}))
 
 		threadTypeDict.Set(val.InternString("is_alive"), val.NewBuiltinFuncVal("is_alive", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			st := getThreadState(args[0])
+			st, ok := getThreadState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			st.mu.Lock()
 			defer st.mu.Unlock()
 			return val.BoolVal(st.alive)
@@ -675,13 +734,19 @@ func initThreadModule() {
 			setFn := val.NoneVal()
 			if setter != nil {
 				setFn = val.NewBuiltinFuncVal(name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-					st := getThreadState(args[0])
+					st, ok := getThreadState(ctx, args[0])
+					if !ok {
+						return val.NoneVal()
+					}
 					setter(st, args[1])
 					return val.NoneVal()
 				})
 			}
 			getFn := val.NewBuiltinFuncVal(name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				st := getThreadState(args[0])
+				st, ok := getThreadState(ctx, args[0])
+				if !ok {
+					return val.NoneVal()
+				}
 				return getter(st)
 			})
 			threadTypeDict.Set(val.InternString(name), val.NewPropertyVal(getFn, setFn, val.NoneVal()))
@@ -793,21 +858,25 @@ func (e *Engine) createThreadingModule() val.Value {
 		return inst
 	}
 
-	getEventState := func(self val.Value) *eventState {
+	getEventState := func(ctx *val.ExecContext, self val.Value) (*eventState, bool) {
 		if !self.IsInstance() {
-			panic("TypeError: descriptor requires an 'Event' object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires an 'Event' object"))
+			return nil, false
 		}
 		if v, ok := eventStateMap.Load(self.AsInstance()); ok {
-			return v.(*eventState)
+			return v.(*eventState), true
 		}
 		es := &eventState{}
 		es.cond = sync.NewCond(&es.mu)
 		eventStateMap.Store(self.AsInstance(), es)
-		return es
+		return es, true
 	}
 
 	eventTypeDict.Set(val.InternString("is_set"), val.NewBuiltinFuncVal("is_set", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		es := getEventState(args[0])
+		es, ok := getEventState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		es.mu.Lock()
 		defer es.mu.Unlock()
 		return val.BoolVal(es.flag)
@@ -815,7 +884,10 @@ func (e *Engine) createThreadingModule() val.Value {
 	eventTypeDict.Set(val.InternString("isSet"), eventTypeDict.Items()[len(eventTypeDict.Items())-1].Value)
 
 	eventTypeDict.Set(val.InternString("set"), val.NewBuiltinFuncVal("set", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		es := getEventState(args[0])
+		es, ok := getEventState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		es.mu.Lock()
 		es.flag = true
 		es.cond.Broadcast()
@@ -824,7 +896,10 @@ func (e *Engine) createThreadingModule() val.Value {
 	}))
 
 	eventTypeDict.Set(val.InternString("clear"), val.NewBuiltinFuncVal("clear", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		es := getEventState(args[0])
+		es, ok := getEventState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		es.mu.Lock()
 		es.flag = false
 		es.mu.Unlock()
@@ -832,7 +907,10 @@ func (e *Engine) createThreadingModule() val.Value {
 	}))
 
 	eventTypeDict.Set(val.InternString("wait"), val.NewBuiltinFuncVal("wait", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		es := getEventState(args[0])
+		es, ok := getEventState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		var timeout time.Duration = -1
 		if len(args) > 1 && !args[1].IsNone() {
 			if args[1].IsFloat64() {
@@ -900,21 +978,25 @@ func (e *Engine) createThreadingModule() val.Value {
 		return inst
 	}
 
-	getSemState := func(self val.Value) *semaphoreState {
+	getSemState := func(ctx *val.ExecContext, self val.Value) (*semaphoreState, bool) {
 		if !self.IsInstance() {
-			panic("TypeError: descriptor requires a 'Semaphore' object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'Semaphore' object"))
+			return nil, false
 		}
 		if v, ok := semStateMap.Load(self.AsInstance()); ok {
-			return v.(*semaphoreState)
+			return v.(*semaphoreState), true
 		}
 		st := &semaphoreState{value: 1}
 		st.cond = sync.NewCond(&st.mu)
 		semStateMap.Store(self.AsInstance(), st)
-		return st
+		return st, true
 	}
 
 	semTypeDict.Set(val.InternString("acquire"), val.NewBuiltinFuncVal("acquire", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSemState(args[0])
+		st, ok := getSemState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		blocking := true
 		var timeout time.Duration = -1
 		if len(args) > 1 {
@@ -964,7 +1046,10 @@ func (e *Engine) createThreadingModule() val.Value {
 	}))
 
 	semTypeDict.Set(val.InternString("release"), val.NewBuiltinFuncVal("release", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSemState(args[0])
+		st, ok := getSemState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		var n int64 = 1
 		if len(args) > 1 && args[1].IsInt64() {
 			n = args[1].AsInt64()
@@ -984,7 +1069,10 @@ func (e *Engine) createThreadingModule() val.Value {
 	}))
 
 	semTypeDict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("__enter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSemState(args[0])
+		st, ok := getSemState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.mu.Lock()
 		for st.value <= 0 {
 			st.cond.Wait()
@@ -995,7 +1083,10 @@ func (e *Engine) createThreadingModule() val.Value {
 	}))
 
 	semTypeDict.Set(val.InternString("__exit__"), val.NewBuiltinFuncVal("__exit__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSemState(args[0])
+		st, ok := getSemState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		st.mu.Lock()
 		st.value++
 		st.cond.Signal()

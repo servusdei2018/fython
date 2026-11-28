@@ -3,14 +3,16 @@ package vm
 import "github.com/servusdei2018/fython/pkg/val"
 
 // pyInt extracts a Python integer argument.
-func pyInt(args []val.Value, i int, name string) int {
+func pyInt(ctx *val.ExecContext, args []val.Value, i int, name string) (int, bool) {
 	if len(args) <= i {
-		panic("TypeError: " + name + "() takes more arguments")
+		ctx.Raise(val.NewException(val.TypeErrorType, name+"() takes more arguments"))
+		return 0, false
 	}
 	if !args[i].IsInt64() {
-		panic("TypeError: " + name + "() argument must be an integer")
+		ctx.Raise(val.NewException(val.TypeErrorType, name+"() argument must be an integer"))
+		return 0, false
 	}
-	return int(args[i].AsInt64())
+	return int(args[i].AsInt64()), true
 }
 
 // pySeqItems returns the elements of a list or a tuple.

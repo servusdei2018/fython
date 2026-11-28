@@ -266,14 +266,15 @@ var fileBufferPool = sync.Pool{
 	},
 }
 
-func (pf *pyFile) flushLocked() {
+func (pf *pyFile) flushLocked() error {
 	if len(pf.writeBuf) > 0 && pf.f != nil {
 		_, err := pf.f.Write(pf.writeBuf)
 		pf.writeBuf = pf.writeBuf[:0]
 		if err != nil {
-			panic("OSError: " + err.Error())
+			return err
 		}
 	}
+	return nil
 }
 
 func (pf *pyFile) ensureReader() *bufio.Reader {
@@ -331,7 +332,9 @@ func (pf *pyFile) readAllBytes(isMT bool) (data []byte, closed bool, err error) 
 	if pf.isClosed {
 		return nil, true, nil
 	}
-	pf.flushLocked()
+	if err := pf.flushLocked(); err != nil {
+		return nil, false, err
+	}
 	if pf.f == nil {
 		return nil, false, nil
 	}
@@ -1294,8 +1297,9 @@ func initIOTypes() {
 			}
 			pf := (*pyFile)(val.AsPointer(args[0]))
 			pf.mu.Lock()
+			var flushErr error
 			if !pf.isClosed && pf.f != nil {
-				pf.flushLocked()
+				flushErr = pf.flushLocked()
 				if pf.pooledBuf != nil {
 					fileBufferPool.Put(pf.pooledBuf)
 					pf.pooledBuf = nil
@@ -1307,6 +1311,10 @@ func initIOTypes() {
 				}
 			}
 			pf.mu.Unlock()
+			if flushErr != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, flushErr.Error()))
+				return val.NoneVal()
+			}
 			return val.NoneVal()
 		}))
 
@@ -1350,7 +1358,13 @@ func initIOTypes() {
 				}
 				return val.NewStringVal("")
 			}
-			pf.flushLocked()
+			if err := pf.flushLocked(); err != nil {
+				if isMT {
+					pf.mu.Unlock()
+				}
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			if pf.binary {
 				buf := make([]byte, n)
 				readN, _ := io.ReadFull(pf.ensureReader(), buf)
@@ -1388,7 +1402,10 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
-			pf.flushLocked()
+			if err := pf.flushLocked(); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			line, err := pf.ensureReader().ReadBytes('\n')
 			if err != nil && len(line) == 0 {
 				if pf.binary {
@@ -1407,7 +1424,10 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
-			pf.flushLocked()
+			if err := pf.flushLocked(); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			rdr := pf.ensureReader()
 			var lines []val.Value
 			for {
@@ -1434,7 +1454,10 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
-			pf.flushLocked()
+			if err := pf.flushLocked(); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			offset := args[1].AsInt64()
 			whence := io.SeekStart
 			if len(args) >= 3 && args[2].IsInt64() {
@@ -1462,7 +1485,10 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
-			pf.flushLocked()
+			if err := pf.flushLocked(); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
 			pos, err := pf.f.Seek(0, io.SeekCurrent)
 			if err != nil {
 				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
@@ -1535,11 +1561,16 @@ func initIOTypes() {
 				}
 			}
 			written := len(pf.writeBuf) - oldLen
+			var flushErr error
 			if pf.unbuffered || len(pf.writeBuf) >= 32768 {
-				pf.flushLocked()
+				flushErr = pf.flushLocked()
 			}
 			if isMT {
 				pf.mu.Unlock()
+			}
+			if flushErr != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, flushErr.Error()))
+				return val.NoneVal()
 			}
 			return val.Int64Val(int64(written))
 		}))
@@ -1547,10 +1578,17 @@ func initIOTypes() {
 		FileType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			pf := (*pyFile)(val.AsPointer(args[0]))
 			pf.mu.Lock()
-			defer pf.mu.Unlock()
+			var flushErr error
 			if !pf.isClosed && pf.f != nil {
-				pf.flushLocked()
-				_ = pf.f.Sync()
+				flushErr = pf.flushLocked()
+				if flushErr == nil {
+					_ = pf.f.Sync()
+				}
+			}
+			pf.mu.Unlock()
+			if flushErr != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, flushErr.Error()))
+				return val.NoneVal()
 			}
 			return val.NoneVal()
 		}))
@@ -1619,9 +1657,9 @@ func initIOTypes() {
 		FileType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			pf := (*pyFile)(val.AsPointer(args[0]))
 			pf.mu.Lock()
-			defer pf.mu.Unlock()
+			var flushErr error
 			if !pf.isClosed && pf.f != nil {
-				pf.flushLocked()
+				flushErr = pf.flushLocked()
 				if pf.pooledBuf != nil {
 					fileBufferPool.Put(pf.pooledBuf)
 					pf.pooledBuf = nil
@@ -1631,6 +1669,11 @@ func initIOTypes() {
 					_ = pf.f.Close()
 					pf.isClosed = true
 				}
+			}
+			pf.mu.Unlock()
+			if flushErr != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, flushErr.Error()))
+				return val.NoneVal()
 			}
 			return val.NoneVal()
 		}))
@@ -1822,11 +1865,15 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		return val.NoneVal()
 	}))
+	ioUnsupportedOperationType := val.MustNewType("UnsupportedOperation", []*val.PyType{val.OSErrorType, val.ValueErrorType}, nil)
+	ioUnsupportedOperationType.Dict.Set(val.InternString("__module__"), val.InternString("io"))
+
 	ioBaseType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NoneVal()
 	}))
 	ioBaseType.Dict.Set(val.InternString("seek"), val.NewBuiltinFuncVal("seek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		panic("io.UnsupportedOperation: seek")
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "seek"))
+		return val.NoneVal()
 	}))
 	ioBaseType.Dict.Set(val.InternString("tell"), val.NewBuiltinFuncVal("tell", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
@@ -1836,7 +1883,8 @@ func (e *Engine) createIOModule() val.Value {
 		if seekFn, _, ok := args[0].Type().LookupMRO(nameSeek); ok {
 			return ctx.Invoke3(seekFn, args[0], val.Int64Val(0), val.Int64Val(1))
 		}
-		panic("io.UnsupportedOperation: seek")
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "seek"))
+		return val.NoneVal()
 	}))
 	ioBaseType.Dict.Set(val.InternString("seekable"), val.NewBuiltinFuncVal("seekable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.BoolVal(false)
@@ -1897,7 +1945,8 @@ func (e *Engine) createIOModule() val.Value {
 	invokeIOSeek := func(ctx *val.ExecContext, rawVal val.Value, args []val.Value) val.Value {
 		seekFn, _, ok := rawVal.Type().LookupMRO(nameSeek)
 		if !ok {
-			panic("io.UnsupportedOperation: seek")
+			ctx.Raise(val.NewException(ioUnsupportedOperationType, "seek"))
+			return val.NoneVal()
 		}
 		var callArgs []val.Value
 		if len(args) > 1 {
@@ -1927,7 +1976,8 @@ func (e *Engine) createIOModule() val.Value {
 	invokeIOTell := func(ctx *val.ExecContext, rawVal val.Value) val.Value {
 		tellFn, _, ok := rawVal.Type().LookupMRO(nameTell)
 		if !ok {
-			panic("io.UnsupportedOperation: tell")
+			ctx.Raise(val.NewException(ioUnsupportedOperationType, "tell"))
+			return val.NoneVal()
 		}
 		if descrGet := tellFn.Type().Slots.TpDescrGet; descrGet != nil {
 			bound := descrGet(ctx, tellFn, rawVal, rawVal.Type())
@@ -2054,7 +2104,8 @@ func (e *Engine) createIOModule() val.Value {
 				}
 			}
 		}
-		panic("UnsupportedOperation: fileno")
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+		return val.NoneVal()
 	}))
 	bufferedReaderType.Dict.Set(val.InternString("readable"), val.NewBuiltinFuncVal("readable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.BoolVal(true)
@@ -2142,7 +2193,8 @@ func (e *Engine) createIOModule() val.Value {
 				}
 			}
 		}
-		panic("UnsupportedOperation: fileno")
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+		return val.NoneVal()
 	}))
 	bufferedWriterType.Dict.Set(val.InternString("readable"), val.NewBuiltinFuncVal("readable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.BoolVal(false)
@@ -2244,7 +2296,8 @@ func (e *Engine) createIOModule() val.Value {
 		if fn, _, ok := wVal.Type().LookupMRO(nameFileno); ok {
 			return ctx.Invoke1(fn, wVal)
 		}
-		panic("UnsupportedOperation: fileno")
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+		return val.NoneVal()
 	}))
 	bufferedRWPairType.Dict.Set(val.InternString("readable"), val.NewBuiltinFuncVal("readable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.BoolVal(true)
@@ -2421,7 +2474,8 @@ func (e *Engine) createIOModule() val.Value {
 				}
 			}
 		}
-		panic("UnsupportedOperation: fileno")
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+		return val.NoneVal()
 	}))
 	textIOWrapperType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
 		val.NewBuiltinFuncVal("closed", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2446,7 +2500,7 @@ func (e *Engine) createIOModule() val.Value {
 	ioMod.Dict.Set(val.InternString("BufferedWriter"), val.TypeVal(bufferedWriterType))
 	ioMod.Dict.Set(val.InternString("BufferedRWPair"), val.TypeVal(bufferedRWPairType))
 	ioMod.Dict.Set(val.InternString("TextIOWrapper"), val.TypeVal(textIOWrapperType))
-	ioMod.Dict.Set(val.InternString("UnsupportedOperation"), val.TypeVal(val.OSErrorType))
+	ioMod.Dict.Set(val.InternString("UnsupportedOperation"), val.TypeVal(ioUnsupportedOperationType))
 
 	// open
 	openFn := val.NewBuiltinFuncVal("open", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

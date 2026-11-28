@@ -68,18 +68,20 @@ type pyScanner struct {
 	done        bool
 }
 
-func asPattern(v val.Value) *pyPattern {
+func asPattern(ctx *val.ExecContext, v val.Value) (*pyPattern, bool) {
 	if v.Kind() != val.KindNative || v.HeaderPtr().Type != PatternType {
-		panic("TypeError: descriptor requires a 're.Pattern' object")
+		ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 're.Pattern' object"))
+		return nil, false
 	}
-	return (*pyPattern)(unsafe.Pointer(v.HeaderPtr()))
+	return (*pyPattern)(unsafe.Pointer(v.HeaderPtr())), true
 }
 
-func asMatch(v val.Value) *pyMatch {
+func asMatch(ctx *val.ExecContext, v val.Value) (*pyMatch, bool) {
 	if v.Kind() != val.KindNative || v.HeaderPtr().Type != MatchType {
-		panic("TypeError: descriptor requires a 're.Match' object")
+		ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 're.Match' object"))
+		return nil, false
 	}
-	return (*pyMatch)(unsafe.Pointer(v.HeaderPtr()))
+	return (*pyMatch)(unsafe.Pointer(v.HeaderPtr())), true
 }
 
 func asScanner(v val.Value) *pyScanner {
@@ -88,21 +90,23 @@ func asScanner(v val.Value) *pyScanner {
 
 // bindArgs resolves positional and keyword arguments against names. Missing
 // parameters are left Unbound. Returns a fixed-size value array to avoid heap allocations.
-func bindArgs(fn string, args, kwnames []val.Value, names ...string) [8]val.Value {
+func bindArgs(ctx *val.ExecContext, fn string, args, kwnames []val.Value, names ...string) ([8]val.Value, bool) {
 	var out [8]val.Value
 	for i := range names {
 		out[i] = val.UnboundVal()
 	}
 	if len(kwnames) == 0 {
 		if len(args) > len(names) {
-			panic("TypeError: " + fn + "() takes at most " + strconv.Itoa(len(names)) + " arguments (" + strconv.Itoa(len(args)) + " given)")
+			ctx.Raise(val.NewException(val.TypeErrorType, fn+"() takes at most "+strconv.Itoa(len(names))+" arguments ("+strconv.Itoa(len(args))+" given)"))
+			return out, false
 		}
 		copy(out[:len(args)], args)
-		return out
+		return out, true
 	}
 	npos := len(args) - len(kwnames)
 	if npos > len(names) {
-		panic("TypeError: " + fn + "() takes at most " + strconv.Itoa(len(names)) + " arguments (" + strconv.Itoa(npos) + " given)")
+		ctx.Raise(val.NewException(val.TypeErrorType, fn+"() takes at most "+strconv.Itoa(len(names))+" arguments ("+strconv.Itoa(npos)+" given)"))
+		return out, false
 	}
 	copy(out[:npos], args[:npos])
 	for i, kn := range kwnames {
@@ -115,21 +119,24 @@ func bindArgs(fn string, args, kwnames []val.Value, names ...string) [8]val.Valu
 			}
 		}
 		if idx < 0 {
-			panic("TypeError: " + fn + "() got an unexpected keyword argument '" + name + "'")
+			ctx.Raise(val.NewException(val.TypeErrorType, fn+"() got an unexpected keyword argument '"+name+"'"))
+			return out, false
 		}
 		if !out[idx].IsUnbound() {
-			panic("TypeError: argument for " + fn + "() given by name ('" + name + "') and position (" + strconv.Itoa(idx+1) + ")")
+			ctx.Raise(val.NewException(val.TypeErrorType, "argument for "+fn+"() given by name ('"+name+"') and position ("+strconv.Itoa(idx+1)+")"))
+			return out, false
 		}
 		out[idx] = args[npos+i]
 	}
-	return out
+	return out, true
 }
 
-func required(fn string, v val.Value, name string) val.Value {
+func required(ctx *val.ExecContext, fn string, v val.Value, name string) (val.Value, bool) {
 	if v.IsUnbound() {
-		panic("TypeError: " + fn + "() missing required argument '" + name + "'")
+		ctx.Raise(val.NewException(val.TypeErrorType, fn+"() missing required argument '"+name+"'"))
+		return val.NoneVal(), false
 	}
-	return v
+	return v, true
 }
 
 func intArg(ctx *val.ExecContext, v val.Value, def int64) int64 {
@@ -169,28 +176,31 @@ func stringRunes(v val.Value) []rune {
 
 // subject converts a str / bytes-like object to runes, enforcing that its type
 // agrees with the pattern.
-func (p *pyPattern) subject(v val.Value) []rune {
+func (p *pyPattern) subject(ctx *val.ExecContext, v val.Value) ([]rune, bool) {
 	switch {
 	case v.IsAnyString():
 		if p.IsBytes {
-			panic("TypeError: cannot use a bytes pattern on a string-like object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "cannot use a bytes pattern on a string-like object"))
+			return nil, false
 		}
-		return stringRunes(v)
+		return stringRunes(v), true
 	case v.IsInstance() && val.IsSubclass(v.Type(), val.StrType):
 		if p.IsBytes {
-			panic("TypeError: cannot use a bytes pattern on a string-like object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "cannot use a bytes pattern on a string-like object"))
+			return nil, false
 		}
 		inst := v.AsInstance()
 		if len(inst.Slots) > 0 && inst.Slots[0].IsAnyString() {
-			return stringRunes(inst.Slots[0])
+			return stringRunes(inst.Slots[0]), true
 		}
-		return []rune(v.String())
+		return []rune(v.String()), true
 	case v.IsBytes() || v.IsByteArray() || v.IsMemoryView():
 		if !p.IsBytes {
-			panic("TypeError: cannot use a string pattern on a bytes-like object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "cannot use a string pattern on a bytes-like object"))
+			return nil, false
 		}
 		if v.IsBytes() {
-			return v.AsBytes().Runes()
+			return v.AsBytes().Runes(), true
 		}
 		var data []byte
 		switch {
@@ -203,18 +213,20 @@ func (p *pyPattern) subject(v val.Value) []rune {
 		for i, b := range data {
 			rs[i] = rune(b)
 		}
-		return rs
+		return rs, true
 	case v.IsInstance() && val.IsSubclass(v.Type(), val.BytesType):
 		if !p.IsBytes {
-			panic("TypeError: cannot use a string pattern on a bytes-like object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "cannot use a string pattern on a bytes-like object"))
+			return nil, false
 		}
 		inst := v.AsInstance()
 		if len(inst.Slots) > 0 && inst.Slots[0].IsBytes() {
-			return inst.Slots[0].AsBytes().Runes()
+			return inst.Slots[0].AsBytes().Runes(), true
 		}
-		return []rune{}
+		return []rune{}, true
 	}
-	panic("TypeError: expected string or bytes-like object, got '" + typeNameOf(v) + "'")
+	ctx.Raise(val.NewException(val.TypeErrorType, "expected string or bytes-like object, got '"+typeNameOf(v)+"'"))
+	return nil, false
 }
 
 // subjectMatchFast decodes strVal for non-reentrant match calls into per-VM
@@ -333,16 +345,16 @@ func sliceASCIIVal(strVal val.Value, in []byte, s, e int) val.Value {
 	return val.NewStringVal(string(in[s:e]))
 }
 
-func (p *pyPattern) subjectInto(v val.Value, buf *[7]rune) []rune {
+func (p *pyPattern) subjectInto(ctx *val.ExecContext, v val.Value, buf *[7]rune) ([]rune, bool) {
 	if !p.IsBytes && val.IsInlineStrASCII(v) {
 		raw := v.RawNum()
 		n := int(raw & 0xFF)
 		for i := range n {
 			buf[i] = rune((raw >> ((uint(i) + 1) * 8)) & 0xFF)
 		}
-		return buf[:n]
+		return buf[:n], true
 	}
-	return p.subject(v)
+	return p.subject(ctx, v)
 }
 
 func (p *pyPattern) sliceSubject(strVal val.Value, in []rune, s, e int) val.Value {
@@ -589,7 +601,11 @@ func (m *pyMatch) groupVal(idx int, def val.Value) val.Value {
 			return val.ObjectVal(&obj.Header)
 		}
 	}
-	return m.Pat.sliceSubject(m.StringVal, m.Pat.subject(m.StringVal), s, e)
+	rs, ok := m.Pat.subject(nil, m.StringVal)
+	if !ok {
+		return val.NoneVal()
+	}
+	return m.Pat.sliceSubject(m.StringVal, rs, s, e)
 }
 
 func (m *pyMatch) lastGroupName() val.Value {
@@ -728,9 +744,16 @@ func (p *pyPattern) doMatch(ctx *val.ExecContext, mode sre.Mode, strVal, posV, e
 		in = vm.subjectMatchFast(strVal)
 	}
 	if in == nil {
-		in = p.subject(strVal)
+		var ok bool
+		in, ok = p.subject(ctx, strVal)
+		if !ok {
+			return val.NoneVal()
+		}
 	}
 	pos, end := p.posArgs(ctx, in, posV, endV)
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal()
+	}
 	reSt, owned := acquireReExecState(vm)
 	var capsBuf [64]int32
 	caps, last, ok := p.Re.ExecIntoWithState(reSt, in, pos, end, mode, false, capsBuf[:0])
@@ -812,8 +835,14 @@ func (p *pyPattern) findall(ctx *val.ExecContext, strVal, posV, endV val.Value) 
 		}
 	}
 	var buf [7]rune
-	in := p.subjectInto(strVal, &buf)
+	in, ok := p.subjectInto(ctx, strVal, &buf)
+	if !ok {
+		return val.NoneVal()
+	}
 	pos, end := p.posArgs(ctx, in, posV, endV)
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal()
+	}
 	var list []val.Value
 	ng := p.Re.NumGroups
 	grp := func(caps []int32, i int) val.Value {
@@ -875,8 +904,14 @@ func (p *pyPattern) split(ctx *val.ExecContext, strVal, maxV val.Value) val.Valu
 		}
 	}
 	var buf [7]rune
-	in := p.subjectInto(strVal, &buf)
+	in, ok := p.subjectInto(ctx, strVal, &buf)
+	if !ok {
+		return val.NoneVal()
+	}
 	maxsplit := intArg(ctx, maxV, 0)
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal()
+	}
 	if maxsplit < 0 {
 		ctx.Raise(val.NewException(val.ValueErrorType, "maxsplit must be non-negative"))
 		return val.NoneVal()
@@ -971,7 +1006,8 @@ func (p *pyPattern) subASCII(ctx *val.ExecContext, repl, strVal val.Value, inByt
 				if res.IsAnyString() {
 					out, _ = val.AppendValueBytes(out, res)
 				} else {
-					panic("TypeError: expected str instance, " + typeNameOf(res) + " found")
+					ctx.Raise(val.NewException(val.TypeErrorType, "expected str instance, "+typeNameOf(res)+" found"))
+					return val.NoneVal(), 0
 				}
 			}
 			reSt, owned = acquireReExecState(vm)
@@ -1009,8 +1045,14 @@ func (p *pyPattern) sub(ctx *val.ExecContext, repl, strVal, countV val.Value) (v
 		}
 	}
 	var buf [7]rune
-	in := p.subjectInto(strVal, &buf)
+	in, ok := p.subjectInto(ctx, strVal, &buf)
+	if !ok {
+		return val.NoneVal(), 0
+	}
 	count := intArg(ctx, countV, 0)
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal(), 0
+	}
 	count = max(count, 0)
 	var tmpl *sre.Template
 	var literal []rune
@@ -1076,7 +1118,11 @@ func (p *pyPattern) sub(ctx *val.ExecContext, repl, strVal, countV val.Value) (v
 			if ctx != nil && ctx.HasException() {
 				return false
 			}
-			out = append(out, p.valueRunes(res)...)
+			rs, ok := p.valueRunes(ctx, res)
+			if !ok {
+				return false
+			}
+			out = append(out, rs...)
 		case isLiteral:
 			out = append(out, literal...)
 		default:
@@ -1094,25 +1140,27 @@ func (p *pyPattern) sub(ctx *val.ExecContext, repl, strVal, countV val.Value) (v
 }
 
 // valueRunes converts a callable replacement result to runes.
-func (p *pyPattern) valueRunes(v val.Value) []rune {
+func (p *pyPattern) valueRunes(ctx *val.ExecContext, v val.Value) ([]rune, bool) {
 	if v.IsNone() {
-		return nil
+		return nil, true
 	}
 	switch {
 	case v.IsAnyString() && !p.IsBytes:
-		return []rune(v.AsString())
+		return []rune(v.AsString()), true
 	case v.IsBytes() && p.IsBytes:
 		data := v.AsBytes().Data
 		rs := make([]rune, len(data))
 		for i, b := range data {
 			rs[i] = rune(b)
 		}
-		return rs
+		return rs, true
 	}
 	if p.IsBytes {
-		panic("TypeError: expected a bytes-like object, " + typeNameOf(v) + " found")
+		ctx.Raise(val.NewException(val.TypeErrorType, "expected a bytes-like object, "+typeNameOf(v)+" found"))
+		return nil, false
 	}
-	panic("TypeError: expected str instance, " + typeNameOf(v) + " found")
+	ctx.Raise(val.NewException(val.TypeErrorType, "expected str instance, "+typeNameOf(v)+" found"))
+	return nil, false
 }
 
 func containsRune(rs []rune, r rune) bool {
@@ -1152,6 +1200,9 @@ func (sc *pyScanner) step(ctx *val.ExecContext, mode sre.Mode) val.Value {
 }
 
 func (p *pyPattern) newScanner(ctx *val.ExecContext, patVal, strVal, posV, endV val.Value) *pyScanner {
+	if p == nil || (ctx != nil && ctx.HasException()) {
+		return nil
+	}
 	if !p.IsBytes {
 		sc := &pyScanner{
 			Header:     val.ObjectHeader{Kind: val.KindNative, Type: ScannerType},
@@ -1162,6 +1213,9 @@ func (p *pyPattern) newScanner(ctx *val.ExecContext, patVal, strVal, posV, endV 
 		if inBytes, ok := asciiSubjectBytesCtx(ctx, strVal, &sc.inlineASCII); ok {
 			pos := clampInt(intArg(ctx, posV, 0), 0, len(inBytes))
 			end := clampInt(intArg(ctx, endV, int64(len(inBytes))), 0, len(inBytes))
+			if ctx != nil && ctx.HasException() {
+				return nil
+			}
 			sc.InASCII = inBytes
 			sc.Pos = pos
 			sc.EndPos = end
@@ -1169,8 +1223,14 @@ func (p *pyPattern) newScanner(ctx *val.ExecContext, patVal, strVal, posV, endV 
 			return sc
 		}
 	}
-	in := p.subject(strVal)
+	in, ok := p.subject(ctx, strVal)
+	if !ok {
+		return nil
+	}
 	pos, end := p.posArgs(ctx, in, posV, endV)
+	if ctx != nil && ctx.HasException() {
+		return nil
+	}
 	return &pyScanner{
 		Header:     val.ObjectHeader{Kind: val.KindNative, Type: ScannerType},
 		PatternVal: patVal,
@@ -1226,9 +1286,9 @@ func method(t *val.PyType, name string, fn val.VectorcallFunc) {
 	t.Dict.Set(val.InternString(name), val.NewBuiltinFuncVal(name, fn))
 }
 
-func prop(t *val.PyType, name string, get func(self val.Value) val.Value) {
+func prop(t *val.PyType, name string, get func(ctx *val.ExecContext, self val.Value) val.Value) {
 	getter := val.NewBuiltinFuncVal(name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return get(args[0])
+		return get(ctx, args[0])
 	})
 	t.Dict.Set(val.InternString(name), val.NewPropertyVal(getter, val.NoneVal(), val.NoneVal()))
 }
@@ -1238,8 +1298,14 @@ func initSRETypes() {
 		PatternErrorType = val.MustNewType("PatternError", []*val.PyType{val.ExceptionType}, nil)
 		PatternErrorType.Dict.Set(val.InternString("__module__"), val.NewStringVal("re"))
 		method(PatternErrorType, "__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			b := bindArgs("PatternError", args[1:], kwnames, "msg", "pattern", "pos")
-			msg := required("PatternError", b[0], "msg")
+			b, ok := bindArgs(ctx, "PatternError", args[1:], kwnames, "msg", "pattern", "pos")
+			if !ok {
+				return val.NoneVal()
+			}
+			msg, ok := required(ctx, "PatternError", b[0], "msg")
+			if !ok {
+				return val.NoneVal()
+			}
 			pattern, pos := val.NoneVal(), -1
 			if !b[1].IsUnbound() {
 				pattern = b[1]
@@ -1266,7 +1332,10 @@ func initSRETypes() {
 
 		// ---- Match ----
 		method(MatchType, "group", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			m := asMatch(args[0])
+			m, ok := asMatch(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			switch len(args) {
 			case 1:
 				return m.groupVal(0, val.NoneVal())
@@ -1289,16 +1358,28 @@ func initSRETypes() {
 			return val.NewTupleVal(items...)
 		})
 		method(MatchType, "__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			m := asMatch(args[0])
+			m, ok := asMatch(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			return m.groupVal(m.group(ctx, args[1]), val.NoneVal())
 		})
 		MatchType.Slots.MpSubscript = func(ctx *val.ExecContext, o, key val.Value) val.Value {
-			m := asMatch(o)
+			m, ok := asMatch(ctx, o)
+			if !ok {
+				return val.NoneVal()
+			}
 			return m.groupVal(m.group(ctx, key), val.NoneVal())
 		}
 		method(MatchType, "groups", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			m := asMatch(args[0])
-			b := bindArgs("groups", args[1:], kwnames, "default")
+			m, ok := asMatch(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "groups", args[1:], kwnames, "default")
+			if !ok {
+				return val.NoneVal()
+			}
 			def := val.NoneVal()
 			if !b[0].IsUnbound() {
 				def = b[0]
@@ -1311,8 +1392,14 @@ func initSRETypes() {
 			return val.NewTupleVal(items...)
 		})
 		method(MatchType, "groupdict", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			m := asMatch(args[0])
-			b := bindArgs("groupdict", args[1:], kwnames, "default")
+			m, ok := asMatch(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "groupdict", args[1:], kwnames, "default")
+			if !ok {
+				return val.NoneVal()
+			}
 			def := val.NoneVal()
 			if !b[0].IsUnbound() {
 				def = b[0]
@@ -1328,14 +1415,20 @@ func initSRETypes() {
 		})
 		offsetFn := func(name string, f func(s, e int) val.Value) {
 			method(MatchType, name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				m := asMatch(args[0])
+				m, ok := asMatch(ctx, args[0])
+				if !ok {
+					return val.NoneVal()
+				}
 				g := 0
 				if len(kwnames) == 0 && len(args) <= 2 {
 					if len(args) == 2 {
 						g = m.group(ctx, args[1])
 					}
 				} else {
-					b := bindArgs(name, args[1:], kwnames, "group")
+					b, ok := bindArgs(ctx, name, args[1:], kwnames, "group")
+					if !ok {
+						return val.NoneVal()
+					}
 					if !b[0].IsUnbound() {
 						g = m.group(ctx, b[0])
 					}
@@ -1348,21 +1441,39 @@ func initSRETypes() {
 		offsetFn("end", func(s, e int) val.Value { return val.Int64Val(int64(e)) })
 		offsetFn("span", func(s, e int) val.Value { return val.NewTuple2(val.Int64Val(int64(s)), val.Int64Val(int64(e))) })
 		method(MatchType, "expand", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			m := asMatch(args[0])
-			b := bindArgs("expand", args[1:], kwnames, "template")
-			tv := required("expand", b[0], "template")
-			rs := m.Pat.valueRunes(tv)
+			m, ok := asMatch(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "expand", args[1:], kwnames, "template")
+			if !ok {
+				return val.NoneVal()
+			}
+			tv, ok := required(ctx, "expand", b[0], "template")
+			if !ok {
+				return val.NoneVal()
+			}
+			rs, ok := m.Pat.valueRunes(ctx, tv)
+			if !ok {
+				return val.NoneVal()
+			}
 			t, err := m.Pat.Re.ParseTemplate(rs)
 			if err != nil {
 				raiseReError(ctx, err.(*sre.Error), tv)
 				return val.NoneVal()
 			}
 			var buf [7]rune
-			in := m.Pat.subjectInto(m.StringVal, &buf)
+			in, ok := m.Pat.subjectInto(ctx, m.StringVal, &buf)
+			if !ok {
+				return val.NoneVal()
+			}
 			return m.Pat.fromRunes(t.ExpandInt32(nil, in, m.allCaps()))
 		})
 		method(MatchType, "__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			m := asMatch(args[0])
+			m, ok := asMatch(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			s, e := m.capBounds(0)
 			matched := val.PyRepr(ctx, m.groupVal(0, val.NoneVal()))
 			return val.NewStringVal("<re.Match object; span=(" + strconv.Itoa(s) + ", " + strconv.Itoa(e) + "), match=" + matched + ">")
@@ -1373,20 +1484,56 @@ func initSRETypes() {
 		method(MatchType, "__deepcopy__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return args[0]
 		})
-		prop(MatchType, "re", func(self val.Value) val.Value { return val.ObjectVal(&asMatch(self).Pat.Header) })
-		prop(MatchType, "string", func(self val.Value) val.Value { return asMatch(self).StringVal })
-		prop(MatchType, "pos", func(self val.Value) val.Value { return val.Int64Val(int64(asMatch(self).Pos)) })
-		prop(MatchType, "endpos", func(self val.Value) val.Value { return val.Int64Val(int64(asMatch(self).EndPos)) })
-		prop(MatchType, "lastindex", func(self val.Value) val.Value {
-			m := asMatch(self)
+		prop(MatchType, "re", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.ObjectVal(&m.Pat.Header)
+		})
+		prop(MatchType, "string", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return m.StringVal
+		})
+		prop(MatchType, "pos", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.Int64Val(int64(m.Pos))
+		})
+		prop(MatchType, "endpos", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.Int64Val(int64(m.EndPos))
+		})
+		prop(MatchType, "lastindex", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
 			if m.LastIndex < 0 {
 				return val.NoneVal()
 			}
 			return val.Int64Val(int64(m.LastIndex))
 		})
-		prop(MatchType, "lastgroup", func(self val.Value) val.Value { return asMatch(self).lastGroupName() })
-		prop(MatchType, "regs", func(self val.Value) val.Value {
-			m := asMatch(self)
+		prop(MatchType, "lastgroup", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return m.lastGroupName()
+		})
+		prop(MatchType, "regs", func(ctx *val.ExecContext, self val.Value) val.Value {
+			m, ok := asMatch(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
 			n := int(m.numCaps) / 2
 			items := make([]val.Value, n)
 			for i := range n {
@@ -1424,7 +1571,7 @@ func initSRETypes() {
 		method(ScannerType, "search", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return asScanner(args[0]).step(ctx, sre.ModeSearch)
 		})
-		prop(ScannerType, "pattern", func(self val.Value) val.Value { return asScanner(self).PatternVal })
+		prop(ScannerType, "pattern", func(ctx *val.ExecContext, self val.Value) val.Value { return asScanner(self).PatternVal })
 
 		// ---- Pattern ----
 		for _, spec := range []struct {
@@ -1434,7 +1581,10 @@ func initSRETypes() {
 			mode := spec.mode
 			name := spec.name
 			fnVal := val.NewBuiltinFuncVal(name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				p := asPattern(args[0])
+				p, ok := asPattern(ctx, args[0])
+				if !ok {
+					return val.NoneVal()
+				}
 				if len(kwnames) == 0 && len(args) >= 2 && len(args) <= 4 {
 					var posV, endV val.Value
 					if len(args) >= 3 {
@@ -1445,8 +1595,15 @@ func initSRETypes() {
 					}
 					return p.doMatch(ctx, mode, args[1], posV, endV)
 				}
-				b := bindArgs(name, args[1:], kwnames, "string", "pos", "endpos")
-				return p.doMatch(ctx, mode, required(name, b[0], "string"), b[1], b[2])
+				b, ok := bindArgs(ctx, name, args[1:], kwnames, "string", "pos", "endpos")
+				if !ok {
+					return val.NoneVal()
+				}
+				strArg, ok := required(ctx, name, b[0], "string")
+				if !ok {
+					return val.NoneVal()
+				}
+				return p.doMatch(ctx, mode, strArg, b[1], b[2])
 			})
 			PatternType.Dict.Set(val.InternString(name), fnVal)
 			switch name {
@@ -1459,51 +1616,142 @@ func initSRETypes() {
 			}
 		}
 		method(PatternType, "findall", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			p := asPattern(args[0])
-			b := bindArgs("findall", args[1:], kwnames, "string", "pos", "endpos")
-			return p.findall(ctx, required("findall", b[0], "string"), b[1], b[2])
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "findall", args[1:], kwnames, "string", "pos", "endpos")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, "findall", b[0], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			return p.findall(ctx, strArg, b[1], b[2])
 		})
 		method(PatternType, "finditer", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			p := asPattern(args[0])
-			b := bindArgs("finditer", args[1:], kwnames, "string", "pos", "endpos")
-			sc := p.newScanner(ctx, args[0], required("finditer", b[0], "string"), b[1], b[2])
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "finditer", args[1:], kwnames, "string", "pos", "endpos")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, "finditer", b[0], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			sc := p.newScanner(ctx, args[0], strArg, b[1], b[2])
+			if ctx.HasException() || sc == nil {
+				return val.NoneVal()
+			}
 			return val.ObjectVal(&sc.Header)
 		})
 		method(PatternType, "scanner", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			p := asPattern(args[0])
-			b := bindArgs("scanner", args[1:], kwnames, "string", "pos", "endpos")
-			sc := p.newScanner(ctx, args[0], required("scanner", b[0], "string"), b[1], b[2])
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "scanner", args[1:], kwnames, "string", "pos", "endpos")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, "scanner", b[0], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			sc := p.newScanner(ctx, args[0], strArg, b[1], b[2])
+			if ctx.HasException() || sc == nil {
+				return val.NoneVal()
+			}
 			return val.ObjectVal(&sc.Header)
 		})
 		method(PatternType, "split", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			p := asPattern(args[0])
-			b := bindArgs("split", args[1:], kwnames, "string", "maxsplit")
-			return p.split(ctx, required("split", b[0], "string"), b[1])
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "split", args[1:], kwnames, "string", "maxsplit")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, "split", b[0], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			return p.split(ctx, strArg, b[1])
 		})
 		method(PatternType, "sub", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			p := asPattern(args[0])
-			b := bindArgs("sub", args[1:], kwnames, "repl", "string", "count")
-			res, _ := p.sub(ctx, required("sub", b[0], "repl"), required("sub", b[1], "string"), b[2])
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "sub", args[1:], kwnames, "repl", "string", "count")
+			if !ok {
+				return val.NoneVal()
+			}
+			replArg, ok := required(ctx, "sub", b[0], "repl")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, "sub", b[1], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			res, _ := p.sub(ctx, replArg, strArg, b[2])
 			return res
 		})
 		method(PatternType, "subn", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			p := asPattern(args[0])
-			b := bindArgs("subn", args[1:], kwnames, "repl", "string", "count")
-			res, n := p.sub(ctx, required("subn", b[0], "repl"), required("subn", b[1], "string"), b[2])
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := bindArgs(ctx, "subn", args[1:], kwnames, "repl", "string", "count")
+			if !ok {
+				return val.NoneVal()
+			}
+			replArg, ok := required(ctx, "subn", b[0], "repl")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, "subn", b[1], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			res, n := p.sub(ctx, replArg, strArg, b[2])
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
 			return val.NewTupleVal(res, val.Int64Val(n))
 		})
 		method(PatternType, "__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return val.NewStringVal(patternRepr(ctx, asPattern(args[0])))
+			p, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.NewStringVal(patternRepr(ctx, p))
 		})
 		method(PatternType, "__eq__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if args[1].Kind() != val.KindNative || args[1].HeaderPtr().Type != PatternType {
 				return val.BoolVal(false)
 			}
-			a, b := asPattern(args[0]), asPattern(args[1])
+			a, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			b, ok := asPattern(ctx, args[1])
+			if !ok {
+				return val.NoneVal()
+			}
 			return val.BoolVal(a.IsBytes == b.IsBytes && a.Re.Flags == b.Re.Flags && val.Equals(a.Source, b.Source))
 		})
 		method(PatternType, "__hash__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			a := asPattern(args[0])
+			a, ok := asPattern(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
 			return val.Int64Val(int64(val.HashValue(a.Source)) ^ int64(a.Re.Flags))
 		})
 		method(PatternType, "__copy__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1512,11 +1760,32 @@ func initSRETypes() {
 		method(PatternType, "__deepcopy__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return args[0]
 		})
-		prop(PatternType, "pattern", func(self val.Value) val.Value { return asPattern(self).Source })
-		prop(PatternType, "flags", func(self val.Value) val.Value { return val.Int64Val(int64(asPattern(self).Re.Flags)) })
-		prop(PatternType, "groups", func(self val.Value) val.Value { return val.Int64Val(int64(asPattern(self).Re.NumGroups)) })
-		prop(PatternType, "groupindex", func(self val.Value) val.Value {
-			p := asPattern(self)
+		prop(PatternType, "pattern", func(ctx *val.ExecContext, self val.Value) val.Value {
+			p, ok := asPattern(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return p.Source
+		})
+		prop(PatternType, "flags", func(ctx *val.ExecContext, self val.Value) val.Value {
+			p, ok := asPattern(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.Int64Val(int64(p.Re.Flags))
+		})
+		prop(PatternType, "groups", func(ctx *val.ExecContext, self val.Value) val.Value {
+			p, ok := asPattern(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.Int64Val(int64(p.Re.NumGroups))
+		})
+		prop(PatternType, "groupindex", func(ctx *val.ExecContext, self val.Value) val.Value {
+			p, ok := asPattern(ctx, self)
+			if !ok {
+				return val.NoneVal()
+			}
 			d := val.NewDictVal(len(p.Re.GroupIndex))
 			for gi := 1; gi <= p.Re.NumGroups; gi++ {
 				if name := p.Re.GroupNames[gi]; name != "" {
@@ -1528,7 +1797,7 @@ func initSRETypes() {
 	})
 }
 
-func reEscape(v val.Value) val.Value {
+func reEscape(ctx *val.ExecContext, v val.Value) val.Value {
 	const special = "()[]{}?*+-|^$\\.&~# \t\n\r\v\f"
 	switch {
 	case v.IsAnyString():
@@ -1584,7 +1853,8 @@ func reEscape(v val.Value) val.Value {
 		}
 		return val.NewBytesVal(out)
 	}
-	panic("TypeError: expected string or bytes-like object, got '" + typeNameOf(v) + "'")
+	ctx.Raise(val.NewException(val.TypeErrorType, "expected string or bytes-like object, got '"+typeNameOf(v)+"'"))
+	return val.NoneVal()
 }
 
 func (e *Engine) createSREModule() val.Value {
@@ -1598,8 +1868,19 @@ func (e *Engine) createSREModule() val.Value {
 	mod.Dict.Set(val.InternString("MAXREPEAT"), val.Int64Val(sre.MaxRepeat))
 	mod.Dict.Set(val.InternString("MAXGROUPS"), val.Int64Val(2147483647))
 	mod.Dict.Set(val.InternString("compile"), val.NewBuiltinFuncVal("compile", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("compile", args, kwnames, "pattern", "flags")
-		return compilePattern(ctx, required("compile", b[0], "pattern"), intArg(ctx, b[1], 0))
+		b, ok := bindArgs(ctx, "compile", args, kwnames, "pattern", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "compile", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		flags := intArg(ctx, b[1], 0)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		return compilePattern(ctx, patArg, flags)
 	}))
 	return modVal
 }
@@ -1635,18 +1916,33 @@ func (e *Engine) createReModule() val.Value {
 	set("error", val.TypeVal(PatternErrorType))
 
 	pat := func(ctx *val.ExecContext, pattern val.Value, flags val.Value) (val.Value, *pyPattern) {
-		pv := compilePattern(ctx, pattern, intArg(ctx, flags, 0))
+		fl := intArg(ctx, flags, 0)
 		if ctx != nil && ctx.HasException() {
 			return val.NoneVal(), nil
 		}
-		return pv, asPattern(pv)
+		pv := compilePattern(ctx, pattern, fl)
+		if ctx != nil && ctx.HasException() {
+			return val.NoneVal(), nil
+		}
+		p, ok := asPattern(ctx, pv)
+		if !ok {
+			return val.NoneVal(), nil
+		}
+		return pv, p
 	}
 	fn := func(name string, f val.VectorcallFunc) {
 		set(name, val.NewBuiltinFuncVal(name, f))
 	}
 	fn("compile", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("compile", args, kwnames, "pattern", "flags")
-		pv, _ := pat(ctx, required("compile", b[0], "pattern"), b[1])
+		b, ok := bindArgs(ctx, "compile", args, kwnames, "pattern", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "compile", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		pv, _ := pat(ctx, patArg, b[1])
 		return pv
 	})
 	for _, spec := range []struct {
@@ -1654,42 +1950,147 @@ func (e *Engine) createReModule() val.Value {
 		mode sre.Mode
 	}{{"match", sre.ModeMatch}, {"prefixmatch", sre.ModeMatch}, {"fullmatch", sre.ModeFullMatch}, {"search", sre.ModeSearch}} {
 		fn(spec.name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			b := bindArgs(spec.name, args, kwnames, "pattern", "string", "flags")
-			_, p := pat(ctx, required(spec.name, b[0], "pattern"), b[2])
-			return p.doMatch(ctx, spec.mode, required(spec.name, b[1], "string"), val.UnboundVal(), val.UnboundVal())
+			b, ok := bindArgs(ctx, spec.name, args, kwnames, "pattern", "string", "flags")
+			if !ok {
+				return val.NoneVal()
+			}
+			patArg, ok := required(ctx, spec.name, b[0], "pattern")
+			if !ok {
+				return val.NoneVal()
+			}
+			strArg, ok := required(ctx, spec.name, b[1], "string")
+			if !ok {
+				return val.NoneVal()
+			}
+			_, p := pat(ctx, patArg, b[2])
+			if ctx.HasException() || p == nil {
+				return val.NoneVal()
+			}
+			return p.doMatch(ctx, spec.mode, strArg, val.UnboundVal(), val.UnboundVal())
 		})
 	}
 	fn("findall", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("findall", args, kwnames, "pattern", "string", "flags")
-		_, p := pat(ctx, required("findall", b[0], "pattern"), b[2])
-		return p.findall(ctx, required("findall", b[1], "string"), val.UnboundVal(), val.UnboundVal())
+		b, ok := bindArgs(ctx, "findall", args, kwnames, "pattern", "string", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "findall", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		strArg, ok := required(ctx, "findall", b[1], "string")
+		if !ok {
+			return val.NoneVal()
+		}
+		_, p := pat(ctx, patArg, b[2])
+		if ctx.HasException() || p == nil {
+			return val.NoneVal()
+		}
+		return p.findall(ctx, strArg, val.UnboundVal(), val.UnboundVal())
 	})
 	fn("finditer", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("finditer", args, kwnames, "pattern", "string", "flags")
-		pv, p := pat(ctx, required("finditer", b[0], "pattern"), b[2])
-		sc := p.newScanner(ctx, pv, required("finditer", b[1], "string"), val.UnboundVal(), val.UnboundVal())
+		b, ok := bindArgs(ctx, "finditer", args, kwnames, "pattern", "string", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "finditer", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		strArg, ok := required(ctx, "finditer", b[1], "string")
+		if !ok {
+			return val.NoneVal()
+		}
+		pv, p := pat(ctx, patArg, b[2])
+		if ctx.HasException() || p == nil {
+			return val.NoneVal()
+		}
+		sc := p.newScanner(ctx, pv, strArg, val.UnboundVal(), val.UnboundVal())
+		if ctx.HasException() || sc == nil {
+			return val.NoneVal()
+		}
 		return val.ObjectVal(&sc.Header)
 	})
 	fn("split", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("split", args, kwnames, "pattern", "string", "maxsplit", "flags")
-		_, p := pat(ctx, required("split", b[0], "pattern"), b[3])
-		return p.split(ctx, required("split", b[1], "string"), b[2])
+		b, ok := bindArgs(ctx, "split", args, kwnames, "pattern", "string", "maxsplit", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "split", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		strArg, ok := required(ctx, "split", b[1], "string")
+		if !ok {
+			return val.NoneVal()
+		}
+		_, p := pat(ctx, patArg, b[3])
+		if ctx.HasException() || p == nil {
+			return val.NoneVal()
+		}
+		return p.split(ctx, strArg, b[2])
 	})
 	fn("sub", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("sub", args, kwnames, "pattern", "repl", "string", "count", "flags")
-		_, p := pat(ctx, required("sub", b[0], "pattern"), b[4])
-		res, _ := p.sub(ctx, required("sub", b[1], "repl"), required("sub", b[2], "string"), b[3])
+		b, ok := bindArgs(ctx, "sub", args, kwnames, "pattern", "repl", "string", "count", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "sub", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		replArg, ok := required(ctx, "sub", b[1], "repl")
+		if !ok {
+			return val.NoneVal()
+		}
+		strArg, ok := required(ctx, "sub", b[2], "string")
+		if !ok {
+			return val.NoneVal()
+		}
+		_, p := pat(ctx, patArg, b[4])
+		if ctx.HasException() || p == nil {
+			return val.NoneVal()
+		}
+		res, _ := p.sub(ctx, replArg, strArg, b[3])
 		return res
 	})
 	fn("subn", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("subn", args, kwnames, "pattern", "repl", "string", "count", "flags")
-		_, p := pat(ctx, required("subn", b[0], "pattern"), b[4])
-		res, n := p.sub(ctx, required("subn", b[1], "repl"), required("subn", b[2], "string"), b[3])
+		b, ok := bindArgs(ctx, "subn", args, kwnames, "pattern", "repl", "string", "count", "flags")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "subn", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		replArg, ok := required(ctx, "subn", b[1], "repl")
+		if !ok {
+			return val.NoneVal()
+		}
+		strArg, ok := required(ctx, "subn", b[2], "string")
+		if !ok {
+			return val.NoneVal()
+		}
+		_, p := pat(ctx, patArg, b[4])
+		if ctx.HasException() || p == nil {
+			return val.NoneVal()
+		}
+		res, n := p.sub(ctx, replArg, strArg, b[3])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
 		return val.NewTupleVal(res, val.Int64Val(n))
 	})
 	fn("escape", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		b := bindArgs("escape", args, kwnames, "pattern")
-		return reEscape(required("escape", b[0], "pattern"))
+		b, ok := bindArgs(ctx, "escape", args, kwnames, "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		patArg, ok := required(ctx, "escape", b[0], "pattern")
+		if !ok {
+			return val.NoneVal()
+		}
+		return reEscape(ctx, patArg)
 	})
 	fn("purge", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		purgeCache()

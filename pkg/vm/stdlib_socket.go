@@ -486,17 +486,24 @@ func (e *Engine) createSocketModule() val.Value {
 	}
 
 	// Helper functions to parse and format addresses
-	pyToSockaddr := func(family int, addrVal val.Value) syscall.Sockaddr {
+	pyToSockaddr := func(ctx *val.ExecContext, family int, addrVal val.Value) (syscall.Sockaddr, bool) {
 		if family == syscall.AF_UNIX {
-			return &syscall.SockaddrUnix{Name: addrVal.AsString()}
+			return &syscall.SockaddrUnix{Name: addrVal.AsString()}, true
 		}
 		if family == syscall.AF_INET {
 			if !addrVal.IsTuple() && !addrVal.IsList() {
-				panic("TypeError: AF_INET address must be a tuple (host, port)")
+				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET address must be a tuple (host, port)"))
+				return nil, false
 			}
-			items := addrVal.AsTuple().Items
+			var items []val.Value
+			if addrVal.IsTuple() {
+				items = addrVal.AsTuple().Items
+			} else {
+				items = addrVal.AsList().Items
+			}
 			if len(items) < 2 {
-				panic("TypeError: AF_INET address must be a tuple (host, port)")
+				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET address must be a tuple (host, port)"))
+				return nil, false
 			}
 			hostStr := items[0].AsString()
 			port := int(toInt64(items[1]))
@@ -508,23 +515,35 @@ func (e *Engine) createSocketModule() val.Value {
 				if p == nil {
 					ips, err := net.LookupIP(hostStr)
 					if err != nil || len(ips) == 0 {
-						panic("OSError: [Errno -2] Name or service not known")
+						ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+						return nil, false
 					}
 					p = ips[0]
 				}
 				p4 := p.To4()
 				if p4 == nil {
-					panic("OSError: [Errno -2] Name or service not known")
+					ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+					return nil, false
 				}
 				copy(ip[:], p4)
 			}
-			return &syscall.SockaddrInet4{Port: port, Addr: ip}
+			return &syscall.SockaddrInet4{Port: port, Addr: ip}, true
 		}
 		if family == syscall.AF_INET6 {
 			if !addrVal.IsTuple() && !addrVal.IsList() {
-				panic("TypeError: AF_INET6 address must be a tuple")
+				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET6 address must be a tuple"))
+				return nil, false
 			}
-			items := addrVal.AsTuple().Items
+			var items []val.Value
+			if addrVal.IsTuple() {
+				items = addrVal.AsTuple().Items
+			} else {
+				items = addrVal.AsList().Items
+			}
+			if len(items) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET6 address must be a tuple"))
+				return nil, false
+			}
 			hostStr := items[0].AsString()
 			port := int(toInt64(items[1]))
 			var zone uint32
@@ -536,9 +555,10 @@ func (e *Engine) createSocketModule() val.Value {
 			if p != nil {
 				copy(ip[:], p.To16())
 			}
-			return &syscall.SockaddrInet6{Port: port, ZoneId: zone, Addr: ip}
+			return &syscall.SockaddrInet6{Port: port, ZoneId: zone, Addr: ip}, true
 		}
-		panic("ValueError: unsupported address family")
+		ctx.Raise(val.NewException(val.ValueErrorType, "unsupported address family"))
+		return nil, false
 	}
 
 	sockaddrToPy := func(sa syscall.Sockaddr) val.Value {
@@ -598,19 +618,22 @@ func (e *Engine) createSocketModule() val.Value {
 	mod.Dict.Set(val.InternString("SocketType"), val.TypeVal(socketType))
 	mod.Dict.Set(val.InternString("socket"), val.TypeVal(socketType))
 
-	getSockState := func(self val.Value) *socketState {
+	getSockState := func(ctx *val.ExecContext, self val.Value) (*socketState, bool) {
 		if !self.IsInstance() {
-			panic("TypeError: descriptor requires a 'socket' object")
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'socket' object"))
+			return nil, false
 		}
 		v, ok := socketInstanceMap.Load(self.AsInstance())
 		if !ok {
-			panic("OSError: [Errno 9] Bad file descriptor")
+			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
+			return nil, false
 		}
 		st := v.(*socketState)
 		if st.closed {
-			panic("OSError: [Errno 9] Bad file descriptor")
+			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
+			return nil, false
 		}
-		return st
+		return st, true
 	}
 
 	makeProp := func(name string, getter func(st *socketState) val.Value) {
@@ -620,7 +643,10 @@ func (e *Engine) createSocketModule() val.Value {
 					ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '"+name+"' of 'socket' object needs an argument"))
 					return val.NoneVal()
 				}
-				st := getSockState(args[0])
+				st, ok := getSockState(ctx, args[0])
+				if !ok {
+					return val.NoneVal()
+				}
 				return getter(st)
 			}),
 			val.NoneVal(),
@@ -706,7 +732,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// fileno
 	socketTypeDict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.Int64Val(int64(st.fd))
 	}))
 
@@ -716,8 +745,14 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "bind() takes 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
-		sa := pyToSockaddr(st.family, args[1])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		sa, ok := pyToSockaddr(ctx, st.family, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 		err := syscall.Bind(st.fd, sa)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
@@ -727,7 +762,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// listen
 	socketTypeDict.Set(val.InternString("listen"), val.NewBuiltinFuncVal("listen", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		backlog := 128
 		if len(args) > 1 && !args[1].IsNone() {
 			backlog = int(toInt64(args[1]))
@@ -741,7 +779,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// _accept -> (client_fd, addr)
 	socketTypeDict.Set(val.InternString("_accept"), val.NewBuiltinFuncVal("_accept", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		for {
 			nfd, sa, err := syscall.Accept(st.fd)
 			if err == nil {
@@ -749,7 +790,8 @@ func (e *Engine) createSocketModule() val.Value {
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
 				if st.timeout == 0 {
-					panic("BlockingIOError: [Errno 11] Resource temporarily unavailable")
+					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
+					return val.NoneVal()
 				} else if st.timeout > 0 {
 					waitErr := waitReady(st.fd, false, st.timeout)
 					if waitErr == syscall.ETIMEDOUT {
@@ -772,8 +814,14 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "connect() takes 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
-		sa := pyToSockaddr(st.family, args[1])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		sa, ok := pyToSockaddr(ctx, st.family, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 
 		err := syscall.Connect(st.fd, sa)
 		if err == nil {
@@ -781,7 +829,8 @@ func (e *Engine) createSocketModule() val.Value {
 		}
 		if err == syscall.EINPROGRESS {
 			if st.timeout == 0 {
-				panic("BlockingIOError: [Errno 115] Operation now in progress")
+				ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 115] Operation now in progress"))
+				return val.NoneVal()
 			}
 			timeoutVal := st.timeout
 			if timeoutVal < 0 {
@@ -815,8 +864,14 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "connect_ex() takes 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
-		sa := pyToSockaddr(st.family, args[1])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		sa, ok := pyToSockaddr(ctx, st.family, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
 
 		err := syscall.Connect(st.fd, sa)
 		if err == nil {
@@ -846,7 +901,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "send() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		var data []byte
 		switch {
 		case args[1].IsBytes():
@@ -866,7 +924,8 @@ func (e *Engine) createSocketModule() val.Value {
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
 				if st.timeout == 0 {
-					panic("BlockingIOError: [Errno 11] Resource temporarily unavailable")
+					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
+					return val.NoneVal()
 				} else if st.timeout > 0 {
 					waitErr := waitReady(st.fd, true, st.timeout)
 					if waitErr == syscall.ETIMEDOUT {
@@ -889,7 +948,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "sendall() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		var data []byte
 		switch {
 		case args[1].IsBytes():
@@ -910,7 +972,8 @@ func (e *Engine) createSocketModule() val.Value {
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
 				if st.timeout == 0 {
-					panic("BlockingIOError: [Errno 11] Resource temporarily unavailable")
+					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
+					return val.NoneVal()
 				} else if st.timeout > 0 {
 					waitErr := waitReady(st.fd, true, st.timeout)
 					if waitErr == syscall.ETIMEDOUT {
@@ -934,7 +997,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "recv() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		bufSize := int(toInt64(args[1]))
 		if bufSize < 0 {
 			ctx.Raise(val.NewException(val.ValueErrorType, "negative buffersize in recv"))
@@ -949,7 +1015,8 @@ func (e *Engine) createSocketModule() val.Value {
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
 				if st.timeout == 0 {
-					panic("BlockingIOError: [Errno 11] Resource temporarily unavailable")
+					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
+					return val.NoneVal()
 				} else if st.timeout > 0 {
 					waitErr := waitReady(st.fd, false, st.timeout)
 					if waitErr == syscall.ETIMEDOUT {
@@ -972,7 +1039,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "recv_into() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		var target []byte
 		switch {
 		case args[1].IsByteArray():
@@ -998,7 +1068,8 @@ func (e *Engine) createSocketModule() val.Value {
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
 				if st.timeout == 0 {
-					panic("BlockingIOError: [Errno 11] Resource temporarily unavailable")
+					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
+					return val.NoneVal()
 				} else if st.timeout > 0 {
 					waitErr := waitReady(st.fd, false, st.timeout)
 					if waitErr == syscall.ETIMEDOUT {
@@ -1021,7 +1092,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "sendto() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		var data []byte
 		if args[1].IsBytes() {
 			data = args[1].AsBytes().Data
@@ -1032,7 +1106,10 @@ func (e *Engine) createSocketModule() val.Value {
 		if len(args) > 3 {
 			addrArg = args[3]
 		}
-		sa := pyToSockaddr(st.family, addrArg)
+		sa, ok := pyToSockaddr(ctx, st.family, addrArg)
+		if !ok {
+			return val.NoneVal()
+		}
 		err := syscall.Sendto(st.fd, data, 0, sa)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
@@ -1046,7 +1123,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "recvfrom() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		bufSize := int(toInt64(args[1]))
 		buf := make([]byte, bufSize)
 		n, sa, err := syscall.Recvfrom(st.fd, buf, 0)
@@ -1058,7 +1138,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// settimeout
 	socketTypeDict.Set(val.InternString("settimeout"), val.NewBuiltinFuncVal("settimeout", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if len(args) < 2 || args[1].IsNone() {
 			st.timeout = -1.0
 			_ = syscall.SetNonblock(st.fd, false)
@@ -1077,7 +1160,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// gettimeout
 	socketTypeDict.Set(val.InternString("gettimeout"), val.NewBuiltinFuncVal("gettimeout", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if st.timeout < 0 {
 			return val.NoneVal()
 		}
@@ -1090,7 +1176,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "setblocking() takes 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		if args[1].IsTruthy() {
 			st.timeout = -1.0
 			_ = syscall.SetNonblock(st.fd, false)
@@ -1103,7 +1192,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// getblocking
 	socketTypeDict.Set(val.InternString("getblocking"), val.NewBuiltinFuncVal("getblocking", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		return val.BoolVal(st.timeout != 0.0)
 	}))
 
@@ -1113,7 +1205,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "setsockopt() takes 3 arguments"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		level := int(toInt64(args[1]))
 		opt := int(toInt64(args[2]))
 		if args[3].IsInt64() || args[3].IsBool() {
@@ -1138,7 +1233,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "getsockopt() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		level := int(toInt64(args[1]))
 		opt := int(toInt64(args[2]))
 		v, err := syscall.GetsockoptInt(st.fd, level, opt)
@@ -1150,7 +1248,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// getsockname
 	socketTypeDict.Set(val.InternString("getsockname"), val.NewBuiltinFuncVal("getsockname", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		sa, err := syscall.Getsockname(st.fd)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
@@ -1160,7 +1261,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// getpeername
 	socketTypeDict.Set(val.InternString("getpeername"), val.NewBuiltinFuncVal("getpeername", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		sa, err := syscall.Getpeername(st.fd)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
@@ -1174,7 +1278,10 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "shutdown() takes 1 argument"))
 			return val.NoneVal()
 		}
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		how := int(toInt64(args[1]))
 		err := syscall.Shutdown(st.fd, how)
 		if err != nil {
@@ -1201,7 +1308,10 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// detach
 	socketTypeDict.Set(val.InternString("detach"), val.NewBuiltinFuncVal("detach", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st := getSockState(args[0])
+		st, ok := getSockState(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
 		fd := st.fd
 		st.closed = true
 		socketRegistry.Delete(fd)

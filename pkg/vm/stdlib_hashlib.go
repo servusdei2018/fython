@@ -423,7 +423,8 @@ func (e *Engine) createHashlibModule() val.Value {
 		info, exists := supportedHashAlgorithms[norm]
 		if !exists {
 			exc := val.NewException(unsupportedDigestmodErrorType, "Unsupported digestmod "+algName)
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		mac := hmac.New(info.constructor, key)
 		mac.Write(msg)
@@ -471,7 +472,8 @@ func (e *Engine) createHashlibModule() val.Value {
 		info, exists := supportedHashAlgorithms[norm]
 		if !exists {
 			exc := val.NewException(unsupportedDigestmodErrorType, "Unsupported digestmod "+algName)
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return newHmacVal(info, key, msg)
 	})

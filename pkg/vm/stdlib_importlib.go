@@ -42,7 +42,10 @@ func initImportlibTypes() {
 		ModuleSpecType = val.MustNewType("ModuleSpec", []*val.PyType{val.ObjectType}, nil)
 		ModuleSpecType.Dict.Set(val.InternString("__module__"), val.InternString("_frozen_importlib"))
 		ModuleSpecType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			a := bindArgs("ModuleSpec", args, kwnames, "self", "name", "loader", "origin", "loader_state", "is_package")
+			a, ok := bindArgs(ctx, "ModuleSpec", args, kwnames, "self", "name", "loader", "origin", "loader_state", "is_package")
+			if !ok {
+				return val.NoneVal()
+			}
 			if a[0].IsUnbound() || a[1].IsUnbound() || a[2].IsUnbound() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "ModuleSpec() requires name and loader"))
 				return val.NoneVal()
@@ -995,7 +998,10 @@ func (e *Engine) createFrozenImportlibModule() val.Value {
 	mod.Dict.Set(val.InternString("FrozenImporter"), val.TypeVal(FrozenImporterType))
 
 	mod.Dict.Set(val.InternString("spec_from_loader"), val.NewBuiltinFuncVal("spec_from_loader", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		a := bindArgs("spec_from_loader", args, kwnames, "name", "loader", "origin", "is_package")
+		a, ok := bindArgs(ctx, "spec_from_loader", args, kwnames, "name", "loader", "origin", "is_package")
+		if !ok {
+			return val.NoneVal()
+		}
 		if a[0].IsUnbound() || a[1].IsUnbound() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "spec_from_loader() requires name and loader"))
 			return val.NoneVal()
@@ -1283,7 +1289,10 @@ func (e *Engine) createFrozenImportlibExternalModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("spec_from_file_location"), val.NewBuiltinFuncVal("spec_from_file_location", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		a := bindArgs("spec_from_file_location", args, kwnames, "name", "location", "loader", "submodule_search_locations")
+		a, ok := bindArgs(ctx, "spec_from_file_location", args, kwnames, "name", "location", "loader", "submodule_search_locations")
+		if !ok {
+			return val.NoneVal()
+		}
 		if a[0].IsUnbound() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "spec_from_file_location() missing required argument 'name'"))
 			return val.NoneVal()

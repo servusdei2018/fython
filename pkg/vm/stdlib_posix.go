@@ -1178,10 +1178,12 @@ func (e *Engine) createGettextModule() val.Value {
 	set := func(name string, fn val.VectorcallFunc) {
 		mod.Dict.Set(val.InternString(name), val.NewBuiltinFuncVal(name, fn))
 	}
-	need := func(name string, args []val.Value, n int) {
+	need := func(ctx *val.ExecContext, name string, args []val.Value, n int) bool {
 		if len(args) < n {
-			panic("TypeError: " + name + "() missing required positional arguments")
+			ctx.Raise(val.NewException(val.TypeErrorType, name+"() missing required positional arguments"))
+			return false
 		}
+		return true
 	}
 	plural := func(one, many, n val.Value) val.Value {
 		if n.IsInt64() && n.AsInt64() == 1 {
@@ -1190,35 +1192,51 @@ func (e *Engine) createGettextModule() val.Value {
 		return many
 	}
 	set("gettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("gettext", args, 1)
+		if !need(ctx, "gettext", args, 1) {
+			return val.NoneVal()
+		}
 		return args[0]
 	})
 	set("dgettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("dgettext", args, 2)
+		if !need(ctx, "dgettext", args, 2) {
+			return val.NoneVal()
+		}
 		return args[1]
 	})
 	set("pgettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("pgettext", args, 2)
+		if !need(ctx, "pgettext", args, 2) {
+			return val.NoneVal()
+		}
 		return args[1]
 	})
 	set("dpgettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("dpgettext", args, 3)
+		if !need(ctx, "dpgettext", args, 3) {
+			return val.NoneVal()
+		}
 		return args[2]
 	})
 	set("ngettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("ngettext", args, 3)
+		if !need(ctx, "ngettext", args, 3) {
+			return val.NoneVal()
+		}
 		return plural(args[0], args[1], args[2])
 	})
 	set("dngettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("dngettext", args, 4)
+		if !need(ctx, "dngettext", args, 4) {
+			return val.NoneVal()
+		}
 		return plural(args[1], args[2], args[3])
 	})
 	set("npgettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("npgettext", args, 4)
+		if !need(ctx, "npgettext", args, 4) {
+			return val.NoneVal()
+		}
 		return plural(args[1], args[2], args[3])
 	})
 	set("dnpgettext", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		need("dnpgettext", args, 5)
+		if !need(ctx, "dnpgettext", args, 5) {
+			return val.NoneVal()
+		}
 		return plural(args[2], args[3], args[4])
 	})
 	domain := val.NewStringVal("messages")

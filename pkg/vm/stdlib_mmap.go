@@ -38,8 +38,14 @@ func initMmapType() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "mmap() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		fileno := pyInt(args, 0, "mmap")
-		length := pyInt(args, 1, "mmap")
+		fileno, ok := pyInt(ctx, args, 0, "mmap")
+		if !ok {
+			return val.NoneVal()
+		}
+		length, ok := pyInt(ctx, args, 1, "mmap")
+		if !ok {
+			return val.NoneVal()
+		}
 		if length < 0 {
 			ctx.Raise(val.NewException(val.ValueErrorType, "mmap() length must be non-negative"))
 			return val.NoneVal()
@@ -146,10 +152,16 @@ func initMmapType() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "seek() takes at least 2 arguments"))
 			return val.NoneVal()
 		}
-		pos := pyInt(args, 1, "seek")
+		pos, ok := pyInt(ctx, args, 1, "seek")
+		if !ok {
+			return val.NoneVal()
+		}
 		whence := 0
 		if len(args) > 2 {
-			whence = pyInt(args, 2, "seek")
+			whence, ok = pyInt(ctx, args, 2, "seek")
+			if !ok {
+				return val.NoneVal()
+			}
 		}
 		switch whence {
 		case 0:

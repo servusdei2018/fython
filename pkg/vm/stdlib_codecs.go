@@ -171,12 +171,23 @@ func (e *Engine) createCodecsModule() val.Value {
 				return val.NewTupleVal(val.NewStringVal(""), val.Int64Val(1))
 			case "strict":
 				if len(a) > 0 {
-					panic(a[0])
+					if val.IsInstance(a[0], val.BaseExceptionType) {
+						c.Raise(a[0])
+					} else {
+						c.Raise(val.NewException(val.TypeErrorType, "codec must pass exception instance"))
+					}
+					return val.NoneVal()
 				}
-				panic("UnicodeError: 'strict' codec error handler")
+				c.Raise(val.NewException(val.UnicodeErrorType, "'strict' codec error handler"))
+				return val.NoneVal()
 			default:
 				if len(a) > 0 {
-					panic(a[0])
+					if val.IsInstance(a[0], val.BaseExceptionType) {
+						c.Raise(a[0])
+					} else {
+						c.Raise(val.NewException(val.TypeErrorType, "codec must pass exception instance"))
+					}
+					return val.NoneVal()
 				}
 				c.Raise(val.NewException(val.LookupErrorType, "unknown error handler name '"+name+"'"))
 				return val.NoneVal()
@@ -224,7 +235,8 @@ func (e *Engine) createCodecsModule() val.Value {
 		b := make([]byte, len(s))
 		for i, r := range s {
 			if r > 0xFF {
-				panic("UnicodeEncodeError: 'latin-1' codec can't encode character")
+				ctx.Raise(val.NewException(val.UnicodeEncodeErrorType, "'latin-1' codec can't encode character"))
+				return val.NoneVal()
 			}
 			b[i] = byte(r)
 		}
@@ -264,7 +276,8 @@ func (e *Engine) createCodecsModule() val.Value {
 		b := make([]byte, len(s))
 		for i, r := range s {
 			if r > 0x7F {
-				panic("UnicodeEncodeError: 'ascii' codec can't encode character")
+				ctx.Raise(val.NewException(val.UnicodeEncodeErrorType, "'ascii' codec can't encode character"))
+				return val.NoneVal()
 			}
 			b[i] = byte(r)
 		}

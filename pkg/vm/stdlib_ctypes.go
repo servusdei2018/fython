@@ -393,8 +393,9 @@ func (e *Engine) createCtypesLowerModule() val.Value {
 		}
 		handle, err := dlopenForCTypes(name)
 		if err != nil {
-			exc := val.NewException(argumentErrorTyp, err.Error())
-			panic(exc)
+			exc := val.NewException(val.OSErrorType, err.Error())
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		// Store in a handle registry so CFuncPtr can resolve.
 		registerCTypesLib(handle)
@@ -411,7 +412,8 @@ func (e *Engine) createCtypesLowerModule() val.Value {
 		}
 		handle, err := dlopenForCTypes(name)
 		if err != nil {
-			panic(err.Error())
+			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+			return val.NoneVal()
 		}
 		registerCTypesLib(handle)
 		return val.Int64Val(int64(handle))
