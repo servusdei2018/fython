@@ -174,11 +174,7 @@ func complexCompare(a, b Value, op uint8) (Value, bool) {
 }
 
 func hashComplex(c *PyComplex) uint32 {
-	hr := HashValue(Float64Val(c.Real))
-	if c.Imag == 0 {
-		return hr
-	}
-	return hr + 1000003*HashValue(Float64Val(c.Imag))
+	return mix64To32(uint64(HashComplex(c.Real, c.Imag)))
 }
 
 // parseComplexString implements complex("1+2j").
@@ -442,10 +438,7 @@ func initComplexType() {
 	})
 	fn("__hash__", func(ctx *ExecContext, args []Value) Value {
 		c := complexSelf(args)
-		if c.Imag == 0 && c.Real == math.Trunc(c.Real) && math.Abs(c.Real) < 1<<53 {
-			return Int64Val(int64(c.Real))
-		}
-		return Int64Val(int64(hashComplex(c)))
+		return Int64Val(HashComplex(c.Real, c.Imag))
 	})
 	fn("__eq__", func(ctx *ExecContext, args []Value) Value {
 		if len(args) == 2 {

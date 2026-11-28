@@ -518,7 +518,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		}
 		obj := args[0]
 		if obj.IsInt64() {
-			return obj
+			return val.Int64Val(val.HashInt64(obj.AsInt64()))
 		}
 		if obj.IsBool() {
 			if obj.AsBool() {
@@ -526,7 +526,17 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 			}
 			return val.Int64Val(0)
 		}
-		if obj.IsAnyString() || obj.IsFloat64() || obj.IsNone() || obj.Kind() == val.KindBigInt || obj.IsBytes() {
+		if obj.Kind() == val.KindBigInt {
+			return val.Int64Val(val.HashBigInt(&obj.AsBigInt().Val))
+		}
+		if obj.IsFloat64() {
+			return val.Int64Val(val.HashDouble(obj.AsFloat64()))
+		}
+		if obj.Kind() == val.KindComplex {
+			c := obj.AsComplex()
+			return val.Int64Val(val.HashComplex(c.Real, c.Imag))
+		}
+		if obj.IsAnyString() || obj.IsNone() || obj.IsBytes() {
 			return val.Int64Val(int64(val.HashValue(obj)))
 		}
 		if obj.IsTuple() && obj.Type() == val.TupleType {
@@ -546,7 +556,41 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 				return val.RaiseTypeError(ctx, "unhashable type: '"+tp.Name+"'")
 			}
 			if owner != val.ObjectType {
-				return ctx.Invoke1(hashFn, obj)
+				res := ctx.Invoke1(hashFn, obj)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if res.IsInt64() {
+					return val.Int64Val(val.HashInt64(res.AsInt64()))
+				}
+				if res.IsBool() {
+					if res.AsBool() {
+						return val.Int64Val(1)
+					}
+					return val.Int64Val(0)
+				}
+				if res.Kind() == val.KindBigInt {
+					return val.Int64Val(val.HashBigInt(&res.AsBigInt().Val))
+				}
+				if res.IsInstance() {
+					inst := res.AsInstance()
+					if inst.Header.Type != nil && (inst.Header.Type.Flags&val.FlagIsIntSub) != 0 && len(inst.Slots) > 0 {
+						inner := inst.Slots[0]
+						if inner.IsInt64() {
+							return val.Int64Val(val.HashInt64(inner.AsInt64()))
+						}
+						if inner.IsBool() {
+							if inner.AsBool() {
+								return val.Int64Val(1)
+							}
+							return val.Int64Val(0)
+						}
+						if inner.Kind() == val.KindBigInt {
+							return val.Int64Val(val.HashBigInt(&inner.AsBigInt().Val))
+						}
+					}
+				}
+				return val.RaiseTypeError(ctx, "__hash__ method should return an integer")
 			}
 		}
 		if obj.IsTuple() {

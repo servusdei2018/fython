@@ -4274,7 +4274,8 @@ func initTypes() {
 		}
 		if v.IsInstance() {
 			inst := v.AsInstance()
-			if len(inst.Slots) > 0 && inst.Slots[0].IsInt64() {
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 &&
+				len(inst.Slots) > 0 && inst.Slots[0].IsInt64() {
 				return inst.Slots[0].AsInt64(), true
 			}
 		}
@@ -4313,7 +4314,8 @@ func initTypes() {
 			}
 		case valToConvert.IsInstance():
 			inst := valToConvert.AsInstance()
-			if len(inst.Slots) > 0 && inst.Slots[0].IsInt64() {
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 &&
+				len(inst.Slots) > 0 && inst.Slots[0].IsInt64() {
 				num = inst.Slots[0].AsInt64()
 			}
 		}
@@ -4456,8 +4458,11 @@ func initTypes() {
 	}))
 	IntType.Dict.Set(InternString("__hash__"), NewBuiltinFuncVal("int.__hash__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) > 0 {
+			if args[0].Kind() == KindBigInt {
+				return Int64Val(HashBigInt(&args[0].AsBigInt().Val))
+			}
 			if n, ok := unwrapIntVal(args[0]); ok {
-				return Int64Val(n)
+				return Int64Val(HashInt64(n))
 			}
 		}
 		return Int64Val(0)
@@ -4677,7 +4682,8 @@ func initTypes() {
 		}
 		if a.IsInstance() {
 			inst := a.AsInstance()
-			if len(inst.Slots) > 0 && inst.Slots[0].IsInt64() {
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 &&
+				len(inst.Slots) > 0 && (inst.Slots[0].IsInt64() || inst.Slots[0].Kind() == KindBigInt) {
 				return inst.Slots[0]
 			}
 			if fn, _, ok := a.Type().LookupMRO(strInt); ok {
@@ -4809,6 +4815,59 @@ func initTypes() {
 		return NewTupleVal(self, Int64Val(1))
 	}))
 
+	intExactSelf := func(ctx *ExecContext, attrName string, args []Value) (Value, bool) {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '"+attrName+"' of 'int' object needs an argument"))
+			return NoneVal(), false
+		}
+		self := args[0]
+		if self.IsInt64() || self.Kind() == KindBigInt {
+			return self, true
+		}
+		if self.IsBool() {
+			return Int64Val(int64(self.num)), true
+		}
+		if self.IsInstance() {
+			inst := self.AsInstance()
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 && len(inst.Slots) > 0 {
+				inner := inst.Slots[0]
+				if inner.IsInt64() || inner.Kind() == KindBigInt {
+					return inner, true
+				}
+			}
+		}
+		ctx.Raise(NewException(TypeErrorType, "descriptor '"+attrName+"' requires a 'int' object"))
+		return NoneVal(), false
+	}
+	intNumeratorGetter := NewBuiltinFuncVal("int.numerator", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		v, _ := intExactSelf(ctx, "numerator", args)
+		return v
+	})
+	intDenominatorGetter := NewBuiltinFuncVal("int.denominator", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if _, ok := intExactSelf(ctx, "denominator", args); !ok {
+			return NoneVal()
+		}
+		return Int64Val(1)
+	})
+	intRealGetter := NewBuiltinFuncVal("int.real", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		v, _ := intExactSelf(ctx, "real", args)
+		return v
+	})
+	intImagGetter := NewBuiltinFuncVal("int.imag", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if _, ok := intExactSelf(ctx, "imag", args); !ok {
+			return NoneVal()
+		}
+		return Int64Val(0)
+	})
+	IntType.Dict.Set(InternString("numerator"), NewPropertyVal(intNumeratorGetter, Value{}, Value{}))
+	IntType.Dict.Set(InternString("denominator"), NewPropertyVal(intDenominatorGetter, Value{}, Value{}))
+	IntType.Dict.Set(InternString("real"), NewPropertyVal(intRealGetter, Value{}, Value{}))
+	IntType.Dict.Set(InternString("imag"), NewPropertyVal(intImagGetter, Value{}, Value{}))
+	IntType.Dict.Set(InternString("conjugate"), NewBuiltinFuncVal("int.conjugate", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		v, _ := intExactSelf(ctx, "conjugate", args)
+		return v
+	}))
+
 	BoolType = MustNewType("bool", []*PyType{IntType}, nil)
 	BoolType.Slots.NbAdd = numericNbAdd
 	BoolType.Slots.NbSub = numericNbSub
@@ -4871,7 +4930,8 @@ func initTypes() {
 				}
 			case a.IsInstance():
 				inst := a.AsInstance()
-				if len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
+				if inst.Header.Type != nil && IsSubclass(inst.Header.Type, FloatType) &&
+					len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
 					f = inst.Slots[0].AsFloat64()
 				}
 			}
@@ -4892,22 +4952,79 @@ func initTypes() {
 		}
 		return inst
 	})
+	unwrapFloatVal := func(a Value) (float64, bool) {
+		if a.IsFloat64() {
+			return a.AsFloat64(), true
+		}
+		if a.IsInstance() {
+			inst := a.AsInstance()
+			if inst.Header.Type != nil && IsSubclass(inst.Header.Type, FloatType) &&
+				len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
+				return inst.Slots[0].AsFloat64(), true
+			}
+		}
+		return 0, false
+	}
+	FloatType.Dict.Set(InternString("__hash__"), NewBuiltinFuncVal("float.__hash__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__hash__' of 'float' object needs an argument"))
+			return NoneVal()
+		}
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__hash__' requires a 'float' object"))
+			return NoneVal()
+		}
+		return Int64Val(HashDouble(f))
+	}))
+	floatRealGetter := NewBuiltinFuncVal("float.real", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'real' of 'float' object needs an argument"))
+			return NoneVal()
+		}
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'real' requires a 'float' object"))
+			return NoneVal()
+		}
+		return Float64Val(f)
+	})
+	floatImagGetter := NewBuiltinFuncVal("float.imag", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'imag' of 'float' object needs an argument"))
+			return NoneVal()
+		}
+		if _, ok := unwrapFloatVal(args[0]); !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'imag' requires a 'float' object"))
+			return NoneVal()
+		}
+		return Float64Val(0.0)
+	})
+	FloatType.Dict.Set(InternString("real"), NewPropertyVal(floatRealGetter, Value{}, Value{}))
+	FloatType.Dict.Set(InternString("imag"), NewPropertyVal(floatImagGetter, Value{}, Value{}))
+	FloatType.Dict.Set(InternString("conjugate"), NewBuiltinFuncVal("float.conjugate", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'conjugate' of 'float' object needs an argument"))
+			return NoneVal()
+		}
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'conjugate' requires a 'float' object"))
+			return NoneVal()
+		}
+		return Float64Val(f)
+	}))
 	FloatType.Dict.Set(InternString("__format__"), NewBuiltinFuncVal("float.__format__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) != 2 || !args[1].IsAnyString() {
 			ctx.Raise(NewException(TypeErrorType, "float.__format__() takes exactly one argument (str)"))
 			return NoneVal()
 		}
-		a := args[0]
-		if !a.IsFloat64() && a.IsInstance() {
-			if inst := a.AsInstance(); len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
-				a = inst.Slots[0]
-			}
-		}
-		if !a.IsFloat64() {
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
 			ctx.Raise(NewException(TypeErrorType, "descriptor '__format__' requires a 'float' object"))
 			return NoneVal()
 		}
-		return NewStringVal(FormatFloatSpecCtx(ctx, a.AsFloat64(), args[1].AsString()))
+		return NewStringVal(FormatFloatSpecCtx(ctx, f, args[1].AsString()))
 	}))
 	FloatType.Dict.Set(DunderNew, floatNewBuiltin)
 	FloatType.dunderNew = floatNewBuiltin
@@ -4917,17 +5034,11 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "as_integer_ratio() takes at least 1 argument"))
 			return NoneVal()
 		}
-		a := args[0]
-		if !a.IsFloat64() && a.IsInstance() {
-			if inst := a.AsInstance(); len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
-				a = inst.Slots[0]
-			}
-		}
-		if !a.IsFloat64() {
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
 			ctx.Raise(NewException(TypeErrorType, "descriptor 'as_integer_ratio' requires a 'float' object"))
 			return NoneVal()
 		}
-		f := a.AsFloat64()
 		if math.IsInf(f, 0) {
 			ctx.Raise(NewException(OverflowErrorType, "cannot convert Infinity to integer ratio"))
 			return NoneVal()
@@ -4962,17 +5073,11 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "is_integer() takes at least 1 argument"))
 			return NoneVal()
 		}
-		a := args[0]
-		if !a.IsFloat64() && a.IsInstance() {
-			if inst := a.AsInstance(); len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
-				a = inst.Slots[0]
-			}
-		}
-		if !a.IsFloat64() {
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
 			ctx.Raise(NewException(TypeErrorType, "descriptor 'is_integer' requires a 'float' object"))
 			return NoneVal()
 		}
-		f := a.AsFloat64()
 		return BoolVal(!math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f)
 	}))
 
@@ -4981,17 +5086,11 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "hex() takes at least 1 argument"))
 			return NoneVal()
 		}
-		a := args[0]
-		if !a.IsFloat64() && a.IsInstance() {
-			if inst := a.AsInstance(); len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
-				a = inst.Slots[0]
-			}
-		}
-		if !a.IsFloat64() {
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
 			ctx.Raise(NewException(TypeErrorType, "descriptor 'hex' requires a 'float' object"))
 			return NoneVal()
 		}
-		f := a.AsFloat64()
 		if math.IsNaN(f) {
 			return NewStringVal("nan")
 		}
@@ -5076,7 +5175,8 @@ func initTypes() {
 		}
 		if v.IsInstance() {
 			inst := v.AsInstance()
-			if len(inst.Slots) > 0 && inst.Slots[0].IsAnyString() {
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsStrSub) != 0 &&
+				len(inst.Slots) > 0 && inst.Slots[0].IsAnyString() {
 				return inst.Slots[0].AsString(), true
 			}
 		}
@@ -5141,7 +5241,8 @@ func initTypes() {
 			case a.IsInstance():
 				inst := a.AsInstance()
 				switch {
-				case len(inst.Slots) > 0 && inst.Slots[0].IsAnyString():
+				case inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsStrSub) != 0 &&
+					len(inst.Slots) > 0 && inst.Slots[0].IsAnyString():
 					s = inst.Slots[0]
 				case ctx != nil && a.Type() != nil && a.Type() != StrType:
 					if strFn, _, ok := a.Type().LookupMRO(strStr); ok {

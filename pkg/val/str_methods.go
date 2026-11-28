@@ -18,7 +18,8 @@ func strMethodArg(v Value) (string, bool) {
 	}
 	if v.IsInstance() {
 		inst := v.AsInstance()
-		if len(inst.Slots) > 0 && inst.Slots[0].IsAnyString() {
+		if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsStrSub) != 0 &&
+			len(inst.Slots) > 0 && inst.Slots[0].IsAnyString() {
 			return inst.Slots[0].AsString(), true
 		}
 	}

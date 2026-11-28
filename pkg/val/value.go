@@ -1103,11 +1103,7 @@ func mix64To32(x uint64) uint32 {
 // where float64(i) == f, HashValue(i) == HashValue(f) == HashValue(b).
 func HashValue(v Value) uint32 {
 	if v.ptr == &tagInt64 || v.ptr == &tagBool {
-		f := float64(int64(v.num))
-		if f == 0.0 {
-			return mix64To32(0)
-		}
-		return mix64To32(math.Float64bits(f))
+		return mix64To32(uint64(HashInt64(int64(v.num))))
 	}
 	if v.ptr == &tagInlineStr {
 		return InlineStrHash(v)
@@ -1131,11 +1127,7 @@ func HashValue(v Value) uint32 {
 		}
 	}
 	if v.ptr == &tagFloat64 {
-		f := math.Float64frombits(v.num)
-		if f == 0.0 {
-			return mix64To32(0)
-		}
-		return mix64To32(v.num)
+		return mix64To32(uint64(HashDouble(math.Float64frombits(v.num))))
 	}
 	if v.ptr == &tagNone {
 		return 0x4e6f6e65
@@ -1151,11 +1143,7 @@ func HashValue(v Value) uint32 {
 // types or exceptions raised by custom __hash__ methods.
 func TryHashValue(ctx *ExecContext, v Value) (uint32, Value, bool) {
 	if v.ptr == &tagInt64 || v.ptr == &tagBool {
-		f := float64(int64(v.num))
-		if f == 0.0 {
-			return mix64To32(0), Value{}, true
-		}
-		return mix64To32(math.Float64bits(f)), Value{}, true
+		return mix64To32(uint64(HashInt64(int64(v.num)))), Value{}, true
 	}
 	if v.ptr == &tagInlineStr {
 		return InlineStrHash(v), Value{}, true
@@ -1179,11 +1167,7 @@ func TryHashValue(ctx *ExecContext, v Value) (uint32, Value, bool) {
 		}
 	}
 	if v.ptr == &tagFloat64 {
-		f := math.Float64frombits(v.num)
-		if f == 0.0 {
-			return mix64To32(0), Value{}, true
-		}
-		return mix64To32(v.num), Value{}, true
+		return mix64To32(uint64(HashDouble(math.Float64frombits(v.num)))), Value{}, true
 	}
 	if v.ptr == &tagNone {
 		return 0x4e6f6e65, Value{}, true
@@ -1202,12 +1186,7 @@ func hashTupleFast(ctx *ExecContext, t *PyTuple) (uint32, Value, bool) {
 		var ih uint32
 		switch {
 		case it.ptr == &tagInt64 || it.ptr == &tagBool:
-			f := float64(int64(it.num))
-			if f == 0.0 {
-				ih = mix64To32(0)
-			} else {
-				ih = mix64To32(math.Float64bits(f))
-			}
+			ih = mix64To32(uint64(HashInt64(int64(it.num))))
 		case it.ptr == &tagInlineStr:
 			ih = InlineStrHash(it)
 		case it.ptr != nil && it.ptr.Kind == KindString:
@@ -1259,16 +1238,7 @@ func hashValueSlowCtx(ctx *ExecContext, v Value) (uint32, Value, bool) {
 		return HashString(v.AsString()), Value{}, true
 	}
 	if v.ptr.Kind == KindBigInt {
-		bi := &v.AsBigInt().Val
-		if bi.IsInt64() {
-			f := float64(bi.Int64())
-			if f == 0.0 {
-				return mix64To32(0), Value{}, true
-			}
-			return mix64To32(math.Float64bits(f)), Value{}, true
-		}
-		f, _ := bi.Float64()
-		return mix64To32(math.Float64bits(f)), Value{}, true
+		return mix64To32(uint64(HashBigInt(&v.AsBigInt().Val))), Value{}, true
 	}
 	if v.ptr.Kind == KindComplex {
 		return hashComplex(v.AsComplex()), Value{}, true
@@ -1313,14 +1283,22 @@ func hashValueSlowCtx(ctx *ExecContext, v Value) (uint32, Value, bool) {
 			release()
 		}
 		if res.ptr == &tagInt64 || res.ptr == &tagBool {
-			f := float64(int64(res.num))
-			if f == 0.0 {
-				return mix64To32(0), Value{}, true
-			}
-			return mix64To32(math.Float64bits(f)), Value{}, true
+			return mix64To32(uint64(HashInt64(int64(res.num)))), Value{}, true
 		}
 		if res.ptr != nil && res.ptr.Kind == KindBigInt {
-			return TryHashValue(ctx, res)
+			return mix64To32(uint64(HashBigInt(&res.AsBigInt().Val))), Value{}, true
+		}
+		if res.IsInstance() {
+			inst := res.AsInstance()
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 && len(inst.Slots) > 0 {
+				inner := inst.Slots[0]
+				if inner.ptr == &tagInt64 || inner.ptr == &tagBool {
+					return mix64To32(uint64(HashInt64(int64(inner.num)))), Value{}, true
+				}
+				if inner.ptr != nil && inner.ptr.Kind == KindBigInt {
+					return mix64To32(uint64(HashBigInt(&inner.AsBigInt().Val))), Value{}, true
+				}
+			}
 		}
 		return 0, NewTypeError("__hash__ method should return an integer"), false
 	}
