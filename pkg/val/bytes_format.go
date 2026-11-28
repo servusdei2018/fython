@@ -2,8 +2,6 @@ package val
 
 import (
 	"fmt"
-	"math"
-	"math/big"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -300,7 +298,6 @@ func formatBytesModCtx(ctx *ExecContext, fmtBytes []byte, arg Value, wantByteArr
 			}
 			continue
 		case 'd', 'i', 'u':
-			verb := "d"
 			if curVal.IsInt64() || curVal.IsBool() {
 				if ps, ok := parsePctSpec(specifier); ok {
 					buf = appendPctInt64(buf, curVal.AsInt64(), 'd', ps)
@@ -309,32 +306,20 @@ func formatBytesModCtx(ctx *ExecContext, fmtBytes []byte, arg Value, wantByteArr
 				buf = append(buf, fmt.Sprintf("%"+specifier+"d", curVal.AsInt64())...)
 				continue
 			}
-			if curVal.IsFloat64() {
-				f := curVal.AsFloat64()
-				if math.IsNaN(f) {
-					return raiseValueError(ctx, "cannot convert float NaN to integer")
-				}
-				if math.IsInf(f, 0) {
-					return raiseOverflowError(ctx, "cannot convert float infinity to integer")
-				}
-				bi, _ := new(big.Float).SetFloat64(f).Int(nil)
+			intVal, ok := pctArgToInt(ctx, curVal, convType, false)
+			if !ok {
+				return NoneVal()
+			}
+			if intVal.IsInt64() || intVal.IsBool() {
 				if ps, ok := parsePctSpec(specifier); ok {
-					if bi.IsInt64() {
-						buf = appendPctInt64(buf, bi.Int64(), 'd', ps)
-					} else {
-						buf = append(buf, fmt.Sprintf("%"+specifier+"d", bi)...)
-					}
+					buf = appendPctInt64(buf, intVal.AsInt64(), 'd', ps)
 					continue
 				}
-				buf = append(buf, fmt.Sprintf("%"+specifier+"d", bi)...)
+				buf = append(buf, fmt.Sprintf("%"+specifier+"d", intVal.AsInt64())...)
 				continue
 			}
-			if isAnyInt(curVal) {
-				bi := toBigInt(curVal)
-				buf = append(buf, fmt.Sprintf("%"+specifier+verb, bi)...)
-				continue
-			}
-			return raiseTypeError(ctx, "format argument: %"+string([]byte{convType})+" requires a real number, not "+bytesFormatTypeName(curVal))
+			buf = append(buf, fmt.Sprintf("%"+specifier+"d", toBigInt(intVal))...)
+			continue
 		case 'o', 'x', 'X':
 			if curVal.IsInt64() || curVal.IsBool() {
 				if ps, ok := parsePctSpec(specifier); ok {
@@ -344,12 +329,20 @@ func formatBytesModCtx(ctx *ExecContext, fmtBytes []byte, arg Value, wantByteArr
 				buf = append(buf, fmt.Sprintf("%"+specifier+string([]byte{convType}), curVal.AsInt64())...)
 				continue
 			}
-			if isAnyInt(curVal) {
-				bi := toBigInt(curVal)
-				buf = append(buf, fmt.Sprintf("%"+specifier+string([]byte{convType}), bi)...)
+			intVal, ok := pctArgToInt(ctx, curVal, convType, true)
+			if !ok {
+				return NoneVal()
+			}
+			if intVal.IsInt64() || intVal.IsBool() {
+				if ps, ok := parsePctSpec(specifier); ok {
+					buf = appendPctInt64(buf, intVal.AsInt64(), convType, ps)
+					continue
+				}
+				buf = append(buf, fmt.Sprintf("%"+specifier+string([]byte{convType}), intVal.AsInt64())...)
 				continue
 			}
-			return raiseTypeError(ctx, "format argument: %"+string([]byte{convType})+" requires an integer, not "+bytesFormatTypeName(curVal))
+			buf = append(buf, fmt.Sprintf("%"+specifier+string([]byte{convType}), toBigInt(intVal))...)
+			continue
 		case 'e', 'E', 'f', 'F', 'g', 'G':
 			var fVal float64
 			switch {
@@ -357,11 +350,12 @@ func formatBytesModCtx(ctx *ExecContext, fmtBytes []byte, arg Value, wantByteArr
 				fVal = curVal.AsFloat64()
 			case curVal.IsInt64() || curVal.IsBool():
 				fVal = float64(curVal.AsInt64())
-			case isAnyInt(curVal):
-				bi := toBigInt(curVal)
-				fVal, _ = new(big.Float).SetInt(bi).Float64()
 			default:
-				return raiseTypeError(ctx, "format argument: %"+string([]byte{convType})+" requires a real number, not "+bytesFormatTypeName(curVal))
+				var ok bool
+				fVal, ok = pctArgToFloat64(ctx, curVal, convType)
+				if !ok {
+					return NoneVal()
+				}
 			}
 			if ps, ok := parsePctSpec(specifier); ok {
 				buf = appendPctFloat64(buf, fVal, convType, ps)

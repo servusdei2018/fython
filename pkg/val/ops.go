@@ -2900,14 +2900,35 @@ func formatStringModCtx(ctx *ExecContext, fmtStr string, arg Value) Value {
 			if verb == 'i' || verb == 'u' {
 				verb = 'd'
 			}
-			if isAnyInt(val) {
-				buf = append(buf, fmt.Sprintf("%"+specifier+string(verb), toBigInt(val))...)
-			} else {
-				buf = append(buf, fmt.Sprintf("%"+specifier+string(verb), val.AsInt64())...)
+			strictIndex := convType == 'o' || convType == 'x' || convType == 'X'
+			intVal, ok := pctArgToInt(ctx, val, convType, strictIndex)
+			if !ok {
+				return NoneVal()
 			}
+			if intVal.IsInt64() || intVal.IsBool() {
+				if ps, ok := parsePctSpec(specifier); ok {
+					buf = appendPctInt64(buf, intVal.AsInt64(), convType, ps)
+					continue
+				}
+				buf = append(buf, fmt.Sprintf("%"+specifier+string(verb), intVal.AsInt64())...)
+				continue
+			}
+			buf = append(buf, fmt.Sprintf("%"+specifier+string(verb), toBigInt(intVal))...)
 			continue
 		case 'f', 'F', 'e', 'E', 'g', 'G':
-			fVal := toFloat64(val)
+			var fVal float64
+			switch {
+			case val.IsFloat64():
+				fVal = val.AsFloat64()
+			case val.IsInt64() || val.IsBool():
+				fVal = float64(val.AsInt64())
+			default:
+				var ok bool
+				fVal, ok = pctArgToFloat64(ctx, val, convType)
+				if !ok {
+					return NoneVal()
+				}
+			}
 			if ps, ok := parsePctSpec(specifier); ok {
 				buf = appendPctFloat64(buf, fVal, convType, ps)
 				continue
@@ -2948,6 +2969,199 @@ func modConvert(ctx *ExecContext, v Value, fn func(*ExecContext, Value) string) 
 		return fn(tmpCtx, v)
 	}
 	return fn(ctx, v)
+}
+
+//go:noinline
+func pctTypeName(v Value) string {
+	if tp := v.Type(); tp != nil {
+		return tp.Name
+	}
+	return "object"
+}
+
+//go:noinline
+func invokeUnaryDunderPct(ctx *ExecContext, obj, dunder Value) (Value, bool, bool) {
+	tp := obj.Type()
+	if tp == nil {
+		return NoneVal(), false, false
+	}
+	fn, _, ok := tp.LookupMRO(dunder)
+	if !ok || fn.IsNone() || fn.HeaderPtr() == nil {
+		return NoneVal(), false, false
+	}
+	run := func(useCtx *ExecContext) (Value, bool) {
+		var res Value
+		if descrGet := fn.Type().Slots.TpDescrGet; descrGet != nil {
+			bound := descrGet(useCtx, fn, obj, tp)
+			if useCtx != nil && useCtx.HasException() {
+				return NoneVal(), true
+			}
+			res = useCtx.Invoke0(bound)
+		} else {
+			res = useCtx.Invoke1(fn, obj)
+		}
+		if useCtx != nil && useCtx.HasException() {
+			return NoneVal(), true
+		}
+		return res, false
+	}
+	if ctx != nil && ctx.CallHook != nil {
+		res, hadExc := run(ctx)
+		return res, true, hadExc
+	}
+	if AcquireExecContextHook != nil {
+		tmpCtx, release := AcquireExecContextHook()
+		defer release()
+		res, hadExc := run(tmpCtx)
+		if hadExc && ctx != nil {
+			ctx.Raise(tmpCtx.ActiveException)
+			tmpCtx.ClearException()
+		}
+		return res, true, hadExc
+	}
+	if ctx != nil {
+		res, hadExc := run(ctx)
+		return res, true, hadExc
+	}
+	return NoneVal(), false, false
+}
+
+//go:noinline
+func pctExtractIntResult(v Value) (Value, bool) {
+	if v.IsInt64() || v.IsBool() || v.Kind() == KindBigInt {
+		return v, true
+	}
+	if v.IsInstance() {
+		inst := v.AsInstance()
+		if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 && len(inst.Slots) > 0 {
+			inner := inst.Slots[0]
+			if inner.IsInt64() || inner.IsBool() || inner.Kind() == KindBigInt {
+				return inner, true
+			}
+		}
+	}
+	return NoneVal(), false
+}
+
+// pctArgToFloat64 converts a non-exact %f/%F/%e/%E/%g/%G argument via CPython's
+// PyNumber_Float protocol (__float__, then __index__), raising catchable Python
+// exceptions through ctx instead of panicking.
+//
+//go:noinline
+func pctArgToFloat64(ctx *ExecContext, v Value, convType byte) (float64, bool) {
+	if v.IsFloat64() {
+		return v.AsFloat64(), true
+	}
+	if v.IsInt64() || v.IsBool() {
+		return float64(v.AsInt64()), true
+	}
+	if v.Kind() == KindBigInt {
+		f, _ := new(big.Float).SetInt(&v.AsBigInt().Val).Float64()
+		if math.IsInf(f, 0) {
+			raiseOverflowError(ctx, "int too large to convert to float")
+			return 0, false
+		}
+		return f, true
+	}
+	if v.IsInstance() {
+		inst := v.AsInstance()
+		if inst.Header.Type != nil && IsSubclass(inst.Header.Type, FloatType) &&
+			len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
+			return inst.Slots[0].AsFloat64(), true
+		}
+	}
+	if res, found, hadExc := invokeUnaryDunderPct(ctx, v, strFloat); found {
+		if hadExc {
+			return 0, false
+		}
+		if res.IsFloat64() {
+			return res.AsFloat64(), true
+		}
+		if res.IsInstance() {
+			inst := res.AsInstance()
+			if inst.Header.Type != nil && IsSubclass(inst.Header.Type, FloatType) &&
+				len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
+				return inst.Slots[0].AsFloat64(), true
+			}
+		}
+		raiseTypeError(ctx, "__float__ returned non-float (type "+pctTypeName(res)+")")
+		return 0, false
+	}
+	if res, found, hadExc := invokeUnaryDunderPct(ctx, v, strIndex); found {
+		if hadExc {
+			return 0, false
+		}
+		iv, ok := pctExtractIntResult(res)
+		if !ok {
+			raiseTypeError(ctx, "__index__ returned non-int (type "+pctTypeName(res)+")")
+			return 0, false
+		}
+		if iv.Kind() == KindBigInt {
+			f, _ := new(big.Float).SetInt(&iv.AsBigInt().Val).Float64()
+			if math.IsInf(f, 0) {
+				raiseOverflowError(ctx, "int too large to convert to float")
+				return 0, false
+			}
+			return f, true
+		}
+		return float64(iv.AsInt64()), true
+	}
+	raiseTypeError(ctx, "must be real number, not "+pctTypeName(v))
+	return 0, false
+}
+
+// pctArgToInt converts a %d/%i/%u (strictIndex=false: __int__ then __index__)
+// or %o/%x/%X (strictIndex=true: __index__ only) argument via CPython's numeric
+// protocol, raising catchable Python exceptions through ctx.
+//
+//go:noinline
+func pctArgToInt(ctx *ExecContext, v Value, convType byte, strictIndex bool) (Value, bool) {
+	if iv, ok := pctExtractIntResult(v); ok {
+		return iv, true
+	}
+	if !strictIndex {
+		if v.IsFloat64() {
+			f := v.AsFloat64()
+			if math.IsNaN(f) {
+				raiseValueError(ctx, "cannot convert float NaN to integer")
+				return NoneVal(), false
+			}
+			if math.IsInf(f, 0) {
+				raiseOverflowError(ctx, "cannot convert float infinity to integer")
+				return NoneVal(), false
+			}
+			bi, _ := new(big.Float).SetFloat64(f).Int(nil)
+			return normBig(bi), true
+		}
+		if res, found, hadExc := invokeUnaryDunderPct(ctx, v, strInt); found {
+			if hadExc {
+				return NoneVal(), false
+			}
+			iv, ok := pctExtractIntResult(res)
+			if !ok {
+				raiseTypeError(ctx, "__int__ returned non-int (type "+pctTypeName(res)+")")
+				return NoneVal(), false
+			}
+			return iv, true
+		}
+	}
+	if res, found, hadExc := invokeUnaryDunderPct(ctx, v, strIndex); found {
+		if hadExc {
+			return NoneVal(), false
+		}
+		iv, ok := pctExtractIntResult(res)
+		if !ok {
+			raiseTypeError(ctx, "__index__ returned non-int (type "+pctTypeName(res)+")")
+			return NoneVal(), false
+		}
+		return iv, true
+	}
+	if strictIndex {
+		raiseTypeError(ctx, "%"+string(convType)+" format: an integer is required, not "+pctTypeName(v))
+	} else {
+		raiseTypeError(ctx, "%"+string(convType)+" format: a real number is required, not "+pctTypeName(v))
+	}
+	return NoneVal(), false
 }
 
 // bigFloorDivMod returns Python floor division and modulo for big integers.
