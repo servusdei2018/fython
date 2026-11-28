@@ -1,46 +1,336 @@
 package vm
 
 import (
+	"math"
 	"sync"
+	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
+// itertoolsIndex extracts an integer argument via exact int, bool, bigint, or __index__.
+// On failure, it raises TypeError or OverflowError on ctx and returns (0, false).
+func itertoolsIndex(ctx *val.ExecContext, v val.Value) (int64, bool) {
+	if v.IsInt64() {
+		return v.AsInt64(), true
+	}
+	if v.IsBool() {
+		if v.AsBool() {
+			return 1, true
+		}
+		return 0, true
+	}
+	if v.IsBigInt() {
+		bi := &v.AsBigInt().Val
+		if !bi.IsInt64() {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "Python int too large to convert to C ssize_t"))
+			return 0, false
+		}
+		return bi.Int64(), true
+	}
+	if tp := v.Type(); tp != nil && !v.IsAnyString() {
+		if idxFn, _, ok := tp.LookupMRO(nameIndex); ok {
+			res := ctx.Invoke1(idxFn, v)
+			if ctx != nil && ctx.HasException() {
+				return 0, false
+			}
+			if res.IsInt64() {
+				return res.AsInt64(), true
+			}
+			if res.IsBool() {
+				if res.AsBool() {
+					return 1, true
+				}
+				return 0, true
+			}
+			if res.IsBigInt() {
+				bi := &res.AsBigInt().Val
+				if !bi.IsInt64() {
+					ctx.Raise(val.NewException(val.OverflowErrorType, "Python int too large to convert to C ssize_t"))
+					return 0, false
+				}
+				return bi.Int64(), true
+			}
+			ctx.Raise(val.NewException(val.TypeErrorType, "__index__ returned non-int (type "+typeNameOf(res)+")"))
+			return 0, false
+		}
+	}
+	ctx.Raise(val.NewException(val.TypeErrorType, "'"+typeNameOf(v)+"' object cannot be interpreted as an integer"))
+	return 0, false
+}
+
+// isliceBound validates a start/stop/step argument for islice().
+// CPython raises ValueError for non-integer, negative, or > sys.maxsize values.
+func isliceBound(ctx *val.ExecContext, v val.Value, errMsg string, requirePositive bool) (int64, bool) {
+	if v.IsInt64() {
+		n := v.AsInt64()
+		if (requirePositive && n <= 0) || (!requirePositive && n < 0) {
+			ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+			return 0, false
+		}
+		return n, true
+	}
+	if v.IsBool() {
+		n := int64(0)
+		if v.AsBool() {
+			n = 1
+		}
+		if requirePositive && n <= 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+			return 0, false
+		}
+		return n, true
+	}
+	if v.IsBigInt() {
+		bi := &v.AsBigInt().Val
+		if !bi.IsInt64() {
+			ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+			return 0, false
+		}
+		n := bi.Int64()
+		if (requirePositive && n <= 0) || (!requirePositive && n < 0) {
+			ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+			return 0, false
+		}
+		return n, true
+	}
+	if tp := v.Type(); tp != nil && !v.IsAnyString() && !v.IsFloat64() {
+		if idxFn, _, ok := tp.LookupMRO(nameIndex); ok {
+			res := ctx.Invoke1(idxFn, v)
+			if ctx != nil && ctx.HasException() {
+				return 0, false
+			}
+			if res.IsInt64() {
+				n := res.AsInt64()
+				if (requirePositive && n <= 0) || (!requirePositive && n < 0) {
+					ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+					return 0, false
+				}
+				return n, true
+			}
+			if res.IsBool() {
+				n := int64(0)
+				if res.AsBool() {
+					n = 1
+				}
+				if requirePositive && n <= 0 {
+					ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+					return 0, false
+				}
+				return n, true
+			}
+			if res.IsBigInt() {
+				bi := &res.AsBigInt().Val
+				if !bi.IsInt64() {
+					ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+					return 0, false
+				}
+				n := bi.Int64()
+				if (requirePositive && n <= 0) || (!requirePositive && n < 0) {
+					ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+					return 0, false
+				}
+				return n, true
+			}
+		}
+	}
+	ctx.Raise(val.NewException(val.ValueErrorType, errMsg))
+	return 0, false
+}
+
+// isCountNumber checks whether v is accepted as start/step in itertools.count().
+// Booleans are coerced to plain int64.
+func normalizeCountArg(ctx *val.ExecContext, v val.Value) (val.Value, bool) {
+	switch {
+	case v.IsInt64():
+		return v, true
+	case v.IsBool():
+		if v.AsBool() {
+			return val.Int64Val(1), true
+		}
+		return val.Int64Val(0), true
+	case v.IsFloat64(), v.IsBigInt(), v.IsComplex():
+		return v, true
+	}
+	if tp := v.Type(); tp != nil && !v.IsAnyString() && !v.IsBytes() && !v.IsByteArray() && !v.IsList() && !v.IsTuple() && !v.IsNone() {
+		if _, _, ok := tp.LookupMRO(val.InternString("__add__")); ok {
+			return v, true
+		}
+	}
+	ctx.Raise(val.NewException(val.TypeErrorType, "a number is required"))
+	return val.NoneVal(), false
+}
+
+type teeShared struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	it        *val.PyIter
+	buffer    []val.Value
+	exhausted bool
+	fetching  bool
+	fetchCtx  *val.ExecContext
+}
+
+type pyTeeIter struct {
+	Header     val.ObjectHeader
+	shared     *teeShared
+	creatorCtx *val.ExecContext
+	myIdx      int
+}
+
+var (
+	teeTypeOnce sync.Once
+	teeIterType *val.PyType
+)
+
+func initTeeType() {
+	teeTypeOnce.Do(func() {
+		teeIterType = val.MustNewType("_tee", []*val.PyType{val.ObjectType}, nil)
+		teeIterType.Dict.Set(val.InternString("__module__"), val.InternString("itertools"))
+		step := func(ctx *val.ExecContext, o val.Value) (val.Value, val.IterStatus) {
+			t := (*pyTeeIter)(unsafe.Pointer(o.HeaderPtr()))
+			if ctx == nil {
+				ctx = t.creatorCtx
+			}
+			sh := t.shared
+			sh.mu.Lock()
+			for t.myIdx >= len(sh.buffer) && !sh.exhausted && sh.fetching {
+				if sh.fetchCtx == ctx {
+					sh.mu.Unlock()
+					ctx.Raise(val.NewException(val.RuntimeErrorType, "reentrant call inside __next__"))
+					return val.NoneVal(), val.IterError
+				}
+				sh.cond.Wait()
+			}
+			if t.myIdx < len(sh.buffer) {
+				v := sh.buffer[t.myIdx]
+				t.myIdx++
+				sh.mu.Unlock()
+				return v, val.IterYielded
+			}
+			if sh.exhausted {
+				sh.mu.Unlock()
+				return val.NoneVal(), val.IterExhausted
+			}
+			sh.fetching = true
+			sh.fetchCtx = ctx
+			sh.mu.Unlock()
+
+			v, ok := sh.it.NextCtx(ctx)
+			hasExc := ctx != nil && ctx.HasException()
+
+			sh.mu.Lock()
+			sh.fetching = false
+			sh.fetchCtx = nil
+			if hasExc {
+				sh.cond.Broadcast()
+				sh.mu.Unlock()
+				return val.NoneVal(), val.IterError
+			}
+			if !ok {
+				sh.exhausted = true
+				sh.cond.Broadcast()
+				sh.mu.Unlock()
+				return val.NoneVal(), val.IterExhausted
+			}
+			sh.buffer = append(sh.buffer, v)
+			t.myIdx++
+			sh.cond.Broadcast()
+			sh.mu.Unlock()
+			return v, val.IterYielded
+		}
+		teeIterType.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
+			return val.NewIterValWithNext(func() (val.Value, bool) {
+				v, status := step(ctx, o)
+				return v, status == val.IterYielded
+			})
+		}
+		teeIterType.Slots.TpIterNext = step
+		teeIterType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return args[0]
+		}))
+		teeIterType.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			v, status := step(ctx, args[0])
+			if status == val.IterExhausted {
+				ctx.Raise(val.NewException(val.StopIterationType, ""))
+				return val.NoneVal()
+			}
+			return v
+		}))
+	})
+}
+
 func (e *Engine) createItertoolsModule() val.Value {
+	initTeeType()
 	modVal := val.NewModuleVal("itertools", "")
 	mod := modVal.AsModule()
 
 	// 1. count(start=0, step=1)
 	mod.Dict.Set(val.InternString("count"), val.NewBuiltinFuncVal("count", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		start := int64(0)
-		step := int64(1)
-		if len(args) > 0 && args[0].IsInt64() {
-			start = args[0].AsInt64()
+		b, ok := bindArgs(ctx, "count", args, kwnames, "start", "step")
+		if !ok {
+			return val.NoneVal()
 		}
-		if len(args) > 1 && args[1].IsInt64() {
-			step = args[1].AsInt64()
+		startVal := val.Int64Val(0)
+		stepVal := val.Int64Val(1)
+		if !b[0].IsUnbound() {
+			startVal, ok = normalizeCountArg(ctx, b[0])
+			if !ok {
+				return val.NoneVal()
+			}
 		}
-		curr := start
+		if !b[1].IsUnbound() {
+			stepVal, ok = normalizeCountArg(ctx, b[1])
+			if !ok {
+				return val.NoneVal()
+			}
+		}
+		fastInt := startVal.IsInt64() && stepVal.IsInt64()
+		var currInt, stepInt int64
+		if fastInt {
+			currInt = startVal.AsInt64()
+			stepInt = stepVal.AsInt64()
+		}
+		currVal := startVal
 		return val.NewIterValWithNext(func() (val.Value, bool) {
-			v := curr
-			curr += step
-			return val.Int64Val(v), true
+			if fastInt {
+				v := currInt
+				if (stepInt > 0 && currInt > math.MaxInt64-stepInt) || (stepInt < 0 && currInt < math.MinInt64-stepInt) {
+					fastInt = false
+					currVal = val.AddCtx(ctx, val.Int64Val(currInt), val.Int64Val(stepInt))
+				} else {
+					currInt += stepInt
+				}
+				return val.Int64Val(v), true
+			}
+			v := currVal
+			currVal = val.AddCtx(ctx, currVal, stepVal)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
+			return v, true
 		})
 	}))
 
 	// 2. repeat(object[, times])
 	mod.Dict.Set(val.InternString("repeat"), val.NewBuiltinFuncVal("repeat", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "repeat() takes at least 1 argument"))
+		b, ok := bindArgs(ctx, "repeat", args, kwnames, "object", "times")
+		if !ok {
+			return val.NoneVal()
+		}
+		obj, ok := required(ctx, "repeat", b[0], "object")
+		if !ok {
 			return val.NoneVal()
 		}
 		times := int64(-1)
-		if len(args) > 1 && !args[1].IsNone() {
-			if args[1].IsInt64() {
-				times = max(args[1].AsInt64(), 0)
+		if !b[1].IsUnbound() {
+			t, ok := itertoolsIndex(ctx, b[1])
+			if !ok {
+				return val.NoneVal()
 			}
+			times = max(t, 0)
 		}
-		return val.NewRepeatIterVal(args[0], times)
+		return val.NewRepeatIterVal(obj, times)
 	}))
 
 	// 3. cycle(iterable)
@@ -50,13 +340,19 @@ func (e *Engine) createItertoolsModule() val.Value {
 			return val.NoneVal()
 		}
 		it := iterFor(ctx, args[0])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		var saved []val.Value
 		exhausted := false
 		savedIdx := 0
 
 		return val.NewIterValWithNext(func() (val.Value, bool) {
 			if !exhausted {
-				v, ok := it.Next()
+				v, ok := it.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
 				if ok {
 					saved = append(saved, v)
 					return v, true
@@ -88,7 +384,11 @@ func (e *Engine) createItertoolsModule() val.Value {
 		if args[0].IsGenerator() {
 			outer = args[0]
 		} else {
-			outer = val.ObjectVal(&iterFor(ctx, args[0]).Header)
+			it := iterFor(ctx, args[0])
+			if ctx.HasException() || it == nil {
+				return val.NoneVal()
+			}
+			outer = val.ObjectVal(&it.Header)
 		}
 		return val.NewChainFromIterableVal(outer)
 	}))
@@ -96,47 +396,61 @@ func (e *Engine) createItertoolsModule() val.Value {
 
 	// 5. islice(iterable, [start,] stop [, step])
 	mod.Dict.Set(val.InternString("islice"), val.NewBuiltinFuncVal("islice", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) > 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "islice() takes no keyword arguments"))
+			return val.NoneVal()
+		}
 		if len(args) < 2 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "islice expected at least 2 arguments"))
+			return val.NoneVal()
+		}
+		if len(args) > 4 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "islice expected at most 4 arguments"))
 			return val.NoneVal()
 		}
 		var iterObj val.Value
 		if args[0].IsGenerator() {
 			iterObj = args[0]
 		} else {
-			iterObj = val.ObjectVal(&iterFor(ctx, args[0]).Header)
+			it := iterFor(ctx, args[0])
+			if ctx.HasException() || it == nil {
+				return val.NoneVal()
+			}
+			iterObj = val.ObjectVal(&it.Header)
 		}
 		start := int64(0)
 		stop := int64(-1) // -1 means until end / infinite
 		step := int64(1)
 
+		const (
+			errStart = "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize."
+			errStop  = "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."
+			errStep  = "Step for islice() must be a positive integer or None."
+		)
+		var ok bool
 		if len(args) == 2 {
-			if !args[1].IsNone() && args[1].IsInt64() {
-				stop = args[1].AsInt64()
-				if stop < 0 {
-					ctx.Raise(val.NewException(val.ValueErrorType, "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."))
+			if !args[1].IsNone() {
+				stop, ok = isliceBound(ctx, args[1], errStop, false)
+				if !ok {
 					return val.NoneVal()
 				}
 			}
 		} else {
-			if !args[1].IsNone() && args[1].IsInt64() {
-				start = args[1].AsInt64()
-				if start < 0 {
-					ctx.Raise(val.NewException(val.ValueErrorType, "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize."))
+			if !args[1].IsNone() {
+				start, ok = isliceBound(ctx, args[1], errStart, false)
+				if !ok {
 					return val.NoneVal()
 				}
 			}
-			if !args[2].IsNone() && args[2].IsInt64() {
-				stop = args[2].AsInt64()
-				if stop < 0 {
-					ctx.Raise(val.NewException(val.ValueErrorType, "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."))
+			if !args[2].IsNone() {
+				stop, ok = isliceBound(ctx, args[2], errStop, false)
+				if !ok {
 					return val.NoneVal()
 				}
 			}
-			if len(args) > 3 && !args[3].IsNone() && args[3].IsInt64() {
-				step = args[3].AsInt64()
-				if step <= 0 {
-					ctx.Raise(val.NewException(val.ValueErrorType, "Step for islice() must be a positive integer or None"))
+			if len(args) > 3 && !args[3].IsNone() {
+				step, ok = isliceBound(ctx, args[3], errStep, true)
+				if !ok {
 					return val.NoneVal()
 				}
 			}
@@ -146,33 +460,57 @@ func (e *Engine) createItertoolsModule() val.Value {
 
 	// 6. product(*iterables, repeat=1)
 	mod.Dict.Set(val.InternString("product"), val.NewBuiltinFuncVal("product", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		repeat := 1
+		repeat := int64(1)
 		if len(kwnames) > 0 {
 			kwStart := len(args) - len(kwnames)
 			for i, kn := range kwnames {
-				if kn.AsString() == "repeat" && args[kwStart+i].IsInt64() {
-					repeat = int(args[kwStart+i].AsInt64())
+				kname := kn.AsString()
+				if kname != "repeat" {
+					ctx.Raise(val.NewException(val.TypeErrorType, "'"+kname+"' is an invalid keyword argument for product()"))
+					return val.NoneVal()
 				}
+				r, ok := itertoolsIndex(ctx, args[kwStart+i])
+				if !ok {
+					return val.NoneVal()
+				}
+				repeat = r
 			}
 			args = args[:kwStart]
 		}
-		pools := make([][]val.Value, 0, len(args)*repeat)
-		for range repeat {
-			for _, arg := range args {
-				it := iterFor(ctx, arg)
-				var pool []val.Value
-				for {
-					v, ok := it.Next()
-					if !ok {
-						break
-					}
-					pool = append(pool, v)
-				}
-				if len(pool) == 0 {
-					return val.NewIterValWithNext(func() (val.Value, bool) { return val.NoneVal(), false })
-				}
-				pools = append(pools, pool)
+		if repeat < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "repeat argument cannot be negative"))
+			return val.NoneVal()
+		}
+		basePools := make([][]val.Value, 0, len(args))
+		hasEmpty := false
+		for _, arg := range args {
+			it := iterFor(ctx, arg)
+			if ctx.HasException() || it == nil {
+				return val.NoneVal()
 			}
+			var pool []val.Value
+			for {
+				v, ok := it.NextCtx(ctx)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if !ok {
+					break
+				}
+				pool = append(pool, v)
+			}
+			if len(pool) == 0 {
+				hasEmpty = true
+			}
+			basePools = append(basePools, pool)
+		}
+		if hasEmpty && repeat > 0 {
+			return val.NewIterValWithNext(func() (val.Value, bool) { return val.NoneVal(), false })
+		}
+		totalPools := len(basePools) * int(repeat)
+		pools := make([][]val.Value, 0, totalPools)
+		for range repeat {
+			pools = append(pools, basePools...)
 		}
 		if len(pools) == 0 {
 			once := false
@@ -214,14 +552,24 @@ func (e *Engine) createItertoolsModule() val.Value {
 
 	// 7. permutations(iterable, r=None)
 	mod.Dict.Set(val.InternString("permutations"), val.NewBuiltinFuncVal("permutations", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "permutations() takes at least 1 argument"))
+		b, ok := bindArgs(ctx, "permutations", args, kwnames, "iterable", "r")
+		if !ok {
 			return val.NoneVal()
 		}
-		it := iterFor(ctx, args[0])
+		iterArg, ok := required(ctx, "permutations", b[0], "iterable")
+		if !ok {
+			return val.NoneVal()
+		}
+		it := iterFor(ctx, iterArg)
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		var pool []val.Value
 		for {
-			v, ok := it.Next()
+			v, ok := it.NextCtx(ctx)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
 			if !ok {
 				break
 			}
@@ -229,10 +577,18 @@ func (e *Engine) createItertoolsModule() val.Value {
 		}
 		n := len(pool)
 		r := n
-		if len(args) > 1 && !args[1].IsNone() && args[1].IsInt64() {
-			r = int(args[1].AsInt64())
+		if !b[1].IsUnbound() && !b[1].IsNone() {
+			r64, ok := itertoolsIndex(ctx, b[1])
+			if !ok {
+				return val.NoneVal()
+			}
+			if r64 < 0 {
+				ctx.Raise(val.NewException(val.ValueErrorType, "r must be non-negative"))
+				return val.NoneVal()
+			}
+			r = int(r64)
 		}
-		if r > n || r < 0 {
+		if r > n {
 			return val.NewIterValWithNext(func() (val.Value, bool) { return val.NoneVal(), false })
 		}
 
@@ -279,22 +635,44 @@ func (e *Engine) createItertoolsModule() val.Value {
 
 	// 8. combinations(iterable, r)
 	mod.Dict.Set(val.InternString("combinations"), val.NewBuiltinFuncVal("combinations", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 2 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "combinations() takes exactly 2 arguments"))
+		b, ok := bindArgs(ctx, "combinations", args, kwnames, "iterable", "r")
+		if !ok {
 			return val.NoneVal()
 		}
-		it := iterFor(ctx, args[0])
+		iterArg, ok := required(ctx, "combinations", b[0], "iterable")
+		if !ok {
+			return val.NoneVal()
+		}
+		rArg, ok := required(ctx, "combinations", b[1], "r")
+		if !ok {
+			return val.NoneVal()
+		}
+		r64, ok := itertoolsIndex(ctx, rArg)
+		if !ok {
+			return val.NoneVal()
+		}
+		if r64 < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "r must be non-negative"))
+			return val.NoneVal()
+		}
+		it := iterFor(ctx, iterArg)
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		var pool []val.Value
 		for {
-			v, ok := it.Next()
+			v, ok := it.NextCtx(ctx)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
 			if !ok {
 				break
 			}
 			pool = append(pool, v)
 		}
 		n := len(pool)
-		r := int(args[1].AsInt64())
-		if r > n || r < 0 {
+		r := int(r64)
+		if r > n {
 			return val.NewIterValWithNext(func() (val.Value, bool) { return val.NoneVal(), false })
 		}
 
@@ -334,16 +712,109 @@ func (e *Engine) createItertoolsModule() val.Value {
 		})
 	}))
 
-	// 9. groupby(iterable, key=None)
-	mod.Dict.Set(val.InternString("groupby"), val.NewBuiltinFuncVal("groupby", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "groupby() takes at least 1 argument"))
+	// 8b. combinations_with_replacement(iterable, r)
+	mod.Dict.Set(val.InternString("combinations_with_replacement"), val.NewBuiltinFuncVal("combinations_with_replacement", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		b, ok := bindArgs(ctx, "combinations_with_replacement", args, kwnames, "iterable", "r")
+		if !ok {
 			return val.NoneVal()
 		}
-		it := iterFor(ctx, args[0])
+		iterArg, ok := required(ctx, "combinations_with_replacement", b[0], "iterable")
+		if !ok {
+			return val.NoneVal()
+		}
+		rArg, ok := required(ctx, "combinations_with_replacement", b[1], "r")
+		if !ok {
+			return val.NoneVal()
+		}
+		r64, ok := itertoolsIndex(ctx, rArg)
+		if !ok {
+			return val.NoneVal()
+		}
+		if r64 < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "r cannot be negative"))
+			return val.NoneVal()
+		}
+		it := iterFor(ctx, iterArg)
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
+		var pool []val.Value
+		for {
+			v, ok := it.NextCtx(ctx)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if !ok {
+				break
+			}
+			pool = append(pool, v)
+		}
+		n := len(pool)
+		r := int(r64)
+		if r == 0 {
+			once := false
+			return val.NewIterValWithNext(func() (val.Value, bool) {
+				if !once {
+					once = true
+					return val.NewTupleVal(), true
+				}
+				return val.NoneVal(), false
+			})
+		}
+		if n == 0 {
+			return val.NewIterValWithNext(func() (val.Value, bool) { return val.NoneVal(), false })
+		}
+
+		indices := make([]int, r)
+		first := true
+
+		return val.NewIterValWithNext(func() (val.Value, bool) {
+			if first {
+				first = false
+				res := make([]val.Value, r)
+				for i := range r {
+					res[i] = pool[0]
+				}
+				return val.NewTupleVal(res...), true
+			}
+			i := r - 1
+			for ; i >= 0; i-- {
+				if indices[i] != n-1 {
+					break
+				}
+			}
+			if i < 0 {
+				return val.NoneVal(), false
+			}
+			nextIdx := indices[i] + 1
+			for j := i; j < r; j++ {
+				indices[j] = nextIdx
+			}
+			res := make([]val.Value, r)
+			for k := range r {
+				res[k] = pool[indices[k]]
+			}
+			return val.NewTupleVal(res...), true
+		})
+	}))
+
+	// 9. groupby(iterable, key=None)
+	mod.Dict.Set(val.InternString("groupby"), val.NewBuiltinFuncVal("groupby", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		b, ok := bindArgs(ctx, "groupby", args, kwnames, "iterable", "key")
+		if !ok {
+			return val.NoneVal()
+		}
+		iterArg, ok := required(ctx, "groupby", b[0], "iterable")
+		if !ok {
+			return val.NoneVal()
+		}
+		it := iterFor(ctx, iterArg)
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		keyFn := val.NoneVal()
-		if len(args) > 1 && !args[1].IsNone() {
-			keyFn = args[1]
+		if !b[1].IsUnbound() && !b[1].IsNone() {
+			keyFn = b[1]
 		}
 		var currItem val.Value
 		var currKey val.Value
@@ -351,15 +822,21 @@ func (e *Engine) createItertoolsModule() val.Value {
 		done := false
 
 		// Fetch first item
-		if v, ok := it.Next(); ok {
+		if v, ok := it.NextCtx(ctx); ok {
 			currItem = v
 			hasItem = true
 			if !keyFn.IsNone() {
 				currKey = ctx.Invoke1(keyFn, currItem)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
 			} else {
 				currKey = currItem
 			}
 		} else {
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
 			done = true
 		}
 
@@ -372,7 +849,10 @@ func (e *Engine) createItertoolsModule() val.Value {
 			groupItems = append(groupItems, currItem)
 
 			for {
-				v, ok := it.Next()
+				v, ok := it.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
 				if !ok {
 					done = true
 					hasItem = false
@@ -381,10 +861,17 @@ func (e *Engine) createItertoolsModule() val.Value {
 				var k val.Value
 				if !keyFn.IsNone() {
 					k = ctx.Invoke1(keyFn, v)
+					if ctx != nil && ctx.HasException() {
+						return val.NoneVal(), false
+					}
 				} else {
 					k = v
 				}
-				if val.RichCompare(ctx, k, targetKey, val.CmpEQ).IsTruthy() {
+				eq := val.RichCompare(ctx, k, targetKey, val.CmpEQ)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
+				if eq.IsTruthy() {
 					groupItems = append(groupItems, v)
 				} else {
 					currItem = v
@@ -397,21 +884,39 @@ func (e *Engine) createItertoolsModule() val.Value {
 		})
 	}))
 
-	// 10. accumulate, compress, dropwhile, takewhile, filterfalse, starmap, pairwise, zip_longest
+	// 10. accumulate(iterable, func=None, *, initial=None)
 	mod.Dict.Set(val.InternString("accumulate"), val.NewBuiltinFuncVal("accumulate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "accumulate() takes at least 1 argument"))
+		b, ok := bindArgs(ctx, "accumulate", args, kwnames, "iterable", "func", "initial")
+		if !ok {
 			return val.NoneVal()
 		}
-		it := iterFor(ctx, args[0])
-		fn := val.NoneVal()
-		if len(args) > 1 && !args[1].IsNone() {
-			fn = args[1]
+		iterArg, ok := required(ctx, "accumulate", b[0], "iterable")
+		if !ok {
+			return val.NoneVal()
 		}
+		it := iterFor(ctx, iterArg)
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
+		fn := val.NoneVal()
+		if !b[1].IsUnbound() && !b[1].IsNone() {
+			fn = b[1]
+		}
+		hasInitial := !b[2].IsUnbound() && !b[2].IsNone()
+		initialVal := b[2]
+
 		var total val.Value
 		first := true
 		return val.NewIterValWithNext(func() (val.Value, bool) {
-			v, ok := it.Next()
+			if first && hasInitial {
+				first = false
+				total = initialVal
+				return total, true
+			}
+			v, ok := it.NextCtx(ctx)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
 			if !ok {
 				return val.NoneVal(), false
 			}
@@ -425,22 +930,48 @@ func (e *Engine) createItertoolsModule() val.Value {
 			} else {
 				total = ctx.Invoke2(fn, total, v)
 			}
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
 			return total, true
 		})
 	}))
 
 	mod.Dict.Set(val.InternString("compress"), val.NewBuiltinFuncVal("compress", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 2 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "compress() takes exactly 2 arguments"))
+		b, ok := bindArgs(ctx, "compress", args, kwnames, "data", "selectors")
+		if !ok {
 			return val.NoneVal()
 		}
-		dataIt := iterFor(ctx, args[0])
-		selIt := iterFor(ctx, args[1])
+		dataArg, ok := required(ctx, "compress", b[0], "data")
+		if !ok {
+			return val.NoneVal()
+		}
+		selArg, ok := required(ctx, "compress", b[1], "selectors")
+		if !ok {
+			return val.NoneVal()
+		}
+		dataIt := iterFor(ctx, dataArg)
+		if ctx.HasException() || dataIt == nil {
+			return val.NoneVal()
+		}
+		selIt := iterFor(ctx, selArg)
+		if ctx.HasException() || selIt == nil {
+			return val.NoneVal()
+		}
 		return val.NewIterValWithNext(func() (val.Value, bool) {
 			for {
-				d, okD := dataIt.Next()
-				s, okS := selIt.Next()
-				if !okD || !okS {
+				d, okD := dataIt.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
+				if !okD {
+					return val.NoneVal(), false
+				}
+				s, okS := selIt.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
+				if !okS {
 					return val.NoneVal(), false
 				}
 				if s.IsTruthy() {
@@ -457,15 +988,25 @@ func (e *Engine) createItertoolsModule() val.Value {
 		}
 		pred := args[0]
 		it := iterFor(ctx, args[1])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		dropping := true
 		return val.NewIterValWithNext(func() (val.Value, bool) {
 			for {
-				v, ok := it.Next()
+				v, ok := it.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
 				if !ok {
 					return val.NoneVal(), false
 				}
 				if dropping {
-					if ctx.Invoke1(pred, v).IsTruthy() {
+					res := ctx.Invoke1(pred, v)
+					if ctx != nil && ctx.HasException() {
+						return val.NoneVal(), false
+					}
+					if res.IsTruthy() {
 						continue
 					}
 					dropping = false
@@ -483,16 +1024,26 @@ func (e *Engine) createItertoolsModule() val.Value {
 		}
 		pred := args[0]
 		it := iterFor(ctx, args[1])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		done := false
 		return val.NewIterValWithNext(func() (val.Value, bool) {
 			if done {
 				return val.NoneVal(), false
 			}
-			v, ok := it.Next()
+			v, ok := it.NextCtx(ctx)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
 			if !ok {
 				return val.NoneVal(), false
 			}
-			if !ctx.Invoke1(pred, v).IsTruthy() {
+			res := ctx.Invoke1(pred, v)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
+			if !res.IsTruthy() {
 				done = true
 				return val.NoneVal(), false
 			}
@@ -507,9 +1058,15 @@ func (e *Engine) createItertoolsModule() val.Value {
 		}
 		pred := args[0]
 		it := iterFor(ctx, args[1])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		return val.NewIterValWithNext(func() (val.Value, bool) {
 			for {
-				v, ok := it.Next()
+				v, ok := it.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
 				if !ok {
 					return val.NoneVal(), false
 				}
@@ -518,7 +1075,11 @@ func (e *Engine) createItertoolsModule() val.Value {
 						return v, true
 					}
 				} else {
-					if !ctx.Invoke1(pred, v).IsTruthy() {
+					res := ctx.Invoke1(pred, v)
+					if ctx != nil && ctx.HasException() {
+						return val.NoneVal(), false
+					}
+					if !res.IsTruthy() {
 						return v, true
 					}
 				}
@@ -533,8 +1094,14 @@ func (e *Engine) createItertoolsModule() val.Value {
 		}
 		fn := args[0]
 		it := iterFor(ctx, args[1])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		return val.NewIterValWithNext(func() (val.Value, bool) {
-			v, ok := it.Next()
+			v, ok := it.NextCtx(ctx)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
 			if !ok {
 				return val.NoneVal(), false
 			}
@@ -546,15 +1113,25 @@ func (e *Engine) createItertoolsModule() val.Value {
 				subArgs = v.AsList().Items
 			default:
 				subIt := iterFor(ctx, v)
+				if (ctx != nil && ctx.HasException()) || subIt == nil {
+					return val.NoneVal(), false
+				}
 				for {
-					item, okItem := subIt.Next()
+					item, okItem := subIt.NextCtx(ctx)
+					if ctx != nil && ctx.HasException() {
+						return val.NoneVal(), false
+					}
 					if !okItem {
 						break
 					}
 					subArgs = append(subArgs, item)
 				}
 			}
-			return ctx.Call(fn, subArgs, nil), true
+			res := ctx.Call(fn, subArgs, nil)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
+			return res, true
 		})
 	}))
 
@@ -564,12 +1141,21 @@ func (e *Engine) createItertoolsModule() val.Value {
 			return val.NoneVal()
 		}
 		it := iterFor(ctx, args[0])
-		prev, ok := it.Next()
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
+		prev, ok := it.NextCtx(ctx)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
 		if !ok {
 			return val.NewIterValWithNext(func() (val.Value, bool) { return val.NoneVal(), false })
 		}
 		return val.NewIterValWithNext(func() (val.Value, bool) {
-			curr, ok := it.Next()
+			curr, ok := it.NextCtx(ctx)
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal(), false
+			}
 			if !ok {
 				return val.NoneVal(), false
 			}
@@ -581,24 +1167,42 @@ func (e *Engine) createItertoolsModule() val.Value {
 
 	// batched(iterable, n, *, strict=False)
 	mod.Dict.Set(val.InternString("batched"), val.NewBuiltinFuncVal("batched", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 2 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "batched() missing required arguments"))
+		b, ok := bindArgs(ctx, "batched", args, kwnames, "iterable", "n", "strict")
+		if !ok {
 			return val.NoneVal()
 		}
-		it := iterFor(ctx, args[0])
-		n := int(args[1].AsInt64())
-		if n < 1 {
+		iterArg, ok := required(ctx, "batched", b[0], "iterable")
+		if !ok {
+			return val.NoneVal()
+		}
+		nArg, ok := required(ctx, "batched", b[1], "n")
+		if !ok {
+			return val.NoneVal()
+		}
+		n64, ok := itertoolsIndex(ctx, nArg)
+		if !ok {
+			return val.NoneVal()
+		}
+		if n64 < 1 {
 			ctx.Raise(val.NewException(val.ValueErrorType, "n must be at least one"))
 			return val.NoneVal()
 		}
+		n := int(n64)
 		strict := false
-		if v, ok := kwArg(args, kwnames, "strict"); ok {
-			strict = v.IsTruthy()
+		if !b[2].IsUnbound() {
+			strict = b[2].IsTruthy()
+		}
+		it := iterFor(ctx, iterArg)
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
 		}
 		return val.NewIterValWithNext(func() (val.Value, bool) {
-			batch := make([]val.Value, 0, n)
+			batch := make([]val.Value, 0, min(n, 64))
 			for range n {
-				item, ok := it.Next()
+				item, ok := it.NextCtx(ctx)
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal(), false
+				}
 				if !ok {
 					break
 				}
@@ -621,9 +1225,12 @@ func (e *Engine) createItertoolsModule() val.Value {
 		if len(kwnames) > 0 {
 			kwStart := len(args) - len(kwnames)
 			for i, kn := range kwnames {
-				if kn.AsString() == "fillvalue" {
-					fillvalue = args[kwStart+i]
+				kname := kn.AsString()
+				if kname != "fillvalue" {
+					ctx.Raise(val.NewException(val.TypeErrorType, "'"+kname+"' is an invalid keyword argument for zip_longest()"))
+					return val.NoneVal()
 				}
+				fillvalue = args[kwStart+i]
 			}
 			args = args[:kwStart]
 		}
@@ -632,7 +1239,11 @@ func (e *Engine) createItertoolsModule() val.Value {
 		}
 		iters := make([]*val.PyIter, len(args))
 		for i, a := range args {
-			iters[i] = iterFor(ctx, a)
+			it := iterFor(ctx, a)
+			if ctx.HasException() || it == nil {
+				return val.NoneVal()
+			}
+			iters[i] = it
 		}
 		exhausted := make([]bool, len(args))
 		activeCount := len(args)
@@ -647,7 +1258,10 @@ func (e *Engine) createItertoolsModule() val.Value {
 				if exhausted[i] {
 					res[i] = fillvalue
 				} else {
-					v, ok := it.Next()
+					v, ok := it.NextCtx(ctx)
+					if ctx != nil && ctx.HasException() {
+						return val.NoneVal(), false
+					}
 					if ok {
 						res[i] = v
 						produced = true
@@ -667,49 +1281,49 @@ func (e *Engine) createItertoolsModule() val.Value {
 
 	// tee(iterable, n=2)
 	mod.Dict.Set(val.InternString("tee"), val.NewBuiltinFuncVal("tee", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) > 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "tee() takes no keyword arguments"))
+			return val.NoneVal()
+		}
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "tee() takes at least 1 argument"))
 			return val.NoneVal()
 		}
+		if len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "tee() takes at most 2 arguments"))
+			return val.NoneVal()
+		}
 		n := int64(2)
-		if len(args) > 1 && args[1].IsInt64() {
-			n = args[1].AsInt64()
+		if len(args) > 1 {
+			var ok bool
+			n, ok = itertoolsIndex(ctx, args[1])
+			if !ok {
+				return val.NoneVal()
+			}
 			if n < 0 {
 				ctx.Raise(val.NewException(val.ValueErrorType, "n must be >= 0"))
 				return val.NoneVal()
 			}
 		}
+		it := iterFor(ctx, args[0])
+		if ctx.HasException() || it == nil {
+			return val.NoneVal()
+		}
 		if n == 0 {
 			return val.NewTupleVal()
 		}
-		it := iterFor(ctx, args[0])
-		var mu sync.Mutex
-		var buffer []val.Value
-		exhausted := false
+		shared := &teeShared{it: it}
+		shared.cond = sync.NewCond(&shared.mu)
 
 		branches := make([]val.Value, n)
 		for b := range n {
-			myIdx := 0
-			branches[b] = val.NewIterValWithNext(func() (val.Value, bool) {
-				mu.Lock()
-				defer mu.Unlock()
-				if myIdx < len(buffer) {
-					v := buffer[myIdx]
-					myIdx++
-					return v, true
-				}
-				if exhausted {
-					return val.NoneVal(), false
-				}
-				v, ok := it.Next()
-				if !ok {
-					exhausted = true
-					return val.NoneVal(), false
-				}
-				buffer = append(buffer, v)
-				myIdx++
-				return v, true
-			})
+			t := &pyTeeIter{
+				Header:     val.ObjectHeader{Kind: val.KindNative, Type: teeIterType},
+				shared:     shared,
+				creatorCtx: ctx,
+				myIdx:      0,
+			}
+			branches[b] = val.ObjectVal(&t.Header)
 		}
 		return val.NewTupleVal(branches...)
 	}))
