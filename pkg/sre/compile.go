@@ -34,7 +34,88 @@ const (
 	flAscii
 	flNeg
 	flPossessive
+	flLowerOnly
 )
+
+var (
+	foldCanonTable [65536]int32
+	lowerTable     [65536]int32
+	canonHead      [65536]int32
+	canonNext      [65536]int32
+	foldTablesOnce sync.Once
+)
+
+func ensureFoldTables() {
+	foldTablesOnce.Do(func() {
+		for r := range 65536 {
+			rr := rune(r)
+			lo := unicode.ToLower(rr)
+			up := unicode.ToUpper(rr)
+			m := min(rr, lo, up, unicode.ToLower(up), unicode.ToUpper(lo))
+			foldCanonTable[r] = m
+			lowerTable[r] = lo
+			canonHead[r] = -1
+			canonNext[r] = -1
+		}
+		for r := range 65536 {
+			c := foldCanonTable[r]
+			canonNext[r] = canonHead[c]
+			canonHead[c] = int32(r)
+		}
+	})
+}
+
+func foldEqual(a, b rune, ascii bool) bool {
+	if a == b {
+		return true
+	}
+	if ascii {
+		if 'A' <= a && a <= 'Z' && a+32 == b {
+			return true
+		}
+		if 'A' <= b && b <= 'Z' && b+32 == a {
+			return true
+		}
+		return false
+	}
+	if a < 65536 && b < 65536 {
+		ensureFoldTables()
+		return foldCanonTable[a] == foldCanonTable[b]
+	}
+	if unicode.ToLower(a) == unicode.ToLower(b) {
+		return true
+	}
+	if unicode.ToUpper(a) == unicode.ToUpper(b) {
+		return true
+	}
+	if unicode.ToLower(unicode.ToUpper(a)) == unicode.ToLower(unicode.ToUpper(b)) {
+		return true
+	}
+	if unicode.ToUpper(unicode.ToLower(a)) == unicode.ToUpper(unicode.ToLower(b)) {
+		return true
+	}
+	return false
+}
+
+func lowerEqual(a, b rune, ascii bool) bool {
+	if a == b {
+		return true
+	}
+	if ascii {
+		if 'A' <= a && a <= 'Z' && a+32 == b {
+			return true
+		}
+		if 'A' <= b && b <= 'Z' && b+32 == a {
+			return true
+		}
+		return false
+	}
+	if a < 65536 && b < 65536 {
+		ensureFoldTables()
+		return lowerTable[a] == lowerTable[b]
+	}
+	return unicode.ToLower(a) == unicode.ToLower(b)
+}
 
 type inst struct {
 	op    opcode
@@ -99,7 +180,7 @@ func Compile(pattern []rune, flags int, isBytes bool) (*Regexp, error) {
 	if !isBytes && re.Flags&FlagASCII == 0 {
 		re.Flags |= FlagUnicode
 	}
-	c := &compiler{re: re}
+	c := &compiler{re: re, groupWidths: buildGroupWidths(pr.root, pr.ngroups), groupNodes: collectGroupNodes(pr.root)}
 	if err := c.compile(pr.root); err != nil {
 		return nil, err
 	}
@@ -212,15 +293,11 @@ func branchMask(prog []inst, pc, depth int) ([4]uint64, bool) {
 		}
 		return out, true
 	case opCharFold:
-		for r := in.r; ; {
-			if r >= 0 && r < 256 {
-				out[r>>6] |= 1 << (uint(r) & 63)
+		ensureFoldTables()
+		for b := range rune(256) {
+			if foldCanonTable[b] == in.r || (in.flags&flAscii != 0 && foldEqual(b, in.r, true)) {
+				out[b>>6] |= 1 << (uint(b) & 63)
 			}
-			f := unicode.SimpleFold(r)
-			if f == r || f == in.r {
-				break
-			}
-			r = f
 		}
 		return out, true
 	case opSet:
@@ -268,15 +345,11 @@ func branchMask(prog []inst, pc, depth int) ([4]uint64, bool) {
 			}
 			return out, true
 		case opCharFold:
-			for r := in.r; ; {
-				if r >= 0 && r < 256 {
-					out[r>>6] |= 1 << (uint(r) & 63)
+			ensureFoldTables()
+			for b := range rune(256) {
+				if foldCanonTable[b] == in.r || (in.flags&flAscii != 0 && foldEqual(b, in.r, true)) {
+					out[b>>6] |= 1 << (uint(b) & 63)
 				}
-				f := unicode.SimpleFold(r)
-				if f == r || f == in.r {
-					break
-				}
-				r = f
 			}
 			return out, true
 		case opSet:
@@ -297,9 +370,11 @@ func branchMask(prog []inst, pc, depth int) ([4]uint64, bool) {
 }
 
 type compiler struct {
-	re    *Regexp
-	prog  []inst
-	nregs int
+	re          *Regexp
+	prog        []inst
+	nregs       int
+	groupWidths []groupWidth
+	groupNodes  map[int]*node
 }
 
 func (c *compiler) emit(in inst) int {
@@ -374,6 +449,7 @@ func (c *compiler) compile(n *node) error {
 		in := inst{op: opBackref, x: n.idx}
 		if n.fold {
 			in.sub = opCharFold
+			in.flags |= flLowerOnly
 			if n.ascii {
 				in.flags |= flAscii
 			}
@@ -404,7 +480,8 @@ func (c *compiler) compile(n *node) error {
 			c.emit(inst{op: opSubEnd})
 			c.prog[at].x = len(c.prog)
 		} else {
-			lo, hi, ok := width(n.kids[0], c.re.NumGroups)
+			_, groupNodes := groupMaps(c)
+			lo, hi, ok := widthWithGroups(n.kids[0], groupNodes, c.groupWidths, make(map[int]bool))
 			if !ok || lo != hi {
 				return &Error{Msg: "look-behind requires fixed-width pattern", Pos: -1}
 			}
@@ -491,17 +568,71 @@ func (c *compiler) compileRepeat(n *node) error {
 	return nil
 }
 
-// width computes the min and max width in characters of a node; ok is false
-// when the width is unbounded or unknowable (e.g. backreferences).
-func width(n *node, ngroups int) (lo, hi int, ok bool) {
+type groupWidth struct {
+	lo, hi int
+	fixed  bool
+}
+
+func groupMaps(c *compiler) ([]groupWidth, map[int]*node) {
+	return c.groupWidths, c.groupNodes
+}
+
+func collectGroupNodes(root *node) map[int]*node {
+	groupNodes := make(map[int]*node)
+	if root == nil {
+		return groupNodes
+	}
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n == nil {
+			return
+		}
+		if n.kind == nGroup {
+			if _, exists := groupNodes[n.idx]; !exists {
+				groupNodes[n.idx] = n
+			}
+		}
+		for _, k := range n.kids {
+			walk(k)
+		}
+	}
+	walk(root)
+	return groupNodes
+}
+
+func buildGroupWidths(root *node, ngroups int) []groupWidth {
+	gw := make([]groupWidth, ngroups+1)
+	if root == nil || ngroups == 0 {
+		return gw
+	}
+	groupNodes := collectGroupNodes(root)
+	for gid := 1; gid <= ngroups; gid++ {
+		gn, found := groupNodes[gid]
+		if !found || len(gn.kids) == 0 {
+			continue
+		}
+		l, h, good := widthWithGroups(gn.kids[0], groupNodes, gw, make(map[int]bool))
+		if good && l == h {
+			gw[gid] = groupWidth{lo: l, hi: h, fixed: true}
+		}
+	}
+	return gw
+}
+
+func widthWithGroups(n *node, groupNodes map[int]*node, gw []groupWidth, visiting map[int]bool) (lo, hi int, ok bool) {
 	switch n.kind {
 	case nEmpty, nAt, nLook:
 		return 0, 0, true
 	case nLit, nAny, nSet:
 		return 1, 1, true
+	case nBackref:
+		if gw != nil && n.idx >= 1 && n.idx < len(gw) && gw[n.idx].fixed {
+			return gw[n.idx].lo, gw[n.idx].hi, true
+		}
+		return 0, 0, false
 	case nCat:
 		for _, k := range n.kids {
-			l, h, ok := width(k, ngroups)
+			l, h, ok := widthWithGroups(k, groupNodes, gw, visiting)
 			if !ok {
 				return 0, 0, false
 			}
@@ -512,7 +643,7 @@ func width(n *node, ngroups int) (lo, hi int, ok bool) {
 	case nAlt:
 		first := true
 		for _, k := range n.kids {
-			l, h, ok := width(k, ngroups)
+			l, h, ok := widthWithGroups(k, groupNodes, gw, visiting)
 			if !ok {
 				return 0, 0, false
 			}
@@ -530,9 +661,9 @@ func width(n *node, ngroups int) (lo, hi int, ok bool) {
 		}
 		return lo, hi, true
 	case nGroup, nAtomic:
-		return width(n.kids[0], ngroups)
+		return widthWithGroups(n.kids[0], groupNodes, gw, visiting)
 	case nRepeat:
-		l, h, ok := width(n.kids[0], ngroups)
+		l, h, ok := widthWithGroups(n.kids[0], groupNodes, gw, visiting)
 		if !ok {
 			return 0, 0, false
 		}
@@ -544,8 +675,8 @@ func width(n *node, ngroups int) (lo, hi int, ok bool) {
 		}
 		return l * n.min, h * n.max, true
 	case nCond:
-		l1, h1, ok1 := width(n.kids[0], ngroups)
-		l2, h2, ok2 := width(n.kids[1], ngroups)
+		l1, h1, ok1 := widthWithGroups(n.kids[0], groupNodes, gw, visiting)
+		l2, h2, ok2 := widthWithGroups(n.kids[1], groupNodes, gw, visiting)
 		if !ok1 || !ok2 {
 			return 0, 0, false
 		}
@@ -568,17 +699,22 @@ func canon(r rune, ascii bool) rune {
 		}
 		return r
 	}
-	if r < 0x80 && r != 'k' && r != 'K' && r != 's' && r != 'S' {
-		if r >= 'A' && r <= 'Z' {
-			return r + 32
-		}
-		return r
+	if r < 65536 {
+		ensureFoldTables()
+		return foldCanonTable[r]
 	}
 	m := r
-	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-		if f < m {
-			m = f
-		}
+	if lo := unicode.ToLower(r); lo < m {
+		m = lo
+	}
+	if up := unicode.ToUpper(r); up < m {
+		m = up
+	}
+	if loUp := unicode.ToLower(unicode.ToUpper(r)); loUp < m {
+		m = loUp
+	}
+	if upLo := unicode.ToUpper(unicode.ToLower(r)); upLo < m {
+		m = upLo
 	}
 	return m
 }
@@ -655,8 +791,17 @@ func (cs *charSet) slow(r rune) bool {
 				in = cs.itemsMatch(r + 32)
 			}
 		} else {
-			for f := unicode.SimpleFold(r); f != r && !in; f = unicode.SimpleFold(f) {
-				in = cs.itemsMatch(f)
+			ensureFoldTables()
+			c := canon(r, false)
+			if c < 65536 {
+				for s := canonHead[c]; s >= 0 && !in; s = canonNext[s] {
+					in = cs.itemsMatch(s)
+				}
+			} else {
+				in = cs.itemsMatch(unicode.ToLower(r)) ||
+					cs.itemsMatch(unicode.ToUpper(r)) ||
+					cs.itemsMatch(unicode.ToLower(unicode.ToUpper(r))) ||
+					cs.itemsMatch(unicode.ToUpper(unicode.ToLower(r)))
 			}
 		}
 	}

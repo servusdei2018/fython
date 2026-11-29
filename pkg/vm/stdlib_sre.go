@@ -20,6 +20,7 @@ var (
 	MatchType               *val.PyType
 	ScannerType             *val.PyType
 	PatternErrorType        *val.PyType
+	RegexFlagType           *val.PyType
 	patternMatchBuiltin     val.Value
 	patternSearchBuiltin    val.Value
 	patternFullMatchBuiltin val.Value
@@ -385,7 +386,19 @@ func (p *pyPattern) fromRunes(rs []rune) val.Value {
 }
 
 func raiseReError(ctx *val.ExecContext, e *sre.Error, pattern val.Value) {
+	if e.ValueError {
+		ctx.Raise(val.NewException(val.ValueErrorType, e.Msg))
+		return
+	}
 	ctx.Raise(newPatternError(e.Msg, pattern, e.Pos))
+}
+
+func checkReFlagsOverflow(ctx *val.ExecContext, flags int64) bool {
+	if flags > 0x7FFFFFFF || flags < -0x80000000 {
+		ctx.Raise(val.NewException(val.OverflowErrorType, "Python int too large to convert to C int"))
+		return false
+	}
+	return true
 }
 
 func newPatternError(msg string, pattern val.Value, pos int) val.Value {
@@ -445,6 +458,9 @@ const patCacheMax = 512
 // compilePattern compiles (or fetches from cache) a pattern from a str/bytes value.
 func compilePattern(ctx *val.ExecContext, pattern val.Value, flags int64) val.Value {
 	initSRETypes()
+	if !checkReFlagsOverflow(ctx, flags) {
+		return val.NoneVal()
+	}
 	if pattern.Kind() == val.KindNative && pattern.HeaderPtr().Type == PatternType {
 		if flags != 0 {
 			ctx.Raise(val.NewException(val.ValueErrorType, "cannot process flags argument with a compiled pattern"))
@@ -876,8 +892,7 @@ func (p *pyPattern) split(ctx *val.ExecContext, strVal, maxV val.Value) val.Valu
 		if inBytes, ok := asciiSubjectBytesCtx(ctx, strVal, &inlineBuf); ok {
 			maxsplit := intArg(ctx, maxV, 0)
 			if maxsplit < 0 {
-				ctx.Raise(val.NewException(val.ValueErrorType, "maxsplit must be non-negative"))
-				return val.NoneVal()
+				return val.NewListVal(strVal)
 			}
 			var out []val.Value
 			lastPos := 0
@@ -913,8 +928,7 @@ func (p *pyPattern) split(ctx *val.ExecContext, strVal, maxV val.Value) val.Valu
 		return val.NoneVal()
 	}
 	if maxsplit < 0 {
-		ctx.Raise(val.NewException(val.ValueErrorType, "maxsplit must be non-negative"))
-		return val.NoneVal()
+		return val.NewListVal(strVal)
 	}
 	var out []val.Value
 	lastPos := 0
@@ -1293,6 +1307,50 @@ func prop(t *val.PyType, name string, get func(ctx *val.ExecContext, self val.Va
 	t.Dict.Set(val.InternString(name), val.NewPropertyVal(getter, val.NoneVal(), val.NoneVal()))
 }
 
+func newRegexFlag(v int64) val.Value {
+	inst := val.NewInstanceOfType(RegexFlagType)
+	s := inst.AsInstance()
+	payload := val.Int64Val(v)
+	if len(s.Slots) == 0 {
+		s.Slots = []val.Value{payload}
+	} else {
+		s.Slots[0] = payload
+	}
+	return inst
+}
+
+func regexFlagRepr(flags int64) string {
+	if flags == 0 {
+		return "re.NOFLAG"
+	}
+	var names []string
+	remaining := flags
+	ordered := [][2]any{
+		{int64(256), "re.ASCII"},
+		{int64(2), "re.IGNORECASE"},
+		{int64(4), "re.LOCALE"},
+		{int64(32), "re.UNICODE"},
+		{int64(8), "re.MULTILINE"},
+		{int64(16), "re.DOTALL"},
+		{int64(64), "re.VERBOSE"},
+		{int64(128), "re.DEBUG"},
+	}
+	for _, e := range ordered {
+		f := e[0].(int64)
+		if flags&f != 0 {
+			names = append(names, e[1].(string))
+			remaining &^= f
+		}
+	}
+	if remaining != 0 {
+		names = append(names, "0x"+strconv.FormatInt(remaining, 16))
+	}
+	if len(names) == 0 {
+		return "re.NOFLAG"
+	}
+	return strings.Join(names, "|")
+}
+
 func initSRETypes() {
 	sreOnce.Do(func() {
 		PatternErrorType = val.MustNewType("PatternError", []*val.PyType{val.ExceptionType}, nil)
@@ -1329,6 +1387,53 @@ func initSRETypes() {
 		for _, t := range []*val.PyType{MatchType, PatternType} {
 			t.Dict.Set(val.InternString("__module__"), val.NewStringVal("re"))
 		}
+
+		RegexFlagType = val.MustNewType("RegexFlag", []*val.PyType{val.IntType}, nil)
+		RegexFlagType.Dict.Set(val.InternString("__module__"), val.NewStringVal("re"))
+		method(RegexFlagType, "__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewStringVal("re.NOFLAG")
+			}
+			n, ok := intOf(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			return val.NewStringVal(regexFlagRepr(n))
+		})
+		regexFlagBinop := func(op func(a, b int64) int64) val.VectorcallFunc {
+			return func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 2 {
+					ctx.Raise(val.NewException(val.TypeErrorType, "unsupported operand"))
+					return val.NoneVal()
+				}
+				a, ok := intOf(ctx, args[0])
+				if !ok {
+					return val.NoneVal()
+				}
+				b, ok := intOf(ctx, args[1])
+				if !ok {
+					return val.NoneVal()
+				}
+				return newRegexFlag(op(a, b))
+			}
+		}
+		method(RegexFlagType, "__or__", regexFlagBinop(func(a, b int64) int64 { return a | b }))
+		method(RegexFlagType, "__ror__", regexFlagBinop(func(a, b int64) int64 { return a | b }))
+		method(RegexFlagType, "__and__", regexFlagBinop(func(a, b int64) int64 { return a & b }))
+		method(RegexFlagType, "__rand__", regexFlagBinop(func(a, b int64) int64 { return a & b }))
+		method(RegexFlagType, "__xor__", regexFlagBinop(func(a, b int64) int64 { return a ^ b }))
+		method(RegexFlagType, "__rxor__", regexFlagBinop(func(a, b int64) int64 { return a ^ b }))
+		method(RegexFlagType, "__invert__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "unsupported operand"))
+				return val.NoneVal()
+			}
+			a, ok := intOf(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			return newRegexFlag(^a)
+		})
 
 		// ---- Match ----
 		method(MatchType, "group", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1907,9 +2012,10 @@ func (e *Engine) createReModule() val.Value {
 		{[]string{"DEBUG"}, sre.FlagDebug},
 	} {
 		for _, n := range f.names {
-			set(n, val.Int64Val(f.v))
+			set(n, newRegexFlag(f.v))
 		}
 	}
+	set("RegexFlag", val.TypeVal(RegexFlagType))
 	set("Pattern", val.TypeVal(PatternType))
 	set("Match", val.TypeVal(MatchType))
 	set("PatternError", val.TypeVal(PatternErrorType))

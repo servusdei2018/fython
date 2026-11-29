@@ -31,6 +31,9 @@ const MaxRepeat = 4294967295
 type Error struct {
 	Msg string
 	Pos int // -1 when unknown
+	// ValueError reports a flag-combination error that CPython surfaces as
+	// ValueError rather than re.PatternError.
+	ValueError bool
 }
 
 func (e *Error) Error() string {
@@ -225,19 +228,22 @@ func parse(src []rune, flags int, isBytes bool) (*parseResult, error) {
 }
 
 func (p *parser) checkFlags(flags int, pos int) *Error {
+	mkValErr := func(msg string) *Error {
+		return &Error{Msg: msg, Pos: -1, ValueError: true}
+	}
 	if p.isBytes {
 		if flags&FlagUnicode != 0 {
-			return p.errf(-1, "cannot use UNICODE flag with a bytes pattern")
+			return mkValErr("cannot use UNICODE flag with a bytes pattern")
 		}
 		if flags&FlagLocale != 0 && flags&FlagASCII != 0 {
-			return p.errf(-1, "ASCII and LOCALE flags are incompatible")
+			return mkValErr("ASCII and LOCALE flags are incompatible")
 		}
 	} else {
 		if flags&FlagLocale != 0 {
-			return p.errf(-1, "cannot use LOCALE flag with a str pattern")
+			return mkValErr("cannot use LOCALE flag with a str pattern")
 		}
 		if flags&FlagASCII != 0 && flags&FlagUnicode != 0 {
-			return p.errf(-1, "ASCII and UNICODE flags are incompatible")
+			return mkValErr("ASCII and UNICODE flags are incompatible")
 		}
 	}
 	return nil
@@ -529,7 +535,7 @@ func (p *parser) parseGroup(start int, atStart bool) (*node, bool, error) {
 				return nil, false, p.errf(start+4, "unknown group name %s", pyQuote(name))
 			}
 			if p.open[gid] {
-				return nil, false, p.errf(start, "cannot refer to an open group")
+				return nil, false, p.errf(start+4, "cannot refer to an open group")
 			}
 			n := &node{kind: nBackref, idx: gid, fold: p.ignoreCase(), ascii: p.asciiMode()}
 			return n, false, nil
@@ -926,10 +932,10 @@ func (p *parser) parseEscape(start int) (*node, error) {
 
 func (p *parser) backref(start, gid int) (*node, error) {
 	if gid > p.ngroups {
-		return nil, p.errf(start, "invalid group reference %d", gid)
+		return nil, p.errf(start+1, "invalid group reference %d", gid)
 	}
 	if p.open[gid] {
-		return nil, p.errf(start, "cannot refer to an open group")
+		return nil, p.errf(start+1, "cannot refer to an open group")
 	}
 	return &node{kind: nBackref, idx: gid, fold: p.ignoreCase(), ascii: p.asciiMode()}, nil
 }

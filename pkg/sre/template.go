@@ -105,10 +105,10 @@ func (re *Regexp) ParseTemplate(repl []rune) (*Template, error) {
 					lit = append(lit, v)
 					continue
 				}
-				if err := addGroup(int(c-'0')*10+int(d-'0'), start); err != nil {
+				if err := addGroup(int(c-'0')*10+int(d-'0'), start+1); err != nil {
 					return nil, err
 				}
-			} else if err := addGroup(int(c-'0'), start); err != nil {
+			} else if err := addGroup(int(c-'0'), start+1); err != nil {
 				return nil, err
 			}
 		default:

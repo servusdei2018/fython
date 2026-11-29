@@ -478,10 +478,19 @@ func (m *asciiMatcher) run(pc, pos int) (int, bool) {
 			}
 			if in.sub == opCharFold {
 				ascii := in.flags&flAscii != 0
-				for i := range e - s {
-					if canon(rune(m.in[s+i]), ascii) != canon(rune(m.in[pos+i]), ascii) {
-						ok = false
-						break
+				if in.flags&flLowerOnly != 0 {
+					for i := range e - s {
+						if !lowerEqual(rune(m.in[s+i]), rune(m.in[pos+i]), ascii) {
+							ok = false
+							break
+						}
+					}
+				} else {
+					for i := range e - s {
+						if canon(rune(m.in[s+i]), ascii) != canon(rune(m.in[pos+i]), ascii) {
+							ok = false
+							break
+						}
 					}
 				}
 			} else if !bytes.Equal(m.in[s:e], m.in[pos:pos+e-s]) {

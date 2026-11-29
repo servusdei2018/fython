@@ -513,10 +513,19 @@ func (m *matcher) run(pc, pos int) (int, bool) {
 			}
 			if in.sub == opCharFold {
 				ascii := in.flags&flAscii != 0
-				for i := range e - s {
-					if canon(m.in[s+i], ascii) != canon(m.in[pos+i], ascii) {
-						ok = false
-						break
+				if in.flags&flLowerOnly != 0 {
+					for i := range e - s {
+						if !lowerEqual(m.in[s+i], m.in[pos+i], ascii) {
+							ok = false
+							break
+						}
+					}
+				} else {
+					for i := range e - s {
+						if canon(m.in[s+i], ascii) != canon(m.in[pos+i], ascii) {
+							ok = false
+							break
+						}
 					}
 				}
 			} else {
