@@ -83,6 +83,22 @@ func bytesMethodArg(v Value) ([]byte, bool) {
 }
 
 // DecodeBytesToString decodes binary data into a string using the specified encoding.
+type UnicodeDecodeDetail struct {
+	Encoding string
+	Object   []byte
+	Start    int
+	End      int
+	Reason   string
+}
+
+func (e *UnicodeDecodeDetail) Error() string {
+	var b byte
+	if len(e.Object) > e.Start && e.Start >= 0 {
+		b = e.Object[e.Start]
+	}
+	return fmt.Sprintf("UnicodeDecodeError: '%s' codec can't decode byte 0x%02x in position %d: %s", e.Encoding, b, e.Start, e.Reason)
+}
+
 func DecodeBytesToString(data []byte, encoding string) (string, error) {
 	if encoding == "" || encoding == "utf-8" || encoding == "utf8" || encoding == "UTF-8" {
 		return string(data), nil
@@ -109,7 +125,8 @@ func DecodeBytesToString(data []byte, encoding string) (string, error) {
 		}
 		for i, b := range data {
 			if b > 127 {
-				return "", fmt.Errorf("UnicodeDecodeError: 'ascii' codec can't decode byte 0x%02x in position %d: ordinal not in range(128)", b, i)
+				cp := append([]byte(nil), data...)
+				return "", &UnicodeDecodeDetail{Encoding: "ascii", Object: cp, Start: i, End: i + 1, Reason: "ordinal not in range(128)"}
 			}
 		}
 		return string(data), nil
@@ -117,6 +134,35 @@ func DecodeBytesToString(data []byte, encoding string) (string, error) {
 		_ = utf8.RuneCount(data)
 		return string(data), nil
 	}
+}
+
+//go:noinline
+func RaiseUnicodeDecodeError(ctx *ExecContext, encoding string, object []byte, start, end int, reason string) Value {
+	var b byte
+	if start >= 0 && start < len(object) {
+		b = object[start]
+	}
+	msg := fmt.Sprintf("'%s' codec can't decode byte 0x%02x in position %d: %s", encoding, b, start, reason)
+	exc := NewException(UnicodeDecodeErrorType, msg)
+	inst := exc.AsInstance()
+	objCopy := append([]byte(nil), object...)
+	args := NewTupleVal(NewStringVal(encoding), NewBytesVal(objCopy), Int64Val(int64(start)), Int64Val(int64(end)), NewStringVal(reason))
+	inst.SetAttr(strArgs, args)
+	inst.SetAttr(InternString("encoding"), NewStringVal(encoding))
+	inst.SetAttr(InternString("object"), NewBytesVal(objCopy))
+	inst.SetAttr(InternString("start"), Int64Val(int64(start)))
+	inst.SetAttr(InternString("end"), Int64Val(int64(end)))
+	inst.SetAttr(InternString("reason"), NewStringVal(reason))
+	ctx.Raise(exc)
+	return NoneVal()
+}
+
+//go:noinline
+func raiseUnicodeDecodeErr(ctx *ExecContext, err error, fallbackEncoding string, fallbackObject []byte) Value {
+	if detail, ok := err.(*UnicodeDecodeDetail); ok {
+		return RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+	}
+	return RaiseUnicodeDecodeError(ctx, fallbackEncoding, fallbackObject, 0, 1, "invalid data")
 }
 
 func bytesSelf(name string, args []Value) []byte {

@@ -6,11 +6,14 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -18,6 +21,8 @@ import (
 )
 
 type socketState struct {
+	mu      sync.Mutex
+	id      int64
 	fd      int
 	family  int
 	typ     int
@@ -26,12 +31,79 @@ type socketState struct {
 	closed  bool
 }
 
+type socketNative struct {
+	inst val.PyInstance // must be first: Header lives at offset 0
+	id   int64
+}
+
 var (
-	socketInstanceMap    sync.Map // map[*val.PyInstance]*socketState
+	_ [0 - unsafe.Offsetof(socketNative{}.inst)]byte
+
+	socketByID           sync.Map // int64 -> *socketState
+	socketIDCounter      atomic.Int64
 	socketRegistry       sync.Map // map[int]*socketState
 	globalDefaultTimeout *float64
 	globalTimeoutMu      sync.RWMutex
+	socketIDAttr         = val.InternString("\x00fython_socket_id")
+	socketBaseType       *val.PyType
 )
+
+func socketNativeIDOf(self val.Value) (int64, bool) {
+	if !self.IsInstance() {
+		return 0, false
+	}
+	inst := self.AsInstance()
+	if inst.Header.Type == nil {
+		return 0, false
+	}
+	if v, ok := inst.GetAttr(socketIDAttr); ok && v.IsInt64() && v.AsInt64() != 0 {
+		return v.AsInt64(), true
+	}
+	if socketBaseType != nil && inst.Header.Type == socketBaseType {
+		if nat := (*socketNative)(val.AsPointer(self)); nat.id != 0 {
+			return nat.id, true
+		}
+	}
+	return 0, false
+}
+
+func cleanupSocketByID(id int64) {
+	v, ok := socketByID.LoadAndDelete(id)
+	if !ok {
+		return
+	}
+	st := v.(*socketState)
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
+	st.closed = true
+	fd := st.fd
+	st.mu.Unlock()
+	socketRegistry.CompareAndDelete(fd, st)
+	_ = syscall.Close(fd)
+}
+
+func allocSocketNative(sockType *val.PyType, id int64) val.Value {
+	nat := &socketNative{
+		inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: sockType}, Shape: sockType.RootShape},
+		id:   id,
+	}
+	return val.ObjectVal(&nat.inst.Header)
+}
+
+func (s *socketState) getTimeout() float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.timeout
+}
+
+func (s *socketState) setTimeout(t float64) {
+	s.mu.Lock()
+	s.timeout = t
+	s.mu.Unlock()
+}
 
 func (e *Engine) createSocketModule() val.Value {
 	modVal := val.NewModuleVal("_socket", "Low-level socket interface")
@@ -614,6 +686,18 @@ func (e *Engine) createSocketModule() val.Value {
 	if err != nil {
 		panic(err)
 	}
+	socketBaseType = socketType
+	socketType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		inst := allocSocketNative(socketType, 0)
+		initArgs := append([]val.Value{inst}, args...)
+		if initFn, ok := socketTypeDict.Get(val.InternString("__init__")); ok && initFn.IsBuiltinFunc() {
+			initFn.AsBuiltinFunc().Fn(ctx, initFn, initArgs, kwnames)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+		}
+		return inst
+	}
 
 	mod.Dict.Set(val.InternString("SocketType"), val.TypeVal(socketType))
 	mod.Dict.Set(val.InternString("socket"), val.TypeVal(socketType))
@@ -623,13 +707,21 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'socket' object"))
 			return nil, false
 		}
-		v, ok := socketInstanceMap.Load(self.AsInstance())
+		id, ok := socketNativeIDOf(self)
+		if !ok {
+			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
+			return nil, false
+		}
+		v, ok := socketByID.Load(id)
 		if !ok {
 			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
 			return nil, false
 		}
 		st := v.(*socketState)
-		if st.closed {
+		st.mu.Lock()
+		closed := st.closed
+		st.mu.Unlock()
+		if closed {
 			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
 			return nil, false
 		}
@@ -658,10 +750,10 @@ func (e *Engine) createSocketModule() val.Value {
 	makeProp("type", func(st *socketState) val.Value { return val.Int64Val(int64(st.typ)) })
 	makeProp("proto", func(st *socketState) val.Value { return val.Int64Val(int64(st.proto)) })
 	makeProp("timeout", func(st *socketState) val.Value {
-		if st.timeout < 0 {
+		if st.getTimeout() < 0 {
 			return val.NoneVal()
 		}
-		return val.Float64Val(st.timeout)
+		return val.Float64Val(st.getTimeout())
 	})
 
 	// socket.__init__(family=AF_INET, type=SOCK_STREAM, proto=0, fileno=None)
@@ -724,8 +816,21 @@ func (e *Engine) createSocketModule() val.Value {
 			timeout: initialTimeout,
 			closed:  false,
 		}
+		id := socketIDCounter.Add(1)
+		st.id = id
+		socketByID.Store(id, st)
 		socketRegistry.Store(fd, st)
-		socketInstanceMap.Store(self.AsInstance(), st)
+		if self.IsInstance() {
+			inst := self.AsInstance()
+			if inst.Header.Type == socketType {
+				nat := (*socketNative)(val.AsPointer(self))
+				nat.id = id
+				runtime.AddCleanup(nat, cleanupSocketByID, id)
+			} else {
+				inst.SetAttr(socketIDAttr, val.Int64Val(id))
+				runtime.AddCleanup(inst, cleanupSocketByID, id)
+			}
+		}
 
 		return val.NoneVal()
 	}))
@@ -789,11 +894,11 @@ func (e *Engine) createSocketModule() val.Value {
 				return val.NewTupleVal(val.Int64Val(int64(nfd)), sockaddrToPy(sa))
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-				if st.timeout == 0 {
+				if st.getTimeout() == 0 {
 					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
 					return val.NoneVal()
-				} else if st.timeout > 0 {
-					waitErr := waitReady(st.fd, false, st.timeout)
+				} else if st.getTimeout() > 0 {
+					waitErr := waitReady(st.fd, false, st.getTimeout())
 					if waitErr == syscall.ETIMEDOUT {
 						ctx.Raise(val.NewException(val.TimeoutErrorType, "timed out"))
 						return val.NoneVal()
@@ -828,11 +933,11 @@ func (e *Engine) createSocketModule() val.Value {
 			return val.NoneVal()
 		}
 		if err == syscall.EINPROGRESS {
-			if st.timeout == 0 {
+			if st.getTimeout() == 0 {
 				ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 115] Operation now in progress"))
 				return val.NoneVal()
 			}
-			timeoutVal := st.timeout
+			timeoutVal := st.getTimeout()
 			if timeoutVal < 0 {
 				timeoutVal = 60.0
 			}
@@ -878,7 +983,7 @@ func (e *Engine) createSocketModule() val.Value {
 			return val.Int64Val(0)
 		}
 		if err == syscall.EINPROGRESS {
-			timeoutVal := st.timeout
+			timeoutVal := st.getTimeout()
 			if timeoutVal <= 0 {
 				timeoutVal = 10.0
 			}
@@ -923,11 +1028,11 @@ func (e *Engine) createSocketModule() val.Value {
 				return val.Int64Val(int64(n))
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-				if st.timeout == 0 {
+				if st.getTimeout() == 0 {
 					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
 					return val.NoneVal()
-				} else if st.timeout > 0 {
-					waitErr := waitReady(st.fd, true, st.timeout)
+				} else if st.getTimeout() > 0 {
+					waitErr := waitReady(st.fd, true, st.getTimeout())
 					if waitErr == syscall.ETIMEDOUT {
 						ctx.Raise(val.NewException(val.TimeoutErrorType, "timed out"))
 						return val.NoneVal()
@@ -971,11 +1076,11 @@ func (e *Engine) createSocketModule() val.Value {
 				continue
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-				if st.timeout == 0 {
+				if st.getTimeout() == 0 {
 					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
 					return val.NoneVal()
-				} else if st.timeout > 0 {
-					waitErr := waitReady(st.fd, true, st.timeout)
+				} else if st.getTimeout() > 0 {
+					waitErr := waitReady(st.fd, true, st.getTimeout())
 					if waitErr == syscall.ETIMEDOUT {
 						ctx.Raise(val.NewException(val.TimeoutErrorType, "timed out"))
 						return val.NoneVal()
@@ -1014,11 +1119,11 @@ func (e *Engine) createSocketModule() val.Value {
 				return val.NewBytesVal(buf[:n])
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-				if st.timeout == 0 {
+				if st.getTimeout() == 0 {
 					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
 					return val.NoneVal()
-				} else if st.timeout > 0 {
-					waitErr := waitReady(st.fd, false, st.timeout)
+				} else if st.getTimeout() > 0 {
+					waitErr := waitReady(st.fd, false, st.getTimeout())
 					if waitErr == syscall.ETIMEDOUT {
 						ctx.Raise(val.NewException(val.TimeoutErrorType, "timed out"))
 						return val.NoneVal()
@@ -1067,11 +1172,11 @@ func (e *Engine) createSocketModule() val.Value {
 				return val.Int64Val(int64(n))
 			}
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-				if st.timeout == 0 {
+				if st.getTimeout() == 0 {
 					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
 					return val.NoneVal()
-				} else if st.timeout > 0 {
-					waitErr := waitReady(st.fd, false, st.timeout)
+				} else if st.getTimeout() > 0 {
+					waitErr := waitReady(st.fd, false, st.getTimeout())
 					if waitErr == syscall.ETIMEDOUT {
 						ctx.Raise(val.NewException(val.TimeoutErrorType, "timed out"))
 						return val.NoneVal()
@@ -1143,7 +1248,7 @@ func (e *Engine) createSocketModule() val.Value {
 			return val.NoneVal()
 		}
 		if len(args) < 2 || args[1].IsNone() {
-			st.timeout = -1.0
+			st.setTimeout(-1.0)
 			_ = syscall.SetNonblock(st.fd, false)
 		} else {
 			var t float64
@@ -1152,7 +1257,7 @@ func (e *Engine) createSocketModule() val.Value {
 			} else if args[1].IsInt64() {
 				t = float64(args[1].AsInt64())
 			}
-			st.timeout = t
+			st.setTimeout(t)
 			_ = syscall.SetNonblock(st.fd, true)
 		}
 		return val.NoneVal()
@@ -1164,10 +1269,10 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		if st.timeout < 0 {
+		if st.getTimeout() < 0 {
 			return val.NoneVal()
 		}
-		return val.Float64Val(st.timeout)
+		return val.Float64Val(st.getTimeout())
 	}))
 
 	// setblocking
@@ -1181,10 +1286,10 @@ func (e *Engine) createSocketModule() val.Value {
 			return val.NoneVal()
 		}
 		if args[1].IsTruthy() {
-			st.timeout = -1.0
+			st.setTimeout(-1.0)
 			_ = syscall.SetNonblock(st.fd, false)
 		} else {
-			st.timeout = 0.0
+			st.setTimeout(0.0)
 			_ = syscall.SetNonblock(st.fd, true)
 		}
 		return val.NoneVal()
@@ -1196,7 +1301,7 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		return val.BoolVal(st.timeout != 0.0)
+		return val.BoolVal(st.getTimeout() != 0.0)
 	}))
 
 	// setsockopt
@@ -1293,14 +1398,15 @@ func (e *Engine) createSocketModule() val.Value {
 	// close
 	socketTypeDict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if args[0].IsInstance() {
-			if v, ok := socketInstanceMap.Load(args[0].AsInstance()); ok {
-				st := v.(*socketState)
-				if !st.closed {
-					st.closed = true
-					_ = syscall.Close(st.fd)
-					socketRegistry.Delete(st.fd)
+			if id, ok := socketNativeIDOf(args[0]); ok {
+				inst := args[0].AsInstance()
+				nat := (*socketNative)(val.AsPointer(args[0]))
+				if inst.Header.Type == socketType {
+					nat.id = 0
+				} else {
+					inst.SetAttr(socketIDAttr, val.Int64Val(0))
 				}
-				socketInstanceMap.Delete(args[0].AsInstance())
+				cleanupSocketByID(id)
 			}
 		}
 		return val.NoneVal()
@@ -1313,9 +1419,23 @@ func (e *Engine) createSocketModule() val.Value {
 			return val.NoneVal()
 		}
 		fd := st.fd
-		st.closed = true
-		socketRegistry.Delete(fd)
-		socketInstanceMap.Delete(args[0].AsInstance())
+		id, ok := socketNativeIDOf(args[0])
+		if !ok {
+			return val.Int64Val(int64(fd))
+		}
+		inst := args[0].AsInstance()
+		if inst.Header.Type == socketType {
+			(*socketNative)(val.AsPointer(args[0])).id = 0
+		} else {
+			inst.SetAttr(socketIDAttr, val.Int64Val(0))
+		}
+		if v, ok := socketByID.LoadAndDelete(id); ok {
+			s := v.(*socketState)
+			s.mu.Lock()
+			s.closed = true
+			s.mu.Unlock()
+			socketRegistry.CompareAndDelete(fd, s)
+		}
 		return val.Int64Val(int64(fd))
 	}))
 
@@ -1339,7 +1459,6 @@ func (e *Engine) createSocketModule() val.Value {
 		}
 
 		makeSock := func(fd int) val.Value {
-			inst := val.NewInstanceOfType(socketType)
 			st := &socketState{
 				fd:      fd,
 				family:  family,
@@ -1347,9 +1466,16 @@ func (e *Engine) createSocketModule() val.Value {
 				proto:   proto,
 				timeout: -1.0,
 			}
+			id := socketIDCounter.Add(1)
+			st.id = id
+			socketByID.Store(id, st)
 			socketRegistry.Store(fd, st)
-			socketInstanceMap.Store(inst.AsInstance(), st)
-			return inst
+			nat := &socketNative{
+				inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: socketType}, Shape: socketType.RootShape},
+				id:   id,
+			}
+			runtime.AddCleanup(nat, cleanupSocketByID, id)
+			return val.ObjectVal(&nat.inst.Header)
 		}
 
 		return val.NewTupleVal(makeSock(fds[0]), makeSock(fds[1]))

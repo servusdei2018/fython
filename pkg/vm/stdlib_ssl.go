@@ -170,8 +170,42 @@ func (e *Engine) createSSLModule() val.Value {
 		return val.NoneVal()
 	}))
 	mod.Dict.Set(val.InternString("RAND_bytes"), val.NewModuleFuncVal("RAND_bytes", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		n := int(args[0].AsInt64())
-		b := make([]byte, n)
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "RAND_bytes() missing required argument 'num'"))
+			return val.NoneVal()
+		}
+		if args[0].IsBigInt() {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "Python int too large to convert to C int"))
+			return val.NoneVal()
+		}
+		if !args[0].IsInt64() && !args[0].IsBool() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'num' must be int"))
+			return val.NoneVal()
+		}
+		n64 := args[0].AsInt64()
+		if n64 < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "num must be positive"))
+			return val.NoneVal()
+		}
+		if n64 == 0 {
+			return val.NewBytesVal([]byte{})
+		}
+		if n64 > 2147483647 {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "Python int too large to convert to C int"))
+			return val.NoneVal()
+		}
+		n := int(n64)
+		var b []byte
+		func() {
+			defer func() {
+				_ = recover()
+			}()
+			b = make([]byte, n)
+		}()
+		if len(b) != n {
+			ctx.Raise(val.NewException(val.MemoryErrorType, "out of memory"))
+			return val.NoneVal()
+		}
 		_, _ = rand.Read(b)
 		return val.NewBytesVal(b)
 	}))

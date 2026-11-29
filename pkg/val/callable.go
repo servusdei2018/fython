@@ -5991,7 +5991,7 @@ func initTypes() {
 				}
 				decoded, err := DecodeBytesToString(b, encStr)
 				if err != nil {
-					panic(err.Error())
+					return raiseUnicodeDecodeErr(ctx, err, encStr, b)
 				}
 				s = NewStringVal(decoded)
 			case a.IsInt64():
@@ -6210,7 +6210,7 @@ func initTypes() {
 			}
 			decoded, err := DecodeBytesToString(b, encStr)
 			if err != nil {
-				panic(err.Error())
+				return raiseUnicodeDecodeErr(ctx, err, encStr, b)
 			}
 			return NewStringVal(decoded)
 		}
@@ -9551,6 +9551,42 @@ func initTypes() {
 	ValueErrorType = MustNewType("ValueError", []*PyType{ExceptionType}, nil)
 	UnicodeErrorType = MustNewType("UnicodeError", []*PyType{ValueErrorType}, nil)
 	UnicodeDecodeErrorType = MustNewType("UnicodeDecodeError", []*PyType{UnicodeErrorType}, nil)
+	UnicodeDecodeErrorType.Dict.Set(InternString("__str__"), NewBuiltinFuncVal("__str__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !args[0].IsInstance() {
+			return NewStringVal("")
+		}
+		inst := args[0].AsInstance()
+		enc := ""
+		if v, ok := inst.GetAttr(InternString("encoding")); ok && v.IsAnyString() {
+			enc = v.AsString()
+		}
+		reason := ""
+		if v, ok := inst.GetAttr(InternString("reason")); ok && v.IsAnyString() {
+			reason = v.AsString()
+		}
+		start := int64(0)
+		if v, ok := inst.GetAttr(InternString("start")); ok && v.IsInt64() {
+			start = v.AsInt64()
+		}
+		var objBytes []byte
+		if v, ok := inst.GetAttr(InternString("object")); ok {
+			if b, ok := bytesMethodArg(v); ok {
+				objBytes = b
+			}
+		}
+		var b byte
+		if start >= 0 && int(start) < len(objBytes) {
+			b = objBytes[start]
+		}
+		if enc == "" {
+			enc = "ascii"
+		}
+		if reason == "" {
+			reason = "ordinal not in range(128)"
+		}
+		return NewStringVal(fmt.Sprintf("'%s' codec can't decode byte 0x%02x in position %d: %s", enc, b, start, reason))
+	}))
+	UnicodeDecodeErrorType.InvalidateVersion()
 	UnicodeEncodeErrorType = MustNewType("UnicodeEncodeError", []*PyType{UnicodeErrorType}, nil)
 	UnicodeTranslateErrorType = MustNewType("UnicodeTranslateError", []*PyType{UnicodeErrorType}, nil)
 
@@ -10746,7 +10782,7 @@ func initTypes() {
 		}
 		decoded, err := DecodeBytesToString(b.Data, encStr)
 		if err != nil {
-			panic(err.Error())
+			return raiseUnicodeDecodeErr(ctx, err, encStr, b.Data)
 		}
 		return NewStringVal(decoded)
 	}))
@@ -10884,7 +10920,7 @@ func initTypes() {
 		}
 		decoded, err := DecodeBytesToString(data, encStr)
 		if err != nil {
-			panic(err.Error())
+			return raiseUnicodeDecodeErr(ctx, err, encStr, data)
 		}
 		return NewStringVal(decoded)
 	}))
