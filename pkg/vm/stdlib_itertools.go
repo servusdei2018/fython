@@ -282,10 +282,7 @@ func initTeeType() {
 			return v, val.IterYielded
 		}
 		teeIterType.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
-			return val.NewIterValWithNext(func() (val.Value, bool) {
-				v, status := step(ctx, o)
-				return v, status == val.IterYielded
-			})
+			return o
 		}
 		teeIterType.Slots.TpIterNext = step
 		teeIterType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

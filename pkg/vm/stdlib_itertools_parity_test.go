@@ -86,6 +86,28 @@ a, b = itertools.tee([1, 2, 3], Idx(2))
 assert list(a) == [1, 2, 3]
 assert list(b) == [1, 2, 3]
 
+# tee iter identity stays checkptr-safe under -race
+t0, t1 = itertools.tee([1, 2, 3])
+assert iter(t0) is t0
+assert iter(t1) is t1
+assert list(t0) == [1, 2, 3]
+assert list(t1) == [1, 2, 3]
+t0, t1 = itertools.tee([1, 2, 3])
+seen_a = []
+seen_b = []
+for x in t0:
+    seen_a.append(x)
+for x in t1:
+    seen_b.append(x)
+assert seen_a == [1, 2, 3]
+assert seen_b == [1, 2, 3]
+t0, t1 = itertools.tee([10, 20, 30])
+assert next(t0) == 10
+assert next(t1) == 10
+assert next(t0) == 20
+assert list(t0) == [30]
+assert list(t1) == [20, 30]
+
 # tee reentrancy raises RuntimeError instead of deadlocking
 holder = []
 def reentrant_gen():

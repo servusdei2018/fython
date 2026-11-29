@@ -1746,6 +1746,32 @@ func vmGetAttrSafeVal(ctx *val.ExecContext, obj, name val.Value) (val.Value, boo
 	return v, true
 }
 
+// adaptNativeIter wraps any non-KindIter value exposing TpIterNext in a
+// checkptr-safe KindIter adapter. It covers both self-returning iterators
+// (TpIter returns self, e.g. _tee) and separate KindNative iterator
+// instances, avoiding unsafe *val.PyIter casts on KindNative headers.
+func adaptNativeIter(ctx *val.ExecContext, o val.Value) (*val.PyIter, bool) {
+	if o.IsIter() {
+		return o.AsIter(), true
+	}
+	tp := o.Type()
+	if tp == nil || tp.Slots.TpIterNext == nil {
+		return nil, false
+	}
+	nextFn := tp.Slots.TpIterNext
+	obj := o
+	return val.NewIterValWithNext(func() (val.Value, bool) {
+		v, status := nextFn(ctx, obj)
+		if status == val.IterYielded {
+			return v, true
+		}
+		if status == val.IterError && ctx != nil && ctx.HasException() && val.IsInstance(ctx.ActiveException, val.StopIterationType) {
+			ctx.ClearException()
+		}
+		return val.NoneVal(), false
+	}).AsIter(), true
+}
+
 // iterFor returns a *val.PyIter over any Python iterable, honouring the
 // __iter__/__next__ protocol for user-defined and native iterator objects.
 func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
@@ -1754,15 +1780,35 @@ func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
 	}
 	if !o.IsGenerator() {
 		if tpIter := o.Type().Slots.TpIter; tpIter != nil {
-			o = tpIter(ctx, o)
-			if o.IsIter() {
-				return o.AsIter()
+			res := tpIter(ctx, o)
+			if ctx != nil && ctx.HasException() {
+				return nil
 			}
+			if !res.IsGenerator() {
+				if it, ok := adaptNativeIter(ctx, res); ok {
+					return it
+				}
+			}
+			o = res
 		} else if iterFn, _, ok := o.Type().LookupMRO(nameIter); ok && !iterFn.IsNone() && !isPrimitiveIterable(o) {
-			o = ctx.Invoke1(iterFn, o)
-			if o.IsIter() {
-				return o.AsIter()
+			res := ctx.Invoke1(iterFn, o)
+			if ctx != nil && ctx.HasException() {
+				return nil
 			}
+			if !res.IsGenerator() {
+				if it, ok := adaptNativeIter(ctx, res); ok {
+					return it
+				}
+			}
+			o = res
+		}
+	}
+	if it, ok := adaptNativeIter(ctx, o); ok && !o.IsGenerator() {
+		// o itself is a native iterator (e.g. KindNative with TpIterNext):
+		// use the adapter directly and skip NewIterVal to stay checkptr-safe.
+		// Generators keep the dedicated IterKindGenerator path below.
+		if o.Kind() == val.KindNative {
+			return it
 		}
 	}
 	it := val.NewIterVal(o).AsIter()

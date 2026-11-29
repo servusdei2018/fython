@@ -489,6 +489,25 @@ func mulInt64Overflow(ai, bi int64) Value {
 }
 
 //go:noinline
+func mulReflectedNative(ctx *ExecContext, a, b Value, bType *PyType) Value {
+	// Only native order-tolerant slots (str/bytes/bytearray) reach here:
+	// b defines no forward __mul__, so Slots.NbMul is the native
+	// implementation accepting (left, right) in either order.
+	if nbMul := bType.Slots.NbMul; nbMul != nil {
+		return nbMul(ctx, a, b)
+	}
+	return NotImplementedVal()
+}
+
+//go:noinline
+func mulReflectedDunder(ctx *ExecContext, b, a Value, bType *PyType) Value {
+	if bType.dunderRMul.ptr != nil {
+		return ctx.Invoke2(bType.dunderRMul, b, a)
+	}
+	return NotImplementedVal()
+}
+
+//go:noinline
 func mulSlow(ctx *ExecContext, a, b Value) Value {
 	aType := a.Type()
 	bType := b.Type()
@@ -517,17 +536,17 @@ func mulSlow(ctx *ExecContext, a, b Value) Value {
 
 	// 3. Reflected __rmul__
 	if !isStrictSub {
-		if nbMul := bType.Slots.NbMul; nbMul != nil {
-			res := nbMul(ctx, a, b)
-			if !res.IsNotImplemented() {
+		// Hazard: bType.Slots.NbMul may be the dunder trampoline
+		// dispatching on a.Type().dunderMul (wrong operand) when b
+		// defines __mul__. Only call the slot when b has no forward
+		// __mul__ (native order-tolerant slot such as str/bytes).
+		if bType.dunderMul.ptr == nil {
+			if res := mulReflectedNative(ctx, a, b, bType); !res.IsNotImplemented() {
 				return res
 			}
 		}
-		if bType.dunderRMul.ptr != nil {
-			res := ctx.Invoke2(bType.dunderRMul, b, a)
-			if !res.IsNotImplemented() {
-				return res
-			}
+		if res := mulReflectedDunder(ctx, b, a, bType); !res.IsNotImplemented() {
+			return res
 		}
 	}
 

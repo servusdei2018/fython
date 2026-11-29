@@ -335,3 +335,47 @@ for fmt, arg, exc_type in [
 `
 	runSnippet(t, code)
 }
+
+func TestReflectedMulParity(t *testing.T) {
+	code := `
+from datetime import timedelta
+
+assert 2 * [1] == [1, 1]
+assert 2 * (1,) == (1, 1)
+assert 2 * "ab" == "abab"
+assert 2 * b"ab" == b"abab"
+assert 2 * bytearray(b"a") == bytearray(b"aa")
+assert [1] * 2 == [1, 1]
+assert (1,) * 2 == (1, 1)
+assert "ab" * 2 == "abab"
+
+assert 2 * timedelta(1) == timedelta(days=2)
+assert 2.0 * timedelta(1) == timedelta(days=2)
+assert timedelta(1) * 2 == timedelta(days=2)
+assert timedelta(1) * 2.0 == timedelta(days=2)
+assert divmod(timedelta(hours=5), timedelta(hours=2)) == (2, timedelta(hours=1))
+
+class MyVec:
+    def __init__(self, v):
+        self.v = v
+    def __rmul__(self, other):
+        return ("rmul", other, self.v)
+
+assert 2 * MyVec(3) == ("rmul", 2, 3)
+
+class MyInt(int):
+    def __mul__(self, other):
+        return ("mymul", int(self), other)
+    __rmul__ = __mul__
+
+assert 2 * MyInt(3) == ("mymul", 3, 2)
+assert MyInt(2) * 3 == ("mymul", 2, 3)
+
+class SubFirst(int):
+    def __rmul__(self, other):
+        return ("subfirst", other, int(self))
+
+assert 2 * SubFirst(3) == ("subfirst", 2, 3)
+`
+	runSnippet(t, code)
+}
