@@ -14,48 +14,102 @@ func (db *DB) Execute(sql string, params []Value, named map[string]Value) (*Resu
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	trimmed := strings.TrimSpace(sql)
-	for strings.HasSuffix(trimmed, ";") {
-		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-1])
+	// executemany-style multi-statement scripts are rejected here;
+	// executescript is the only entry point that allows them.
+	nonEmpty := 0
+	var single string
+	for _, stmt := range splitStatements(sql) {
+		if strings.TrimSpace(stmt) == "" {
+			continue
+		}
+		nonEmpty++
+		single = stmt
 	}
+	if nonEmpty == 0 {
+		return &Result{}, nil
+	}
+	if nonEmpty > 1 {
+		return nil, fmt.Errorf("ProgrammingError: You can only execute one statement at a time%s", ".")
+	}
+
+	trimmed := strings.TrimSpace(single)
 	if trimmed == "" {
 		return &Result{}, nil
 	}
 
 	// Transaction control statements
-	upper := strings.ToUpper(trimmed)
-	if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
+	tokens := tokenize(trimmed)
+	if len(tokens) == 0 {
+		return &Result{}, nil
+	}
+	switch strings.ToUpper(tokens[0]) {
+	case "BEGIN":
 		if db.inTx {
 			return nil, errors.New("OperationalError: cannot start a transaction within a transaction")
 		}
 		db.snapshot = db.cloneTables()
+		db.snapLastInsertID = db.lastInsertID
+		db.snapRowsAffected = db.rowsAffected
 		db.inTx = true
+		db.txExplicit = true
+		db.txSaveRoot = false
 		return &Result{}, nil
-	}
-	if upper == "COMMIT" || upper == "COMMIT TRANSACTION" {
+	case "COMMIT", "END":
 		if db.inTx {
 			db.snapshot = nil
+			db.savepoints = nil
 			db.inTx = false
+			db.txExplicit = false
+			db.txSaveRoot = false
 			if db.path != "" && db.path != ":memory:" {
 				_ = db.saveFile()
 			}
 		}
 		return &Result{}, nil
-	}
-	if upper == "ROLLBACK" || upper == "ROLLBACK TRANSACTION" {
+	case "ROLLBACK":
+		if len(tokens) >= 3 && strings.ToUpper(tokens[1]) == "TO" {
+			name := savepointName(tokens[2:])
+			if err := db.RollbackTo(name); err != nil {
+				return nil, err
+			}
+			return &Result{}, nil
+		}
 		if db.inTx {
 			if db.snapshot != nil {
 				db.tables = db.snapshot
 				db.snapshot = nil
 			}
+			db.savepoints = nil
 			db.inTx = false
+			db.txExplicit = false
+			db.txSaveRoot = false
+			db.lastInsertID = db.snapLastInsertID
+			db.rowsAffected = db.snapRowsAffected
 		}
 		return &Result{}, nil
-	}
-
-	tokens := tokenize(trimmed)
-	if len(tokens) == 0 {
+	case "SAVEPOINT":
+		if len(tokens) < 2 {
+			return nil, errors.New("OperationalError: missing savepoint name")
+		}
+		db.Savepoint(savepointName(tokens[1:]))
 		return &Result{}, nil
+	case "RELEASE":
+		if len(tokens) < 2 {
+			return nil, errors.New("OperationalError: missing savepoint name")
+		}
+		start := 1
+		if strings.ToUpper(tokens[1]) == "SAVEPOINT" {
+			start = 2
+		}
+		if start >= len(tokens) {
+			return nil, errors.New("OperationalError: missing savepoint name")
+		}
+		if err := db.Release(savepointName(tokens[start:])); err != nil {
+			return nil, err
+		}
+		return &Result{}, nil
+	case "PRAGMA":
+		return db.execPragma(tokens)
 	}
 
 	first := strings.ToUpper(tokens[0])
@@ -78,17 +132,41 @@ func (db *DB) Execute(sql string, params []Value, named map[string]Value) (*Resu
 }
 
 // ExecuteScript executes multiple SQL statements separated by semicolons.
+// Any pending transaction is committed first and the script itself runs in
+// autocommit mode, matching CPython. Callers must not hold db.mu.
 func (db *DB) ExecuteScript(script string) error {
-	stmts := splitStatements(script)
-	for _, stmt := range stmts {
+	db.mu.Lock()
+	if db.inTx {
+		db.snapshot = nil
+		db.savepoints = nil
+		db.inTx = false
+		db.txExplicit = false
+		db.txSaveRoot = false
+	}
+	db.scriptMode = true
+	db.mu.Unlock()
+
+	for _, stmt := range splitStatements(script) {
 		stmt = strings.TrimSpace(stmt)
 		if stmt == "" {
 			continue
 		}
 		if _, err := db.Execute(stmt, nil, nil); err != nil {
+			db.mu.Lock()
+			db.scriptMode = false
+			db.mu.Unlock()
 			return err
 		}
 	}
+
+	db.mu.Lock()
+	db.scriptMode = false
+	if db.path != "" && db.path != ":memory:" {
+		err := db.saveFile()
+		db.mu.Unlock()
+		return err
+	}
+	db.mu.Unlock()
 	return nil
 }
 
@@ -280,11 +358,34 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 			idx++
 			continue
 		}
+		// Table-level UNIQUE (col, ...) constraint: mark the columns.
+		if strings.ToUpper(tokens[idx]) == "UNIQUE" {
+			idx++
+			if idx < len(tokens) && tokens[idx] == "(" {
+				idx++
+				for idx < len(tokens) && tokens[idx] != ")" {
+					if tokens[idx] == "," {
+						idx++
+						continue
+					}
+					uName := cleanIdentifier(tokens[idx])
+					idx++
+					if ci, ok := colIdx[strings.ToLower(uName)]; ok {
+						cols[ci].Unique = true
+					}
+				}
+				if idx < len(tokens) && tokens[idx] == ")" {
+					idx++
+				}
+			}
+			continue
+		}
 		cName := cleanIdentifier(tokens[idx])
 		idx++
 		cType := "TEXT"
 		pk := false
 		autoInc := false
+		unique := false
 
 		for idx < len(tokens) && tokens[idx] != "," && tokens[idx] != ")" {
 			u := strings.ToUpper(tokens[idx])
@@ -294,6 +395,9 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 				idx += 2
 			case u == "AUTOINCREMENT":
 				autoInc = true
+				idx++
+			case u == "UNIQUE":
+				unique = true
 				idx++
 			case u == "NOT" && idx+1 < len(tokens) && strings.ToUpper(tokens[idx+1]) == "NULL":
 				idx += 2
@@ -313,6 +417,7 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 			Type:       cType,
 			PrimaryKey: pk,
 			AutoInc:    autoInc,
+			Unique:     unique,
 		})
 	}
 
@@ -415,6 +520,10 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 	}
 	idx++
 
+	if err := checkBindings(tokens, params, named); err != nil {
+		return nil, err
+	}
+
 	paramIdx := 0
 	var valTokens []string
 	for idx < len(tokens) && tokens[idx] != ")" {
@@ -450,6 +559,7 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 
 	// Handle autoincrement / primary key
 	var lastID int64
+	idAssigned := false
 	for i, c := range tbl.Columns {
 		if c.AutoInc {
 			if rowVals[i] == nil {
@@ -464,21 +574,67 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 					}
 				}
 			}
+			idAssigned = true
 		}
+	}
+	if !idAssigned {
+		// Rowid tables without an INTEGER PRIMARY KEY still advance the rowid.
+		lastID = int64(len(tbl.Rows) + 1)
+	}
+
+	db.ensureImplicitTx()
+	if err := checkUnique(tbl, -1, rowVals); err != nil {
+		return nil, err
 	}
 
 	tbl.Rows = append(tbl.Rows, rowVals)
 	db.lastInsertID = lastID
 	db.rowsAffected = 1
+	db.totalChanges++
 
 	return &Result{
 		LastInsertID: lastID,
 		RowsAffected: 1,
+		IsInsert:     true,
+		IsDML:        true,
 	}, nil
+}
+
+// checkUnique enforces PRIMARY KEY and UNIQUE constraints by scanning for
+// duplicate non-NULL values. skipRow skips the row being updated (-1 to skip
+// nothing). Callers must hold db.mu.
+//
+//go:noinline
+func checkUnique(tbl *Table, skipRow int, rowVals []Value) error {
+	for i, c := range tbl.Columns {
+		if !c.PrimaryKey && !c.Unique {
+			continue
+		}
+		v := rowVals[i]
+		if v == nil {
+			continue
+		}
+		for ri, existing := range tbl.Rows {
+			if ri == skipRow {
+				continue
+			}
+			ev := existing[i]
+			if ev == nil {
+				continue
+			}
+			if compareValues(v, ev) == 0 {
+				return fmt.Errorf("IntegrityError: UNIQUE constraint failed: %s.%s", tbl.Name, c.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // SELECT [DISTINCT] cols FROM table [WHERE ...] [ORDER BY ...] [LIMIT n] [OFFSET m]
 func (db *DB) execSelect(tokens []string, params []Value, named map[string]Value) (*Result, error) {
+	if err := checkBindings(tokens, params, named); err != nil {
+		return nil, err
+	}
 	idx := 1
 	distinct := false
 	if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "DISTINCT" {
@@ -632,12 +788,16 @@ func (db *DB) execSelect(tokens []string, params []Value, named map[string]Value
 	}
 
 	return &Result{
-		Columns: colHeaders,
-		Rows:    resultRows,
+		Columns:  colHeaders,
+		Rows:     resultRows,
+		IsSelect: true,
 	}, nil
 }
 
 func (db *DB) evalSelectExprs(tokens []string, params []Value, named map[string]Value) (*Result, error) {
+	if err := checkBindings(tokens, params, named); err != nil {
+		return nil, err
+	}
 	items := splitProjection(tokens)
 	var cols []string
 	var vals []Value
@@ -651,8 +811,9 @@ func (db *DB) evalSelectExprs(tokens []string, params []Value, named map[string]
 		vals = append(vals, val)
 	}
 	return &Result{
-		Columns: cols,
-		Rows:    [][]Value{vals},
+		Columns:  cols,
+		Rows:     [][]Value{vals},
+		IsSelect: true,
 	}, nil
 }
 
@@ -777,8 +938,9 @@ func (db *DB) evalAggregates(projItems []string, tbl *Table, rows [][]Value) (*R
 	}
 
 	return &Result{
-		Columns: cols,
-		Rows:    [][]Value{outRow},
+		Columns:  cols,
+		Rows:     [][]Value{outRow},
+		IsSelect: true,
 	}, nil
 }
 
@@ -798,6 +960,10 @@ func (db *DB) execUpdate(tokens []string, params []Value, named map[string]Value
 		return nil, fmt.Errorf("OperationalError: syntax error near %s", tokens[2])
 	}
 	idx := 3
+
+	if err := checkBindings(tokens, params, named); err != nil {
+		return nil, err
+	}
 
 	// Parse assignments
 	type assign struct {
@@ -838,8 +1004,9 @@ func (db *DB) execUpdate(tokens []string, params []Value, named map[string]Value
 		whereTokens = tokens[idx+1:]
 	}
 
+	db.ensureImplicitTx()
 	var affected int64
-	for _, row := range tbl.Rows {
+	for ri, row := range tbl.Rows {
 		if len(whereTokens) > 0 {
 			pCopy := paramIdx
 			match, err := evalWhere(whereTokens, tbl, row, params, named, &pCopy)
@@ -850,6 +1017,13 @@ func (db *DB) execUpdate(tokens []string, params []Value, named map[string]Value
 				continue
 			}
 		}
+		candidate := append([]Value(nil), row...)
+		for _, a := range assigns {
+			candidate[a.colIdx] = a.val
+		}
+		if err := checkUnique(tbl, ri, candidate); err != nil {
+			return nil, err
+		}
 		for _, a := range assigns {
 			row[a.colIdx] = a.val
 		}
@@ -857,7 +1031,8 @@ func (db *DB) execUpdate(tokens []string, params []Value, named map[string]Value
 	}
 
 	db.rowsAffected = affected
-	return &Result{RowsAffected: affected}, nil
+	db.totalChanges += affected
+	return &Result{RowsAffected: affected, IsDML: true}, nil
 }
 
 // DELETE FROM table [WHERE ...]
@@ -882,6 +1057,10 @@ func (db *DB) execDelete(tokens []string, params []Value, named map[string]Value
 		whereTokens = tokens[idx+1:]
 	}
 
+	if err := checkBindings(tokens, params, named); err != nil {
+		return nil, err
+	}
+
 	var remaining [][]Value
 	var affected int64
 	paramIdx := 0
@@ -904,9 +1083,11 @@ func (db *DB) execDelete(tokens []string, params []Value, named map[string]Value
 		remaining = append(remaining, row)
 	}
 
+	db.ensureImplicitTx()
 	tbl.Rows = remaining
 	db.rowsAffected = affected
-	return &Result{RowsAffected: affected}, nil
+	db.totalChanges += affected
+	return &Result{RowsAffected: affected, IsDML: true}, nil
 }
 
 func splitProjection(tokens []string) []string {
@@ -1001,10 +1182,10 @@ func resolveValue(tok string, params []Value, named map[string]Value, paramIdx *
 		return nil, nil
 	}
 	if u == "TRUE" {
-		return true, nil
+		return int64(1), nil
 	}
 	if u == "FALSE" {
-		return false, nil
+		return int64(0), nil
 	}
 	if (strings.HasPrefix(tok, "'") && strings.HasSuffix(tok, "'")) ||
 		(strings.HasPrefix(tok, "\"") && strings.HasSuffix(tok, "\"")) {
@@ -1247,6 +1428,11 @@ func toInt64(v Value) (int64, bool) {
 		return val, true
 	case int32:
 		return int64(val), true
+	case bool:
+		if val {
+			return 1, true
+		}
+		return 0, true
 	case float64:
 		return int64(val), true
 	case string:
@@ -1287,4 +1473,157 @@ func containsRow(rows [][]Value, row []Value) bool {
 		}
 	}
 	return false
+}
+
+// countPlaceholders counts positional (?) and named (:name/@name/$name)
+// placeholders in a tokenized statement. Quoted tokens are single tokens so
+// a "?" inside a string literal is never counted.
+//
+//go:noinline
+func countPlaceholders(tokens []string) (positional int, named []string) {
+	for _, t := range tokens {
+		if t == "?" {
+			positional++
+			continue
+		}
+		if len(t) > 1 && (t[0] == ':' || t[0] == '@' || t[0] == '$') {
+			named = append(named, t)
+		}
+	}
+	return positional, named
+}
+
+// checkBindings enforces exact binding counts before execution, mirroring
+// CPython's ProgrammingError messages. Callers must hold db.mu.
+//
+//go:noinline
+func checkBindings(tokens []string, params []Value, named map[string]Value) error {
+	qCount, namedNames := countPlaceholders(tokens)
+	if qCount == 0 && len(namedNames) == 0 {
+		if supplied := len(params) + len(named); supplied > 0 {
+			return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses 0, and there are %d supplied", supplied)
+		}
+		return nil
+	}
+	if qCount > 0 && len(namedNames) == 0 {
+		n := len(params)
+		if n == 0 && len(named) > 0 {
+			n = len(named)
+		}
+		if n != qCount {
+			return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", qCount, n)
+		}
+		return nil
+	}
+	if qCount == 0 && len(namedNames) > 0 {
+		if named != nil {
+			for _, ph := range namedNames {
+				if _, ok := named[ph[1:]]; ok {
+					continue
+				}
+				if _, ok := named[ph]; ok {
+					continue
+				}
+				return fmt.Errorf("ProgrammingError: You did not supply a value for binding parameter %s%s", ph, ".")
+			}
+			if len(named) != len(namedNames) || len(params) > 0 {
+				return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", len(namedNames), len(params)+len(named))
+			}
+			return nil
+		}
+		if len(params) != len(namedNames) {
+			return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", len(namedNames), len(params))
+		}
+		return nil
+	}
+	if named != nil {
+		for _, ph := range namedNames {
+			if _, ok := named[ph[1:]]; ok {
+				continue
+			}
+			if _, ok := named[ph]; ok {
+				continue
+			}
+			return fmt.Errorf("ProgrammingError: You did not supply a value for binding parameter %s%s", ph, ".")
+		}
+	}
+	expected := qCount + len(namedNames)
+	if supplied := len(params) + len(named); supplied != expected {
+		return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", expected, supplied)
+	}
+	return nil
+}
+
+// savepointName cleans an optional SAVEPOINT-prefixed name token sequence.
+//
+//go:noinline
+func savepointName(tokens []string) string {
+	if len(tokens) >= 2 && strings.ToUpper(tokens[0]) == "SAVEPOINT" {
+		tokens = tokens[1:]
+	}
+	if len(tokens) == 0 {
+		return ""
+	}
+	return cleanIdentifier(tokens[0])
+}
+
+// execPragma implements PRAGMA table_info(name), table_list and journal_mode.
+// Unknown pragmas yield an empty result, matching CPython. Callers must hold db.mu.
+//
+//go:noinline
+func (db *DB) execPragma(tokens []string) (*Result, error) {
+	if len(tokens) < 2 {
+		return &Result{}, nil
+	}
+	name := strings.ToLower(tokens[1])
+	arg := ""
+	if len(tokens) >= 5 && tokens[2] == "(" {
+		arg = cleanIdentifier(tokens[3])
+	}
+	switch name {
+	case "table_info":
+		tbl, ok := db.tables[strings.ToLower(arg)]
+		if !ok {
+			return &Result{IsSelect: true}, nil
+		}
+		var rows [][]Value
+		for i, c := range tbl.Columns {
+			var notnull int64
+			if c.PrimaryKey {
+				notnull = 1
+			}
+			var pk int64
+			if c.PrimaryKey {
+				pk = 1
+			}
+			rows = append(rows, []Value{int64(i), c.Name, c.Type, notnull, nil, pk})
+		}
+		return &Result{
+			Columns:  []string{"cid", "name", "type", "notnull", "dflt_value", "pk"},
+			Rows:     rows,
+			IsSelect: true,
+		}, nil
+	case "table_list":
+		var rows [][]Value
+		for _, tbl := range db.tables {
+			rows = append(rows, []Value{"main", tbl.Name, "table", int64(len(tbl.Columns)), int64(0), int64(0)})
+		}
+		return &Result{
+			Columns:  []string{"schema", "name", "type", "ncol", "wr", "strict"},
+			Rows:     rows,
+			IsSelect: true,
+		}, nil
+	case "journal_mode":
+		mode := "memory"
+		if db.path != "" && db.path != ":memory:" {
+			mode = "delete"
+		}
+		return &Result{
+			Columns:  []string{"journal_mode"},
+			Rows:     [][]Value{{mode}},
+			IsSelect: true,
+		}, nil
+	default:
+		return &Result{}, nil
+	}
 }
