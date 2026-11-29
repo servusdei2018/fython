@@ -733,7 +733,7 @@ func (vm *VM) opForIterRangeWriteLoop(st *loopState, inst uint32, ip, sp int) (i
 				}
 			case FileType:
 				pf := (*pyFile)(val.AsPointer(receiver))
-				if !pf.isClosed && !pf.binary {
+				if !pf.isClosed && !pf.binary && (pf.newlineMode == fileNewlineNone || pf.newlineMode == fileNewlineLF) {
 					needed := rem * len(data)
 					oldLen := len(pf.writeBuf)
 					if cap(pf.writeBuf)-oldLen >= needed {

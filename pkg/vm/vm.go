@@ -1855,7 +1855,14 @@ func (vm *VM) initBuiltins() {
 		} else if v, ok := kwArg(args, kwnames, "mode"); ok && v.IsAnyString() {
 			mode = v.AsString()
 		}
-		return openFileBuiltinCtx(ctx, file, mode)
+		var newlineVal = val.NoneVal()
+		hasNewline := false
+		if len(pa) >= 6 {
+			newlineVal, hasNewline = pa[5], true
+		} else if v, ok := kwArg(args, kwnames, "newline"); ok {
+			newlineVal, hasNewline = v, true
+		}
+		return openFileBuiltinValCtxEx(ctx, val.NewStringVal(file), mode, newlineVal, hasNewline)
 	}))
 
 	// Built-in exception types

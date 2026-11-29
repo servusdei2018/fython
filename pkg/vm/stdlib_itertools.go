@@ -181,7 +181,49 @@ type pyTeeIter struct {
 var (
 	teeTypeOnce sync.Once
 	teeIterType *val.PyType
+
+	itertoolsTypesOnce   sync.Once
+	itertoolsCountType   *val.PyType
+	itertoolsCycleType   *val.PyType
+	itertoolsRepeatType  *val.PyType
+	itertoolsGroupbyType *val.PyType
+	itertoolsGrouperType *val.PyType
 )
+
+func initItertoolsTypes() {
+	itertoolsTypesOnce.Do(func() {
+		mk := func(name, doc string) *val.PyType {
+			t := val.MustNewType(name, []*val.PyType{val.ObjectType}, nil)
+			t.Dict.Set(val.InternString("__module__"), val.InternString("itertools"))
+			if doc != "" {
+				t.Dict.Set(val.InternString("__doc__"), val.NewStringVal(doc))
+			}
+			if val.IterType != nil {
+				t.Slots.TpIter = val.IterType.Slots.TpIter
+				t.Slots.TpIterNext = val.IterType.Slots.TpIterNext
+				if v, ok := val.IterType.Dict.Get(val.InternString("__iter__")); ok {
+					t.Dict.Set(val.InternString("__iter__"), v)
+				}
+				if v, ok := val.IterType.Dict.Get(val.InternString("__next__")); ok {
+					t.Dict.Set(val.InternString("__next__"), v)
+				}
+			}
+			return t
+		}
+		itertoolsCountType = mk("count", "Return a count object whose .__next__() method returns consecutive values.\n\nEquivalent to:\n    def count(firstval=0, step=1):\n        x = firstval\n        while 1:\n            yield x\n            x += step")
+		itertoolsCycleType = mk("cycle", "Return elements from the iterable until it is exhausted. Then repeat the sequence indefinitely.")
+		itertoolsRepeatType = mk("repeat", "repeat(object [,times]) -> create an iterator which returns the object\nfor the specified number of times.  If not specified, returns the object\nendlessly.")
+		itertoolsGroupbyType = mk("groupby", "make an iterator that returns consecutive keys and groups from the iterable\n\n  iterable\n    Elements to divide into groups according to the key function.\n  key\n    A function for computing the group category for each element.\n    If the key function is not specified or is None, the element itself\n    is used for grouping.")
+		itertoolsGrouperType = mk("_grouper", "iterator over the items of a groupby group")
+	})
+}
+
+func retargetIter(v val.Value, t *val.PyType) val.Value {
+	if hdr := v.HeaderPtr(); hdr != nil {
+		hdr.Type = t
+	}
+	return v
+}
 
 func initTeeType() {
 	teeTypeOnce.Do(func() {
@@ -262,6 +304,7 @@ func initTeeType() {
 
 func (e *Engine) createItertoolsModule() val.Value {
 	initTeeType()
+	initItertoolsTypes()
 	modVal := val.NewModuleVal("itertools", "")
 	mod := modVal.AsModule()
 
@@ -292,7 +335,7 @@ func (e *Engine) createItertoolsModule() val.Value {
 			stepInt = stepVal.AsInt64()
 		}
 		currVal := startVal
-		return val.NewIterValWithNext(func() (val.Value, bool) {
+		return retargetIter(val.NewIterValWithNext(func() (val.Value, bool) {
 			if fastInt {
 				v := currInt
 				if (stepInt > 0 && currInt > math.MaxInt64-stepInt) || (stepInt < 0 && currInt < math.MinInt64-stepInt) {
@@ -309,7 +352,7 @@ func (e *Engine) createItertoolsModule() val.Value {
 				return val.NoneVal(), false
 			}
 			return v, true
-		})
+		}), itertoolsCountType)
 	}))
 
 	// 2. repeat(object[, times])
@@ -330,7 +373,7 @@ func (e *Engine) createItertoolsModule() val.Value {
 			}
 			times = max(t, 0)
 		}
-		return val.NewRepeatIterVal(obj, times)
+		return retargetIter(val.NewRepeatIterVal(obj, times), itertoolsRepeatType)
 	}))
 
 	// 3. cycle(iterable)
@@ -347,7 +390,7 @@ func (e *Engine) createItertoolsModule() val.Value {
 		exhausted := false
 		savedIdx := 0
 
-		return val.NewIterValWithNext(func() (val.Value, bool) {
+		return retargetIter(val.NewIterValWithNext(func() (val.Value, bool) {
 			if !exhausted {
 				v, ok := it.NextCtx(ctx)
 				if ctx != nil && ctx.HasException() {
@@ -365,7 +408,7 @@ func (e *Engine) createItertoolsModule() val.Value {
 			v := saved[savedIdx]
 			savedIdx = (savedIdx + 1) % len(saved)
 			return v, true
-		})
+		}), itertoolsCycleType)
 	}))
 
 	// 4. chain(*iterables) & chain.from_iterable(iterable)
@@ -820,27 +863,36 @@ func (e *Engine) createItertoolsModule() val.Value {
 		var currKey val.Value
 		hasItem := false
 		done := false
+		started := false
 
-		// Fetch first item
-		if v, ok := it.NextCtx(ctx); ok {
-			currItem = v
-			hasItem = true
-			if !keyFn.IsNone() {
-				currKey = ctx.Invoke1(keyFn, currItem)
-				if ctx.HasException() {
-					return val.NoneVal()
+		fetchFirst := func() bool {
+			if v, ok := it.NextCtx(ctx); ok {
+				currItem = v
+				hasItem = true
+				if !keyFn.IsNone() {
+					currKey = ctx.Invoke1(keyFn, currItem)
+					if ctx.HasException() {
+						return false
+					}
+				} else {
+					currKey = currItem
 				}
-			} else {
-				currKey = currItem
+				return true
 			}
-		} else {
 			if ctx.HasException() {
-				return val.NoneVal()
+				return false
 			}
 			done = true
+			return true
 		}
 
-		return val.NewIterValWithNext(func() (val.Value, bool) {
+		return retargetIter(val.NewIterValWithNext(func() (val.Value, bool) {
+			if !started {
+				started = true
+				if !fetchFirst() {
+					return val.NoneVal(), false
+				}
+			}
 			if done || !hasItem {
 				return val.NoneVal(), false
 			}
@@ -880,8 +932,8 @@ func (e *Engine) createItertoolsModule() val.Value {
 					break
 				}
 			}
-			return val.NewTupleVal(targetKey, val.NewIterVal(val.NewListVal(groupItems...))), true
-		})
+			return val.NewTupleVal(targetKey, retargetIter(val.NewIterVal(val.NewListVal(groupItems...)), itertoolsGrouperType)), true
+		}), itertoolsGroupbyType)
 	}))
 
 	// 10. accumulate(iterable, func=None, *, initial=None)

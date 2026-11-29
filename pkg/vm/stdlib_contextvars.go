@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"fmt"
 	"sync"
 	"unsafe"
 
@@ -67,7 +68,7 @@ func initContextVarTypesBody() {
 			return val.InternString("ContextVar()")
 		}
 		cv := asContextVar(args[0])
-		return val.NewStringVal("<ContextVar name=" + val.PyRepr(ctx, cv.Name) + ">")
+		return val.NewStringVal(fmt.Sprintf("<ContextVar name=%s at %p>", val.PyRepr(ctx, cv.Name), cv))
 	}))
 	contextVarType.Slots.TpCall = contextVarTpCall
 
@@ -75,6 +76,13 @@ func initContextVarTypesBody() {
 	tokenType.Dict.Set(val.InternString("__module__"), val.InternString("_contextvars"))
 	tokenType.Dict.Set(val.InternString("MISSING"), tokenMissing)
 	tokenType.Slots.TpGetAttr = tokenGetAttr
+	tokenType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			return val.InternString("<Token>")
+		}
+		tok := (*pyToken)(unsafe.Pointer(args[0].HeaderPtr()))
+		return val.NewStringVal(tokenRepr(tok, ctx))
+	}))
 
 	contextType = val.MustNewType("Context", []*val.PyType{val.ObjectType}, nil)
 	contextType.Dict.Set(val.InternString("__module__"), val.InternString("_contextvars"))
@@ -82,11 +90,30 @@ func initContextVarTypesBody() {
 	contextType.Dict.Set(val.InternString("run"), val.NewBuiltinFuncVal("run", contextRun))
 	contextType.Dict.Set(val.InternString("copy"), val.NewBuiltinFuncVal("copy", contextCopy))
 	contextType.Dict.Set(val.InternString("get"), val.NewBuiltinFuncVal("get", contextGet))
+	contextType.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", contextKeys))
+	contextType.Dict.Set(val.InternString("values"), val.NewBuiltinFuncVal("values", contextValues))
+	contextType.Dict.Set(val.InternString("items"), val.NewBuiltinFuncVal("items", contextItems))
 	contextType.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("__getitem__", contextGetItem))
 	contextType.Dict.Set(val.InternString("__contains__"), val.NewBuiltinFuncVal("__contains__", contextContains))
 	contextType.Dict.Set(val.InternString("__len__"), val.NewBuiltinFuncVal("__len__", contextLen))
 	contextType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", contextIter))
 	contextType.InvalidateVersion()
+}
+
+func contextVarReprStr(ctx *val.ExecContext, cv *pyContextVar) string {
+	return fmt.Sprintf("<ContextVar name=%s at %p>", val.PyRepr(ctx, cv.Name), cv)
+}
+
+func tokenRepr(tok *pyToken, ctx *val.ExecContext) string {
+	used := ""
+	if tok.Used {
+		used = "used "
+	}
+	varPart := "<ContextVar>"
+	if tok.Var.HeaderPtr() != nil && tok.Var.Type() == contextVarType {
+		varPart = contextVarReprStr(ctx, asContextVar(tok.Var))
+	}
+	return fmt.Sprintf("<Token %svar=%s at %p>", used, varPart, tok)
 }
 
 func (e *Engine) createContextVarsModule() val.Value {
@@ -153,27 +180,15 @@ func contextVarGet(ctx *val.ExecContext, callable val.Value, args []val.Value, k
 		ctx.Raise(val.NewTypeError("get() missing self"))
 		return val.NoneVal()
 	}
+	if len(kwnames) > 0 {
+		ctx.Raise(val.NewTypeError("ContextVar.get() takes no keyword arguments"))
+		return val.NoneVal()
+	}
 	cv := asContextVar(args[0])
 	if v, ok := vmContext(ctx).Get(cv.Key); ok {
 		return v
 	}
 	pos := args
-	if len(kwnames) > 0 {
-		pos = args[:len(args)-len(kwnames)]
-		var defVal val.Value
-		hasDef := false
-		for i, kn := range kwnames {
-			if kn.AsString() != "default" {
-				ctx.Raise(val.NewTypeError("get() got an unexpected keyword argument"))
-				return val.NoneVal()
-			}
-			defVal = args[len(args)-len(kwnames)+i]
-			hasDef = true
-		}
-		if hasDef {
-			return defVal
-		}
-	}
 	if len(pos) > 2 {
 		ctx.Raise(val.NewTypeError("get() takes at most 2 arguments"))
 		return val.NoneVal()
@@ -221,8 +236,12 @@ func contextVarReset(ctx *val.ExecContext, callable val.Value, args []val.Value,
 		return val.NoneVal()
 	}
 	tok := (*pyToken)(unsafe.Pointer(args[1].HeaderPtr()))
-	if tok.Used || tok.Var.HeaderPtr() != args[0].HeaderPtr() || tok.Ctx != vmContext(ctx) {
-		ctx.Raise(val.NewException(val.ValueErrorType, "token was created in a different Context"))
+	if tok.Used {
+		ctx.Raise(val.NewException(val.RuntimeErrorType, tokenRepr(tok, ctx)+" has already been used once"))
+		return val.NoneVal()
+	}
+	if tok.Var.HeaderPtr() != args[0].HeaderPtr() || tok.Ctx != vmContext(ctx) {
+		ctx.Raise(val.NewException(val.ValueErrorType, tokenRepr(tok, ctx)+" was created in a different Context"))
 		return val.NoneVal()
 	}
 	tok.Used = true
@@ -392,4 +411,56 @@ func contextIter(ctx *val.ExecContext, callable val.Value, args []val.Value, kwn
 	}
 	vars := self.Ctx.Vars()
 	return val.NewIterVal(val.NewTupleVal(vars...))
+}
+
+func contextKeys(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) != 1 {
+		ctx.Raise(val.NewTypeError("keys() takes no arguments"))
+		return val.NoneVal()
+	}
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	return val.NewListVal(self.Ctx.Vars()...)
+}
+
+func contextValues(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) != 1 {
+		ctx.Raise(val.NewTypeError("values() takes no arguments"))
+		return val.NoneVal()
+	}
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	vars := self.Ctx.Vars()
+	out := make([]val.Value, 0, len(vars))
+	for _, v := range vars {
+		cv := asContextVar(v)
+		if cur, ok := self.Ctx.Get(cv.Key); ok {
+			out = append(out, cur)
+		}
+	}
+	return val.NewListVal(out...)
+}
+
+func contextItems(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) != 1 {
+		ctx.Raise(val.NewTypeError("items() takes no arguments"))
+		return val.NoneVal()
+	}
+	self, ok := requireContext(ctx, args[0])
+	if !ok {
+		return val.NoneVal()
+	}
+	vars := self.Ctx.Vars()
+	out := make([]val.Value, 0, len(vars))
+	for _, v := range vars {
+		cv := asContextVar(v)
+		if cur, ok := self.Ctx.Get(cv.Key); ok {
+			out = append(out, val.NewTupleVal(v, cur))
+		}
+	}
+	return val.NewListVal(out...)
 }

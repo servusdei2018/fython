@@ -257,6 +257,77 @@ type pyFile struct {
 	name       string
 	mu         sync.Mutex
 	pooledBuf  *[]byte
+	// newline translation for text-mode writes: 0 = none, '\n' = LF pass-through,
+	// '\r' = \n -> \r, "\r\n" = \n -> \r\n. Validated at open time.
+	newlineMode uint8
+}
+
+const (
+	fileNewlineNone uint8 = iota
+	fileNewlineLF
+	fileNewlineCRLF
+	fileNewlineCR
+)
+
+func parseNewlineMode(v val.Value, has bool) (uint8, bool) {
+	if !has || v.IsNone() {
+		return fileNewlineNone, true
+	}
+	if !v.IsAnyString() {
+		return 0, false
+	}
+	switch v.AsString() {
+	case "\n", "":
+		return fileNewlineLF, true
+	case "\r\n":
+		return fileNewlineCRLF, true
+	case "\r":
+		return fileNewlineCR, true
+	default:
+		return 0, false
+	}
+}
+
+func translateFileNewlines(data []byte, mode uint8) []byte {
+	switch mode {
+	case fileNewlineCRLF:
+		if bytes.IndexByte(data, '\n') < 0 {
+			return data
+		}
+		out := make([]byte, 0, len(data)+8)
+		for _, c := range data {
+			if c == '\n' {
+				out = append(out, '\r', '\n')
+			} else {
+				out = append(out, c)
+			}
+		}
+		return out
+	case fileNewlineCR:
+		if bytes.IndexByte(data, '\n') < 0 {
+			return data
+		}
+		out := make([]byte, len(data))
+		for i, c := range data {
+			if c == '\n' {
+				out[i] = '\r'
+			} else {
+				out[i] = c
+			}
+		}
+		return out
+	default:
+		return data
+	}
+}
+
+func countRunes(s string) int64 {
+	for i := range s {
+		if s[i] >= 0x80 {
+			return int64(utf8.RuneCountInString(s))
+		}
+	}
+	return int64(len(s))
 }
 
 var fileBufferPool = sync.Pool{
@@ -1545,20 +1616,33 @@ func initIOTypes() {
 				}
 			} else {
 				v := args[1]
-				var ok bool
-				pf.writeBuf, ok = val.AppendValueBytes(pf.writeBuf, v)
-				if !ok {
-					if !v.IsAnyString() {
-						if isMT {
-							pf.mu.Unlock()
-						}
-						ctx.Raise(val.NewException(val.TypeErrorType, "write() argument must be str, not"+v.Type().Name))
-						return val.NoneVal()
+				if !v.IsAnyString() {
+					if isMT {
+						pf.mu.Unlock()
 					}
-					s := v.AsString()
-					view := unsafe.Slice(unsafe.StringData(s), len(s))
-					pf.writeBuf = append(pf.writeBuf, view...)
+					ctx.Raise(val.NewException(val.TypeErrorType, "write() argument must be str, not"+v.Type().Name))
+					return val.NoneVal()
 				}
+				s := v.AsString()
+				nrunes := countRunes(s)
+				raw := unsafe.Slice(unsafe.StringData(s), len(s))
+				if pf.newlineMode == fileNewlineNone || pf.newlineMode == fileNewlineLF {
+					pf.writeBuf = append(pf.writeBuf, raw...)
+				} else {
+					pf.writeBuf = append(pf.writeBuf, translateFileNewlines(raw, pf.newlineMode)...)
+				}
+				var flushErr error
+				if pf.unbuffered || len(pf.writeBuf) >= 32768 {
+					flushErr = pf.flushLocked()
+				}
+				if isMT {
+					pf.mu.Unlock()
+				}
+				if flushErr != nil {
+					ctx.Raise(val.NewException(val.OSErrorType, flushErr.Error()))
+					return val.NoneVal()
+				}
+				return val.Int64Val(nrunes)
 			}
 			written := len(pf.writeBuf) - oldLen
 			var flushErr error
@@ -1714,6 +1798,10 @@ func openFileBuiltinCtx(ctx *val.ExecContext, file string, mode string) val.Valu
 }
 
 func openFileBuiltinValCtx(ctx *val.ExecContext, fileVal val.Value, mode string) val.Value {
+	return openFileBuiltinValCtxEx(ctx, fileVal, mode, val.NoneVal(), false)
+}
+
+func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode string, newlineVal val.Value, hasNewline bool) val.Value {
 	initIOTypes()
 	if mode == "" {
 		mode = "r"
@@ -1766,12 +1854,27 @@ func openFileBuiltinValCtx(ctx *val.ExecContext, fileVal val.Value, mode string)
 		writeBuf = (*pooledBuf)[:0]
 	}
 
+	nlMode := fileNewlineNone
+	if !binary {
+		var ok bool
+		nlMode, ok = parseNewlineMode(newlineVal, hasNewline)
+		if !ok {
+			nlText := ""
+			if hasNewline && !newlineVal.IsNone() {
+				nlText = newlineVal.AsString()
+			}
+			ctx.Raise(val.NewException(val.ValueErrorType, "illegal newline value: "+nlText))
+			return val.NoneVal()
+		}
+	}
+
 	pf := &pyFile{
-		inst:      val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: FileType}, Shape: FileType.RootShape},
-		f:         f,
-		writeBuf:  writeBuf,
-		binary:    binary,
-		pooledBuf: pooledBuf,
+		inst:        val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: FileType}, Shape: FileType.RootShape},
+		f:           f,
+		writeBuf:    writeBuf,
+		binary:      binary,
+		pooledBuf:   pooledBuf,
+		newlineMode: nlMode,
 	}
 	pf.inst.SetAttr(nameMode, val.NewStringVal(mode))
 	if fileVal.IsAnyString() {
@@ -2354,6 +2457,26 @@ func (e *Engine) createIOModule() val.Value {
 			errs = args[3].AsString()
 		}
 		self.SetAttr(nameErrors, val.NewStringVal(errs))
+		var nlVal = val.NoneVal()
+		hasNl := false
+		if v, ok := kwArg(args, kwnames, "newline"); ok {
+			nlVal, hasNl = v, true
+		} else if len(args) > 4 {
+			nlVal, hasNl = args[4], true
+		}
+		if hasNl {
+			if _, ok := parseNewlineMode(nlVal, true); !ok {
+				nlText := ""
+				if !nlVal.IsNone() {
+					nlText = nlVal.AsString()
+				}
+				ctx.Raise(val.NewException(val.ValueErrorType, "illegal newline value: "+nlText))
+				return val.NoneVal()
+			}
+			self.SetAttr(nameNewline, nlVal)
+		} else {
+			self.SetAttr(nameNewline, val.NoneVal())
+		}
 		return val.NoneVal()
 	}))
 	textIOWrapperType.Dict.Set(val.InternString("encoding"), val.NewStringVal("utf-8"))
@@ -2438,13 +2561,26 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer)
 		strData := args[1].AsString()
-		bytesVal := val.NewBytesVal([]byte(strData))
+		nrunes := countRunes(strData)
+		mode := fileNewlineNone
+		if nlVal, ok := getAttrOrNone(ctx, args[0], nameNewline); ok && !nlVal.IsNone() {
+			if m, valid := parseNewlineMode(nlVal, true); valid {
+				mode = m
+			}
+		}
+		var payload []byte
+		if mode == fileNewlineNone || mode == fileNewlineLF {
+			payload = []byte(strData)
+		} else {
+			payload = translateFileNewlines([]byte(strData), mode)
+		}
+		bytesVal := val.NewBytesVal(payload)
 		if ok && !bufVal.IsNone() {
 			if meth, ok := getAttrOrNone(ctx, bufVal, nameWrite); ok {
 				ctx.Invoke1(meth, bytesVal)
 			}
 		}
-		return val.Int64Val(int64(len([]rune(strData))))
+		return val.Int64Val(nrunes)
 	}))
 	textIOWrapperType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
@@ -2525,7 +2661,14 @@ func (e *Engine) createIOModule() val.Value {
 		} else if v, ok := kwArg(args, kwnames, "mode"); ok && v.IsAnyString() {
 			mode = v.AsString()
 		}
-		return openFileBuiltinValCtx(ctx, targetVal, mode)
+		var newlineVal = val.NoneVal()
+		hasNewline := false
+		if len(pa) >= 6 {
+			newlineVal, hasNewline = pa[5], true
+		} else if v, ok := kwArg(args, kwnames, "newline"); ok {
+			newlineVal, hasNewline = v, true
+		}
+		return openFileBuiltinValCtxEx(ctx, targetVal, mode, newlineVal, hasNewline)
 	})
 
 	ioMod.Dict.Set(val.InternString("open"), openFn)

@@ -83,6 +83,7 @@ var (
 	nameBuffer           = val.InternString("buffer")
 	nameEncoding         = val.InternString("encoding")
 	nameErrors           = val.InternString("errors")
+	nameNewline          = val.InternString("newline")
 	nameMode             = val.InternString("mode")
 	nameAttrName         = val.InternString("name")
 	nameAttrLoader       = val.InternString("loader")

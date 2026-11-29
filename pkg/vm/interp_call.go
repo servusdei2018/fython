@@ -4027,22 +4027,24 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 			pf := (*pyFile)(val.AsPointer(receiver))
 			if !pf.isClosed && !pf.binary {
 				arg := stack[newBase+1]
-				oldLen := len(pf.writeBuf)
-				var ok bool
-				pf.writeBuf, ok = val.AppendValueBytes(pf.writeBuf, arg)
-				if !ok {
-					s := arg.AsString()
-					view := unsafe.Slice(unsafe.StringData(s), len(s))
-					pf.writeBuf = append(pf.writeBuf, view...)
+				if !arg.IsAnyString() {
+					break
 				}
-				written := len(pf.writeBuf) - oldLen
+				s := arg.AsString()
+				nrunes := countRunes(s)
+				raw := unsafe.Slice(unsafe.StringData(s), len(s))
+				if pf.newlineMode == fileNewlineNone || pf.newlineMode == fileNewlineLF {
+					pf.writeBuf = append(pf.writeBuf, raw...)
+				} else {
+					pf.writeBuf = append(pf.writeBuf, translateFileNewlines(raw, pf.newlineMode)...)
+				}
 				if pf.unbuffered || len(pf.writeBuf) >= 32768 {
 					if pf.f != nil {
 						_, _ = pf.f.Write(pf.writeBuf)
 						pf.writeBuf = pf.writeBuf[:0]
 					}
 				}
-				stack[retSP] = val.Int64Val(int64(written))
+				stack[retSP] = val.Int64Val(nrunes)
 				sp = retSP + 1
 				ip++
 				return ip, sp, ctlReload
