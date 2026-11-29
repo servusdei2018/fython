@@ -134,6 +134,18 @@ func (ctx *ExecContext) Invoke1(callable, a Value) Value {
 }
 
 //go:noinline
+func BindDunder(ctx *ExecContext, fn Value, obj Value) Value {
+	if fn.HeaderPtr() == nil || obj.HeaderPtr() == nil {
+		return fn
+	}
+	t := fn.Type()
+	if t == nil || t.Slots.TpDescrGet == nil {
+		return fn
+	}
+	return t.Slots.TpDescrGet(ctx, fn, obj, obj.Type())
+}
+
+//go:noinline
 func (ctx *ExecContext) invoke1Slow(callable, a Value) Value {
 	if !callable.IsBuiltinFunc() && (ctx == nil || ctx.CallHook == nil) {
 		if AcquireExecContextDirectHook != nil && ReleaseExecContextDirectHook != nil {
@@ -408,6 +420,7 @@ type TypeSlots struct {
 type PyType struct {
 	Header        ObjectHeader
 	Name          string
+	QualName      string
 	Bases         []*PyType
 	MRO           []*PyType
 	Subclasses    []*PyType
@@ -876,6 +889,7 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 			Type: meta,
 		},
 		Name:       name,
+		QualName:   name,
 		Bases:      bases,
 		Dict:       dict,
 		RootShape:  NewRootShapeForType(nil),
@@ -939,6 +953,19 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 	if hasSlots || len(inheritedAttrs) > 0 {
 		var cleanSlots []string
 		hasDict := !hasSlots
+		// Slotted subclass of a dict-bearing base inherits __dict__.
+		// Object itself does not provide instance __dict__, so skip it.
+		if hasSlots && !hasDict {
+			for _, b := range mro[1:] {
+				if b == nil || b == ObjectType {
+					continue
+				}
+				if b.Flags&FlagForbidDynamicAttrs == 0 {
+					hasDict = true
+					break
+				}
+			}
+		}
 		if hasSlots {
 			var slotNames []string
 			switch {
@@ -1432,6 +1459,22 @@ func dunderSetItemSlot(ctx *ExecContext, a, b, c Value) Value {
 
 func dunderTpCallSlot(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 	dunder := callable.Type().dunderCall
+	// PEP 560 static-method __call__ (e.g. TypedDict `__call__ = dict`):
+	// a Type value is not a descriptor, so invoke without prepending self.
+	if dunder.IsType() {
+		if ctx != nil && ctx.CallHook != nil && ctx.SP+len(args) <= len(ctx.Stack) {
+			base := ctx.SP
+			copy(ctx.Stack[base:base+len(args)], args)
+			return ctx.CallHook(ctx, dunder, base, len(args), kwnames)
+		}
+		if tpCall := dunder.AsType().Slots.TpCall; tpCall != nil {
+			return tpCall(ctx, dunder, args, kwnames)
+		}
+		if ctx != nil {
+			return ctx.Call(dunder, args, kwnames)
+		}
+		return NoneVal()
+	}
 	if ctx != nil && ctx.CallHook != nil && ctx.SP+1+len(args) <= len(ctx.Stack) {
 		base := ctx.SP
 		ctx.Stack[base] = callable
@@ -1569,7 +1612,15 @@ func (t *PyType) syncDunderSlots() {
 		// recurses. Heap classes that define __iter__ still need the wrapper.
 		if t.Slots.TpIter == nil || (owner == t && ((t.Flags&FlagHeapType) != 0 || fn.IsFunction())) {
 			t.Slots.TpIter = func(ctx *ExecContext, o Value) Value {
-				return ctx.Invoke1(t.dunderIter, o)
+				fn := t.dunderIter
+				if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+					bound := BindDunder(ctx, fn, o)
+					if ctx != nil && ctx.HasException() {
+						return NoneVal()
+					}
+					return ctx.Invoke0(bound)
+				}
+				return ctx.Invoke1(fn, o)
 			}
 		}
 	} else {
@@ -1578,7 +1629,17 @@ func (t *PyType) syncDunderSlots() {
 	if fn, _, ok := t.lookupMROUncached(DunderNext); ok {
 		t.dunderNext = fn
 		t.Slots.TpIterNext = func(ctx *ExecContext, o Value) (Value, IterStatus) {
-			res := ctx.Invoke1(t.dunderNext, o)
+			fn := t.dunderNext
+			var res Value
+			if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+				bound := BindDunder(ctx, fn, o)
+				if ctx != nil && ctx.HasException() {
+					return NoneVal(), IterError
+				}
+				res = ctx.Invoke0(bound)
+			} else {
+				res = ctx.Invoke1(fn, o)
+			}
 			if ctx != nil && ctx.HasException() {
 				exc := ctx.ActiveException
 				ctx.ClearException()
@@ -2038,6 +2099,9 @@ func LookupAttrOptional(ctx *ExecContext, obj, name Value) (Value, bool) {
 // constructing AttributeError instances on misses. Non-AttributeError exceptions
 // from descriptors or __getattr__ are left pending on ctx.
 func HasAttrFast(ctx *ExecContext, obj, interned Value) bool {
+	if obj.IsBuiltinFunc() && interned.AsString() == "__get__" && obj.AsBuiltinFunc().NoBind {
+		return false
+	}
 	if obj.Kind() == KindBoundMethod {
 		if bm := obj.AsBoundMethod(); bm.Func.IsFunction() && !interned.StringStartsWithTwoBytes('_', '_') {
 			if fn := bm.Func.AsFunction(); fn.Dict != nil {
@@ -2525,6 +2589,9 @@ func typeGetAttrOptional(ctx *ExecContext, typeObj, name Value) (Value, bool) {
 	case strQualname:
 		if qn, ok := cls.Dict.Get(strQualname); ok {
 			return qn, true
+		}
+		if cls.QualName != "" {
+			return InternString(cls.QualName), true
 		}
 		return InternString(cls.Name), true
 	case strTypeParams:

@@ -2039,6 +2039,72 @@ func NewIterValWithNext(nextFn func() (Value, bool)) Value {
 	return Value{num: 0, ptr: &it.Header}
 }
 
+//go:noinline
+func NewSeqIter(ctx *ExecContext, o Value) Value {
+	if o.HeaderPtr() == nil || o.Type() == nil {
+		return NoneVal()
+	}
+	tp := o.Type()
+	if tp.Slots.TpIter != nil {
+		return NoneVal()
+	}
+	if fn, _, ok := tp.LookupMRO(DunderGetItem); !ok || fn.IsNone() {
+		if tp.Slots.SqItem == nil {
+			return NoneVal()
+		}
+	}
+	sqItem := tp.Slots.SqItem
+	var getItemFn Value
+	var getItemOwner *PyType
+	hasLookup := false
+	if sqItem == nil {
+		if fn, owner, ok := tp.LookupMRO(DunderGetItem); ok && !fn.IsNone() {
+			getItemFn = fn
+			getItemOwner = owner
+			hasLookup = true
+			_ = getItemOwner
+		} else {
+			return NoneVal()
+		}
+	}
+	idx := int64(0)
+	exhausted := false
+	return NewIterValWithNext(func() (Value, bool) {
+		if exhausted {
+			return NoneVal(), false
+		}
+		var v Value
+		switch {
+		case sqItem != nil:
+			v = sqItem(ctx, o, Int64Val(idx))
+		case hasLookup:
+			fn := getItemFn
+			if descrGet := fn.Type().Slots.TpDescrGet; descrGet != nil && !fn.IsFunction() && !fn.IsBuiltinFunc() {
+				fn = descrGet(ctx, fn, o, o.Type())
+				if ctx != nil && ctx.HasException() {
+					return NoneVal(), false
+				}
+			}
+			if fn.IsFunction() || fn.IsBuiltinFunc() {
+				v = ctx.Invoke2(fn, o, Int64Val(idx))
+			} else {
+				v = ctx.Invoke1(fn, Int64Val(idx))
+			}
+		default:
+			return NoneVal(), false
+		}
+		if ctx != nil && ctx.HasException() {
+			if IsInstance(ctx.ActiveException, IndexErrorType) || IsInstance(ctx.ActiveException, StopIterationType) {
+				ctx.ClearException()
+			}
+			exhausted = true
+			return NoneVal(), false
+		}
+		idx++
+		return v, true
+	})
+}
+
 // NewRepeatIterVal constructs a concrete PyIter for itertools.repeat(obj[, times]).
 // times < 0 encodes an infinite repeat stream.
 func NewRepeatIterVal(obj Value, times int64) Value {
@@ -2175,7 +2241,16 @@ func advanceIterNext(ctx *ExecContext, obj Value) (Value, bool) {
 	}
 	if ctx != nil {
 		if nextFn, _, ok := obj.Type().LookupMRO(DunderNext); ok {
-			v := ctx.Invoke1(nextFn, obj)
+			var v Value
+			if !nextFn.IsFunction() && !nextFn.IsBuiltinFunc() {
+				bound := BindDunder(ctx, nextFn, obj)
+				if ctx.HasException() {
+					return NoneVal(), false
+				}
+				v = ctx.Invoke0(bound)
+			} else {
+				v = ctx.Invoke1(nextFn, obj)
+			}
 			if !ctx.HasException() {
 				return v, true
 			}
@@ -2200,7 +2275,16 @@ func resolveChainSubIter(ctx *ExecContext, obj Value) Value {
 			return NoneVal()
 		}
 		if iterFn, _, ok := tp.LookupMRO(DunderIter); ok && !iterFn.IsNone() && ctx != nil {
-			res := ctx.Invoke1(iterFn, obj)
+			var res Value
+			if !iterFn.IsFunction() && !iterFn.IsBuiltinFunc() {
+				bound := BindDunder(ctx, iterFn, obj)
+				if ctx.HasException() {
+					return NoneVal()
+				}
+				res = ctx.Invoke0(bound)
+			} else {
+				res = ctx.Invoke1(iterFn, obj)
+			}
 			if !ctx.HasException() {
 				return res
 			}

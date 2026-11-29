@@ -112,6 +112,9 @@ func resolveCachedTypeReflectionAttr(cls, meta *val.PyType, attrName val.Value) 
 				return qn, true
 			}
 		}
+		if cls.QualName != "" {
+			return val.InternString(cls.QualName), true
+		}
 		return val.InternString(cls.Name), true
 	case nameTypeParams:
 		if cls.Dict != nil {
@@ -1071,7 +1074,11 @@ func (vm *VM) opLoadGlobalSlow(st *loopState, inst uint32, ip, sp int) (int, int
 			println("global-none-cached", nameVal.AsString(), "co", st.curCO.Name)
 		}
 		if v.IsLazyImport() {
+			st.stack = stack
+			st.ip = ip
+			vm.execCtx.SP = sp
 			resolved, err := vm.resolveLazyImport(nil, nameVal, v)
+			stack = st.syncStackFromExecCtx(vm, stack)
 			if err != nil {
 				panic("ImportError: " + err.Error())
 			}

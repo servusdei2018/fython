@@ -1537,6 +1537,9 @@ func bytesRepr(data []byte) string {
 // the form used inside union and generic-alias reprs.
 func TypeQualName(t *PyType) string {
 	qual := t.Name
+	if t.QualName != "" {
+		qual = t.QualName
+	}
 	module := ""
 	if t.Dict != nil {
 		if q, ok := t.Dict.Get(strQualname); ok && q.IsAnyString() {

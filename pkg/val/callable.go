@@ -53,6 +53,10 @@ var MaterializeTracebackHook func(ctx *ExecContext, exc Value)
 // when __traceback__ is explicitly overwritten.
 var ClearDeferredTracebackHook func(ctx *ExecContext, exc Value)
 
+// CallerModuleHook returns the caller's __name__ (module name) for
+// type('X',(),{}) __module__ inference. Set by pkg/vm; nil means unknown.
+var CallerModuleHook func(ctx *ExecContext) Value
+
 // PyTuple represents an immutable sequence of Values on the heap (used for kwnames and tuple constants).
 // Tuples with up to 3 elements store their backing array inline inside the same allocation (96 B size class).
 // Header MUST be at byte offset 0.
@@ -1715,6 +1719,22 @@ func initTypeDescriptorsAndSubclasses(ctx *ExecContext, t *PyType, kwArgs []Valu
 	callInitSubclass(ctx, t, kwArgs, kwnames)
 }
 
+//go:noinline
+func ensureModuleName(ctx *ExecContext, dict *PyDict) {
+	if dict == nil {
+		return
+	}
+	if _, ok := dict.Get(strModule); ok {
+		return
+	}
+	if CallerModuleHook != nil && ctx != nil {
+		if mod := CallerModuleHook(ctx); mod.IsAnyString() {
+			dict.Set(strModule, mod)
+			return
+		}
+	}
+}
+
 func typeTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 	cls := callable.AsType()
 	posCount := len(args) - len(kwnames)
@@ -1802,6 +1822,7 @@ func typeTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value)
 					}
 				}
 			}
+			ensureModuleName(ctx, dict)
 			t, err := NewType(name, bases, dict)
 			if err != nil {
 				ctx.Raise(NewException(TypeErrorType, err.Error()))
@@ -3232,6 +3253,23 @@ func codeTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 				}
 				return NewIterVal(NewTupleVal(items...))
 			})
+		case "co_positions":
+			return NewBuiltinFuncVal("co_positions", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+				var n int
+				if CodeInspectorHook != nil {
+					n = len(CodeInspectorHook.CodeBytes(obj))/2 + 8
+				} else {
+					n = 64
+				}
+				n = max(n, 16)
+				n = min(n, 100000)
+				items := make([]Value, n)
+				none := NoneVal()
+				for i := range items {
+					items[i] = NewTupleVal(none, none, none, none)
+				}
+				return NewIterVal(NewTupleVal(items...))
+			})
 		}
 	}
 	ctx.Raise(NewException(AttributeErrorType, "'code' object has no attribute '"+nameStr+"'"))
@@ -3302,6 +3340,33 @@ func tracebackTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 	return NoneVal()
 }
 
+//go:noinline
+func tracebackTpSetAttr(ctx *ExecContext, obj, name, value Value) Value {
+	tb := obj.AsTraceback()
+	if name.AsString() != "tb_next" {
+		ctx.Raise(NewException(AttributeErrorType, "'traceback' object has no attribute '"+name.AsString()+"'"))
+		return NoneVal()
+	}
+	if value.IsNone() {
+		tb.Next = NoneVal()
+		return NoneVal()
+	}
+	if !value.IsTraceback() {
+		ctx.Raise(NewException(TypeErrorType, "expected traceback object, got '"+value.Type().Name+"'"))
+		return NoneVal()
+	}
+	// Cycle detection: tb_next chain must not contain self.
+	for cur := value; !cur.IsNone() && cur.IsTraceback(); {
+		if cur.AsTraceback() == tb {
+			ctx.Raise(NewException(ValueErrorType, "traceback loop detected"))
+			return NoneVal()
+		}
+		cur = cur.AsTraceback().Next
+	}
+	tb.Next = value
+	return NoneVal()
+}
+
 func localsProxyCollectPairs(p *PyLocalsProxy) []DictEntry {
 	f := p.Frame
 	var entries []DictEntry
@@ -3316,7 +3381,13 @@ func localsProxyCollectPairs(p *PyLocalsProxy) []DictEntry {
 					if seen[s] {
 						continue
 					}
+					if strings.HasPrefix(s, ".temp_") {
+						continue
+					}
 					v := vm.GetStackVal(f.BaseOffset + i)
+					if v.IsUnbound() {
+						continue
+					}
 					if !v.IsNone() || v.ptr != nil {
 						seen[s] = true
 						entries = append(entries, DictEntry{
@@ -3380,6 +3451,12 @@ func localsProxyCollectPairs(p *PyLocalsProxy) []DictEntry {
 			for _, e := range f.ExtraLocals.Entries {
 				if !e.Key.IsUnbound() {
 					s := e.Key.AsString()
+					if strings.HasPrefix(s, ".temp_") {
+						continue
+					}
+					if e.Value.IsUnbound() {
+						continue
+					}
 					if !seen[s] {
 						seen[s] = true
 						entries = append(entries, e)
@@ -3390,6 +3467,13 @@ func localsProxyCollectPairs(p *PyLocalsProxy) []DictEntry {
 	} else if f.SavedLocals != nil {
 		for _, e := range f.SavedLocals.Entries {
 			if !e.Key.IsUnbound() {
+				s := e.Key.AsString()
+				if strings.HasPrefix(s, ".temp_") {
+					continue
+				}
+				if e.Value.IsUnbound() {
+					continue
+				}
 				entries = append(entries, e)
 			}
 		}
@@ -4586,7 +4670,15 @@ func ExtractIterableItems(ctx *ExecContext, arg Value) []Value {
 			it = tp.Slots.TpIter(ctx, arg)
 			hasIter = true
 		} else if iterFn, _, ok := tp.LookupMRO(DunderIter); ok && !iterFn.IsNone() {
-			it = ctx.Invoke1(iterFn, arg)
+			if !iterFn.IsFunction() && !iterFn.IsBuiltinFunc() {
+				bound := BindDunder(ctx, iterFn, arg)
+				if ctx != nil && ctx.HasException() {
+					return nil
+				}
+				it = ctx.Invoke0(bound)
+			} else {
+				it = ctx.Invoke1(iterFn, arg)
+			}
 			hasIter = true
 		} else {
 			cand := NewIterVal(arg)
@@ -4639,6 +4731,14 @@ func ExtractIterableItems(ctx *ExecContext, arg Value) []Value {
 			}
 			if itType != nil {
 				if nextFn, _, okNext := itType.LookupMRO(DunderNext); okNext {
+					if !nextFn.IsFunction() && !nextFn.IsBuiltinFunc() {
+						// Bind once outside loop; BindDunder is //go:noinline.
+						bound := BindDunder(ctx, nextFn, it)
+						if ctx != nil && ctx.HasException() {
+							return nil
+						}
+						nextFn = bound
+					}
 					var res []Value
 					for {
 						var v Value
@@ -4670,6 +4770,10 @@ func ExtractIterableItems(ctx *ExecContext, arg Value) []Value {
 					return res
 				}
 			}
+		}
+		// PEP 234 sequence fallback: __getitem__(0,1,2...) until IndexError.
+		if seq := NewSeqIter(ctx, arg); seq.IsIter() {
+			return ExtractIterableItems(ctx, seq)
 		}
 	}
 	typeName := "object"
@@ -5313,9 +5417,23 @@ func initTypes() {
 				return inst.Slots[0]
 			}
 			if fn, _, ok := a.Type().LookupMRO(strInt); ok {
+				if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+					bound := BindDunder(ctx, fn, a)
+					if ctx.HasException() {
+						return NoneVal()
+					}
+					return ctx.Invoke0(bound)
+				}
 				return ctx.Invoke1(fn, a)
 			}
 			if fn, _, ok := a.Type().LookupMRO(strIndex); ok {
+				if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+					bound := BindDunder(ctx, fn, a)
+					if ctx.HasException() {
+						return NoneVal()
+					}
+					return ctx.Invoke0(bound)
+				}
 				return ctx.Invoke1(fn, a)
 			}
 		}
@@ -5513,7 +5631,16 @@ func initTypes() {
 		}
 		if a.IsInstance() || a.Kind() == KindNative || a.IsMappingProxy() {
 			if fn, _, ok := a.Type().LookupMRO(strBool); ok {
-				res := ctx.Invoke1(fn, a)
+				var res Value
+				if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+					bound := BindDunder(ctx, fn, a)
+					if ctx != nil && ctx.HasException() {
+						return NoneVal()
+					}
+					res = ctx.Invoke0(bound)
+				} else {
+					res = ctx.Invoke1(fn, a)
+				}
 				return BoolVal(res.IsTruthy())
 			}
 			if sqLen := a.Type().Slots.SqLen; sqLen != nil {
@@ -6115,14 +6242,32 @@ func initTypes() {
 		}
 		if ctx != nil && a.Type() != nil && a.Type() != StrType {
 			if strFn, _, ok := a.Type().LookupMRO(strStr); ok {
-				res := ctx.Invoke1(strFn, a)
+				var res Value
+				if !strFn.IsFunction() && !strFn.IsBuiltinFunc() {
+					bound := BindDunder(ctx, strFn, a)
+					if ctx.HasException() {
+						return NoneVal()
+					}
+					res = ctx.Invoke0(bound)
+				} else {
+					res = ctx.Invoke1(strFn, a)
+				}
 				if res.IsAnyString() {
 					return res
 				}
 				return NewStringVal(res.String())
 			}
 			if reprFn, _, ok := a.Type().LookupMRO(strRepr); ok {
-				res := ctx.Invoke1(reprFn, a)
+				var res Value
+				if !reprFn.IsFunction() && !reprFn.IsBuiltinFunc() {
+					bound := BindDunder(ctx, reprFn, a)
+					if ctx.HasException() {
+						return NoneVal()
+					}
+					res = ctx.Invoke0(bound)
+				} else {
+					res = ctx.Invoke1(reprFn, a)
+				}
 				if res.IsAnyString() {
 					return res
 				}
@@ -7708,9 +7853,24 @@ func initTypes() {
 
 	FrameType = MustNewType("frame", []*PyType{ObjectType}, nil)
 	FrameType.Slots.TpGetAttr = frameTpGetAttr
+	FrameType.Dict.Set(InternString("clear"), NewBuiltinFuncVal("frame.clear", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !args[0].IsFrame() {
+			ctx.Raise(NewException(TypeErrorType, "frame.clear() requires a frame"))
+			return NoneVal()
+		}
+		f := args[0].AsFrame()
+		if f.SavedLocals != nil {
+			f.SavedLocals = NewDictVal(4).AsDict()
+		}
+		if f.ExtraLocals != nil {
+			f.ExtraLocals = NewDictVal(4).AsDict()
+		}
+		return NoneVal()
+	}))
 
 	TracebackType = MustNewType("traceback", []*PyType{ObjectType}, nil)
 	TracebackType.Slots.TpGetAttr = tracebackTpGetAttr
+	TracebackType.Slots.TpSetAttr = tracebackTpSetAttr
 
 	LocalsProxyType = MustNewType("FrameLocalsProxy", []*PyType{ObjectType}, nil)
 	LocalsProxyType.Slots.MpSubscript = localsProxyMpSubscript
@@ -7944,6 +8104,10 @@ func initTypes() {
 	BuiltinFuncType.dunderGet = builtinFuncGetBuiltin
 	BuiltinFuncType.Slots.TpGetAttr = func(ctx *ExecContext, obj, name Value) Value {
 		bf := obj.AsBuiltinFunc()
+		if name.StringEquals("__get__") && bf.NoBind {
+			ctx.Raise(NewException(AttributeErrorType, "'builtin_function_or_method' object has no attribute '__get__'"))
+			return NoneVal()
+		}
 		if name.StringEquals("__doc__") {
 			return NoneVal()
 		}
@@ -11243,7 +11407,9 @@ func initTypes() {
 
 	// 5. Initialize standard native built-in callables.
 	BuiltinLenVal = NewBuiltinFuncVal("len", BuiltinLen)
+	BuiltinLenVal.AsBuiltinFunc().NoBind = true
 	BuiltinAbsVal = NewBuiltinFuncVal("abs", BuiltinAbs)
+	BuiltinAbsVal.AsBuiltinFunc().NoBind = true
 
 	typeNewBuiltin := NewBuiltinFuncVal("type.__new__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		posCount := len(args) - len(kwnames)
@@ -11293,6 +11459,7 @@ func initTypes() {
 		if mcls.IsType() {
 			metaType = mcls.AsType()
 		}
+		ensureModuleName(ctx, dict)
 		t, err := NewTypeWithMeta(name, bases, dict, metaType)
 		if err != nil {
 			ctx.Raise(NewException(TypeErrorType, err.Error()))

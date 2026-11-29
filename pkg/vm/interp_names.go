@@ -170,7 +170,11 @@ func (vm *VM) opLoadName(st *loopState, inst uint32, ip, sp int) (int, int, loop
 	}
 
 	if res.IsLazyImport() {
+		st.stack = stack
+		st.ip = ip
+		vm.execCtx.SP = sp
 		resolved, err := vm.resolveLazyImport(nil, nameVal, res)
+		stack = st.syncStackFromExecCtx(vm, stack)
 		if err != nil {
 			panic("ImportError: " + err.Error())
 		}

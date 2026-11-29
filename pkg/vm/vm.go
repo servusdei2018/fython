@@ -3173,7 +3173,8 @@ func (vm *VM) unwind(st *loopState, ip int) (int, int, loopCtl) {
 				}
 			}
 			if matched != nil {
-				if deferTB && len(vm.deferredTBs) == 0 {
+				switch {
+				case deferTB && len(vm.deferredTBs) == 0:
 					// Same-frame direct raise (try: 1/0 except in same frame):
 					// record the raising frame lazily so e.__traceback__ is
 					// not None. Deep chains already have deferred entries;
@@ -3192,13 +3193,29 @@ func (vm *VM) unwind(st *loopState, ip int) (int, int, loopCtl) {
 						vm.deferredTBExc = exc
 						vm.deferredTBBound = false
 					}
-				} else if deferTB && deferredInlineCallee != nil {
+				case deferTB && deferredInlineCallee != nil:
 					vm.deferredTBs = append(vm.deferredTBs, deferredTBEntry{
 						inlineCallee:  deferredInlineCallee,
 						inlineIP:      deferredInlineIP,
 						inlineGlobals: deferredInlineGlobals,
 						inlineCells:   deferredInlineCells,
 					})
+				case !deferTB && faultCO != nil && (!hasTB || inlineCalleeFrame != nil):
+					// Eager same-frame capture (multi-threaded mode): the
+					// handler lives in the raising frame, so the pop path
+					// below never runs for it. Record the raising frame
+					// eagerly so e.__traceback__ is not None, mirroring the
+					// eager pop path (and CPython). The inline callee node,
+					// if any, was already prepended above; link its Back.
+					line := faultCO.LineAt(faultIP)
+					frameVal := vm.materializeFrame(faultFrameIdx)
+					if inlineCalleeFrame != nil {
+						inlineCalleeFrame.Back = frameVal
+					}
+					curTB = val.NewTracebackVal(frameVal, line, faultIP, curTB)
+					if exc.IsInstance() {
+						exc.AsInstance().SetAttr(nameTraceback, curTB)
+					}
 				}
 				sp := st.base + co.NumLocals + matched.TargetStackDepth
 				if matched.PushLasti {
