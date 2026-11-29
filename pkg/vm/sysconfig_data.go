@@ -3,6 +3,7 @@ package vm
 import (
 	"os"
 	"runtime"
+	"strings"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -116,6 +117,7 @@ func buildSysconfigData(prefix, base string) *val.PyDict {
 	btv := val.NewDictVal(48).AsDict()
 	set := func(k string, v val.Value) { btv.Set(val.NewStringVal(k), v) }
 	set("prefix", val.NewStringVal(prefix))
+	set("TZPATH", val.NewStringVal(strings.Join(zoneInfoPaths(), ":")))
 	set("exec_prefix", val.NewStringVal(prefix))
 	set("base", val.NewStringVal(base))
 	set("exec_base", val.NewStringVal(base))

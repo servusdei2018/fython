@@ -1164,12 +1164,14 @@ func (e *Engine) createFrozenImportlibModule() val.Value {
 		vmInstance := ctx.VM.(*VM)
 		res, err := vmInstance.ImportModule(name, level, true, callerGlobals)
 		if err != nil {
-			panic(panicToPyException(err))
+			ctx.Raise(panicToPyException(err))
+			return val.NoneVal()
 		}
 		if vmHasException(vmInstance) {
 			exc := vmInstance.unhandledException
 			vmInstance.unhandledException = val.NoneVal()
-			panic(exc)
+			ctx.Raise(exc)
+			return val.NoneVal()
 		}
 		return res
 	}))

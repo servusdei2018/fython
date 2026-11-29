@@ -15,21 +15,19 @@ func TestNoUncatchableStdlibPanics(t *testing.T) {
 		fn   string
 	}
 	// Exact allowlist of verified intentional/safe panic sites:
-	// - R (re-panic at recovery boundary): stdlib_importlib.go (5), stdlib_zipimport.go (2), stdlib_tokenize.go (1)
+	// - R (re-panic at recovery boundary): stdlib_importlib.go (3), stdlib_zipimport.go (2), stdlib_tokenize.go (1)
 	// - N (ctx == nil fallback): stdlib_collections.go (2), stdlib_json.go (1)
 	// - I (impossible init-time NewType error): stdlib_socket.go (1), stdlib_ctypes_ctor.go (1)
-	// - S (catchable string panics): stdlib_typing.go (1), stdlib_zoneinfo.go (2)
+	// - S (catchable string panics): stdlib_typing.go (1)
 	allowlist := map[allowKey]int{
-		{"stdlib_importlib.go", "initImportlibTypes"}:          3,
-		{"stdlib_importlib.go", "createFrozenImportlibModule"}: 2,
-		{"stdlib_zipimport.go", "initZipImportTypes"}:          2,
-		{"stdlib_tokenize.go", "safeCallReadline"}:             1,
-		{"stdlib_collections.go", "initCollectionsTypes"}:      2,
-		{"stdlib_json.go", "decodeJSONBytes"}:                  1,
-		{"stdlib_socket.go", "createSocketModule"}:             1,
-		{"stdlib_ctypes_ctor.go", "makeArrayType"}:             1,
-		{"stdlib_typing.go", "makeUnion"}:                      1,
-		{"stdlib_zoneinfo.go", "initZoneInfoType"}:             2,
+		{"stdlib_importlib.go", "initImportlibTypes"}:     3,
+		{"stdlib_zipimport.go", "initZipImportTypes"}:     2,
+		{"stdlib_tokenize.go", "safeCallReadline"}:        1,
+		{"stdlib_collections.go", "initCollectionsTypes"}: 2,
+		{"stdlib_json.go", "decodeJSONBytes"}:             1,
+		{"stdlib_socket.go", "createSocketModule"}:        1,
+		{"stdlib_ctypes_ctor.go", "makeArrayType"}:        1,
+		{"stdlib_typing.go", "makeUnion"}:                 1,
 	}
 
 	matches, err := filepath.Glob("stdlib_*.go")
