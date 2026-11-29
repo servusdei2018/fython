@@ -2021,6 +2021,186 @@ func (defaultCodeInspector) Doc(code val.Value) val.Value {
 	return co.Doc
 }
 
+//go:noinline
+func codeReplaceInt(v val.Value) (int64, bool) {
+	if v.IsInt64() {
+		return v.AsInt64(), true
+	}
+	if v.IsBool() {
+		if v.AsBool() {
+			return 1, true
+		}
+		return 0, true
+	}
+	return 0, false
+}
+
+//go:noinline
+func cloneCodeWithReplace(ctx *val.ExecContext, code val.Value, names []string, values []val.Value) (val.Value, bool) {
+	if !code.IsCode() {
+		ctx.Raise(val.NewException(val.TypeErrorType, "replace() requires a code object"))
+		return val.Value{}, false
+	}
+	co := AsCodeObject(code)
+	if co == nil {
+		ctx.Raise(val.NewException(val.TypeErrorType, "replace() requires a code object"))
+		return val.Value{}, false
+	}
+	newCO := &CodeObject{
+		Name:               co.Name,
+		QualName:           co.QualName,
+		FileName:           co.FileName,
+		FirstLineNo:        co.FirstLineNo,
+		Doc:                co.Doc,
+		PosOnlyArgCount:    co.PosOnlyArgCount,
+		KWOnlyArgCount:     co.KWOnlyArgCount,
+		Code:               co.Code,
+		Consts:             co.Consts,
+		ParamNames:         co.ParamNames,
+		VarNames:           co.VarNames,
+		CellVars:           co.CellVars,
+		FreeVars:           co.FreeVars,
+		CellParamIndices:   co.CellParamIndices,
+		NumLocals:          co.NumLocals,
+		NumParams:          co.NumParams,
+		DirectCaptureBase:  co.DirectCaptureBase,
+		DirectCaptureCount: co.DirectCaptureCount,
+		MaxStackSize:       co.MaxStackSize,
+		IsGenerator:        co.IsGenerator,
+		IsCoroutine:        co.IsCoroutine,
+		IsAsyncGenerator:   co.IsAsyncGenerator,
+		CanSuspend:         co.CanSuspend,
+		Flags:              co.Flags,
+		ExceptionTable:     co.ExceptionTable,
+		LineSpans:          co.LineSpans,
+		Hotness:            0,
+		IsTier2Optimized:   0,
+		VarArgsIdx:         co.VarArgsIdx,
+		VarKWIdx:           co.VarKWIdx,
+		ClassCellIdx:       co.ClassCellIdx,
+		VarKWSafe:          co.VarKWSafe,
+		EffectiveLocals:    co.EffectiveLocals,
+		FrameStackNeed:     co.FrameStackNeed,
+		HasCells:           co.HasCells,
+		HasCellVars:        co.HasCellVars,
+		EntryIP:            co.EntryIP,
+	}
+	if co.MapTempSafe != nil {
+		newCO.MapTempSafe = append([]bool(nil), co.MapTempSafe...)
+	}
+	newCO.MatchLocalSafe = co.MatchLocalSafe
+	for i, name := range names {
+		v := values[i]
+		switch name {
+		case "co_name":
+			if !v.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_name must be str"))
+				return val.Value{}, false
+			}
+			newCO.Name = v.AsString()
+		case "co_qualname":
+			if !v.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_qualname must be str"))
+				return val.Value{}, false
+			}
+			newCO.QualName = v.AsString()
+		case "co_filename":
+			if !v.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_filename must be str"))
+				return val.Value{}, false
+			}
+			newCO.FileName = v.AsString()
+		case "co_firstlineno":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_firstlineno must be int"))
+				return val.Value{}, false
+			}
+			newCO.FirstLineNo = int(n)
+		case "co_posonlyargcount":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_posonlyargcount must be int"))
+				return val.Value{}, false
+			}
+			newCO.PosOnlyArgCount = int(n)
+		case "co_kwonlyargcount":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_kwonlyargcount must be int"))
+				return val.Value{}, false
+			}
+			newCO.KWOnlyArgCount = int(n)
+		case "co_nlocals":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_nlocals must be int"))
+				return val.Value{}, false
+			}
+			newCO.NumLocals = int(n)
+		case "co_stacksize":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_stacksize must be int"))
+				return val.Value{}, false
+			}
+			newCO.MaxStackSize = int(n)
+		case "co_flags":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_flags must be int"))
+				return val.Value{}, false
+			}
+			newCO.Flags = uint32(n)
+		case "co_argcount":
+			n, ok := codeReplaceInt(v)
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_argcount must be int"))
+				return val.Value{}, false
+			}
+			newCO.NumParams = int(n)
+		case "co_consts":
+			if !v.IsTuple() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "co_consts must be tuple"))
+				return val.Value{}, false
+			}
+			items := v.AsTuple().Items
+			newCO.Consts = append([]val.Value(nil), items...)
+		case "co_varnames", "co_cellvars", "co_freevars", "co_names":
+			if !v.IsTuple() {
+				ctx.Raise(val.NewException(val.TypeErrorType, name+" must be tuple"))
+				return val.Value{}, false
+			}
+			items := append([]val.Value(nil), v.AsTuple().Items...)
+			switch name {
+			case "co_varnames":
+				newCO.VarNames = items
+			case "co_cellvars":
+				newCO.CellVars = items
+				newCO.CellParamIndices = nil
+			case "co_freevars":
+				newCO.FreeVars = items
+			case "co_names":
+				// No separate co_names storage; accepted for compatibility.
+			}
+		case "co_code", "co_lnotab", "co_linetable":
+			// Accepted for compatibility; fython uses its own instruction encoding.
+		default:
+			ctx.Raise(val.NewException(val.TypeErrorType, "replace() got an unexpected keyword argument '"+name+"'"))
+			return val.Value{}, false
+		}
+	}
+	newCO.ParamShapeComputed = false
+	newCO.SimplePositionalOnly = false
+	newCO.PositionalParamCount = 0
+	newCO.PosParamCount = 0
+	newCO.VarKWSafe = false
+	newCO.HasCells = len(newCO.CellVars) > 0 || len(newCO.FreeVars) > 0
+	newCO.HasCellVars = len(newCO.CellVars) > 0
+	newCO.InitCellParamIndices()
+	return NewCodeVal(newCO), true
+}
+
 var standaloneVMPool = sync.Pool{
 	New: func() any {
 		return NewVM()
@@ -2029,6 +2209,7 @@ var standaloneVMPool = sync.Pool{
 
 func init() {
 	val.CodeInspectorHook = defaultCodeInspector{}
+	val.CodeReplaceHook = cloneCodeWithReplace
 	val.JoinGeneratorHook = func(ctx *val.ExecContext, sep string, gen *val.PyGenerator) (val.Value, bool) {
 		if ctx == nil || ctx.VM == nil {
 			return val.Value{}, false

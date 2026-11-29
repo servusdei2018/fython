@@ -55,8 +55,14 @@ func (c *Compiler) evalConstExpr(id ExprID) (val.Value, bool) {
 	case ExprKindBinary:
 		return c.evalConstBinary(expr)
 	case ExprKindTuple:
+		if int(expr.Extra) >= len(c.arena.ExprSlices) {
+			return val.Value{}, false
+		}
 		slice := c.arena.ExprSlices[expr.Extra]
-		return c.tryBuildConstTuple(c.arena.GetExprSlice(slice))
+		if slice.Start+slice.Count > uint32(len(c.arena.ExprIDs)) {
+			return val.Value{}, false
+		}
+		return c.tryBuildConstTuple(c.arena.ExprIDs[slice.Start : slice.Start+slice.Count])
 	default:
 		return val.Value{}, false
 	}
@@ -613,7 +619,14 @@ func (c *Compiler) exprHasScopeOrSuspend(id ExprID) bool {
 		}
 		return slices.ContainsFunc(c.arena.GetExprSlice(call.KWArgs), c.exprHasScopeOrSuspend)
 	case ExprKindList, ExprKindTuple, ExprKindSet:
-		return slices.ContainsFunc(c.arena.GetExprSlice(c.arena.ExprSlices[expr.Extra]), c.exprHasScopeOrSuspend)
+		if int(expr.Extra) >= len(c.arena.ExprSlices) {
+			return false
+		}
+		slice := c.arena.ExprSlices[expr.Extra]
+		if slice.Start+slice.Count > uint32(len(c.arena.ExprIDs)) {
+			return false
+		}
+		return slices.ContainsFunc(c.arena.ExprIDs[slice.Start:slice.Start+slice.Count], c.exprHasScopeOrSuspend)
 	case ExprKindDict:
 		start := expr.Extra
 		count := uint32(expr.Right)
