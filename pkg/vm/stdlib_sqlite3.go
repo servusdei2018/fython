@@ -1,20 +1,25 @@
 package vm
 
 import (
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/sqlite"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
 type sqliteConnState struct {
+	mu         sync.Mutex
 	db         *sqlite.DB
 	rowFactory val.Value
 	closed     bool
 }
 
 type sqliteCursorState struct {
+	mu          sync.Mutex
 	conn        val.Value
 	connState   *sqliteConnState
 	lastRowID   int64
@@ -26,15 +31,30 @@ type sqliteCursorState struct {
 	closed      bool
 }
 
-type sqliteRowState struct {
+type sqliteConnNative struct {
+	inst val.PyInstance // must be first: Header lives at offset 0
+	id   int64
+}
+
+type sqliteCursorNative struct {
+	inst val.PyInstance // must be first: Header lives at offset 0
+	id   int64
+}
+
+type sqliteRowNative struct {
+	inst     val.PyInstance // must be first: Header lives at offset 0
 	colNames []string
 	values   []val.Value
 }
 
 var (
-	sqliteConnMap   sync.Map // *val.PyInstance -> *sqliteConnState
-	sqliteCursorMap sync.Map // *val.PyInstance -> *sqliteCursorState
-	sqliteRowMap    sync.Map // *val.PyInstance -> *sqliteRowState
+	_ [0 - unsafe.Offsetof(sqliteConnNative{}.inst)]byte
+	_ [0 - unsafe.Offsetof(sqliteCursorNative{}.inst)]byte
+	_ [0 - unsafe.Offsetof(sqliteRowNative{}.inst)]byte
+
+	sqliteConnByID   sync.Map // int64 -> *sqliteConnState
+	sqliteCursorByID sync.Map // int64 -> *sqliteCursorState
+	sqliteIDs        atomic.Int64
 
 	sqliteConnType      *val.PyType
 	sqliteCursorType    *val.PyType
@@ -53,6 +73,95 @@ var (
 	sqliteDataErrorType         *val.PyType
 	sqliteNotSupportedErrorType *val.PyType
 )
+
+func sqliteConnIDOf(self val.Value) (int64, bool) {
+	if !self.IsInstance() {
+		return 0, false
+	}
+	nat := (*sqliteConnNative)(val.AsPointer(self))
+	if nat.inst.Header.Type != sqliteConnType || nat.id == 0 {
+		return 0, false
+	}
+	return nat.id, true
+}
+
+func sqliteCursorIDOf(self val.Value) (int64, bool) {
+	if !self.IsInstance() {
+		return 0, false
+	}
+	nat := (*sqliteCursorNative)(val.AsPointer(self))
+	if nat.inst.Header.Type != sqliteCursorType || nat.id == 0 {
+		return 0, false
+	}
+	return nat.id, true
+}
+
+func cleanupSqliteConn(id int64) {
+	if v, ok := sqliteConnByID.LoadAndDelete(id); ok {
+		st := v.(*sqliteConnState)
+		st.mu.Lock()
+		already := st.closed
+		st.closed = true
+		db := st.db
+		st.mu.Unlock()
+		if !already && db != nil {
+			_ = db.Close()
+		}
+	}
+}
+
+func cleanupSqliteCursor(id int64) {
+	if v, ok := sqliteCursorByID.LoadAndDelete(id); ok {
+		st := v.(*sqliteCursorState)
+		st.mu.Lock()
+		st.closed = true
+		st.rows = nil
+		st.mu.Unlock()
+	}
+}
+
+func newSqliteConnInst(st *sqliteConnState) val.Value {
+	id := sqliteIDs.Add(1)
+	nat := &sqliteConnNative{
+		inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: sqliteConnType}, Shape: sqliteConnType.RootShape},
+		id:   id,
+	}
+	sqliteConnByID.Store(id, st)
+	runtime.AddCleanup(nat, cleanupSqliteConn, id)
+	return val.ObjectVal(&nat.inst.Header)
+}
+
+func newSqliteCursorInst(st *sqliteCursorState) val.Value {
+	id := sqliteIDs.Add(1)
+	nat := &sqliteCursorNative{
+		inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: sqliteCursorType}, Shape: sqliteCursorType.RootShape},
+		id:   id,
+	}
+	sqliteCursorByID.Store(id, st)
+	runtime.AddCleanup(nat, cleanupSqliteCursor, id)
+	return val.ObjectVal(&nat.inst.Header)
+}
+
+func newSqliteRowInst(colNames []string, values []val.Value) val.Value {
+	nat := &sqliteRowNative{
+		inst:     val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: sqliteRowType}, Shape: sqliteRowType.RootShape},
+		colNames: colNames,
+		values:   values,
+	}
+	return val.ObjectVal(&nat.inst.Header)
+}
+
+func (s *sqliteConnState) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *sqliteCursorState) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
 
 func (e *Engine) createSqlite3Module() val.Value {
 	sqliteOnce.Do(func() {
@@ -102,13 +211,11 @@ func (e *Engine) createSqlite3Module() val.Value {
 			return val.NoneVal()
 		}
 
-		connInst := val.NewInstanceOfType(sqliteConnType)
 		st := &sqliteConnState{
 			db:         db,
 			rowFactory: val.NoneVal(),
 		}
-		sqliteConnMap.Store(connInst.AsInstance(), st)
-		return connInst
+		return newSqliteConnInst(st)
 	}))
 
 	mod.Dict.Set(val.InternString("register_adapter"), val.NewModuleFuncVal("register_adapter", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -161,6 +268,18 @@ func initSqliteTypes() {
 	sqliteCursorType = val.MustNewType("Cursor", []*val.PyType{val.ObjectType}, nil)
 	sqliteRowType = val.MustNewType("Row", []*val.PyType{val.ObjectType}, nil)
 	sqlitePrepProtoType = val.MustNewType("PrepareProtocol", []*val.PyType{val.ObjectType}, nil)
+	sqliteConnType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		nat := &sqliteConnNative{
+			inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: sqliteConnType}, Shape: sqliteConnType.RootShape},
+		}
+		return val.ObjectVal(&nat.inst.Header)
+	}
+	sqliteCursorType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		nat := &sqliteCursorNative{
+			inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: sqliteCursorType}, Shape: sqliteCursorType.RootShape},
+		}
+		return val.ObjectVal(&nat.inst.Header)
+	}
 
 	excBase := val.ExceptionType
 	if excBase == nil {
@@ -186,12 +305,11 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		st, ok := getConnState(self)
-		if !ok || st.closed {
+		if !ok || st.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
 			return val.NoneVal()
 		}
 
-		curInst := val.NewInstanceOfType(sqliteCursorType)
 		curState := &sqliteCursorState{
 			conn:        self,
 			connState:   st,
@@ -199,8 +317,7 @@ func initSqliteTypes() {
 			arraySize:   1,
 			rowCount:    -1,
 		}
-		sqliteCursorMap.Store(curInst.AsInstance(), curState)
-		return curInst
+		return newSqliteCursorInst(curState)
 	})
 	sqliteConnType.Dict.Set(val.InternString("cursor"), cursorFn)
 
@@ -249,7 +366,7 @@ func initSqliteTypes() {
 	sqliteConnType.Dict.Set(val.InternString("commit"), val.NewBuiltinFuncVal("commit", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		st, ok := getConnState(self)
-		if !ok || st.closed {
+		if !ok || st.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
 			return val.NoneVal()
 		}
@@ -263,7 +380,7 @@ func initSqliteTypes() {
 	sqliteConnType.Dict.Set(val.InternString("rollback"), val.NewBuiltinFuncVal("rollback", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		st, ok := getConnState(self)
-		if !ok || st.closed {
+		if !ok || st.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
 			return val.NoneVal()
 		}
@@ -276,10 +393,8 @@ func initSqliteTypes() {
 
 	sqliteConnType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
-		st, ok := getConnState(self)
-		if ok && !st.closed {
-			st.closed = true
-			_ = st.db.Close()
+		if id, ok := sqliteConnIDOf(self); ok {
+			cleanupSqliteConn(id)
 		}
 		return val.NoneVal()
 	}))
@@ -287,7 +402,7 @@ func initSqliteTypes() {
 	sqliteConnType.Dict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("__enter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		st, ok := getConnState(self)
-		if !ok || st.closed {
+		if !ok || st.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
 			return val.NoneVal()
 		}
@@ -300,7 +415,7 @@ func initSqliteTypes() {
 	sqliteConnType.Dict.Set(val.InternString("__exit__"), val.NewBuiltinFuncVal("__exit__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		st, ok := getConnState(self)
-		if !ok || st.closed {
+		if !ok || st.isClosed() {
 			return val.NoneVal()
 		}
 		if len(args) > 1 && !args[1].IsNone() {
@@ -315,7 +430,10 @@ func initSqliteTypes() {
 		val.NewBuiltinFuncVal("row_factory_get", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			st, _ := getConnState(args[0])
 			if st != nil {
-				return st.rowFactory
+				st.mu.Lock()
+				rf := st.rowFactory
+				st.mu.Unlock()
+				return rf
 			}
 			return val.NoneVal()
 		}),
@@ -323,7 +441,9 @@ func initSqliteTypes() {
 			if len(args) > 1 {
 				st, _ := getConnState(args[0])
 				if st != nil {
+					st.mu.Lock()
 					st.rowFactory = args[1]
+					st.mu.Unlock()
 				}
 			}
 			return val.NoneVal()
@@ -351,7 +471,7 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		cst, ok := getCursorState(self)
-		if !ok || cst.closed || cst.connState.closed {
+		if !ok || cst.isClosed() || cst.connState.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
 			return val.NoneVal()
 		}
@@ -435,7 +555,7 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		cst, ok := getCursorState(self)
-		if !ok || cst.closed || cst.connState.closed {
+		if !ok || cst.isClosed() || cst.connState.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
 			return val.NoneVal()
 		}
@@ -482,7 +602,7 @@ func initSqliteTypes() {
 		}
 		self := args[0]
 		cst, ok := getCursorState(self)
-		if !ok || cst.closed || cst.connState.closed {
+		if !ok || cst.isClosed() || cst.connState.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
 			return val.NoneVal()
 		}
@@ -498,7 +618,7 @@ func initSqliteTypes() {
 	cursorFetchOneFn = val.NewBuiltinFuncVal("fetchone", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		cst, ok := getCursorState(self)
-		if !ok || cst.closed {
+		if !ok || cst.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
 			return val.NoneVal()
 		}
@@ -514,7 +634,7 @@ func initSqliteTypes() {
 	sqliteCursorType.Dict.Set(val.InternString("fetchall"), val.NewBuiltinFuncVal("fetchall", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		cst, ok := getCursorState(self)
-		if !ok || cst.closed {
+		if !ok || cst.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
 			return val.NoneVal()
 		}
@@ -529,7 +649,7 @@ func initSqliteTypes() {
 	sqliteCursorType.Dict.Set(val.InternString("fetchmany"), val.NewBuiltinFuncVal("fetchmany", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		cst, ok := getCursorState(self)
-		if !ok || cst.closed {
+		if !ok || cst.isClosed() {
 			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed cursor."))
 			return val.NoneVal()
 		}
@@ -548,10 +668,8 @@ func initSqliteTypes() {
 
 	sqliteCursorType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
-		cst, ok := getCursorState(self)
-		if ok {
-			cst.closed = true
-			cst.rows = nil
+		if id, ok := sqliteCursorIDOf(self); ok {
+			cleanupSqliteCursor(id)
 		}
 		return val.NoneVal()
 	}))
@@ -714,58 +832,53 @@ func initSqliteTypes() {
 		} else if tup.IsList() {
 			values = append([]val.Value(nil), tup.AsList().Items...)
 		}
-		rowInst := val.NewInstanceOfType(sqliteRowType)
-		sqliteRowMap.Store(rowInst.AsInstance(), &sqliteRowState{
-			colNames: colNames,
-			values:   values,
-		})
-		return rowInst
+		return newSqliteRowInst(colNames, values)
 	}
 }
 
 func getConnState(self val.Value) (*sqliteConnState, bool) {
-	if !self.IsInstance() {
+	id, ok := sqliteConnIDOf(self)
+	if !ok {
 		return nil, false
 	}
-	if v, ok := sqliteConnMap.Load(self.AsInstance()); ok {
+	if v, ok := sqliteConnByID.Load(id); ok {
 		return v.(*sqliteConnState), true
 	}
 	return nil, false
 }
 
 func getCursorState(self val.Value) (*sqliteCursorState, bool) {
-	if !self.IsInstance() {
+	id, ok := sqliteCursorIDOf(self)
+	if !ok {
 		return nil, false
 	}
-	if v, ok := sqliteCursorMap.Load(self.AsInstance()); ok {
+	if v, ok := sqliteCursorByID.Load(id); ok {
 		return v.(*sqliteCursorState), true
 	}
 	return nil, false
 }
 
-func getRowState(self val.Value) (*sqliteRowState, bool) {
+func getRowState(self val.Value) (*sqliteRowNative, bool) {
 	if !self.IsInstance() {
 		return nil, false
 	}
-	if v, ok := sqliteRowMap.Load(self.AsInstance()); ok {
-		return v.(*sqliteRowState), true
+	nat := (*sqliteRowNative)(val.AsPointer(self))
+	if nat.inst.Header.Type != sqliteRowType {
+		return nil, false
 	}
-	return nil, false
+	return nat, true
 }
 
 func formatRow(ctx *val.ExecContext, curVal val.Value, cst *sqliteCursorState, colNames []string, rowVals []val.Value) val.Value {
 	tup := val.NewTupleVal(rowVals...)
+	cst.connState.mu.Lock()
 	rf := cst.connState.rowFactory
+	cst.connState.mu.Unlock()
 	if rf.IsNone() || rf.HeaderPtr() == nil {
 		return tup
 	}
 	if rf.IsType() && rf.AsType() == sqliteRowType {
-		rowInst := val.NewInstanceOfType(sqliteRowType)
-		sqliteRowMap.Store(rowInst.AsInstance(), &sqliteRowState{
-			colNames: colNames,
-			values:   rowVals,
-		})
-		return rowInst
+		return newSqliteRowInst(colNames, rowVals)
 	}
 	// Custom row factory: call rf(cursor, tuple)
 	if ctx != nil {

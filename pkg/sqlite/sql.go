@@ -203,18 +203,44 @@ func tokenize(sql string) []string {
 
 func cleanIdentifier(s string) string {
 	s = strings.TrimSpace(s)
-	if (strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")) ||
-		(strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`")) ||
-		(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
-		return s[1 : len(s)-1]
+	if len(s) >= 2 {
+		if (strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")) ||
+			(strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`")) ||
+			(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+			return s[1 : len(s)-1]
+		}
 	}
 	return s
 }
 
+func errNearToken(tok string) error {
+	return fmt.Errorf("OperationalError: near %q: syntax error", tok)
+}
+
+func errNearGeneric() error {
+	return errors.New("OperationalError: near \"\": syntax error")
+}
+
+func innerFuncArg(item string, prefixLen int) (string, bool) {
+	if len(item) < prefixLen+2 {
+		return "", false
+	}
+	if !strings.HasSuffix(item, ")") {
+		return "", false
+	}
+	return strings.TrimSpace(item[prefixLen : len(item)-1]), true
+}
+
 // CREATE TABLE [IF NOT EXISTS] name (col1 type, col2 type ...)
 func (db *DB) execCreateTable(tokens []string) (*Result, error) {
-	if len(tokens) < 3 || strings.ToUpper(tokens[1]) != "TABLE" {
-		return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[1])
+	if len(tokens) < 2 || strings.ToUpper(tokens[1]) != "TABLE" {
+		if len(tokens) >= 2 {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[1])
+		}
+		if len(tokens) == 1 {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[0])
+		}
+		return nil, errNearGeneric()
 	}
 	idx := 2
 	ifNotExists := false
@@ -238,7 +264,10 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 	}
 
 	if idx >= len(tokens) || tokens[idx] != "(" {
-		return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[idx])
+		if idx < len(tokens) {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[idx])
+		}
+		return nil, errors.New("OperationalError: near \"(\": syntax error")
 	}
 	idx++
 
@@ -300,8 +329,14 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 
 // DROP TABLE [IF EXISTS] name
 func (db *DB) execDropTable(tokens []string) (*Result, error) {
-	if len(tokens) < 3 || strings.ToUpper(tokens[1]) != "TABLE" {
-		return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[1])
+	if len(tokens) < 2 || strings.ToUpper(tokens[1]) != "TABLE" {
+		if len(tokens) >= 2 {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[1])
+		}
+		if len(tokens) == 1 {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[0])
+		}
+		return nil, errNearGeneric()
 	}
 	idx := 2
 	ifExists := false
@@ -365,12 +400,18 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 	}
 
 	if idx >= len(tokens) || strings.ToUpper(tokens[idx]) != "VALUES" {
-		return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[idx])
+		if idx < len(tokens) {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[idx])
+		}
+		return nil, errors.New("OperationalError: incomplete input")
 	}
 	idx++
 
 	if idx >= len(tokens) || tokens[idx] != "(" {
-		return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[idx])
+		if idx < len(tokens) {
+			return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[idx])
+		}
+		return nil, errors.New("OperationalError: incomplete input")
 	}
 	idx++
 
@@ -625,7 +666,11 @@ func (db *DB) evalAggregates(projItems []string, tbl *Table, rows [][]Value) (*R
 
 		switch {
 		case strings.HasPrefix(u, "COUNT("):
-			inner := strings.TrimSpace(item[6 : len(item)-1])
+			inner, ok := innerFuncArg(item, 6)
+			if !ok {
+				return nil, errNearToken(item)
+			}
+			inner = strings.TrimSpace(inner)
 			if inner == "*" {
 				outRow = append(outRow, int64(len(rows)))
 			} else {
@@ -643,7 +688,11 @@ func (db *DB) evalAggregates(projItems []string, tbl *Table, rows [][]Value) (*R
 				}
 			}
 		case strings.HasPrefix(u, "SUM("):
-			inner := cleanIdentifier(strings.TrimSpace(item[4 : len(item)-1]))
+			raw, ok := innerFuncArg(item, 4)
+			if !ok {
+				return nil, errNearToken(item)
+			}
+			inner := cleanIdentifier(strings.TrimSpace(raw))
 			cIdx, found := tbl.ColIndex[strings.ToLower(inner)]
 			if !found || len(rows) == 0 {
 				outRow = append(outRow, nil)
@@ -663,7 +712,11 @@ func (db *DB) evalAggregates(projItems []string, tbl *Table, rows [][]Value) (*R
 				}
 			}
 		case strings.HasPrefix(u, "AVG("):
-			inner := cleanIdentifier(strings.TrimSpace(item[4 : len(item)-1]))
+			raw, ok := innerFuncArg(item, 4)
+			if !ok {
+				return nil, errNearToken(item)
+			}
+			inner := cleanIdentifier(strings.TrimSpace(raw))
 			cIdx, found := tbl.ColIndex[strings.ToLower(inner)]
 			if !found || len(rows) == 0 {
 				outRow = append(outRow, nil)
@@ -683,7 +736,11 @@ func (db *DB) evalAggregates(projItems []string, tbl *Table, rows [][]Value) (*R
 				}
 			}
 		case strings.HasPrefix(u, "MIN("):
-			inner := cleanIdentifier(strings.TrimSpace(item[4 : len(item)-1]))
+			raw, ok := innerFuncArg(item, 4)
+			if !ok {
+				return nil, errNearToken(item)
+			}
+			inner := cleanIdentifier(strings.TrimSpace(raw))
 			cIdx, found := tbl.ColIndex[strings.ToLower(inner)]
 			if !found || len(rows) == 0 {
 				outRow = append(outRow, nil)
@@ -697,7 +754,11 @@ func (db *DB) evalAggregates(projItems []string, tbl *Table, rows [][]Value) (*R
 				outRow = append(outRow, minVal)
 			}
 		case strings.HasPrefix(u, "MAX("):
-			inner := cleanIdentifier(strings.TrimSpace(item[4 : len(item)-1]))
+			raw, ok := innerFuncArg(item, 4)
+			if !ok {
+				return nil, errNearToken(item)
+			}
+			inner := cleanIdentifier(strings.TrimSpace(raw))
 			cIdx, found := tbl.ColIndex[strings.ToLower(inner)]
 			if !found || len(rows) == 0 {
 				outRow = append(outRow, nil)
@@ -947,9 +1008,15 @@ func resolveValue(tok string, params []Value, named map[string]Value, paramIdx *
 	}
 	if (strings.HasPrefix(tok, "'") && strings.HasSuffix(tok, "'")) ||
 		(strings.HasPrefix(tok, "\"") && strings.HasSuffix(tok, "\"")) {
+		if len(tok) < 2 {
+			return nil, fmt.Errorf("OperationalError: unrecognized token: %q", tok)
+		}
 		s := tok[1 : len(tok)-1]
 		s = strings.ReplaceAll(s, "''", "'")
 		return s, nil
+	}
+	if len(tok) == 1 && (tok[0] == '\'' || tok[0] == '"') {
+		return nil, fmt.Errorf("OperationalError: unrecognized token: %q", tok)
 	}
 	if i, err := strconv.ParseInt(tok, 10, 64); err == nil {
 		return i, nil
@@ -1086,22 +1153,36 @@ func matchLike(text, pattern string) bool {
 }
 
 func globMatch(str, pattern string) bool {
-	if pattern == "" {
-		return str == ""
+	si, pi := 0, 0
+	star := -1
+	sTmp := 0
+	for si < len(str) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == str[si]) {
+			si++
+			pi++
+			continue
+		}
+		if pi < len(pattern) && pattern[pi] == '*' {
+			for pi+1 < len(pattern) && pattern[pi+1] == '*' {
+				pi++
+			}
+			star = pi
+			sTmp = si
+			pi++
+			continue
+		}
+		if star != -1 {
+			sTmp++
+			si = sTmp
+			pi = star + 1
+			continue
+		}
+		return false
 	}
-	if pattern == "*" {
-		return true
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
 	}
-	if len(str) == 0 {
-		return strings.Trim(pattern, "*") == ""
-	}
-	if pattern[0] == '?' || pattern[0] == str[0] {
-		return globMatch(str[1:], pattern[1:])
-	}
-	if pattern[0] == '*' {
-		return globMatch(str[1:], pattern) || globMatch(str, pattern[1:])
-	}
-	return false
+	return pi == len(pattern)
 }
 
 func compareValues(a, b Value) int {
