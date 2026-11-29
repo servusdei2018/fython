@@ -163,7 +163,8 @@ def run_all():
     try:
         check_raises(TypeError, lambda: s.bind(123))
         s.close()
-        check_raises(OSError, lambda: s.fileno())
+        # CPython returns -1 for fileno() on a closed socket (no exception).
+        assert s.fileno() == -1
     finally:
         s.close()
 

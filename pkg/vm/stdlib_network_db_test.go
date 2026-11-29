@@ -303,6 +303,7 @@ def run_suite(db_name):
         {"name": "Charlie", "balance": 300.0},
         {"name": "Diana", "balance": 400.0},
     ])
+    conn.commit()
 
     # 3. Transaction rollback on exception inside with conn:
     caught = False

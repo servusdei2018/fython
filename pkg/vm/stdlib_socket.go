@@ -130,7 +130,7 @@ func (e *Engine) createSocketModule() val.Value {
 	mod.Dict.Set(val.InternString("SOL_SOCKET"), val.Int64Val(syscall.SOL_SOCKET))
 	mod.Dict.Set(val.InternString("SOL_TCP"), val.Int64Val(unix.IPPROTO_TCP))
 	mod.Dict.Set(val.InternString("SO_REUSEADDR"), val.Int64Val(syscall.SO_REUSEADDR))
-	mod.Dict.Set(val.InternString("SO_REUSEPORT"), val.Int64Val(0x0f))
+	mod.Dict.Set(val.InternString("SO_REUSEPORT"), val.Int64Val(syscall.SO_REUSEPORT))
 	mod.Dict.Set(val.InternString("SO_TYPE"), val.Int64Val(unix.SO_TYPE))
 	mod.Dict.Set(val.InternString("SO_ERROR"), val.Int64Val(unix.SO_ERROR))
 	mod.Dict.Set(val.InternString("SO_KEEPALIVE"), val.Int64Val(syscall.SO_KEEPALIVE))
@@ -138,6 +138,10 @@ func (e *Engine) createSocketModule() val.Value {
 	mod.Dict.Set(val.InternString("SO_RCVBUF"), val.Int64Val(syscall.SO_RCVBUF))
 	mod.Dict.Set(val.InternString("SO_SNDBUF"), val.Int64Val(syscall.SO_SNDBUF))
 	mod.Dict.Set(val.InternString("TCP_NODELAY"), val.Int64Val(syscall.TCP_NODELAY))
+	mod.Dict.Set(val.InternString("SOMAXCONN"), val.Int64Val(int64(unix.SOMAXCONN)))
+	mod.Dict.Set(val.InternString("MSG_PEEK"), val.Int64Val(int64(unix.MSG_PEEK)))
+	mod.Dict.Set(val.InternString("MSG_DONTWAIT"), val.Int64Val(int64(unix.MSG_DONTWAIT)))
+	mod.Dict.Set(val.InternString("MSG_NOSIGNAL"), val.Int64Val(int64(unix.MSG_NOSIGNAL)))
 
 	// Shutdown
 	mod.Dict.Set(val.InternString("SHUT_RD"), val.Int64Val(0))
@@ -146,49 +150,65 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// Special IP
 	mod.Dict.Set(val.InternString("INADDR_ANY"), val.Int64Val(0))
-	mod.Dict.Set(val.InternString("INADDR_BROADCAST"), val.Int64Val(-1))
+	mod.Dict.Set(val.InternString("INADDR_BROADCAST"), val.Int64Val(4294967295))
 	mod.Dict.Set(val.InternString("has_ipv6"), val.BoolVal(true))
 
-	const (
-		aiPassive     = 1
-		aiCanonname   = 2
-		aiNumerichost = 4
-		aiV4mapped    = 8
-		aiAll         = 16
-		aiAddrconfig  = 32
-		aiNumericserv = 1024
-	)
+	// AI / NI / EAI flags are OS-specific (darwin values differ from glibc).
+	aiPassive, aiCanonname, aiNumerichost := 1, 2, 4
+	aiV4mapped, aiAll, aiAddrconfig, aiNumericserv := 8, 16, 32, 1024
+	niNumerichost, niNumericserv, niNofqdn, niNamereqd, niDgram := 1, 2, 4, 8, 16
+	eaiAgain, eaiBadflags, eaiFail, eaiFamily := -3, -1, -4, -6
+	eaiMemory, eaiNodata, eaiNoname := -10, -5, -2
+	eaiService, eaiSocktype := -8, -7
+	if runtime.GOOS == "darwin" {
+		aiV4mapped, aiAll, aiAddrconfig, aiNumericserv = 2048, 256, 1024, 4096
+		niNumerichost, niNumericserv, niNofqdn, niNamereqd, niDgram = 2, 8, 1, 4, 16
+		eaiAgain, eaiBadflags, eaiFail, eaiFamily = 2, 3, 4, 5
+		eaiMemory, eaiNodata, eaiNoname = 6, 7, 8
+		eaiService, eaiSocktype = 9, 10
+	}
 
 	// AI / NI flags
-	mod.Dict.Set(val.InternString("AI_PASSIVE"), val.Int64Val(aiPassive))
-	mod.Dict.Set(val.InternString("AI_CANONNAME"), val.Int64Val(aiCanonname))
-	mod.Dict.Set(val.InternString("AI_NUMERICHOST"), val.Int64Val(aiNumerichost))
-	mod.Dict.Set(val.InternString("AI_V4MAPPED"), val.Int64Val(aiV4mapped))
-	mod.Dict.Set(val.InternString("AI_ALL"), val.Int64Val(aiAll))
-	mod.Dict.Set(val.InternString("AI_ADDRCONFIG"), val.Int64Val(aiAddrconfig))
-	mod.Dict.Set(val.InternString("AI_NUMERICSERV"), val.Int64Val(aiNumericserv))
+	mod.Dict.Set(val.InternString("AI_PASSIVE"), val.Int64Val(int64(aiPassive)))
+	mod.Dict.Set(val.InternString("AI_CANONNAME"), val.Int64Val(int64(aiCanonname)))
+	mod.Dict.Set(val.InternString("AI_NUMERICHOST"), val.Int64Val(int64(aiNumerichost)))
+	mod.Dict.Set(val.InternString("AI_V4MAPPED"), val.Int64Val(int64(aiV4mapped)))
+	mod.Dict.Set(val.InternString("AI_ALL"), val.Int64Val(int64(aiAll)))
+	mod.Dict.Set(val.InternString("AI_ADDRCONFIG"), val.Int64Val(int64(aiAddrconfig)))
+	mod.Dict.Set(val.InternString("AI_NUMERICSERV"), val.Int64Val(int64(aiNumericserv)))
 
-	mod.Dict.Set(val.InternString("NI_NUMERICHOST"), val.Int64Val(1))
-	mod.Dict.Set(val.InternString("NI_NUMERICSERV"), val.Int64Val(2))
-	mod.Dict.Set(val.InternString("NI_NOFQDN"), val.Int64Val(4))
-	mod.Dict.Set(val.InternString("NI_NAMEREQD"), val.Int64Val(8))
-	mod.Dict.Set(val.InternString("NI_DGRAM"), val.Int64Val(16))
+	mod.Dict.Set(val.InternString("NI_NUMERICHOST"), val.Int64Val(int64(niNumerichost)))
+	mod.Dict.Set(val.InternString("NI_NUMERICSERV"), val.Int64Val(int64(niNumericserv)))
+	mod.Dict.Set(val.InternString("NI_NOFQDN"), val.Int64Val(int64(niNofqdn)))
+	mod.Dict.Set(val.InternString("NI_NAMEREQD"), val.Int64Val(int64(niNamereqd)))
+	mod.Dict.Set(val.InternString("NI_DGRAM"), val.Int64Val(int64(niDgram)))
 
-	mod.Dict.Set(val.InternString("EAI_AGAIN"), val.Int64Val(2))
-	mod.Dict.Set(val.InternString("EAI_BADFLAGS"), val.Int64Val(3))
-	mod.Dict.Set(val.InternString("EAI_FAIL"), val.Int64Val(4))
-	mod.Dict.Set(val.InternString("EAI_FAMILY"), val.Int64Val(5))
-	mod.Dict.Set(val.InternString("EAI_MEMORY"), val.Int64Val(6))
-	mod.Dict.Set(val.InternString("EAI_NODATA"), val.Int64Val(7))
-	mod.Dict.Set(val.InternString("EAI_NONAME"), val.Int64Val(8))
-	mod.Dict.Set(val.InternString("EAI_SERVICE"), val.Int64Val(9))
-	mod.Dict.Set(val.InternString("EAI_SOCKTYPE"), val.Int64Val(10))
+	mod.Dict.Set(val.InternString("EAI_AGAIN"), val.Int64Val(int64(eaiAgain)))
+	mod.Dict.Set(val.InternString("EAI_BADFLAGS"), val.Int64Val(int64(eaiBadflags)))
+	mod.Dict.Set(val.InternString("EAI_FAIL"), val.Int64Val(int64(eaiFail)))
+	mod.Dict.Set(val.InternString("EAI_FAMILY"), val.Int64Val(int64(eaiFamily)))
+	mod.Dict.Set(val.InternString("EAI_MEMORY"), val.Int64Val(int64(eaiMemory)))
+	mod.Dict.Set(val.InternString("EAI_NODATA"), val.Int64Val(int64(eaiNodata)))
+	mod.Dict.Set(val.InternString("EAI_NONAME"), val.Int64Val(int64(eaiNoname)))
+	mod.Dict.Set(val.InternString("EAI_SERVICE"), val.Int64Val(int64(eaiService)))
+	mod.Dict.Set(val.InternString("EAI_SOCKTYPE"), val.Int64Val(int64(eaiSocktype)))
 
 	// Exceptions
+	socketGaiErrorType := val.MustNewType("gaierror", []*val.PyType{val.OSErrorType}, nil)
 	mod.Dict.Set(val.InternString("error"), val.TypeVal(val.OSErrorType))
 	mod.Dict.Set(val.InternString("herror"), val.TypeVal(val.OSErrorType))
-	mod.Dict.Set(val.InternString("gaierror"), val.TypeVal(val.OSErrorType))
+	mod.Dict.Set(val.InternString("gaierror"), val.TypeVal(socketGaiErrorType))
 	mod.Dict.Set(val.InternString("timeout"), val.TypeVal(val.TimeoutErrorType))
+
+	raiseGaierror := func(ctx *val.ExecContext, errnoNum int, msg string) val.Value {
+		full := "[Errno " + itoa(errnoNum) + "] " + msg
+		exc := val.NewException(socketGaiErrorType, full)
+		inst := exc.AsInstance()
+		inst.SetAttr(val.InternString("errno"), val.Int64Val(int64(errnoNum)))
+		inst.SetAttr(val.InternString("strerror"), val.NewStringVal(msg))
+		return exc
+	}
+	_ = raiseGaierror
 
 	// Timeout helpers
 	mod.Dict.Set(val.InternString("getdefaulttimeout"), val.NewModuleFuncVal("getdefaulttimeout", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -213,8 +233,12 @@ func (e *Engine) createSocketModule() val.Value {
 		case args[0].IsFloat64():
 			v := args[0].AsFloat64()
 			globalDefaultTimeout = &v
-		case args[0].IsInt64():
-			v := float64(args[0].AsInt64())
+		default:
+			n, ok := socketInt64(ctx, args[0], "timeout")
+			if !ok {
+				return val.NoneVal()
+			}
+			v := float64(n)
 			globalDefaultTimeout = &v
 		}
 		return val.NoneVal()
@@ -237,7 +261,7 @@ func (e *Engine) createSocketModule() val.Value {
 		host := args[0].AsString()
 		ips, err := net.LookupIP(host)
 		if err != nil {
-			ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+			ctx.Raise(raiseGaierror(ctx, eaiNoname, "Name or service not known"))
 			return val.NoneVal()
 		}
 		for _, ip := range ips {
@@ -245,7 +269,7 @@ func (e *Engine) createSocketModule() val.Value {
 				return val.NewStringVal(ip4.String())
 			}
 		}
-		ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+		ctx.Raise(raiseGaierror(ctx, eaiNoname, "Name or service not known"))
 		return val.NoneVal()
 	}))
 
@@ -269,20 +293,84 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// Byte order
 	mod.Dict.Set(val.InternString("htons"), val.NewModuleFuncVal("htons", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		x := uint16(args[0].AsInt64())
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "htons() takes 1 argument"))
+			return val.NoneVal()
+		}
+		n, ok := socketInt64(ctx, args[0], "htons()")
+		if !ok {
+			return val.NoneVal()
+		}
+		if n < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "Cannot convert negative int"))
+			return val.NoneVal()
+		}
+		if n > 0xFFFF {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "htons() argument out of range"))
+			return val.NoneVal()
+		}
+		x := uint16(n)
 		return val.Int64Val(int64((x >> 8) | (x << 8)))
 	}))
 	mod.Dict.Set(val.InternString("ntohs"), val.NewModuleFuncVal("ntohs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		x := uint16(args[0].AsInt64())
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "ntohs() takes 1 argument"))
+			return val.NoneVal()
+		}
+		n, ok := socketInt64(ctx, args[0], "ntohs()")
+		if !ok {
+			return val.NoneVal()
+		}
+		if n < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "Cannot convert negative int"))
+			return val.NoneVal()
+		}
+		if n > 0xFFFF {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "ntohs() argument out of range"))
+			return val.NoneVal()
+		}
+		x := uint16(n)
 		return val.Int64Val(int64((x >> 8) | (x << 8)))
 	}))
 	mod.Dict.Set(val.InternString("htonl"), val.NewModuleFuncVal("htonl", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		x := uint32(args[0].AsInt64())
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "htonl() takes 1 argument"))
+			return val.NoneVal()
+		}
+		n, ok := socketInt64(ctx, args[0], "htonl()")
+		if !ok {
+			return val.NoneVal()
+		}
+		if n < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "Cannot convert negative int"))
+			return val.NoneVal()
+		}
+		if n > 0xFFFFFFFF {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "htonl() argument out of range"))
+			return val.NoneVal()
+		}
+		x := uint32(n)
 		res := ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x & 0xFF0000) >> 8) | ((x >> 24) & 0xFF)
 		return val.Int64Val(int64(res))
 	}))
 	mod.Dict.Set(val.InternString("ntohl"), val.NewModuleFuncVal("ntohl", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		x := uint32(args[0].AsInt64())
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "ntohl() takes 1 argument"))
+			return val.NoneVal()
+		}
+		n, ok := socketInt64(ctx, args[0], "ntohl()")
+		if !ok {
+			return val.NoneVal()
+		}
+		if n < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "Cannot convert negative int"))
+			return val.NoneVal()
+		}
+		if n > 0xFFFFFFFF {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "ntohl() argument out of range"))
+			return val.NoneVal()
+		}
+		x := uint32(n)
 		res := ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x & 0xFF0000) >> 8) | ((x >> 24) & 0xFF)
 		return val.Int64Val(int64(res))
 	}))
@@ -322,7 +410,11 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "inet_pton() takes 2 arguments"))
 			return val.NoneVal()
 		}
-		af := int(args[0].AsInt64())
+		af64, ok := socketInt64(ctx, args[0], "family")
+		if !ok {
+			return val.NoneVal()
+		}
+		af := int(af64)
 		ipStr := args[1].AsString()
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
@@ -355,7 +447,11 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "inet_ntop() takes 2 arguments"))
 			return val.NoneVal()
 		}
-		af := int(args[0].AsInt64())
+		af64, ok := socketInt64(ctx, args[0], "family")
+		if !ok {
+			return val.NoneVal()
+		}
+		af := int(af64)
 		b := args[1].AsBytes().Data
 		switch af {
 		case syscall.AF_INET:
@@ -389,10 +485,10 @@ func (e *Engine) createSocketModule() val.Value {
 			host = args[0].AsString()
 		}
 
-		port := 0
-		if args[1].IsInt64() {
-			port = int(args[1].AsInt64())
-		} else if args[1].IsAnyString() {
+		var port int
+		switch {
+		case args[1].IsNone():
+		case args[1].IsAnyString():
 			pStr := args[1].AsString()
 			pInt, err := strconv.Atoi(pStr)
 			if err == nil {
@@ -411,28 +507,85 @@ func (e *Engine) createSocketModule() val.Value {
 					port = 0
 				}
 			}
+		default:
+			p64, ok := socketInt64(ctx, args[1], "port")
+			if !ok {
+				return val.NoneVal()
+			}
+			port = int(p64)
 		}
 
 		family := 0
 		if len(args) > 2 {
-			family = int(args[2].AsInt64())
+			f64, ok := socketInt64(ctx, args[2], "family")
+			if !ok {
+				return val.NoneVal()
+			}
+			family = int(f64)
 		}
 		sockType := 0
 		if len(args) > 3 {
-			sockType = int(args[3].AsInt64())
+			t64, ok := socketInt64(ctx, args[3], "type")
+			if !ok {
+				return val.NoneVal()
+			}
+			sockType = int(t64)
 		}
 		proto := 0
 		if len(args) > 4 {
-			proto = int(args[4].AsInt64())
+			p64, ok := socketInt64(ctx, args[4], "protocol")
+			if !ok {
+				return val.NoneVal()
+			}
+			proto = int(p64)
 		}
 		flags := 0
 		if len(args) > 5 {
-			flags = int(args[5].AsInt64())
+			f64, ok := socketInt64(ctx, args[5], "flags")
+			if !ok {
+				return val.NoneVal()
+			}
+			flags = int(f64)
+		}
+		if v, ok := kwArg(args, kwnames, "family"); ok && len(args)-len(kwnames) <= 2 {
+			f64, ok := socketInt64(ctx, v, "family")
+			if !ok {
+				return val.NoneVal()
+			}
+			family = int(f64)
+		}
+		if v, ok := kwArg(args, kwnames, "type"); ok && len(args)-len(kwnames) <= 3 {
+			t64, ok := socketInt64(ctx, v, "type")
+			if !ok {
+				return val.NoneVal()
+			}
+			sockType = int(t64)
+		}
+		if v, ok := kwArg(args, kwnames, "proto"); ok && len(args)-len(kwnames) <= 4 {
+			p64, ok := socketInt64(ctx, v, "protocol")
+			if !ok {
+				return val.NoneVal()
+			}
+			proto = int(p64)
+		}
+		if v, ok := kwArg(args, kwnames, "flags"); ok && len(args)-len(kwnames) <= 5 {
+			f64, ok := socketInt64(ctx, v, "flags")
+			if !ok {
+				return val.NoneVal()
+			}
+			flags = int(f64)
 		}
 
 		var results []val.Value
 
 		makeEntry := func(f, t, p int, ipStr string, port int) val.Value {
+			if p == 0 {
+				if t == syscall.SOCK_DGRAM {
+					p = 17 // IPPROTO_UDP
+				} else {
+					p = 6 // IPPROTO_TCP
+				}
+			}
 			var addrTuple val.Value
 			if f == syscall.AF_INET6 {
 				addrTuple = val.NewTupleVal(
@@ -512,7 +665,7 @@ func (e *Engine) createSocketModule() val.Value {
 		// Hostname resolution
 		ips, err := net.LookupIP(host)
 		if err != nil {
-			ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+			ctx.Raise(raiseGaierror(ctx, eaiNoname, "Name or service not known"))
 			return val.NoneVal()
 		}
 
@@ -535,30 +688,19 @@ func (e *Engine) createSocketModule() val.Value {
 		return val.NewListVal(results...)
 	}))
 
-	toInt64 := func(v val.Value) int64 {
-		if v.IsInt64() {
-			return v.AsInt64()
-		}
-		if v.IsBool() {
-			if v.AsBool() {
-				return 1
-			}
-			return 0
-		}
-		if v.IsInstance() {
-			inst := v.AsInstance()
-			if len(inst.Slots) > 0 && inst.Slots[0].IsInt64() {
-				return inst.Slots[0].AsInt64()
-			}
-			if valVal, ok := inst.GetAttr(val.InternString("_value_")); ok && valVal.IsInt64() {
-				return valVal.AsInt64()
-			}
-		}
-		return 0
-	}
-
 	// Helper functions to parse and format addresses
 	pyToSockaddr := func(ctx *val.ExecContext, family int, addrVal val.Value) (syscall.Sockaddr, bool) {
+		coercePort := func(v val.Value) (int, bool) {
+			p64, ok := socketInt64(ctx, v, "port")
+			if !ok {
+				return 0, false
+			}
+			if p64 < 0 || p64 > 65535 {
+				ctx.Raise(val.NewException(val.OverflowErrorType, "port must be 0-65535"))
+				return 0, false
+			}
+			return int(p64), true
+		}
 		if family == syscall.AF_UNIX {
 			return &syscall.SockaddrUnix{Name: addrVal.AsString()}, true
 		}
@@ -577,8 +719,15 @@ func (e *Engine) createSocketModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET address must be a tuple (host, port)"))
 				return nil, false
 			}
+			if !items[0].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET address host must be str, not "+typeNameOf(items[0])))
+				return nil, false
+			}
 			hostStr := items[0].AsString()
-			port := int(toInt64(items[1]))
+			port, ok := coercePort(items[1])
+			if !ok {
+				return nil, false
+			}
 			var ip [4]byte
 			if hostStr == "" || hostStr == "0.0.0.0" || hostStr == "INADDR_ANY" {
 				ip = [4]byte{0, 0, 0, 0}
@@ -587,14 +736,14 @@ func (e *Engine) createSocketModule() val.Value {
 				if p == nil {
 					ips, err := net.LookupIP(hostStr)
 					if err != nil || len(ips) == 0 {
-						ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+						ctx.Raise(raiseGaierror(ctx, eaiNoname, "Name or service not known"))
 						return nil, false
 					}
 					p = ips[0]
 				}
 				p4 := p.To4()
 				if p4 == nil {
-					ctx.Raise(val.NewException(val.OSErrorType, "[Errno -2] Name or service not known"))
+					ctx.Raise(raiseGaierror(ctx, eaiNoname, "Name or service not known"))
 					return nil, false
 				}
 				copy(ip[:], p4)
@@ -616,11 +765,22 @@ func (e *Engine) createSocketModule() val.Value {
 				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET6 address must be a tuple"))
 				return nil, false
 			}
+			if !items[0].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "AF_INET6 address host must be str, not "+typeNameOf(items[0])))
+				return nil, false
+			}
 			hostStr := items[0].AsString()
-			port := int(toInt64(items[1]))
+			port, ok := coercePort(items[1])
+			if !ok {
+				return nil, false
+			}
 			var zone uint32
 			if len(items) > 3 {
-				zone = uint32(toInt64(items[3]))
+				z64, ok := socketInt64(ctx, items[3], "scope_id")
+				if !ok {
+					return nil, false
+				}
+				zone = uint32(z64)
 			}
 			var ip [16]byte
 			p := net.ParseIP(hostStr)
@@ -763,23 +923,53 @@ func (e *Engine) createSocketModule() val.Value {
 			return val.NoneVal()
 		}
 		self := args[0]
+		pargs := posArgs(args, kwnames) // [self, positional...]
 
-		family := syscall.AF_INET
-		if len(args) > 1 && !args[1].IsNone() {
-			family = int(toInt64(args[1]))
+		getSockArg := func(idx int, name string) (val.Value, bool) {
+			if len(pargs) > idx {
+				if _, isKw := kwArg(args, kwnames, name); isKw {
+					ctx.Raise(val.NewException(val.TypeErrorType, "socket() got multiple values for argument '"+name+"'"))
+					return val.NoneVal(), false
+				}
+				return pargs[idx], true
+			}
+			if v, ok := kwArg(args, kwnames, name); ok {
+				return v, true
+			}
+			return val.NoneVal(), false
 		}
-		typ := syscall.SOCK_STREAM
-		if len(args) > 2 && !args[2].IsNone() {
-			typ = int(toInt64(args[2]))
+		coerceSockArg := func(idx int, name string, dflt int) (int, bool) {
+			v, present := getSockArg(idx, name)
+			if !present || v.IsNone() {
+				return dflt, true
+			}
+			n, ok := socketInt64(ctx, v, name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
 		}
-		proto := 0
-		if len(args) > 3 && !args[3].IsNone() {
-			proto = int(toInt64(args[3]))
+
+		family, ok := coerceSockArg(1, "family", syscall.AF_INET)
+		if !ok {
+			return val.NoneVal()
+		}
+		typ, ok := coerceSockArg(2, "type", syscall.SOCK_STREAM)
+		if !ok {
+			return val.NoneVal()
+		}
+		proto, ok := coerceSockArg(3, "proto", 0)
+		if !ok {
+			return val.NoneVal()
 		}
 
 		var fileno *int
-		if len(args) > 4 && !args[4].IsNone() {
-			f := int(toInt64(args[4]))
+		if v, present := getSockArg(4, "fileno"); present && !v.IsNone() {
+			f64, ok := socketInt64(ctx, v, "fileno")
+			if !ok {
+				return val.NoneVal()
+			}
+			f := int(f64)
 			fileno = &f
 		}
 
@@ -837,11 +1027,26 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// fileno
 	socketTypeDict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		st, ok := getSockState(ctx, args[0])
-		if !ok {
+		if len(args) < 1 || !args[0].IsInstance() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor 'fileno' of 'socket' object needs an argument"))
 			return val.NoneVal()
 		}
-		return val.Int64Val(int64(st.fd))
+		id, ok := socketNativeIDOf(args[0])
+		if !ok {
+			return val.Int64Val(-1)
+		}
+		if v, ok := socketByID.Load(id); ok {
+			st := v.(*socketState)
+			st.mu.Lock()
+			closed := st.closed
+			fd := st.fd
+			st.mu.Unlock()
+			if closed {
+				return val.Int64Val(-1)
+			}
+			return val.Int64Val(int64(fd))
+		}
+		return val.Int64Val(-1)
 	}))
 
 	// bind
@@ -873,7 +1078,11 @@ func (e *Engine) createSocketModule() val.Value {
 		}
 		backlog := 128
 		if len(args) > 1 && !args[1].IsNone() {
-			backlog = int(toInt64(args[1]))
+			b64, ok := socketInt64(ctx, args[1], "backlog")
+			if !ok {
+				return val.NoneVal()
+			}
+			backlog = int(b64)
 		}
 		err := syscall.Listen(st.fd, backlog)
 		if err != nil {
@@ -1106,7 +1315,11 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		bufSize := int(toInt64(args[1]))
+		bufSize64, ok := socketInt64(ctx, args[1], "bufsize")
+		if !ok {
+			return val.NoneVal()
+		}
+		bufSize := int(bufSize64)
 		if bufSize < 0 {
 			ctx.Raise(val.NewException(val.ValueErrorType, "negative buffersize in recv"))
 			return val.NoneVal()
@@ -1160,7 +1373,15 @@ func (e *Engine) createSocketModule() val.Value {
 		}
 
 		if len(args) > 2 && !args[2].IsNone() {
-			nbytes := int(toInt64(args[2]))
+			nb64, ok := socketInt64(ctx, args[2], "nbytes")
+			if !ok {
+				return val.NoneVal()
+			}
+			nbytes := int(nb64)
+			if nbytes < 0 {
+				ctx.Raise(val.NewException(val.ValueErrorType, "negative buffersize in recv_into"))
+				return val.NoneVal()
+			}
 			if nbytes < len(target) {
 				target = target[:nbytes]
 			}
@@ -1232,13 +1453,39 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		bufSize := int(toInt64(args[1]))
+		bufSize64, ok := socketInt64(ctx, args[1], "bufsize")
+		if !ok {
+			return val.NoneVal()
+		}
+		bufSize := int(bufSize64)
+		if bufSize < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "negative buffersize in recvfrom"))
+			return val.NoneVal()
+		}
 		buf := make([]byte, bufSize)
-		n, sa, err := syscall.Recvfrom(st.fd, buf, 0)
-		if err != nil {
+		for {
+			n, sa, err := syscall.Recvfrom(st.fd, buf, 0)
+			if err == nil {
+				return val.NewTupleVal(val.NewBytesVal(buf[:n]), sockaddrToPy(sa))
+			}
+			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+				if st.getTimeout() == 0 {
+					ctx.Raise(val.NewException(val.BlockingIOErrorType, "[Errno 11] Resource temporarily unavailable"))
+					return val.NoneVal()
+				} else if st.getTimeout() > 0 {
+					waitErr := waitReady(st.fd, false, st.getTimeout())
+					if waitErr == syscall.ETIMEDOUT {
+						ctx.Raise(val.NewException(val.TimeoutErrorType, "timed out"))
+						return val.NoneVal()
+					}
+					if waitErr != nil {
+						return raiseOSError(ctx, waitErr, "")
+					}
+					continue
+				}
+			}
 			return raiseOSError(ctx, err, "")
 		}
-		return val.NewTupleVal(val.NewBytesVal(buf[:n]), sockaddrToPy(sa))
 	}))
 
 	// settimeout
@@ -1254,8 +1501,12 @@ func (e *Engine) createSocketModule() val.Value {
 			var t float64
 			if args[1].IsFloat64() {
 				t = args[1].AsFloat64()
-			} else if args[1].IsInt64() {
-				t = float64(args[1].AsInt64())
+			} else {
+				n, ok := socketInt64(ctx, args[1], "timeout")
+				if !ok {
+					return val.NoneVal()
+				}
+				t = float64(n)
 			}
 			st.setTimeout(t)
 			_ = syscall.SetNonblock(st.fd, true)
@@ -1314,17 +1565,29 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		level := int(toInt64(args[1]))
-		opt := int(toInt64(args[2]))
-		if args[3].IsInt64() || args[3].IsBool() {
-			val := int(toInt64(args[3]))
-			err := syscall.SetsockoptInt(st.fd, level, opt, val)
+		level64, ok := socketInt64(ctx, args[1], "level")
+		if !ok {
+			return val.NoneVal()
+		}
+		level := int(level64)
+		opt64, ok := socketInt64(ctx, args[2], "option")
+		if !ok {
+			return val.NoneVal()
+		}
+		opt := int(opt64)
+		if args[3].IsBytes() {
+			b := args[3].AsBytes().Data
+			err := syscall.SetsockoptString(st.fd, level, opt, string(b))
 			if err != nil {
 				return raiseOSError(ctx, err, "")
 			}
-		} else if args[3].IsBytes() {
-			b := args[3].AsBytes().Data
-			err := syscall.SetsockoptString(st.fd, level, opt, string(b))
+		} else {
+			v64, ok := socketInt64(ctx, args[3], "value")
+			if !ok {
+				return val.NoneVal()
+			}
+			val := int(v64)
+			err := syscall.SetsockoptInt(st.fd, level, opt, val)
 			if err != nil {
 				return raiseOSError(ctx, err, "")
 			}
@@ -1342,8 +1605,16 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		level := int(toInt64(args[1]))
-		opt := int(toInt64(args[2]))
+		level64, ok := socketInt64(ctx, args[1], "level")
+		if !ok {
+			return val.NoneVal()
+		}
+		level := int(level64)
+		opt64, ok := socketInt64(ctx, args[2], "option")
+		if !ok {
+			return val.NoneVal()
+		}
+		opt := int(opt64)
 		v, err := syscall.GetsockoptInt(st.fd, level, opt)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
@@ -1387,7 +1658,11 @@ func (e *Engine) createSocketModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		how := int(toInt64(args[1]))
+		how64, ok := socketInt64(ctx, args[1], "how")
+		if !ok {
+			return val.NoneVal()
+		}
+		how := int(how64)
 		err := syscall.Shutdown(st.fd, how)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
@@ -1445,13 +1720,25 @@ func (e *Engine) createSocketModule() val.Value {
 		typ := syscall.SOCK_STREAM
 		proto := 0
 		if len(args) > 0 {
-			family = int(toInt64(args[0]))
+			f64, ok := socketInt64(ctx, args[0], "family")
+			if !ok {
+				return val.NoneVal()
+			}
+			family = int(f64)
 		}
 		if len(args) > 1 {
-			typ = int(toInt64(args[1]))
+			t64, ok := socketInt64(ctx, args[1], "type")
+			if !ok {
+				return val.NoneVal()
+			}
+			typ = int(t64)
 		}
 		if len(args) > 2 {
-			proto = int(toInt64(args[2]))
+			p64, ok := socketInt64(ctx, args[2], "protocol")
+			if !ok {
+				return val.NoneVal()
+			}
+			proto = int(p64)
 		}
 		fds, err := syscall.Socketpair(family, typ, proto)
 		if err != nil {
@@ -1487,7 +1774,11 @@ func (e *Engine) createSocketModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "dup() takes 1 argument"))
 			return val.NoneVal()
 		}
-		fd := int(toInt64(args[0]))
+		fd64, ok := socketInt64(ctx, args[0], "fileno")
+		if !ok {
+			return val.NoneVal()
+		}
+		fd := int(fd64)
 		nfd, err := syscall.Dup(fd)
 		if err != nil {
 			return raiseOSError(ctx, err, "")

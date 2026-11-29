@@ -50,6 +50,45 @@ func intOf(ctx *val.ExecContext, v val.Value) (int64, bool) {
 	return 0, false
 }
 
+//go:noinline
+func socketInt64(ctx *val.ExecContext, v val.Value, what string) (int64, bool) {
+	if v.IsInt64() || v.IsBool() {
+		return v.AsInt64(), true
+	}
+	if v.IsInstance() {
+		inst := v.AsInstance()
+		if len(inst.Slots) > 0 && (inst.Slots[0].IsInt64() || inst.Slots[0].IsBool()) {
+			return inst.Slots[0].AsInt64(), true
+		}
+		if vv, ok := inst.GetAttr(val.InternString("_value_")); ok && (vv.IsInt64() || vv.IsBool()) {
+			return vv.AsInt64(), true
+		}
+		// IntEnum / IntFlag via __index__
+		if t := v.Type(); t != nil {
+			if fn, _, ok := t.LookupMRO(val.InternString("__index__")); ok && ctx != nil {
+				r := ctx.Invoke1(fn, v)
+				if ctx.HasException() {
+					return 0, false
+				}
+				if r.IsInt64() || r.IsBool() {
+					return r.AsInt64(), true
+				}
+			}
+		}
+	}
+	// BigInt with range check
+	if v.Type() == val.BigIntType {
+		bi := val.ToBigInt(v)
+		if bi.IsInt64() {
+			return bi.Int64(), true
+		}
+		ctx.Raise(val.NewException(val.OverflowErrorType, "Python int too large to convert to C long"))
+		return 0, false
+	}
+	ctx.Raise(val.NewException(val.TypeErrorType, what+" must be int, not "+typeNameOf(v)))
+	return 0, false
+}
+
 // pathArg converts a str, bytes or os.PathLike value into a Go string.
 func pathArg(ctx *val.ExecContext, v val.Value) string {
 	switch {
