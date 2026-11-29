@@ -740,6 +740,13 @@ func (v Value) isTruthySlowCtx(ctx *ExecContext) bool {
 	if v.ptr == nil || v.ptr == &tagNone {
 		return false
 	}
+	if v.ptr.Kind == KindWeakProxy {
+		t, ok := weakProxyGetTarget(ctx, v)
+		if !ok {
+			return false
+		}
+		return t.IsTruthyCtx(ctx)
+	}
 	if v.ptr == &tagInlineStr {
 		return (v.num & 0xFF) != 0
 	}
@@ -1234,6 +1241,20 @@ func hashFrozenSet(s *PySet) uint32 {
 
 //go:noinline
 func hashValueSlowCtx(ctx *ExecContext, v Value) (uint32, Value, bool) {
+	if v.ptr != nil && v.ptr.Kind == KindWeakRef {
+		h64, exc, ok := weakRefPythonHash(ctx, v)
+		if !ok {
+			return 0, exc, false
+		}
+		return mix64To32(uint64(h64)), Value{}, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindWeakProxy {
+		tpName := "ProxyType"
+		if v.ptr.Type != nil && v.ptr.Type.Name != "" {
+			tpName = v.ptr.Type.Name
+		}
+		return 0, NewTypeError("unhashable type: '" + tpName + "'"), false
+	}
 	if v.IsAnyString() {
 		return HashString(v.AsString()), Value{}, true
 	}

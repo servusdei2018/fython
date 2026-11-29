@@ -1,126 +1,560 @@
 package vm
 
 import (
+	"fmt"
+	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 	"weak"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
-type weakCleanupData struct {
-	engine   *Engine
-	addr     uintptr
-	ref      *val.PyWeakRef
-	refVal   val.Value
-	callback val.Value
+type weakKeyBucket struct {
+	dict *val.PyDict
+	key  val.Value
+	ref  *val.PyWeakRef
 }
 
-type dictCleanupArg struct {
+type weakValueBucket struct {
 	dict *val.PyDict
 	key  val.Value
 }
 
-type finalizeCleanupArg struct {
-	engine   *Engine
-	selfVal  val.Value
-	aliveKey val.Value
-	fnVal    val.Value
+type weakSetBucket struct {
+	dict *val.PyDict
+	key  val.Value
 }
 
-func onWeakRefCleanup(d *weakCleanupData) {
-	d.ref.IsDead.Store(true)
-	unregisterWeakRef(d.addr, d.ref)
-	if !d.callback.IsNone() {
-		go func() {
-			vm := d.engine.AcquireVM()
-			defer d.engine.ReleaseVM(vm)
-			vm.Vectorcall(d.callback, []val.Value{d.refVal}, nil)
-		}()
-	}
+type weakFinalizerRec struct {
+	self         val.Value
+	selfAddr     uintptr
+	referentAddr uintptr
+	objWP        weak.Pointer[val.ObjectHeader]
+	fn           val.Value
+	fnArgs       []val.Value
+	fnKwnames    []val.Value
+	alive        atomic.Bool
+	atexit       atomic.Bool
 }
 
-func onWeakProxyCleanup(d *weakCleanupData) {
-	if !d.callback.IsNone() {
-		go func() {
-			vm := d.engine.AcquireVM()
-			defer d.engine.ReleaseVM(vm)
-			vm.Vectorcall(d.callback, []val.Value{d.refVal}, nil)
-		}()
-	}
+type weakReferentEntry struct {
+	wp        weak.Pointer[val.ObjectHeader]
+	canonical weak.Pointer[val.PyWeakRef]
+	refs      []weak.Pointer[val.PyWeakRef]
+	proxies   []weak.Pointer[val.PyWeakProxy]
+	methods   []weak.Pointer[val.ObjectHeader]
+	keyB      []weakKeyBucket
+	valB      []weakValueBucket
+	setB      []weakSetBucket
+	finals    []*weakFinalizerRec
+	engine    *Engine
 }
 
-func onDictCleanup(arg dictCleanupArg) {
-	arg.dict.Delete(arg.key)
-}
-
-func onFinalizeCleanup(arg finalizeCleanupArg) {
-	vm := arg.engine.AcquireVM()
-	defer arg.engine.ReleaseVM(vm)
-	isAlive := val.GetAttrCtx(&vm.execCtx, arg.selfVal, arg.aliveKey)
-	if isAlive.IsBool() && isAlive.AsBool() {
-		val.SetAttrCtx(&vm.execCtx, arg.selfVal, arg.aliveKey, val.BoolVal(false))
-		vm.Vectorcall(arg.fnVal, nil, nil)
-	}
+type referentCleanupArg struct {
+	addr  uintptr
+	entry *weakReferentEntry
+	eng   *Engine
 }
 
 var (
-	weakrefRegistryMu sync.RWMutex
-	weakrefRegistry   = make(map[uintptr][]*val.PyWeakRef)
-
+	weakReferentMu          sync.RWMutex
+	weakReferents           = make(map[uintptr]*weakReferentEntry)
+	weakFinalBySelf         = make(map[uintptr]*weakFinalizerRec)
 	weakrefTypesOnce        sync.Once
 	WeakKeyDictionaryType   *val.PyType
 	WeakValueDictionaryType *val.PyType
 	WeakSetType             *val.PyType
 	FinalizeType            *val.PyType
+	WeakMethodType          *val.PyType
 )
 
-func registerWeakRef(addr uintptr, ref *val.PyWeakRef) {
-	if addr == 0 {
-		return
+func isWeakrefableValue(v val.Value) bool {
+	if v.IsNone() || v.IsBool() || v.IsInt64() || v.IsFloat64() || v.IsInlineStr() {
+		return false
 	}
-	weakrefRegistryMu.Lock()
-	weakrefRegistry[addr] = append(weakrefRegistry[addr], ref)
-	weakrefRegistryMu.Unlock()
+	k := v.Kind()
+	tp := v.Type()
+	switch k {
+	case val.KindBigInt, val.KindComplex:
+		if tp == val.BigIntType || tp == val.ComplexType || tp == val.BoolType || tp == val.IntType || tp == val.FloatType {
+			return false
+		}
+	case val.KindString:
+		if tp == val.StrType {
+			return false
+		}
+	case val.KindBytes:
+		if tp == val.BytesType {
+			return false
+		}
+	case val.KindByteArray:
+		if tp == val.ByteArrayType {
+			return false
+		}
+	case val.KindTuple:
+		if tp == val.TupleType {
+			return false
+		}
+	case val.KindList:
+		if tp == val.ListType {
+			return false
+		}
+	case val.KindDict:
+		if tp == val.DictType {
+			return false
+		}
+	case val.KindRange, val.KindSlice, val.KindEllipsis, val.KindNotImplemented:
+		return false
+	case val.KindSet:
+		if tp == val.SetType || tp == val.FrozenSetType {
+			return true
+		}
+	case val.KindType:
+		return true
+	case val.KindFunction, val.KindBuiltinFunc, val.KindBoundMethod, val.KindModule:
+		return true
+	case val.KindWeakRef, val.KindWeakProxy:
+		return false
+	}
+	if tp == nil {
+		return false
+	}
+	if tp.Flags&val.FlagHeapType == 0 {
+		if tp == val.ObjectType || tp == val.NoneType || tp == val.BoolType || tp == val.IntType || tp == val.FloatType || tp == val.StrType || tp == val.BytesType || tp == val.ByteArrayType || tp == val.TupleType || tp == val.ListType || tp == val.DictType {
+			return false
+		}
+		if tp == val.SetType || tp == val.FrozenSetType || tp == val.TypeType || tp == val.FunctionType || tp == val.BuiltinFuncType || tp == val.BoundMethodType || tp == val.ModuleType {
+			return true
+		}
+		if tp.Flags&val.FlagForbidDynamicAttrs == 0 {
+			return true
+		}
+		return false
+	}
+	hasWeakrefInMRO := false
+	for _, b := range tp.MRO {
+		if b == nil || b.Dict == nil {
+			continue
+		}
+		if sv, ok := b.Dict.Get(val.DunderSlots); ok {
+			var names []string
+			switch {
+			case sv.IsAnyString():
+				names = append(names, sv.AsString())
+			case sv.IsTuple():
+				for _, it := range sv.AsTuple().Items {
+					if it.IsAnyString() {
+						names = append(names, it.AsString())
+					}
+				}
+			case sv.IsList():
+				for _, it := range sv.AsList().Items {
+					if it.IsAnyString() {
+						names = append(names, it.AsString())
+					}
+				}
+			}
+			for _, n := range names {
+				if n == "__weakref__" {
+					hasWeakrefInMRO = true
+				}
+			}
+		}
+	}
+	if hasWeakrefInMRO {
+		return true
+	}
+	if tp.Dict != nil {
+		if _, ok := tp.Dict.Get(val.DunderSlots); ok {
+			return false
+		}
+	}
+	for _, b := range tp.MRO {
+		if b == val.IntType || b == val.BytesType || b == val.TupleType {
+			return false
+		}
+	}
+	return true
 }
 
-func unregisterWeakRef(addr uintptr, ref *val.PyWeakRef) {
-	if addr == 0 {
+func weakrefTypeName(v val.Value) string {
+	if tp := v.Type(); tp != nil {
+		return tp.Name
+	}
+	return "object"
+}
+
+func ensureReferentEntry(hdr *val.ObjectHeader, e *Engine) (*weakReferentEntry, uintptr) {
+	addr := uintptr(unsafe.Pointer(hdr))
+	weakReferentMu.RLock()
+	en := weakReferents[addr]
+	weakReferentMu.RUnlock()
+	if en != nil && en.wp.Value() == hdr {
+		return en, addr
+	}
+	weakReferentMu.Lock()
+	defer weakReferentMu.Unlock()
+	if en = weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+		return en, addr
+	}
+	en = &weakReferentEntry{engine: e}
+	en.wp = weak.Make(hdr)
+	weakReferents[addr] = en
+	runtime.AddCleanup(hdr, onReferentDeath, referentCleanupArg{addr: addr, entry: en, eng: e})
+	return en, addr
+}
+
+func onReferentDeath(arg referentCleanupArg) {
+	weakReferentMu.Lock()
+	cur := weakReferents[arg.addr]
+	if cur != arg.entry {
+		weakReferentMu.Unlock()
 		return
 	}
-	weakrefRegistryMu.Lock()
-	defer weakrefRegistryMu.Unlock()
-	refs := weakrefRegistry[addr]
+	delete(weakReferents, arg.addr)
+	type cbItem struct {
+		cb val.Value
+		rv val.Value
+	}
+	var cbs []cbItem
+	for _, wp := range arg.entry.refs {
+		if r := wp.Value(); r != nil {
+			if !r.IsDead.Load() {
+				r.IsDead.Store(true)
+				if !r.Callback.IsNone() {
+					cbs = append(cbs, cbItem{cb: r.Callback, rv: val.NewWeakRefVal(r)})
+				}
+			}
+		}
+	}
+	if canon := arg.entry.canonical.Value(); canon != nil {
+		if !canon.IsDead.Load() {
+			canon.IsDead.Store(true)
+			if !canon.Callback.IsNone() {
+				cbs = append(cbs, cbItem{cb: canon.Callback, rv: val.NewWeakRefVal(canon)})
+			}
+		}
+	}
+	for _, kb := range arg.entry.keyB {
+		if kb.ref != nil && !kb.ref.IsDead.Load() {
+			kb.ref.IsDead.Store(true)
+		}
+	}
+	type pcbItem struct {
+		cb val.Value
+		pv val.Value
+	}
+	var pcbs []pcbItem
+	for _, wp := range arg.entry.proxies {
+		if p := wp.Value(); p != nil {
+			if !p.Callback.IsNone() {
+				pcbs = append(pcbs, pcbItem{cb: p.Callback, pv: val.NewWeakProxyVal(p)})
+			}
+		}
+	}
+	type methodCb struct {
+		cb val.Value
+		wm val.Value
+	}
+	var methodCbs []methodCb
+	// WeakMethod callbacks: fire once when either func or self dies.
+	for _, wmWP := range arg.entry.methods {
+		wmHdr := wmWP.Value()
+		if wmHdr == nil {
+			continue
+		}
+		wmVal := val.ObjectVal(wmHdr)
+		inst, ok := wmVal.AsInstance(), true
+		_ = inst
+		_ = ok
+		// Retrieve callback and func/self refs without needing ExecContext.
+		var cbVal val.Value
+		var fRefVal, sRefVal val.Value
+		if inst := wmVal.AsInstance(); inst != nil {
+			if v, ok := inst.GetAttr(val.InternString("_cb")); ok {
+				cbVal = v
+			} else {
+				cbVal = val.NoneVal()
+			}
+			if v, ok := inst.GetAttr(val.InternString("_func_ref")); ok {
+				fRefVal = v
+			}
+			if v, ok := inst.GetAttr(val.InternString("_self_ref")); ok {
+				sRefVal = v
+			}
+		} else {
+			continue
+		}
+		if cbVal.IsNone() {
+			continue
+		}
+		// Remove wm from the other referent's method list to ensure once-only.
+		for _, rv := range []val.Value{fRefVal, sRefVal} {
+			if !rv.IsWeakRef() {
+				continue
+			}
+			otherHdr := rv.AsWeakRef().WP.Value()
+			if otherHdr == nil || otherHdr == arg.entry.wp.Value() {
+				continue
+			}
+			otherAddr := uintptr(unsafe.Pointer(otherHdr))
+			if otherEn := weakReferents[otherAddr]; otherEn != nil && otherEn.wp.Value() == otherHdr {
+				n := 0
+				for _, owp := range otherEn.methods {
+					if owp.Value() != wmHdr {
+						otherEn.methods[n] = owp
+						n++
+					}
+				}
+				otherEn.methods = otherEn.methods[:n]
+			}
+		}
+		methodCbs = append(methodCbs, methodCb{cb: cbVal, wm: wmVal})
+	}
+	keyB := append([]weakKeyBucket(nil), arg.entry.keyB...)
+	valB := append([]weakValueBucket(nil), arg.entry.valB...)
+	setB := append([]weakSetBucket(nil), arg.entry.setB...)
+	finals := append([]*weakFinalizerRec(nil), arg.entry.finals...)
+	for _, f := range finals {
+		delete(weakFinalBySelf, f.selfAddr)
+	}
+	weakReferentMu.Unlock()
+	for _, kb := range keyB {
+		if kb.dict != nil {
+			kb.dict.Delete(kb.key)
+		}
+	}
+	for _, vb := range valB {
+		if vb.dict != nil {
+			vb.dict.Delete(vb.key)
+		}
+	}
+	for _, sb := range setB {
+		if sb.dict != nil {
+			sb.dict.Delete(sb.key)
+		}
+	}
+	eng := arg.eng
+	if eng == nil {
+		eng = arg.entry.engine
+	}
+	if eng == nil {
+		return
+	}
+	for _, c := range cbs {
+		vm := eng.AcquireVM()
+		vm.Vectorcall(c.cb, []val.Value{c.rv}, nil)
+		if vm.execCtx.HasException() {
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			reportWeakCallbackError(vm, exc, c.rv, "Exception ignored while calling weakref callback")
+		}
+		eng.ReleaseVM(vm)
+	}
+	for _, c := range pcbs {
+		vm := eng.AcquireVM()
+		vm.Vectorcall(c.cb, []val.Value{c.pv}, nil)
+		if vm.execCtx.HasException() {
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			reportWeakCallbackError(vm, exc, c.pv, "Exception ignored while calling weakref callback")
+		}
+		eng.ReleaseVM(vm)
+	}
+	for _, m := range methodCbs {
+		vm := eng.AcquireVM()
+		vm.Vectorcall(m.cb, []val.Value{m.wm}, nil)
+		if vm.execCtx.HasException() {
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			reportWeakCallbackError(vm, exc, m.wm, "Exception ignored while calling weakref callback")
+		}
+		eng.ReleaseVM(vm)
+	}
+	for _, f := range finals {
+		if !f.alive.CompareAndSwap(true, false) {
+			continue
+		}
+		vm := eng.AcquireVM()
+		var kwNames []val.Value
+		var fullArgs []val.Value
+		fullArgs = append(fullArgs, f.fnArgs...)
+		if len(f.fnKwnames) > 0 {
+			for i := 0; i+1 < len(f.fnKwnames); i += 2 {
+				kwNames = append(kwNames, f.fnKwnames[i])
+				fullArgs = append(fullArgs, f.fnKwnames[i+1])
+			}
+		}
+		vm.Vectorcall(f.fn, fullArgs, kwNames)
+		if vm.execCtx.HasException() {
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			reportWeakCallbackError(vm, exc, f.self, "Exception ignored while calling weakref.finalize")
+		}
+		eng.ReleaseVM(vm)
+	}
+}
+
+func reportWeakCallbackError(vm *VM, exc val.Value, obj val.Value, prefix string) {
+	if sysVal, ok := vm.modules.Get(nameSys); ok && sysVal.IsModule() {
+		if hook := val.GetAttrCtx(&vm.execCtx, sysVal, val.InternString("unraisablehook")); !hook.IsNone() && !hook.IsUnbound() {
+			if hook.IsFunction() {
+				excType := exc.Type()
+				var typeVal val.Value
+				if excType != nil {
+					typeVal = val.TypeVal(excType)
+				} else {
+					typeVal = val.NoneVal()
+				}
+				if hookTypeVal, ok := sysVal.AsModule().Dict.Get(val.InternString("UnraisableHookArgs")); ok {
+					hookArgs := vm.Vectorcall(hookTypeVal, []val.Value{typeVal, exc, val.NoneVal(), val.NewStringVal(prefix), obj}, nil)
+					if !vm.execCtx.HasException() {
+						vm.Vectorcall(hook, []val.Value{hookArgs}, nil)
+						vm.execCtx.ClearException()
+						return
+					}
+					vm.execCtx.ClearException()
+				}
+				vm.Vectorcall(hook, []val.Value{exc}, nil)
+				vm.execCtx.ClearException()
+				return
+			}
+		}
+	}
+	fmt.Fprintf(os.Stderr, "%s: %s: %s\n", prefix, exc.Type().Name, exc.String())
+}
+
+func liveRefCountLocked(en *weakReferentEntry) int {
 	n := 0
-	for _, r := range refs {
-		if r != ref && !r.IsDead.Load() && r.WP.Value() != nil {
-			refs[n] = r
+	if r := en.canonical.Value(); r != nil && !r.IsDead.Load() && r.WP.Value() != nil {
+		n++
+	}
+	for _, wp := range en.refs {
+		if r := wp.Value(); r != nil && !r.IsDead.Load() && r.WP.Value() != nil {
 			n++
 		}
 	}
-	if n == 0 {
-		delete(weakrefRegistry, addr)
-	} else {
-		weakrefRegistry[addr] = refs[:n]
+	for _, wp := range en.proxies {
+		if p := wp.Value(); p != nil && p.WP.Value() != nil {
+			n++
+		}
+	}
+	for _, kb := range en.keyB {
+		if kb.ref != nil && !kb.ref.IsDead.Load() && kb.ref.WP.Value() != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func collectLiveWeakrefsLocked(en *weakReferentEntry) []val.Value {
+	var out []val.Value
+	if r := en.canonical.Value(); r != nil && !r.IsDead.Load() && r.WP.Value() != nil {
+		out = append(out, val.NewWeakRefVal(r))
+	}
+	for _, wp := range en.refs {
+		if r := wp.Value(); r != nil && !r.IsDead.Load() && r.WP.Value() != nil {
+			out = append(out, val.NewWeakRefVal(r))
+		}
+	}
+	for _, wp := range en.proxies {
+		if p := wp.Value(); p != nil && p.WP.Value() != nil {
+			out = append(out, val.NewWeakProxyVal(p))
+		}
+	}
+	for _, kb := range en.keyB {
+		if kb.ref != nil && !kb.ref.IsDead.Load() && kb.ref.WP.Value() != nil {
+			out = append(out, val.NewWeakRefVal(kb.ref))
+		}
+	}
+	return out
+}
+
+func weakSetIterate(ctx *val.ExecContext, iterable val.Value, fn func(item val.Value)) {
+	if iterable.IsList() {
+		for _, it := range iterable.AsList().Items {
+			fn(it)
+			if ctx.HasException() {
+				return
+			}
+		}
+		return
+	}
+	if iterable.IsTuple() {
+		for _, it := range iterable.AsTuple().Items {
+			fn(it)
+			if ctx.HasException() {
+				return
+			}
+		}
+		return
+	}
+	if iterable.IsSet() {
+		for _, it := range iterable.AsSet().Items() {
+			fn(it)
+			if ctx.HasException() {
+				return
+			}
+		}
+		return
+	}
+	if tp := iterable.Type(); tp != nil && tp.Slots.TpIter != nil {
+		it := tp.Slots.TpIter(ctx, iterable)
+		if ctx.HasException() {
+			return
+		}
+		if it.IsIter() {
+			for {
+				nv, ok := it.AsIter().NextCtx(ctx)
+				if !ok {
+					break
+				}
+				fn(nv)
+				if ctx.HasException() {
+					return
+				}
+			}
+			return
+		}
+	}
+	if dunder, _, ok := iterable.Type().LookupMRO(val.InternString("__iter__")); ok {
+		it := ctx.Invoke1(dunder, iterable)
+		if ctx.HasException() {
+			return
+		}
+		if it.IsIter() {
+			for {
+				nv, ok := it.AsIter().NextCtx(ctx)
+				if !ok {
+					break
+				}
+				fn(nv)
+				if ctx.HasException() {
+					return
+				}
+			}
+		}
 	}
 }
 
-func getActiveWeakRefs(hdr *val.ObjectHeader) []*val.PyWeakRef {
-	if hdr == nil {
+func weakSetLiveList(ctx *val.ExecContext, self val.Value, dataKey val.Value) []val.Value {
+	dataVal := val.GetAttrCtx(ctx, self, dataKey)
+	if !dataVal.IsDict() {
 		return nil
 	}
-	addr := uintptr(unsafe.Pointer(hdr))
-	weakrefRegistryMu.RLock()
-	defer weakrefRegistryMu.RUnlock()
-	refs := weakrefRegistry[addr]
-	var active []*val.PyWeakRef
-	for _, r := range refs {
-		if !r.IsDead.Load() && r.WP.Value() != nil {
-			active = append(active, r)
+	data := dataVal.AsDict()
+	var out []val.Value
+	for _, ent := range data.Items() {
+		if ent.Value.IsWeakRef() {
+			if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+				out = append(out, val.ObjectVal(hdr))
+			}
 		}
 	}
-	return active
+	return out
 }
 
 func (e *Engine) createWeakrefCModule() val.Value {
@@ -129,86 +563,106 @@ func (e *Engine) createWeakrefCModule() val.Value {
 
 	// _weakref.ref(ob, callback=None)
 	refFn := val.NewBuiltinFuncVal("ref", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) > 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes no keyword arguments"))
+			return val.NoneVal()
+		}
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		ob := args[0]
-		hdr := ob.HeaderPtr()
-		if hdr == nil {
-			ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+ob.Type().Name+"' object"))
+		if len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes at most 2 arguments"))
 			return val.NoneVal()
 		}
+		ob := args[0]
+		if !isWeakrefableValue(ob) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(ob)+"' object"))
+			return val.NoneVal()
+		}
+		hdr := ob.HeaderPtr()
 		callback := val.NoneVal()
 		if len(args) > 1 {
 			callback = args[1]
+			if !callback.IsNone() && !val.IsCallable(callback) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "'"+weakrefTypeName(callback)+"' object is not callable"))
+				return val.NoneVal()
+			}
 		}
-
-		addr := uintptr(unsafe.Pointer(hdr))
-		pyRef := &val.PyWeakRef{
-			WP:       weak.Make(hdr),
-			Callback: callback,
+		en, _ := ensureReferentEntry(hdr, e)
+		weakReferentMu.Lock()
+		if callback.IsNone() {
+			if canon := en.canonical.Value(); canon != nil && !canon.IsDead.Load() && canon.WP.Value() == hdr {
+				rv := val.NewWeakRefVal(canon)
+				weakReferentMu.Unlock()
+				return rv
+			}
+			pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: callback}
+			rv := val.NewWeakRefVal(pyRef)
+			en.canonical = weak.Make(pyRef)
+			weakReferentMu.Unlock()
+			return rv
 		}
-		refVal := val.NewWeakRefVal(pyRef)
-		registerWeakRef(addr, pyRef)
-
-		if !callback.IsNone() && callback.IsFunction() && callback.AsFunction().Globals != nil {
+		pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: callback}
+		rv := val.NewWeakRefVal(pyRef)
+		en.refs = append(en.refs, weak.Make(pyRef))
+		if len(en.refs) > 32 {
+			n := 0
+			for _, wp := range en.refs {
+				if wp.Value() != nil {
+					en.refs[n] = wp
+					n++
+				}
+			}
+			en.refs = en.refs[:n]
+		}
+		weakReferentMu.Unlock()
+		if callback.IsFunction() && callback.AsFunction().Globals != nil {
 			callback.AsFunction().Globals.Shared = true
 		}
-
-		cleanupObj := &weakCleanupData{
-			engine:   e,
-			addr:     addr,
-			ref:      pyRef,
-			refVal:   refVal,
-			callback: callback,
-		}
-
-		runtime.AddCleanup(hdr, onWeakRefCleanup, cleanupObj)
-
-		return refVal
+		return rv
 	})
 	mod.Dict.Set(val.InternString("ref"), refFn)
 	mod.Dict.Set(val.InternString("ReferenceType"), val.TypeVal(val.WeakRefType))
 
 	// _weakref.proxy(ob, callback=None)
 	proxyFn := val.NewBuiltinFuncVal("proxy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) > 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "_weakref.proxy() takes no keyword arguments"))
+			return val.NoneVal()
+		}
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "proxy() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		ob := args[0]
-		hdr := ob.HeaderPtr()
-		if hdr == nil {
-			ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+ob.Type().Name+"' object"))
+		if len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "proxy() takes at most 2 arguments"))
 			return val.NoneVal()
 		}
+		ob := args[0]
+		if !isWeakrefableValue(ob) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(ob)+"' object"))
+			return val.NoneVal()
+		}
+		hdr := ob.HeaderPtr()
 		callback := val.NoneVal()
 		if len(args) > 1 {
 			callback = args[1]
-		}
-
-		isCallable := val.IsCallable(ob)
-		pyProxy := &val.PyWeakProxy{
-			WP:         weak.Make(hdr),
-			Callback:   callback,
-			IsCallable: isCallable,
-		}
-		proxyVal := val.NewWeakProxyVal(pyProxy)
-
-		if !callback.IsNone() {
-			if callback.IsFunction() && callback.AsFunction().Globals != nil {
-				callback.AsFunction().Globals.Shared = true
+			if !callback.IsNone() && !val.IsCallable(callback) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "'"+weakrefTypeName(callback)+"' object is not callable"))
+				return val.NoneVal()
 			}
-			addr := uintptr(unsafe.Pointer(hdr))
-			runtime.AddCleanup(hdr, onWeakProxyCleanup, &weakCleanupData{
-				engine:   e,
-				addr:     addr,
-				refVal:   proxyVal,
-				callback: callback,
-			})
 		}
-
+		isCallable := val.IsCallable(ob)
+		pyProxy := &val.PyWeakProxy{WP: weak.Make(hdr), Callback: callback, IsCallable: isCallable}
+		proxyVal := val.NewWeakProxyVal(pyProxy)
+		en, _ := ensureReferentEntry(hdr, e)
+		weakReferentMu.Lock()
+		en.proxies = append(en.proxies, weak.Make(pyProxy))
+		weakReferentMu.Unlock()
+		if !callback.IsNone() && callback.IsFunction() && callback.AsFunction().Globals != nil {
+			callback.AsFunction().Globals.Shared = true
+		}
 		return proxyVal
 	})
 	mod.Dict.Set(val.InternString("proxy"), proxyFn)
@@ -225,8 +679,33 @@ func (e *Engine) createWeakrefCModule() val.Value {
 		if hdr == nil {
 			return val.Int64Val(0)
 		}
-		active := getActiveWeakRefs(hdr)
-		return val.Int64Val(int64(len(active)))
+		addr := uintptr(unsafe.Pointer(hdr))
+		weakReferentMu.Lock()
+		en := weakReferents[addr]
+		if en == nil || en.wp.Value() != hdr {
+			weakReferentMu.Unlock()
+			return val.Int64Val(0)
+		}
+		// compact dropped refs
+		n := 0
+		for _, wp := range en.refs {
+			if wp.Value() != nil {
+				en.refs[n] = wp
+				n++
+			}
+		}
+		en.refs = en.refs[:n]
+		m := 0
+		for _, wp := range en.proxies {
+			if wp.Value() != nil {
+				en.proxies[m] = wp
+				m++
+			}
+		}
+		en.proxies = en.proxies[:m]
+		c := liveRefCountLocked(en)
+		weakReferentMu.Unlock()
+		return val.Int64Val(int64(c))
 	}))
 
 	// getweakrefs(ob)
@@ -239,12 +718,32 @@ func (e *Engine) createWeakrefCModule() val.Value {
 		if hdr == nil {
 			return val.NewListVal()
 		}
-		active := getActiveWeakRefs(hdr)
-		res := make([]val.Value, len(active))
-		for i, r := range active {
-			res[i] = val.NewWeakRefVal(r)
+		addr := uintptr(unsafe.Pointer(hdr))
+		weakReferentMu.Lock()
+		en := weakReferents[addr]
+		if en == nil || en.wp.Value() != hdr {
+			weakReferentMu.Unlock()
+			return val.NewListVal()
 		}
-		return val.NewListVal(res...)
+		n := 0
+		for _, wp := range en.refs {
+			if wp.Value() != nil {
+				en.refs[n] = wp
+				n++
+			}
+		}
+		en.refs = en.refs[:n]
+		m := 0
+		for _, wp := range en.proxies {
+			if wp.Value() != nil {
+				en.proxies[m] = wp
+				m++
+			}
+		}
+		en.proxies = en.proxies[:m]
+		out := collectLiveWeakrefsLocked(en)
+		weakReferentMu.Unlock()
+		return val.NewListVal(out...)
 	}))
 
 	// _remove_dead_weakref(dict, key)
@@ -323,18 +822,35 @@ func initWeakrefTypes(e *Engine) {
 			self := args[0]
 			key := args[1]
 			valToSet := args[2]
-			hdr := key.HeaderPtr()
-			if hdr == nil {
-				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+key.Type().Name+"' object"))
+			if !isWeakrefableValue(key) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(key)+"' object"))
 				return val.NoneVal()
 			}
+			hdr := key.HeaderPtr()
 			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
 			addr := uintptr(unsafe.Pointer(hdr))
 			valKey := val.Int64Val(int64(addr))
 			data.Set(valKey, valToSet)
-
-			runtime.AddCleanup(hdr, onDictCleanup, dictCleanupArg{dict: data, key: valKey})
-
+			en, _ := ensureReferentEntry(hdr, e)
+			weakReferentMu.Lock()
+			// replace existing bucket for same dict+key if present
+			found := false
+			for i, kb := range en.keyB {
+				if kb.dict == data && kb.key == valKey {
+					if kb.ref != nil && kb.ref.WP.Value() == hdr {
+						found = true
+						break
+					}
+					en.keyB[i].ref = &val.PyWeakRef{WP: weak.Make(hdr), Callback: val.NoneVal()}
+					found = true
+					break
+				}
+			}
+			if !found {
+				kbRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: val.NoneVal()}
+				en.keyB = append(en.keyB, weakKeyBucket{dict: data, key: valKey, ref: kbRef})
+			}
+			weakReferentMu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -357,6 +873,18 @@ func initWeakrefTypes(e *Engine) {
 				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
 				return val.NoneVal()
 			}
+			weakReferentMu.Lock()
+			if en := weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+				n := 0
+				for _, kb := range en.keyB {
+					if kb.dict != data || kb.key != valKey {
+						en.keyB[n] = kb
+						n++
+					}
+				}
+				en.keyB = en.keyB[:n]
+			}
+			weakReferentMu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -485,20 +1013,20 @@ func initWeakrefTypes(e *Engine) {
 			self := args[0]
 			key := args[1]
 			targetVal := args[2]
-			hdr := targetVal.HeaderPtr()
-			if hdr == nil {
-				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+targetVal.Type().Name+"' object"))
+			if !isWeakrefableValue(targetVal) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(targetVal)+"' object"))
 				return val.NoneVal()
 			}
+			hdr := targetVal.HeaderPtr()
 			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
-			pyRef := &val.PyWeakRef{
-				WP: weak.Make(hdr),
-			}
+			pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: val.NoneVal()}
 			refVal := val.NewWeakRefVal(pyRef)
 			data.Set(key, refVal)
-
-			runtime.AddCleanup(hdr, onDictCleanup, dictCleanupArg{dict: data, key: key})
-
+			en, _ := ensureReferentEntry(hdr, e)
+			weakReferentMu.Lock()
+			en.refs = append(en.refs, weak.Make(pyRef))
+			en.valB = append(en.valB, weakValueBucket{dict: data, key: key})
+			weakReferentMu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -510,9 +1038,31 @@ func initWeakrefTypes(e *Engine) {
 			self := args[0]
 			key := args[1]
 			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			wrVal, ok := data.Get(key)
+			if !ok {
+				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
+				return val.NoneVal()
+			}
 			if !data.Delete(key) {
 				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
 				return val.NoneVal()
+			}
+			if wrVal.IsWeakRef() {
+				if hdr := wrVal.AsWeakRef().WP.Value(); hdr != nil {
+					addr := uintptr(unsafe.Pointer(hdr))
+					weakReferentMu.Lock()
+					if en := weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+						n := 0
+						for _, vb := range en.valB {
+							if vb.dict != data || vb.key != key {
+								en.valB[n] = vb
+								n++
+							}
+						}
+						en.valB = en.valB[:n]
+					}
+					weakReferentMu.Unlock()
+				}
 			}
 			return val.NoneVal()
 		}))
@@ -595,11 +1145,9 @@ func initWeakrefTypes(e *Engine) {
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
 			if len(args) > 1 {
 				addFn, _, _ := self.Type().LookupMRO(val.InternString("add"))
-				if args[1].IsList() {
-					for _, item := range args[1].AsList().Items {
-						ctx.Invoke2(addFn, self, item)
-					}
-				}
+				weakSetIterate(ctx, args[1], func(item val.Value) {
+					ctx.Invoke2(addFn, self, item)
+				})
 			}
 			return val.NoneVal()
 		}))
@@ -611,18 +1159,22 @@ func initWeakrefTypes(e *Engine) {
 			}
 			self := args[0]
 			item := args[1]
-			hdr := item.HeaderPtr()
-			if hdr == nil {
-				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+item.Type().Name+"' object"))
+			if !isWeakrefableValue(item) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(item)+"' object"))
 				return val.NoneVal()
 			}
+			hdr := item.HeaderPtr()
 			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
 			addr := uintptr(unsafe.Pointer(hdr))
 			valKey := val.Int64Val(int64(addr))
-			data.Set(valKey, item)
-
-			runtime.AddCleanup(hdr, onDictCleanup, dictCleanupArg{dict: data, key: valKey})
-
+			pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: val.NoneVal()}
+			refVal := val.NewWeakRefVal(pyRef)
+			data.Set(valKey, refVal)
+			en, _ := ensureReferentEntry(hdr, e)
+			weakReferentMu.Lock()
+			en.refs = append(en.refs, weak.Make(pyRef))
+			en.setB = append(en.setB, weakSetBucket{dict: data, key: valKey})
+			weakReferentMu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -638,7 +1190,20 @@ func initWeakrefTypes(e *Engine) {
 			}
 			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
 			addr := uintptr(unsafe.Pointer(hdr))
-			data.Delete(val.Int64Val(int64(addr)))
+			valKey := val.Int64Val(int64(addr))
+			data.Delete(valKey)
+			weakReferentMu.Lock()
+			if en := weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+				n := 0
+				for _, sb := range en.setB {
+					if sb.dict != data || sb.key != valKey {
+						en.setB[n] = sb
+						n++
+					}
+				}
+				en.setB = en.setB[:n]
+			}
+			weakReferentMu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -665,13 +1230,1158 @@ func initWeakrefTypes(e *Engine) {
 			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
 			return val.Int64Val(int64(data.Len()))
 		}))
+		WeakSetType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewIterVal(val.NewListVal())
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var live []val.Value
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						live = append(live, val.ObjectVal(hdr))
+					}
+				}
+			}
+			return val.NewIterVal(val.NewListVal(live...))
+		}))
+		WeakSetType.Dict.Set(val.InternString("update"), val.NewBuiltinFuncVal("update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			addFn, _, _ := self.Type().LookupMRO(val.InternString("add"))
+			for _, other := range args[1:] {
+				weakSetIterate(ctx, other, func(item val.Value) {
+					ctx.Invoke2(addFn, self, item)
+				})
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+			}
+			return val.NoneVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("remove"), val.NewBuiltinFuncVal("remove", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "remove() requires self and item"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			item := args[1]
+			hdr := item.HeaderPtr()
+			if hdr == nil {
+				ctx.Raise(val.NewException(val.KeyErrorType, item.String()))
+				return val.NoneVal()
+			}
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			addr := uintptr(unsafe.Pointer(hdr))
+			valKey := val.Int64Val(int64(addr))
+			if _, ok := data.Get(valKey); !ok {
+				ctx.Raise(val.NewException(val.KeyErrorType, item.String()))
+				return val.NoneVal()
+			}
+			data.Delete(valKey)
+			weakReferentMu.Lock()
+			if en := weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+				n := 0
+				for _, sb := range en.setB {
+					if sb.dict != data || sb.key != valKey {
+						en.setB[n] = sb
+						n++
+					}
+				}
+				en.setB = en.setB[:n]
+			}
+			weakReferentMu.Unlock()
+			return val.NoneVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("pop"), val.NewBuiltinFuncVal("pop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.KeyErrorType, "pop from empty WeakSet"))
+				return val.NoneVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						obj := val.ObjectVal(hdr)
+						data.Delete(ent.Key)
+						addr := uintptr(unsafe.Pointer(hdr))
+						weakReferentMu.Lock()
+						if en := weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+							n := 0
+							for _, sb := range en.setB {
+								if sb.dict != data || sb.key != ent.Key {
+									en.setB[n] = sb
+									n++
+								}
+							}
+							en.setB = en.setB[:n]
+						}
+						weakReferentMu.Unlock()
+						return obj
+					}
+				}
+			}
+			ctx.Raise(val.NewException(val.KeyErrorType, "pop from empty WeakSet"))
+			return val.NoneVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("copy"), val.NewBuiltinFuncVal("copy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			inst := ctx.Invoke0(val.TypeVal(WeakSetType))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			addFn, _, _ := WeakSetType.LookupMRO(val.InternString("add"))
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						ctx.Invoke2(addFn, inst, val.ObjectVal(hdr))
+					}
+				}
+			}
+			return inst
+		}))
+		WeakSetType.Dict.Set(val.InternString("clear"), val.NewBuiltinFuncVal("clear", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						addr := uintptr(unsafe.Pointer(hdr))
+						weakReferentMu.Lock()
+						if en := weakReferents[addr]; en != nil && en.wp.Value() == hdr {
+							n := 0
+							for _, sb := range en.setB {
+								if sb.dict != data {
+									en.setB[n] = sb
+									n++
+								}
+							}
+							en.setB = en.setB[:n]
+						}
+						weakReferentMu.Unlock()
+					}
+				}
+			}
+			data.Clear()
+			return val.NoneVal()
+		}))
+		weakSetBinop := func(name string, fn func(a, b []val.Value) []val.Value) {
+			WeakSetType.Dict.Set(val.InternString(name), val.NewBuiltinFuncVal(name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 2 {
+					ctx.Raise(val.NewException(val.TypeErrorType, name+"() requires 2 arguments"))
+					return val.NoneVal()
+				}
+				aLive := weakSetLiveList(ctx, args[0], dataKey)
+				bLive := weakSetLiveList(ctx, args[1], dataKey)
+				res := fn(aLive, bLive)
+				inst := ctx.Invoke0(val.TypeVal(WeakSetType))
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				addFn, _, _ := WeakSetType.LookupMRO(val.InternString("add"))
+				for _, it := range res {
+					ctx.Invoke2(addFn, inst, it)
+				}
+				return inst
+			}))
+		}
+		weakSetBinop("union", func(a, b []val.Value) []val.Value {
+			seen := map[uintptr]bool{}
+			var out []val.Value
+			for _, v := range a {
+				addr := uintptr(unsafe.Pointer(v.HeaderPtr()))
+				if !seen[addr] {
+					seen[addr] = true
+					out = append(out, v)
+				}
+			}
+			for _, v := range b {
+				addr := uintptr(unsafe.Pointer(v.HeaderPtr()))
+				if !seen[addr] {
+					seen[addr] = true
+					out = append(out, v)
+				}
+			}
+			return out
+		})
+		weakSetBinop("intersection", func(a, b []val.Value) []val.Value {
+			inB := map[uintptr]val.Value{}
+			for _, v := range b {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = v
+			}
+			var out []val.Value
+			for _, v := range a {
+				if _, ok := inB[uintptr(unsafe.Pointer(v.HeaderPtr()))]; ok {
+					out = append(out, v)
+				}
+			}
+			return out
+		})
+		weakSetBinop("difference", func(a, b []val.Value) []val.Value {
+			inB := map[uintptr]bool{}
+			for _, v := range b {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			var out []val.Value
+			for _, v := range a {
+				if !inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					out = append(out, v)
+				}
+			}
+			return out
+		})
+		weakSetBinop("symmetric_difference", func(a, b []val.Value) []val.Value {
+			inA := map[uintptr]val.Value{}
+			for _, v := range a {
+				inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] = v
+			}
+			inB := map[uintptr]val.Value{}
+			for _, v := range b {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = v
+			}
+			var out []val.Value
+			for k, v := range inA {
+				if _, ok := inB[k]; !ok {
+					out = append(out, v)
+				}
+			}
+			for k, v := range inB {
+				if _, ok := inA[k]; !ok {
+					out = append(out, v)
+				}
+			}
+			return out
+		})
+		WeakSetType.Dict.Set(val.InternString("isdisjoint"), val.NewBuiltinFuncVal("isdisjoint", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(true)
+			}
+			aLive := weakSetLiveList(ctx, args[0], dataKey)
+			bLive := weakSetLiveList(ctx, args[1], dataKey)
+			inB := map[uintptr]bool{}
+			for _, v := range bLive {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			for _, v := range aLive {
+				if inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					return val.BoolVal(false)
+				}
+			}
+			return val.BoolVal(true)
+		}))
+		WeakSetType.Dict.Set(val.InternString("issubset"), val.NewBuiltinFuncVal("issubset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(true)
+			}
+			aLive := weakSetLiveList(ctx, args[0], dataKey)
+			bLive := weakSetLiveList(ctx, args[1], dataKey)
+			inB := map[uintptr]bool{}
+			for _, v := range bLive {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			for _, v := range aLive {
+				if !inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					return val.BoolVal(false)
+				}
+			}
+			return val.BoolVal(true)
+		}))
+		WeakSetType.Dict.Set(val.InternString("issuperset"), val.NewBuiltinFuncVal("issuperset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(true)
+			}
+			aLive := weakSetLiveList(ctx, args[0], dataKey)
+			bLive := weakSetLiveList(ctx, args[1], dataKey)
+			inA := map[uintptr]bool{}
+			for _, v := range aLive {
+				inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			for _, v := range bLive {
+				if !inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					return val.BoolVal(false)
+				}
+			}
+			return val.BoolVal(true)
+		}))
+		WeakSetType.Dict.Set(val.InternString("__or__"), val.NewBuiltinFuncVal("__or__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			if fn, _, ok := WeakSetType.LookupMRO(val.InternString("union")); ok {
+				return ctx.Invoke2(fn, args[0], args[1])
+			}
+			return val.NotImplementedVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("__and__"), val.NewBuiltinFuncVal("__and__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			if fn, _, ok := WeakSetType.LookupMRO(val.InternString("intersection")); ok {
+				return ctx.Invoke2(fn, args[0], args[1])
+			}
+			return val.NotImplementedVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("__sub__"), val.NewBuiltinFuncVal("__sub__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			if fn, _, ok := WeakSetType.LookupMRO(val.InternString("difference")); ok {
+				return ctx.Invoke2(fn, args[0], args[1])
+			}
+			return val.NotImplementedVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("__xor__"), val.NewBuiltinFuncVal("__xor__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			if fn, _, ok := WeakSetType.LookupMRO(val.InternString("symmetric_difference")); ok {
+				return ctx.Invoke2(fn, args[0], args[1])
+			}
+			return val.NotImplementedVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("__le__"), val.NewBuiltinFuncVal("__le__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			if fn, _, ok := WeakSetType.LookupMRO(val.InternString("issubset")); ok {
+				return ctx.Invoke2(fn, args[0], args[1])
+			}
+			return val.NotImplementedVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("__lt__"), val.NewBuiltinFuncVal("__lt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			aLive := weakSetLiveList(ctx, args[0], dataKey)
+			bLive := weakSetLiveList(ctx, args[1], dataKey)
+			if len(aLive) >= len(bLive) {
+				return val.BoolVal(false)
+			}
+			inB := map[uintptr]bool{}
+			for _, v := range bLive {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			for _, v := range aLive {
+				if !inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					return val.BoolVal(false)
+				}
+			}
+			return val.BoolVal(true)
+		}))
+		WeakSetType.Dict.Set(val.InternString("__ge__"), val.NewBuiltinFuncVal("__ge__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			if fn, _, ok := WeakSetType.LookupMRO(val.InternString("issuperset")); ok {
+				return ctx.Invoke2(fn, args[0], args[1])
+			}
+			return val.NotImplementedVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("__gt__"), val.NewBuiltinFuncVal("__gt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			aLive := weakSetLiveList(ctx, args[0], dataKey)
+			bLive := weakSetLiveList(ctx, args[1], dataKey)
+			if len(aLive) <= len(bLive) {
+				return val.BoolVal(false)
+			}
+			inA := map[uintptr]bool{}
+			for _, v := range aLive {
+				inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			for _, v := range bLive {
+				if !inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					return val.BoolVal(false)
+				}
+			}
+			return val.BoolVal(true)
+		}))
+		WeakSetType.Dict.Set(val.InternString("intersection_update"), val.NewBuiltinFuncVal("intersection_update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			keep := map[uintptr]bool{}
+			for _, other := range args[1:] {
+				for _, v := range weakSetLiveList(ctx, other, dataKey) {
+					keep[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+				}
+			}
+			if len(args) == 1 {
+				return val.NoneVal()
+			}
+			// intersect with first other only for simplicity when multiple? use first
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			for _, ent := range data.Items() {
+				keepIt := false
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						if keep[uintptr(unsafe.Pointer(hdr))] {
+							// need intersection across all others: check each
+							okAll := true
+							for _, other := range args[1:] {
+								found := false
+								for _, v := range weakSetLiveList(ctx, other, dataKey) {
+									if v.HeaderPtr() == hdr {
+										found = true
+										break
+									}
+								}
+								if !found {
+									okAll = false
+									break
+								}
+							}
+							keepIt = okAll
+						}
+					}
+				}
+				if !keepIt {
+					data.Delete(ent.Key)
+				}
+			}
+			return val.NoneVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("difference_update"), val.NewBuiltinFuncVal("difference_update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			remove := map[uintptr]bool{}
+			for _, other := range args[1:] {
+				for _, v := range weakSetLiveList(ctx, other, dataKey) {
+					remove[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+				}
+			}
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						if remove[uintptr(unsafe.Pointer(hdr))] {
+							data.Delete(ent.Key)
+						}
+					}
+				}
+			}
+			return val.NoneVal()
+		}))
+		WeakSetType.Dict.Set(val.InternString("symmetric_difference_update"), val.NewBuiltinFuncVal("symmetric_difference_update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			other := args[1]
+			aLive := weakSetLiveList(ctx, self, dataKey)
+			bLive := weakSetLiveList(ctx, other, dataKey)
+			inA := map[uintptr]bool{}
+			for _, v := range aLive {
+				inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			inB := map[uintptr]bool{}
+			for _, v := range bLive {
+				inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] = true
+			}
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			addFn, _, _ := self.Type().LookupMRO(val.InternString("add"))
+			discardFn, _, _ := self.Type().LookupMRO(val.InternString("discard"))
+			for _, v := range aLive {
+				if inB[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					ctx.Invoke2(discardFn, self, v)
+				}
+			}
+			for _, v := range bLive {
+				if !inA[uintptr(unsafe.Pointer(v.HeaderPtr()))] {
+					ctx.Invoke2(addFn, self, v)
+				}
+			}
+			_ = data
+			return val.NoneVal()
+		}))
 		WeakSetType.InvalidateVersion()
+
+		// WeakKeyDictionary extras
+		WeakKeyDictionaryType.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				addr := uintptr(ent.Key.AsInt64())
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				var hdr *val.ObjectHeader
+				if en != nil {
+					hdr = en.wp.Value()
+				}
+				weakReferentMu.RUnlock()
+				if hdr != nil {
+					out = append(out, val.ObjectVal(hdr))
+				} else {
+					data.Delete(ent.Key)
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("values"), val.NewBuiltinFuncVal("values", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				addr := uintptr(ent.Key.AsInt64())
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				live := en != nil && en.wp.Value() != nil
+				weakReferentMu.RUnlock()
+				if live {
+					out = append(out, ent.Value)
+				} else {
+					data.Delete(ent.Key)
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("items"), val.NewBuiltinFuncVal("items", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				addr := uintptr(ent.Key.AsInt64())
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				var hdr *val.ObjectHeader
+				if en != nil {
+					hdr = en.wp.Value()
+				}
+				weakReferentMu.RUnlock()
+				if hdr != nil {
+					out = append(out, val.NewTupleVal(val.ObjectVal(hdr), ent.Value))
+				} else {
+					data.Delete(ent.Key)
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("copy"), val.NewBuiltinFuncVal("copy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			inst := ctx.Invoke0(val.TypeVal(WeakKeyDictionaryType))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			setitem, _, _ := WeakKeyDictionaryType.LookupMRO(val.DunderSetItem)
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			for _, ent := range data.Items() {
+				addr := uintptr(ent.Key.AsInt64())
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				var hdr *val.ObjectHeader
+				if en != nil {
+					hdr = en.wp.Value()
+				}
+				weakReferentMu.RUnlock()
+				if hdr != nil {
+					ctx.Invoke3(setitem, inst, val.ObjectVal(hdr), ent.Value)
+				}
+			}
+			return inst
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("setdefault"), val.NewBuiltinFuncVal("setdefault", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "setdefault() requires key"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			key := args[1]
+			dflt := val.NoneVal()
+			if len(args) > 2 {
+				dflt = args[2]
+			}
+			if !isWeakrefableValue(key) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(key)+"' object"))
+				return val.NoneVal()
+			}
+			hdr := key.HeaderPtr()
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			addr := uintptr(unsafe.Pointer(hdr))
+			valKey := val.Int64Val(int64(addr))
+			if v, ok := data.Get(valKey); ok {
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				live := en != nil && en.wp.Value() == hdr
+				weakReferentMu.RUnlock()
+				if live {
+					return v
+				}
+			}
+			setitem, _, _ := self.Type().LookupMRO(val.DunderSetItem)
+			ctx.Invoke3(setitem, self, key, dflt)
+			return dflt
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("pop"), val.NewBuiltinFuncVal("pop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "pop() requires key"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			key := args[1]
+			dflt := val.NoneVal()
+			hasDflt := len(args) > 2
+			if hasDflt {
+				dflt = args[2]
+			}
+			hdr := key.HeaderPtr()
+			if hdr == nil {
+				if hasDflt {
+					return dflt
+				}
+				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
+				return val.NoneVal()
+			}
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			addr := uintptr(unsafe.Pointer(hdr))
+			valKey := val.Int64Val(int64(addr))
+			v, ok := data.Get(valKey)
+			if !ok {
+				if hasDflt {
+					return dflt
+				}
+				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
+				return val.NoneVal()
+			}
+			data.Delete(valKey)
+			weakReferentMu.Lock()
+			if en := weakReferents[addr]; en != nil {
+				n := 0
+				for _, kb := range en.keyB {
+					if kb.dict != data || kb.key != valKey {
+						en.keyB[n] = kb
+						n++
+					}
+				}
+				en.keyB = en.keyB[:n]
+			}
+			weakReferentMu.Unlock()
+			return v
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("popitem"), val.NewBuiltinFuncVal("popitem", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.KeyErrorType, "popitem(): dictionary is empty"))
+				return val.NoneVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			for _, ent := range data.Items() {
+				addr := uintptr(ent.Key.AsInt64())
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				var hdr *val.ObjectHeader
+				if en != nil {
+					hdr = en.wp.Value()
+				}
+				weakReferentMu.RUnlock()
+				if hdr == nil {
+					data.Delete(ent.Key)
+					continue
+				}
+				data.Delete(ent.Key)
+				weakReferentMu.Lock()
+				if en := weakReferents[addr]; en != nil {
+					n := 0
+					for _, kb := range en.keyB {
+						if kb.dict != data || kb.key != ent.Key {
+							en.keyB[n] = kb
+							n++
+						}
+					}
+					en.keyB = en.keyB[:n]
+				}
+				weakReferentMu.Unlock()
+				return val.NewTupleVal(val.ObjectVal(hdr), ent.Value)
+			}
+			ctx.Raise(val.NewException(val.KeyErrorType, "popitem(): dictionary is empty"))
+			return val.NoneVal()
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("keyrefs"), val.NewBuiltinFuncVal("keyrefs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				addr := uintptr(ent.Key.AsInt64())
+				weakReferentMu.RLock()
+				en := weakReferents[addr]
+				var ref *val.PyWeakRef
+				if en != nil {
+					for _, kb := range en.keyB {
+						if kb.dict == data && kb.key == ent.Key && kb.ref != nil && kb.ref.WP.Value() != nil {
+							ref = kb.ref
+							break
+						}
+					}
+				}
+				weakReferentMu.RUnlock()
+				if ref != nil {
+					out = append(out, val.NewWeakRefVal(ref))
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakKeyDictionaryType.Dict.Set(val.InternString("update"), val.NewBuiltinFuncVal("update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			setitem, _, _ := self.Type().LookupMRO(val.DunderSetItem)
+			for _, other := range args[1:] {
+				if other.IsDict() {
+					for _, ent := range other.AsDict().Items() {
+						ctx.Invoke3(setitem, self, ent.Key, ent.Value)
+						if ctx.HasException() {
+							return val.NoneVal()
+						}
+					}
+				} else {
+					weakSetIterate(ctx, other, func(pair val.Value) {
+						if pair.IsTuple() && len(pair.AsTuple().Items) == 2 {
+							ctx.Invoke3(setitem, self, pair.AsTuple().Items[0], pair.AsTuple().Items[1])
+						}
+					})
+					if ctx.HasException() {
+						return val.NoneVal()
+					}
+				}
+			}
+			return val.NoneVal()
+		}))
+		WeakKeyDictionaryType.InvalidateVersion()
+
+		// WeakValueDictionary extras
+		WeakValueDictionaryType.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if ent.Value.AsWeakRef().WP.Value() == nil {
+						data.Delete(ent.Key)
+						continue
+					}
+				}
+				out = append(out, ent.Key)
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("values"), val.NewBuiltinFuncVal("values", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						out = append(out, val.ObjectVal(hdr))
+					} else {
+						data.Delete(ent.Key)
+					}
+				} else {
+					out = append(out, ent.Value)
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("items"), val.NewBuiltinFuncVal("items", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						out = append(out, val.NewTupleVal(ent.Key, val.ObjectVal(hdr)))
+					} else {
+						data.Delete(ent.Key)
+					}
+				} else {
+					out = append(out, val.NewTupleVal(ent.Key, ent.Value))
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("copy"), val.NewBuiltinFuncVal("copy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			inst := ctx.Invoke0(val.TypeVal(WeakValueDictionaryType))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			setitem, _, _ := WeakValueDictionaryType.LookupMRO(val.DunderSetItem)
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if hdr := ent.Value.AsWeakRef().WP.Value(); hdr != nil {
+						ctx.Invoke3(setitem, inst, ent.Key, val.ObjectVal(hdr))
+					}
+				} else {
+					ctx.Invoke3(setitem, inst, ent.Key, ent.Value)
+				}
+			}
+			return inst
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("setdefault"), val.NewBuiltinFuncVal("setdefault", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "setdefault() requires key"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			key := args[1]
+			dflt := val.NoneVal()
+			if len(args) > 2 {
+				dflt = args[2]
+			}
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			if wr, ok := data.Get(key); ok {
+				if wr.IsWeakRef() {
+					if hdr := wr.AsWeakRef().WP.Value(); hdr != nil {
+						return val.ObjectVal(hdr)
+					}
+					data.Delete(key)
+				} else {
+					return wr
+				}
+			}
+			if !dflt.IsNone() {
+				if !isWeakrefableValue(dflt) {
+					ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(dflt)+"' object"))
+					return val.NoneVal()
+				}
+				setitem, _, _ := self.Type().LookupMRO(val.DunderSetItem)
+				ctx.Invoke3(setitem, self, key, dflt)
+				return dflt
+			}
+			return dflt
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("pop"), val.NewBuiltinFuncVal("pop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "pop() requires key"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			key := args[1]
+			hasDflt := len(args) > 2
+			dflt := val.NoneVal()
+			if hasDflt {
+				dflt = args[2]
+			}
+			data := val.GetAttrCtx(ctx, self, dataKey).AsDict()
+			wr, ok := data.Get(key)
+			if !ok {
+				if hasDflt {
+					return dflt
+				}
+				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
+				return val.NoneVal()
+			}
+			data.Delete(key)
+			weakReferentMu.Lock()
+			for _, en := range weakReferents {
+				n := 0
+				for _, vb := range en.valB {
+					if vb.dict != data || vb.key != key {
+						en.valB[n] = vb
+						n++
+					}
+				}
+				en.valB = en.valB[:n]
+			}
+			weakReferentMu.Unlock()
+			if wr.IsWeakRef() {
+				if hdr := wr.AsWeakRef().WP.Value(); hdr != nil {
+					return val.ObjectVal(hdr)
+				}
+				if hasDflt {
+					return dflt
+				}
+				ctx.Raise(val.NewException(val.KeyErrorType, key.String()))
+				return val.NoneVal()
+			}
+			return wr
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("popitem"), val.NewBuiltinFuncVal("popitem", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.KeyErrorType, "popitem(): dictionary is empty"))
+				return val.NoneVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					hdr := ent.Value.AsWeakRef().WP.Value()
+					if hdr == nil {
+						data.Delete(ent.Key)
+						continue
+					}
+					data.Delete(ent.Key)
+					weakReferentMu.Lock()
+					for _, en := range weakReferents {
+						n := 0
+						for _, vb := range en.valB {
+							if vb.dict != data || vb.key != ent.Key {
+								en.valB[n] = vb
+								n++
+							}
+						}
+						en.valB = en.valB[:n]
+					}
+					weakReferentMu.Unlock()
+					return val.NewTupleVal(ent.Key, val.ObjectVal(hdr))
+				}
+				data.Delete(ent.Key)
+				return val.NewTupleVal(ent.Key, ent.Value)
+			}
+			ctx.Raise(val.NewException(val.KeyErrorType, "popitem(): dictionary is empty"))
+			return val.NoneVal()
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("valuerefs"), val.NewBuiltinFuncVal("valuerefs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if ent.Value.AsWeakRef().WP.Value() != nil {
+						out = append(out, ent.Value)
+					} else {
+						data.Delete(ent.Key)
+					}
+				}
+			}
+			return val.NewListVal(out...)
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("itervaluerefs"), val.NewBuiltinFuncVal("itervaluerefs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewIterVal(val.NewListVal())
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey).AsDict()
+			var out []val.Value
+			for _, ent := range data.Items() {
+				if ent.Value.IsWeakRef() {
+					if ent.Value.AsWeakRef().WP.Value() != nil {
+						out = append(out, ent.Value)
+					} else {
+						data.Delete(ent.Key)
+					}
+				}
+			}
+			return val.NewIterVal(val.NewListVal(out...))
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("update"), val.NewBuiltinFuncVal("update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			setitem, _, _ := self.Type().LookupMRO(val.DunderSetItem)
+			for _, other := range args[1:] {
+				if other.IsDict() {
+					for _, ent := range other.AsDict().Items() {
+						ctx.Invoke3(setitem, self, ent.Key, ent.Value)
+						if ctx.HasException() {
+							return val.NoneVal()
+						}
+					}
+				} else {
+					weakSetIterate(ctx, other, func(pair val.Value) {
+						if pair.IsTuple() && len(pair.AsTuple().Items) == 2 {
+							ctx.Invoke3(setitem, self, pair.AsTuple().Items[0], pair.AsTuple().Items[1])
+						}
+					})
+					if ctx.HasException() {
+						return val.NoneVal()
+					}
+				}
+			}
+			return val.NoneVal()
+		}))
+		WeakValueDictionaryType.InvalidateVersion()
+
+		// WeakMethod: subclass of ReferenceType holding weak refs to func and self
+		WeakMethodType = val.MustNewType("WeakMethod", []*val.PyType{val.WeakRefType}, nil)
+		weakMethodFuncKey := val.InternString("_func_ref")
+		weakMethodSelfKey := val.InternString("_self_ref")
+		weakMethodCbKey := val.InternString("_cb")
+		weakMethodHashKey := val.InternString("_hash_cache")
+		WeakMethodType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(kwnames) > 0 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "WeakMethod() takes no keyword arguments"))
+				return val.NoneVal()
+			}
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "WeakMethod() requires method"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			meth := args[1]
+			cb := val.NoneVal()
+			if len(args) > 2 {
+				cb = args[2]
+				if !cb.IsNone() && !val.IsCallable(cb) {
+					ctx.Raise(val.NewException(val.TypeErrorType, "'"+weakrefTypeName(cb)+"' object is not callable"))
+					return val.NoneVal()
+				}
+			}
+			if !meth.IsBoundMethod() {
+				tn := "method"
+				if meth.Type() != nil {
+					tn = meth.Type().Name
+					if meth.IsFunction() || meth.IsBuiltinFunc() {
+						tn = "function"
+					}
+				}
+				ctx.Raise(val.NewException(val.TypeErrorType, "argument should be a bound method, not "+tn))
+				return val.NoneVal()
+			}
+			bm := meth.AsBoundMethod()
+			funcVal := bm.Func
+			selfVal := bm.Self
+			if !isWeakrefableValue(funcVal) || !isWeakrefableValue(selfVal) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to bound method"))
+				return val.NoneVal()
+			}
+			fHdr := funcVal.HeaderPtr()
+			sHdr := selfVal.HeaderPtr()
+			fEn, _ := ensureReferentEntry(fHdr, e)
+			sEn, _ := ensureReferentEntry(sHdr, e)
+			weakReferentMu.Lock()
+			fRef := &val.PyWeakRef{WP: weak.Make(fHdr), Callback: val.NoneVal()}
+			sRef := &val.PyWeakRef{WP: weak.Make(sHdr), Callback: val.NoneVal()}
+			fEn.refs = append(fEn.refs, weak.Make(fRef))
+			sEn.refs = append(sEn.refs, weak.Make(sRef))
+			if !cb.IsNone() {
+				wmWP := weak.Make(self.HeaderPtr())
+				fEn.methods = append(fEn.methods, wmWP)
+				if sEn != fEn {
+					sEn.methods = append(sEn.methods, wmWP)
+				}
+			}
+			weakReferentMu.Unlock()
+			val.SetAttrCtx(ctx, self, weakMethodFuncKey, val.NewWeakRefVal(fRef))
+			val.SetAttrCtx(ctx, self, weakMethodSelfKey, val.NewWeakRefVal(sRef))
+			val.SetAttrCtx(ctx, self, weakMethodCbKey, cb)
+			val.SetAttrCtx(ctx, self, val.InternString("__callback__"), cb)
+			return val.NoneVal()
+		}))
+		WeakMethodType.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal("__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			fRefVal := val.GetAttrCtx(ctx, self, weakMethodFuncKey)
+			sRefVal := val.GetAttrCtx(ctx, self, weakMethodSelfKey)
+			if !fRefVal.IsWeakRef() || !sRefVal.IsWeakRef() {
+				return val.NoneVal()
+			}
+			fHdr := fRefVal.AsWeakRef().WP.Value()
+			sHdr := sRefVal.AsWeakRef().WP.Value()
+			if fHdr == nil || sHdr == nil {
+				// fire callback once if present and not yet fired via attr
+				return val.NoneVal()
+			}
+			return val.NewBoundMethodVal(val.ObjectVal(sHdr), val.ObjectVal(fHdr))
+		}))
+		WeakMethodType.Dict.Set(val.InternString("__eq__"), val.NewBuiltinFuncVal("__eq__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(false)
+			}
+			a, b := args[0], args[1]
+			if a.HeaderPtr() == b.HeaderPtr() && a == b {
+				return val.BoolVal(true)
+			}
+			af := val.GetAttrCtx(ctx, a, weakMethodFuncKey)
+			as := val.GetAttrCtx(ctx, a, weakMethodSelfKey)
+			bf := val.GetAttrCtx(ctx, b, weakMethodFuncKey)
+			bs := val.GetAttrCtx(ctx, b, weakMethodSelfKey)
+			if !af.IsWeakRef() || !as.IsWeakRef() || !bf.IsWeakRef() || !bs.IsWeakRef() {
+				return val.BoolVal(false)
+			}
+			afh := af.AsWeakRef().WP.Value()
+			ash := as.AsWeakRef().WP.Value()
+			bfh := bf.AsWeakRef().WP.Value()
+			bsh := bs.AsWeakRef().WP.Value()
+			if afh == nil || ash == nil || bfh == nil || bsh == nil {
+				return val.BoolVal(false)
+			}
+			return val.BoolVal(afh == bfh && ash == bsh)
+		}))
+		WeakMethodType.Dict.Set(val.InternString("__ne__"), val.NewBuiltinFuncVal("__ne__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(true)
+			}
+			eqFn, _, _ := WeakMethodType.LookupMRO(val.DunderEq)
+			eq := ctx.Invoke2(eqFn, args[0], args[1])
+			if eq.IsBool() {
+				return val.BoolVal(!eq.AsBool())
+			}
+			return val.BoolVal(true)
+		}))
+		WeakMethodType.Dict.Set(val.InternString("__hash__"), val.NewBuiltinFuncVal("__hash__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__hash__' needs an argument"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			if inst := self.AsInstance(); inst != nil {
+				if hv, ok := inst.GetAttr(weakMethodHashKey); ok && hv.IsInt64() {
+					return hv
+				}
+			}
+			fRefVal := val.GetAttrCtx(ctx, self, weakMethodFuncKey)
+			sRefVal := val.GetAttrCtx(ctx, self, weakMethodSelfKey)
+			if !fRefVal.IsWeakRef() || !sRefVal.IsWeakRef() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "weak object has gone away"))
+				return val.NoneVal()
+			}
+			fHdr := fRefVal.AsWeakRef().WP.Value()
+			sHdr := sRefVal.AsWeakRef().WP.Value()
+			if fHdr == nil || sHdr == nil {
+				ctx.Raise(val.NewException(val.TypeErrorType, "weak object has gone away"))
+				return val.NoneVal()
+			}
+			h1, _, _ := val.TryHashValue(ctx, val.ObjectVal(fHdr))
+			h2, _, _ := val.TryHashValue(ctx, val.ObjectVal(sHdr))
+			combined := int64(h1)*1000003 ^ int64(h2)
+			if combined == -1 {
+				combined = -2
+			}
+			hv := val.Int64Val(combined)
+			val.SetAttrCtx(ctx, self, weakMethodHashKey, hv)
+			return hv
+		}))
+		WeakMethodType.SyncDunderSlots()
+		WeakMethodType.InvalidateVersion()
 
 		// finalize
 		FinalizeType = val.MustNewType("finalize", []*val.PyType{val.ObjectType}, nil)
-
-		aliveKey := val.InternString("alive")
-		fnKey := val.InternString("_fn")
 
 		FinalizeType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) < 3 {
@@ -681,22 +2391,46 @@ func initWeakrefTypes(e *Engine) {
 			self := args[0]
 			obj := args[1]
 			fn := args[2]
-			hdr := obj.HeaderPtr()
-			if hdr == nil {
-				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+obj.Type().Name+"' object"))
+			if !isWeakrefableValue(obj) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(obj)+"' object"))
 				return val.NoneVal()
 			}
-
-			val.SetAttrCtx(ctx, self, aliveKey, val.BoolVal(true))
-			val.SetAttrCtx(ctx, self, fnKey, fn)
-
-			runtime.AddCleanup(hdr, onFinalizeCleanup, finalizeCleanupArg{
-				engine:   e,
-				selfVal:  self,
-				aliveKey: aliveKey,
-				fnVal:    fn,
-			})
-
+			if !val.IsCallable(fn) {
+				ctx.Raise(val.NewException(val.TypeErrorType, "'"+weakrefTypeName(fn)+"' object is not callable"))
+				return val.NoneVal()
+			}
+			hdr := obj.HeaderPtr()
+			kwStart := len(args) - len(kwnames)
+			posExtra := []val.Value{}
+			if len(args) > 3 {
+				end := len(args)
+				if len(kwnames) > 0 {
+					end = kwStart
+				}
+				posExtra = append(posExtra, args[3:end]...)
+			}
+			flatKw := []val.Value{}
+			if len(kwnames) > 0 {
+				for i, kn := range kwnames {
+					flatKw = append(flatKw, kn, args[kwStart+i])
+				}
+			}
+			en, addr := ensureReferentEntry(hdr, e)
+			rec := &weakFinalizerRec{
+				self:         self,
+				selfAddr:     uintptr(unsafe.Pointer(self.HeaderPtr())),
+				referentAddr: addr,
+				objWP:        weak.Make(hdr),
+				fn:           fn,
+				fnArgs:       append([]val.Value(nil), posExtra...),
+				fnKwnames:    append([]val.Value(nil), flatKw...),
+			}
+			rec.alive.Store(true)
+			rec.atexit.Store(true)
+			weakReferentMu.Lock()
+			en.finals = append(en.finals, rec)
+			weakFinalBySelf[rec.selfAddr] = rec
+			weakReferentMu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -705,16 +2439,24 @@ func initWeakrefTypes(e *Engine) {
 				return val.NoneVal()
 			}
 			self := args[0]
-			isAlive := val.GetAttrCtx(ctx, self, aliveKey)
-			if isAlive.IsBool() && isAlive.AsBool() {
-				val.SetAttrCtx(ctx, self, aliveKey, val.BoolVal(false))
-				fn := val.GetAttrCtx(ctx, self, fnKey)
-				if !fn.IsNone() {
-					vmInstance := ctx.VM.(*VM)
-					return vmInstance.Vectorcall(fn, nil, nil)
+			selfAddr := uintptr(unsafe.Pointer(self.HeaderPtr()))
+			weakReferentMu.Lock()
+			rec := weakFinalBySelf[selfAddr]
+			weakReferentMu.Unlock()
+			if rec == nil || !rec.alive.CompareAndSwap(true, false) {
+				return val.NoneVal()
+			}
+			var kwNames []val.Value
+			var fullArgs []val.Value
+			fullArgs = append(fullArgs, rec.fnArgs...)
+			if len(rec.fnKwnames) > 0 {
+				for i := 0; i+1 < len(rec.fnKwnames); i += 2 {
+					kwNames = append(kwNames, rec.fnKwnames[i])
+					fullArgs = append(fullArgs, rec.fnKwnames[i+1])
 				}
 			}
-			return val.NoneVal()
+			vmInstance := ctx.VM.(*VM)
+			return vmInstance.Vectorcall(rec.fn, fullArgs, kwNames)
 		}))
 
 		FinalizeType.Dict.Set(val.InternString("detach"), val.NewBuiltinFuncVal("detach", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -722,9 +2464,124 @@ func initWeakrefTypes(e *Engine) {
 				return val.NoneVal()
 			}
 			self := args[0]
-			val.SetAttrCtx(ctx, self, aliveKey, val.BoolVal(false))
-			return val.NoneVal()
+			selfAddr := uintptr(unsafe.Pointer(self.HeaderPtr()))
+			weakReferentMu.Lock()
+			rec := weakFinalBySelf[selfAddr]
+			if rec == nil || !rec.alive.Load() {
+				// dead: CPython returns None
+				// check if obj dead via objWP
+				if rec != nil && rec.objWP.Value() == nil {
+					weakReferentMu.Unlock()
+					return val.NoneVal()
+				}
+				if rec == nil {
+					weakReferentMu.Unlock()
+					return val.NoneVal()
+				}
+			}
+			rec.alive.Store(false)
+			// remove from entry list
+			if en := weakReferents[rec.referentAddr]; en != nil {
+				n := 0
+				for _, f := range en.finals {
+					if f != rec {
+						en.finals[n] = f
+						n++
+					}
+				}
+				en.finals = en.finals[:n]
+			}
+			delete(weakFinalBySelf, selfAddr)
+			fnArgs := append([]val.Value(nil), rec.fnArgs...)
+			fnKw := append([]val.Value(nil), rec.fnKwnames...)
+			objHdr := rec.objWP.Value()
+			fn := rec.fn
+			weakReferentMu.Unlock()
+			if objHdr == nil {
+				return val.NoneVal()
+			}
+			objVal := val.ObjectVal(objHdr)
+			// build (obj, func, args tuple, kwargs dict)
+			argTup := val.NewTupleVal(fnArgs...)
+			kwDict := val.NewDictVal(len(fnKw) / 2)
+			for i := 0; i+1 < len(fnKw); i += 2 {
+				kwDict.AsDict().Set(fnKw[i], fnKw[i+1])
+			}
+			return val.NewTupleVal(objVal, fn, argTup, kwDict)
 		}))
+		FinalizeType.Dict.Set(val.InternString("peek"), val.NewBuiltinFuncVal("peek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			selfAddr := uintptr(unsafe.Pointer(self.HeaderPtr()))
+			weakReferentMu.RLock()
+			rec := weakFinalBySelf[selfAddr]
+			weakReferentMu.RUnlock()
+			if rec == nil || !rec.alive.Load() {
+				return val.NoneVal()
+			}
+			objHdr := rec.objWP.Value()
+			if objHdr == nil {
+				return val.NoneVal()
+			}
+			objVal := val.ObjectVal(objHdr)
+			argTup := val.NewTupleVal(append([]val.Value(nil), rec.fnArgs...)...)
+			kwDict := val.NewDictVal(len(rec.fnKwnames) / 2)
+			for i := 0; i+1 < len(rec.fnKwnames); i += 2 {
+				kwDict.AsDict().Set(rec.fnKwnames[i], rec.fnKwnames[i+1])
+			}
+			return val.NewTupleVal(objVal, rec.fn, argTup, kwDict)
+		}))
+		FinalizeType.Dict.Set(val.InternString("alive"), val.NewPropertyVal(
+			val.NewBuiltinFuncVal("alive.get", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 1 {
+					return val.BoolVal(false)
+				}
+				selfAddr := uintptr(unsafe.Pointer(args[0].HeaderPtr()))
+				weakReferentMu.RLock()
+				rec := weakFinalBySelf[selfAddr]
+				weakReferentMu.RUnlock()
+				if rec == nil {
+					return val.BoolVal(false)
+				}
+				return val.BoolVal(rec.alive.Load())
+			}),
+			val.NewBuiltinFuncVal("alive.set", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				ctx.Raise(val.NewException(val.AttributeErrorType, "property 'alive' of 'finalize' object has no setter"))
+				return val.NoneVal()
+			}),
+			val.NoneVal(),
+		))
+		FinalizeType.Dict.Set(val.InternString("atexit"), val.NewPropertyVal(
+			val.NewBuiltinFuncVal("atexit.get", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 1 {
+					return val.BoolVal(true)
+				}
+				selfAddr := uintptr(unsafe.Pointer(args[0].HeaderPtr()))
+				weakReferentMu.RLock()
+				rec := weakFinalBySelf[selfAddr]
+				weakReferentMu.RUnlock()
+				if rec == nil {
+					return val.BoolVal(true)
+				}
+				return val.BoolVal(rec.atexit.Load())
+			}),
+			val.NewBuiltinFuncVal("atexit.set", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 2 {
+					return val.NoneVal()
+				}
+				selfAddr := uintptr(unsafe.Pointer(args[0].HeaderPtr()))
+				weakReferentMu.RLock()
+				rec := weakFinalBySelf[selfAddr]
+				weakReferentMu.RUnlock()
+				if rec != nil {
+					rec.atexit.Store(args[1].IsTruthy())
+				}
+				return val.NoneVal()
+			}),
+			val.NoneVal(),
+		))
 		FinalizeType.InvalidateVersion()
 	})
 }
@@ -747,6 +2604,7 @@ func (e *Engine) createWeakrefModule() val.Value {
 	mod.Dict.Set(val.InternString("WeakValueDictionary"), val.TypeVal(WeakValueDictionaryType))
 	mod.Dict.Set(val.InternString("WeakSet"), val.TypeVal(WeakSetType))
 	mod.Dict.Set(val.InternString("finalize"), val.TypeVal(FinalizeType))
+	mod.Dict.Set(val.InternString("WeakMethod"), val.TypeVal(WeakMethodType))
 
 	mod.Dict.Set(val.InternString("ReferenceError"), val.TypeVal(val.ReferenceErrorType))
 	return modVal

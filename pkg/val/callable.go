@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -3590,19 +3591,142 @@ func weakRefTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Val
 	return ObjectVal(hdr)
 }
 
-func weakRefTpHash(o Value) int64 {
+//go:noinline
+func weakRefComputeHash64(ctx *ExecContext, v Value) (int64, Value, bool) {
+	if v.ptr == &tagInt64 || v.ptr == &tagBool {
+		return HashInt64(int64(v.num)), Value{}, true
+	}
+	if v.ptr == &tagInlineStr {
+		return int64(InlineStrHash(v)), Value{}, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindString {
+		if h := atomic.LoadUint32(&v.ptr.Hash); h != 0 {
+			return int64(h), Value{}, true
+		}
+		h := HashString((*PyString)(unsafe.Pointer(v.ptr)).Data)
+		atomic.StoreUint32(&v.ptr.Hash, h)
+		return int64(h), Value{}, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindBigInt {
+		return HashBigInt(&v.AsBigInt().Val), Value{}, true
+	}
+	if v.ptr == &tagFloat64 {
+		return HashDouble(math.Float64frombits(v.num)), Value{}, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindComplex {
+		c := v.AsComplex()
+		return HashComplex(c.Real, c.Imag), Value{}, true
+	}
+	if v.IsAnyString() {
+		return int64(HashString(v.AsString())), Value{}, true
+	}
+	if v.ptr == &tagNone {
+		return int64(0x4e6f6e65), Value{}, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindBytes {
+		if h := atomic.LoadUint32(&v.ptr.Hash); h != 0 {
+			return int64(h), Value{}, true
+		}
+		h := HashBytes(v.AsBytes().Data)
+		atomic.StoreUint32(&v.ptr.Hash, h)
+		return int64(h), Value{}, true
+	}
+	if v.IsTuple() && v.Type() == TupleType {
+		h32, exc, ok := TryHashValue(ctx, v)
+		if !ok {
+			return 0, exc, false
+		}
+		return int64(h32), Value{}, true
+	}
+	if v.IsSet() && v.Type() == FrozenSetType {
+		return int64(HashValue(v)), Value{}, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindWeakRef {
+		h64, exc, ok := weakRefPythonHash(ctx, v)
+		if !ok {
+			return 0, exc, false
+		}
+		return h64, Value{}, true
+	}
+	tp := v.Type()
+	if tp != nil && tp.dunderHash.ptr != nil {
+		if tp.dunderHash.IsNone() {
+			return 0, NewTypeError("unhashable type: '" + tp.Name + "'"), false
+		}
+		callCtx := ctx
+		var release func()
+		if callCtx == nil && AcquireExecContextHook != nil {
+			callCtx, release = AcquireExecContextHook()
+		}
+		res := callCtx.Invoke1(tp.dunderHash, v)
+		if callCtx != nil && callCtx.HasException() {
+			exc := callCtx.ActiveException
+			callCtx.ClearException()
+			if release != nil {
+				release()
+			}
+			return 0, exc, false
+		}
+		if release != nil {
+			release()
+		}
+		if res.ptr == &tagInt64 || res.ptr == &tagBool {
+			return HashInt64(int64(res.num)), Value{}, true
+		}
+		if res.ptr != nil && res.ptr.Kind == KindBigInt {
+			return HashBigInt(&res.AsBigInt().Val), Value{}, true
+		}
+		if res.IsInstance() {
+			inst := res.AsInstance()
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagIsIntSub) != 0 && len(inst.Slots) > 0 {
+				inner := inst.Slots[0]
+				if inner.ptr == &tagInt64 || inner.ptr == &tagBool {
+					return HashInt64(int64(inner.num)), Value{}, true
+				}
+				if inner.ptr != nil && inner.ptr.Kind == KindBigInt {
+					return HashBigInt(&inner.AsBigInt().Val), Value{}, true
+				}
+			}
+		}
+		return 0, NewTypeError("__hash__ method should return an integer"), false
+	}
+	if v.ptr != nil && (v.ptr.Kind == KindList || v.ptr.Kind == KindDict || v.ptr.Kind == KindSet || v.ptr.Kind == KindByteArray) {
+		typeName := v.Kind().String()
+		if tp != nil {
+			typeName = tp.Name
+		}
+		return 0, NewTypeError("unhashable type: '" + typeName + "'"), false
+	}
+	if v.ptr != nil && v.ptr.Kind == KindTuple {
+		h32, exc, ok := TryHashValue(ctx, v)
+		if !ok {
+			return 0, exc, false
+		}
+		return int64(h32), Value{}, true
+	}
+	if hdr := v.HeaderPtr(); hdr != nil && hdr.Kind != KindNone {
+		return int64(uintptr(unsafe.Pointer(hdr))), Value{}, true
+	}
+	return 0, NewTypeError("unhashable type: '" + v.Kind().String() + "'"), false
+}
+
+//go:noinline
+func weakRefPythonHash(ctx *ExecContext, o Value) (int64, Value, bool) {
 	ref := o.AsWeakRef()
 	if ref.HasHash {
-		return ref.Hash
+		return ref.Hash, Value{}, true
 	}
 	hdr := ref.WP.Value()
 	if hdr == nil {
-		panic("TypeError: cannot compute hash of dead weakref")
+		return 0, NewTypeError("weak object has gone away"), false
 	}
-	h := int64(HashValue(ObjectVal(hdr)))
-	ref.Hash = h
+	h64, exc, ok := weakRefComputeHash64(ctx, ObjectVal(hdr))
+	if !ok {
+		return 0, exc, false
+	}
+	ref.Hash = h64
 	ref.HasHash = true
-	return h
+	return h64, Value{}, true
 }
 
 func weakRefEqual(a, b Value) bool {
@@ -3638,9 +3762,6 @@ func weakProxyGetTarget(ctx *ExecContext, obj Value) (Value, bool) {
 	if hdr == nil {
 		if ctx != nil {
 			ctx.Raise(NewException(ReferenceErrorType, "weakly-referenced object no longer exists"))
-		} else {
-			ctx.Raise(NewException(ReferenceErrorType, "weakly-referenced object no longer exists"))
-			return NoneVal(), false
 		}
 		return Value{}, false
 	}
@@ -3680,6 +3801,511 @@ func weakProxyTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []V
 	}
 	ctx.Raise(NewException(TypeErrorType, "'"+target.Type().Name+"' object is not callable"))
 	return NoneVal()
+}
+
+//go:noinline
+func weakProxyNbAdd(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return AddCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxyNbSub(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return SubCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxyNbMul(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return MulCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxySqItem(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return GetItemCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxyMpSubscript(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return GetItemCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxySqAssItem(ctx *ExecContext, a, b, c Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	SetItemCtx(ctx, t, b, c)
+	return NoneVal()
+}
+
+//go:noinline
+func weakProxyMpAssSubscript(ctx *ExecContext, a, b, c Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	SetItemCtx(ctx, t, b, c)
+	return NoneVal()
+}
+
+//go:noinline
+func weakProxyTpRichCompare(ctx *ExecContext, a, b Value, op int) Value {
+	ta, okA := weakProxyDerefOrSelf(ctx, a)
+	if !okA {
+		return NoneVal()
+	}
+	tb, okB := weakProxyDerefOrSelf(ctx, b)
+	if !okB {
+		return NoneVal()
+	}
+	return RichCompare(ctx, ta, tb, uint8(op))
+}
+
+//go:noinline
+func weakProxyDerefOrSelf(ctx *ExecContext, v Value) (Value, bool) {
+	if v.ptr != nil && v.ptr.Kind == KindWeakProxy {
+		return weakProxyGetTarget(ctx, v)
+	}
+	return v, true
+}
+
+//go:noinline
+func weakProxyNbBool(ctx *ExecContext, a Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return BoolVal(t.IsTruthyCtx(ctx))
+}
+
+//go:noinline
+func weakProxySqLen(ctx *ExecContext, a Value) int64 {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return 0
+	}
+	if sq := t.Type().Slots.SqLen; sq != nil {
+		return sq(ctx, t)
+	}
+	if mp := t.Type().Slots.MpLen; mp != nil {
+		return mp(ctx, t)
+	}
+	if fn, _, ok := t.Type().LookupMRO(DunderLen); ok {
+		res := ctx.Invoke1(fn, t)
+		if ctx.HasException() {
+			return 0
+		}
+		if res.IsInt64() {
+			return res.AsInt64()
+		}
+		return 0
+	}
+	ctx.Raise(NewException(TypeErrorType, "object of type '"+t.Type().Name+"' has no len()"))
+	return 0
+}
+
+//go:noinline
+func weakProxyMpLen(ctx *ExecContext, a Value) int64 {
+	return weakProxySqLen(ctx, a)
+}
+
+//go:noinline
+func weakProxyTpIter(ctx *ExecContext, o Value) Value {
+	t, ok := weakProxyGetTarget(ctx, o)
+	if !ok {
+		return NoneVal()
+	}
+	if tpIter := t.Type().Slots.TpIter; tpIter != nil {
+		return tpIter(ctx, t)
+	}
+	if fn, _, ok := t.Type().LookupMRO(DunderIter); ok {
+		return ctx.Invoke1(fn, t)
+	}
+	ctx.Raise(NewException(TypeErrorType, "'"+t.Type().Name+"' object is not iterable"))
+	return NoneVal()
+}
+
+//go:noinline
+func weakProxyTpIterNext(ctx *ExecContext, o Value) (Value, IterStatus) {
+	t, ok := weakProxyGetTarget(ctx, o)
+	if !ok {
+		return NoneVal(), IterError
+	}
+	if tpNext := t.Type().Slots.TpIterNext; tpNext != nil {
+		return tpNext(ctx, t)
+	}
+	ctx.Raise(NewException(TypeErrorType, "'"+t.Type().Name+"' object is not an iterator"))
+	return NoneVal(), IterError
+}
+
+//go:noinline
+func weakProxySqContains(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return InCtx(ctx, b, t)
+}
+
+//go:noinline
+func weakProxyTpStr(ctx *ExecContext, a Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	if tpStr := t.Type().Slots.TpStr; tpStr != nil {
+		return tpStr(ctx, t)
+	}
+	return NewStringVal(PyStr(ctx, t))
+}
+
+//go:noinline
+func weakProxyTpRepr(ctx *ExecContext, a Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	if tpRepr := t.Type().Slots.TpRepr; tpRepr != nil {
+		return tpRepr(ctx, t)
+	}
+	return NewStringVal(PyRepr(ctx, t))
+}
+
+//go:noinline
+func weakProxySqConcat(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return AddCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxySqRepeat(ctx *ExecContext, a, b Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	return MulCtx(ctx, t, b)
+}
+
+//go:noinline
+func weakProxyNbAbs(ctx *ExecContext, a Value) Value {
+	t, ok := weakProxyGetTarget(ctx, a)
+	if !ok {
+		return NoneVal()
+	}
+	if fn := t.Type().Slots.NbAbs; fn != nil {
+		return fn(ctx, t)
+	}
+	if dunder, _, ok := t.Type().LookupMRO(DunderAbs); ok {
+		return ctx.Invoke1(dunder, t)
+	}
+	ctx.Raise(NewException(TypeErrorType, "bad operand type for abs(): '"+t.Type().Name+"'"))
+	return NoneVal()
+}
+
+//go:noinline
+func weakProxyInitDict(t *PyType) {
+	mkBin := func(name string, fwd func(*ExecContext, Value, Value) Value, rev func(*ExecContext, Value, Value) Value) {
+		t.Dict.Set(InternString(name), NewBuiltinFuncVal(name, func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 2 {
+				ctx.Raise(NewException(TypeErrorType, "descriptor '"+name+"' needs 2 arguments"))
+				return NoneVal()
+			}
+			tgt, ok := weakProxyGetTarget(ctx, args[0])
+			if !ok {
+				return NoneVal()
+			}
+			return fwd(ctx, tgt, args[1])
+		}))
+		rname := "__r" + name[2:]
+		// __r* for and/or/xor/matmul use different prefix handling; caller passes explicit names below.
+		_ = rname
+		_ = rev
+	}
+	_ = mkBin
+	binFwd := func(fname string, fn func(*ExecContext, Value, Value) Value) {
+		t.Dict.Set(InternString(fname), NewBuiltinFuncVal(fname, func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 2 {
+				ctx.Raise(NewException(TypeErrorType, "descriptor '"+fname+"' needs 2 arguments"))
+				return NoneVal()
+			}
+			tgt, ok := weakProxyGetTarget(ctx, args[0])
+			if !ok {
+				return NoneVal()
+			}
+			return fn(ctx, tgt, args[1])
+		}))
+	}
+	binRev := func(rname string, fn func(*ExecContext, Value, Value) Value) {
+		t.Dict.Set(InternString(rname), NewBuiltinFuncVal(rname, func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 2 {
+				ctx.Raise(NewException(TypeErrorType, "descriptor '"+rname+"' needs 2 arguments"))
+				return NoneVal()
+			}
+			tgt, ok := weakProxyGetTarget(ctx, args[0])
+			if !ok {
+				return NoneVal()
+			}
+			return fn(ctx, args[1], tgt)
+		}))
+	}
+	binFwd("__add__", AddCtx)
+	binRev("__radd__", AddCtx)
+	binFwd("__iadd__", AddCtx)
+	binFwd("__sub__", SubCtx)
+	binRev("__rsub__", SubCtx)
+	binFwd("__isub__", SubCtx)
+	binFwd("__mul__", MulCtx)
+	binRev("__rmul__", MulCtx)
+	binFwd("__imul__", MulCtx)
+	binFwd("__truediv__", TrueDivCtx)
+	binRev("__rtruediv__", TrueDivCtx)
+	binFwd("__itruediv__", TrueDivCtx)
+	binFwd("__floordiv__", FloorDivCtx)
+	binRev("__rfloordiv__", FloorDivCtx)
+	binFwd("__ifloordiv__", FloorDivCtx)
+	binFwd("__mod__", ModCtx)
+	binRev("__rmod__", ModCtx)
+	binFwd("__imod__", ModCtx)
+	binFwd("__lshift__", LShift)
+	binRev("__rlshift__", LShift)
+	binFwd("__ilshift__", LShift)
+	binFwd("__rshift__", RShift)
+	binRev("__rrshift__", RShift)
+	binFwd("__irshift__", RShift)
+	binFwd("__and__", BitAnd)
+	binRev("__rand__", BitAnd)
+	binFwd("__iand__", BitAnd)
+	binFwd("__or__", BitOr)
+	binRev("__ror__", BitOr)
+	binFwd("__ior__", BitOr)
+	binFwd("__xor__", BitXor)
+	binRev("__rxor__", BitXor)
+	binFwd("__ixor__", BitXor)
+	binFwd("__matmul__", MatMul)
+	binRev("__rmatmul__", MatMul)
+	binFwd("__imatmul__", MatMul)
+	t.Dict.Set(InternString("__pow__"), NewBuiltinFuncVal("__pow__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__pow__' needs 2 arguments"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		if len(args) >= 3 {
+			if fn, _, ok := tgt.Type().LookupMRO(InternString("__pow__")); ok {
+				return ctx.Invoke3(fn, tgt, args[1], args[2])
+			}
+			ctx.Raise(NewException(TypeErrorType, "pow() 3rd argument not allowed"))
+			return NoneVal()
+		}
+		return PowCtx(ctx, tgt, args[1])
+	}))
+	t.Dict.Set(InternString("__rpow__"), NewBuiltinFuncVal("__rpow__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__rpow__' needs 2 arguments"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		return PowCtx(ctx, args[1], tgt)
+	}))
+	t.Dict.Set(InternString("__ipow__"), NewBuiltinFuncVal("__ipow__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__ipow__' needs 2 arguments"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		return PowCtx(ctx, tgt, args[1])
+	}))
+	unFwd := func(fname string, fn func(*ExecContext, Value) Value) {
+		t.Dict.Set(InternString(fname), NewBuiltinFuncVal(fname, func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 1 {
+				ctx.Raise(NewException(TypeErrorType, "descriptor '"+fname+"' needs an argument"))
+				return NoneVal()
+			}
+			tgt, ok := weakProxyGetTarget(ctx, args[0])
+			if !ok {
+				return NoneVal()
+			}
+			return fn(ctx, tgt)
+		}))
+	}
+	unFwd("__neg__", Negative)
+	unFwd("__pos__", Positive)
+	unFwd("__invert__", Invert)
+	t.Dict.Set(InternString("__abs__"), NewBuiltinFuncVal("__abs__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__abs__' needs an argument"))
+			return NoneVal()
+		}
+		return weakProxyNbAbs(ctx, args[0])
+	}))
+	cmpFwd := func(fname string, op int) {
+		t.Dict.Set(InternString(fname), NewBuiltinFuncVal(fname, func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 2 {
+				return BoolVal(false)
+			}
+			ta, okA := weakProxyDerefOrSelf(ctx, args[0])
+			if !okA {
+				return NoneVal()
+			}
+			tb, okB := weakProxyDerefOrSelf(ctx, args[1])
+			if !okB {
+				return NoneVal()
+			}
+			return RichCompare(ctx, ta, tb, uint8(op))
+		}))
+	}
+	cmpFwd("__eq__", int(CmpEQ))
+	cmpFwd("__ne__", int(CmpNEQ))
+	cmpFwd("__lt__", int(CmpLT))
+	cmpFwd("__le__", int(CmpLTE))
+	cmpFwd("__gt__", int(CmpGT))
+	cmpFwd("__ge__", int(CmpGTE))
+	t.Dict.Set(InternString("__bool__"), NewBuiltinFuncVal("__bool__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__bool__' needs an argument"))
+			return NoneVal()
+		}
+		return weakProxyNbBool(ctx, args[0])
+	}))
+	t.Dict.Set(InternString("__len__"), NewBuiltinFuncVal("__len__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__len__' needs an argument"))
+			return NoneVal()
+		}
+		return Int64Val(weakProxySqLen(ctx, args[0]))
+	}))
+	t.Dict.Set(InternString("__getitem__"), NewBuiltinFuncVal("__getitem__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__getitem__' needs 2 arguments"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		return GetItemCtx(ctx, tgt, args[1])
+	}))
+	t.Dict.Set(InternString("__setitem__"), NewBuiltinFuncVal("__setitem__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 3 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__setitem__' needs 3 arguments"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		SetItemCtx(ctx, tgt, args[1], args[2])
+		return NoneVal()
+	}))
+	t.Dict.Set(InternString("__delitem__"), NewBuiltinFuncVal("__delitem__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__delitem__' needs 2 arguments"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		if fn, _, ok := tgt.Type().LookupMRO(InternString("__delitem__")); ok {
+			return ctx.Invoke2(fn, tgt, args[1])
+		}
+		ctx.Raise(NewException(TypeErrorType, "'"+tgt.Type().Name+"' object does not support item deletion"))
+		return NoneVal()
+	}))
+	t.Dict.Set(InternString("__iter__"), NewBuiltinFuncVal("__iter__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__iter__' needs an argument"))
+			return NoneVal()
+		}
+		return weakProxyTpIter(ctx, args[0])
+	}))
+	t.Dict.Set(InternString("__next__"), NewBuiltinFuncVal("__next__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__next__' needs an argument"))
+			return NoneVal()
+		}
+		v, st := weakProxyTpIterNext(ctx, args[0])
+		if st == IterError {
+			return NoneVal()
+		}
+		if st == IterExhausted {
+			ctx.Raise(NewException(StopIterationType, ""))
+			return NoneVal()
+		}
+		return v
+	}))
+	t.Dict.Set(InternString("__contains__"), NewBuiltinFuncVal("__contains__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			return BoolVal(false)
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		return InCtx(ctx, args[1], tgt)
+	}))
+	t.Dict.Set(InternString("__str__"), NewBuiltinFuncVal("__str__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__str__' needs an argument"))
+			return NoneVal()
+		}
+		return weakProxyTpStr(ctx, args[0])
+	}))
+	t.Dict.Set(InternString("__repr__"), NewBuiltinFuncVal("__repr__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__repr__' needs an argument"))
+			return NoneVal()
+		}
+		return weakProxyTpRepr(ctx, args[0])
+	}))
+	t.Dict.Set(InternString("__bytes__"), NewBuiltinFuncVal("__bytes__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__bytes__' needs an argument"))
+			return NoneVal()
+		}
+		tgt, ok := weakProxyGetTarget(ctx, args[0])
+		if !ok {
+			return NoneVal()
+		}
+		if fn, _, ok := tgt.Type().LookupMRO(InternString("__bytes__")); ok {
+			return ctx.Invoke1(fn, tgt)
+		}
+		ctx.Raise(NewException(TypeErrorType, "'"+tgt.Type().Name+"' object does not support bytes()"))
+		return NoneVal()
+	}))
+	t.Dict.Set(InternString("__hash__"), NoneVal())
 }
 
 func tupleNbAdd(ctx *ExecContext, a, b Value) Value {
@@ -4878,6 +5504,13 @@ func initTypes() {
 			return BoolVal(false)
 		}
 		a := args[0]
+		if a.ptr != nil && a.ptr.Kind == KindWeakProxy {
+			res := weakProxyNbBool(ctx, a)
+			if ctx != nil && ctx.HasException() {
+				return NoneVal()
+			}
+			return res
+		}
 		if a.IsInstance() || a.Kind() == KindNative || a.IsMappingProxy() {
 			if fn, _, ok := a.Type().LookupMRO(strBool); ok {
 				res := ctx.Invoke1(fn, a)
@@ -7196,13 +7829,58 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "descriptor '__hash__' of 'ReferenceType' object needs an argument"))
 			return NoneVal()
 		}
-		return Int64Val(weakRefTpHash(args[0]))
+		h64, exc, ok := weakRefPythonHash(ctx, args[0])
+		if !ok {
+			ctx.Raise(exc)
+			return NoneVal()
+		}
+		return Int64Val(h64)
 	}))
 	WeakRefType.SyncDunderSlots()
 
 	WeakProxyType = MustNewType("ProxyType", []*PyType{ObjectType}, nil)
 	WeakProxyType.Slots.TpGetAttr = weakProxyTpGetAttr
 	WeakProxyType.Slots.TpSetAttr = weakProxyTpSetAttr
+	WeakProxyType.Slots.NbAdd = weakProxyNbAdd
+	WeakProxyType.Slots.NbSub = weakProxyNbSub
+	WeakProxyType.Slots.NbMul = weakProxyNbMul
+	WeakProxyType.Slots.NbAbs = weakProxyNbAbs
+	WeakProxyType.Slots.SqItem = weakProxySqItem
+	WeakProxyType.Slots.MpSubscript = weakProxyMpSubscript
+	WeakProxyType.Slots.SqAssItem = weakProxySqAssItem
+	WeakProxyType.Slots.MpAssSubscript = weakProxyMpAssSubscript
+	WeakProxyType.Slots.SqLen = weakProxySqLen
+	WeakProxyType.Slots.MpLen = weakProxyMpLen
+	WeakProxyType.Slots.TpIter = weakProxyTpIter
+	WeakProxyType.Slots.TpIterNext = weakProxyTpIterNext
+	WeakProxyType.Slots.SqContains = weakProxySqContains
+	WeakProxyType.Slots.SqConcat = weakProxySqConcat
+	WeakProxyType.Slots.SqRepeat = weakProxySqRepeat
+	WeakProxyType.Slots.TpStr = weakProxyTpStr
+	WeakProxyType.Slots.TpRepr = weakProxyTpRepr
+	WeakProxyType.Slots.NbBool = weakProxyNbBool
+	WeakProxyType.Slots.TpRichCompare = weakProxyTpRichCompare
+	weakProxyInitDict(WeakProxyType)
+	WeakProxyType.SyncDunderSlots()
+	WeakProxyType.Slots.NbAdd = weakProxyNbAdd
+	WeakProxyType.Slots.NbSub = weakProxyNbSub
+	WeakProxyType.Slots.NbMul = weakProxyNbMul
+	WeakProxyType.Slots.NbAbs = weakProxyNbAbs
+	WeakProxyType.Slots.SqItem = weakProxySqItem
+	WeakProxyType.Slots.MpSubscript = weakProxyMpSubscript
+	WeakProxyType.Slots.SqAssItem = weakProxySqAssItem
+	WeakProxyType.Slots.MpAssSubscript = weakProxyMpAssSubscript
+	WeakProxyType.Slots.SqLen = weakProxySqLen
+	WeakProxyType.Slots.MpLen = weakProxyMpLen
+	WeakProxyType.Slots.TpIter = weakProxyTpIter
+	WeakProxyType.Slots.TpIterNext = weakProxyTpIterNext
+	WeakProxyType.Slots.SqContains = weakProxySqContains
+	WeakProxyType.Slots.SqConcat = weakProxySqConcat
+	WeakProxyType.Slots.SqRepeat = weakProxySqRepeat
+	WeakProxyType.Slots.TpStr = weakProxyTpStr
+	WeakProxyType.Slots.TpRepr = weakProxyTpRepr
+	WeakProxyType.Slots.NbBool = weakProxyNbBool
+	WeakProxyType.Slots.TpRichCompare = weakProxyTpRichCompare
 
 	CallableWeakProxyType = MustNewType("CallableProxyType", []*PyType{WeakProxyType}, nil)
 	CallableWeakProxyType.Slots.TpGetAttr = weakProxyTpGetAttr

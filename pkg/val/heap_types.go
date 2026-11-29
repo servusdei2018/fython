@@ -3961,11 +3961,7 @@ func tupleDictKeyEqual(a, b Value) bool {
 }
 
 func (d *PyDict) bumpVersionTag() {
-	if d.Shared || MultiThreadedFlag.Load() {
-		atomic.AddUint64(&d.VersionTag, 1)
-		return
-	}
-	d.VersionTag++
+	atomic.AddUint64(&d.VersionTag, 1)
 }
 
 func (d *PyDict) setLocked(key, value Value) {
