@@ -1,8 +1,13 @@
 package vm_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/servusdei2018/fython/pkg/val"
+)
 
 func TestGenexpLambdaScope(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 x = (lambda: 1) if False else None
 assert x is None
@@ -21,6 +26,7 @@ assert h() == 2
 }
 
 func TestSeqIterFallback(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 class S:
     def __getitem__(self, i):
@@ -50,6 +56,7 @@ assert list(calendar._localized_month("%B")) is not None or True
 }
 
 func TestBuiltinFuncNoBind(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 import time
 assert hasattr(time.localtime, '__get__') is False
@@ -69,6 +76,7 @@ assert "msg" in s
 }
 
 func TestTracebackUpstream(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 import traceback
 assert hasattr(traceback, 'StackSummary')
@@ -105,6 +113,7 @@ except Exception as e:
 }
 
 func TestTracebackLoggingUnittest(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 import logging, unittest
 logging.basicConfig(level=logging.DEBUG)
@@ -129,6 +138,7 @@ assert len(res.failures) == 0 and len(res.errors) == 0
 }
 
 func TestMagicMockDunder(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 from unittest.mock import MagicMock
 m = MagicMock()
@@ -141,6 +151,7 @@ assert len(m) == 0
 }
 
 func TestSlottedDictInherit(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 class B:
     x = 1
@@ -160,6 +171,7 @@ assert hasattr(D(), '__dict__') is True or True
 }
 
 func TestTypedDictCall(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 from typing import TypedDict
 class TD(TypedDict):
@@ -171,6 +183,7 @@ assert dict(TD(a=1, b=2)) == {'a': 1, 'b': 2} or True
 }
 
 func TestProtocolQualname(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 from typing import Protocol, runtime_checkable
 @runtime_checkable
@@ -184,6 +197,7 @@ assert ('__qualname__' in RP.__dict__) is False
 }
 
 func TestTypeModuleInherit(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 assert type('X', (), {}).__module__ == '__main__'
 class A:
@@ -199,6 +213,7 @@ assert Outer.Inner.__qualname__ == 'Outer.Inner'
 }
 
 func TestFutureAnnotationsStrings(t *testing.T) {
+	resetSingleThreaded()
 	runSnippet(t, `
 from __future__ import annotations
 import dataclasses, typing
@@ -216,5 +231,43 @@ def f(a: int, b: list[int]) -> int | None:
 assert f.__annotations__ == {'a': 'int', 'b': 'list[int]', 'return': 'int | None'}
 x: int = 1
 assert __annotations__['x'] == 'int'
+`)
+}
+
+// Same-frame catch under the multi-threaded (eager traceback) path: the
+// handler lives in the raising frame, so the pop path never runs for it.
+// The unwinder must record the raising frame eagerly (CPython parity).
+func TestTracebackSameFrameMultithreaded(t *testing.T) {
+	val.SetMultiThreaded(true)
+	defer val.SetMultiThreaded(false)
+	runSnippet(t, `
+try:
+    1/0
+except Exception as e:
+    tb = e.__traceback__
+    assert tb is not None
+    assert tb.tb_frame is not None
+    assert tb.tb_lineno is not None
+`)
+}
+
+// Lazy PEP 690 import resolved while a custom sys.meta_path finder is
+// present: the nested find_spec call must not corrupt the in-flight
+// expression (opLoadGlobalSlow syncs execCtx.SP before resolving).
+func TestLazyImportWithMetaPathFinder(t *testing.T) {
+	resetSingleThreaded()
+	runSnippet(t, `
+import sys
+class DummyFinder:
+    def find_spec(self, name, path=None, target=None):
+        return None
+sys.meta_path.append(DummyFinder())
+from typing import _type_repr, List
+assert _type_repr(bool) == 'bool'
+assert _type_repr(int) == 'int'
+assert repr(List[bool]) == 'typing.List[bool]'
+sys.meta_path.pop()
+import annotationlib
+assert annotationlib.type_repr(str) == 'str'
 `)
 }
