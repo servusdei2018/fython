@@ -120,6 +120,7 @@ var upstream = []string{
 	"ssl.py",
 	"selectors.py",
 	"socketserver.py",
+	"ftplib.py",
 	// HTTP & urllib stack
 	"http/__init__.py",
 	"http/client.py",

@@ -3,6 +3,7 @@ package vm
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -21,8 +22,21 @@ var (
 	CancelledErrorType    *val.PyType
 	InvalidStateErrorType *val.PyType
 	TimeoutErrorType      *val.PyType
+	RunnerType            *val.PyType
 	asyncioInitOnce       sync.Once
 )
+
+type pyRunner struct {
+	Header      val.ObjectHeader
+	loop        *EventLoop
+	loopVal     val.Value
+	state       int
+	debug       val.Value
+	loopFactory val.Value
+	runCtx      *val.PyContext
+	setLoop     bool
+	mu          sync.Mutex
+}
 
 type pyStreamReader struct {
 	inst   val.PyInstance
@@ -333,10 +347,420 @@ func initAsyncIOTypes() {
 			return val.NewException(CancelledErrorType, msg)
 		}
 
+		RunnerType = val.MustNewType("Runner", []*val.PyType{val.ObjectType}, nil)
+		RunnerType.Dict.Set(val.InternString("__module__"), val.InternString("asyncio"))
+		RunnerType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", runnerInit))
+		RunnerType.Dict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("__enter__", runnerEnter))
+		RunnerType.Dict.Set(val.InternString("__exit__"), val.NewBuiltinFuncVal("__exit__", runnerExit))
+		RunnerType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", runnerClose))
+		RunnerType.Dict.Set(val.InternString("get_loop"), val.NewBuiltinFuncVal("get_loop", runnerGetLoop))
+		RunnerType.Dict.Set(val.InternString("run"), val.NewBuiltinFuncVal("run", runnerRun))
+		RunnerType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			r := &pyRunner{
+				Header: val.ObjectHeader{Kind: val.KindNative, Type: RunnerType},
+			}
+			inst := val.ObjectVal(&r.Header)
+			// Invoke __init__ with self + user args.
+			initFn, ok := RunnerType.Dict.Get(val.InternString("__init__"))
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "Runner.__init__ missing"))
+				return val.NoneVal()
+			}
+			fullArgs := make([]val.Value, 0, len(args)+1)
+			fullArgs = append(fullArgs, inst)
+			// args[0] is RunnerType when called as Runner(...); skip it.
+			userArgs := args
+			if len(args) > 0 && args[0].IsType() && args[0].AsType() == RunnerType {
+				userArgs = args[1:]
+			}
+			fullArgs = append(fullArgs, userArgs...)
+			ctx.Call(initFn, fullArgs, kwnames)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			return inst
+		}
+		RunnerType.InvalidateVersion()
+
 		initAsyncIOQueueTypes()
 		initAsyncIOSyncTypes()
 	})
 }
+
+func asRunner(v val.Value) *pyRunner {
+	if v.HeaderPtr() == nil {
+		return nil
+	}
+	return (*pyRunner)(val.AsPointer(v))
+}
+
+func runnerInit(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "__init__() missing self"))
+		return val.NoneVal()
+	}
+	r := asRunner(args[0])
+	if r == nil {
+		ctx.Raise(val.NewException(val.TypeErrorType, "Runner.__init__() missing self"))
+		return val.NoneVal()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state = 0
+	r.loop = nil
+	r.loopVal = val.NoneVal()
+	r.debug = val.NoneVal()
+	r.loopFactory = val.NoneVal()
+	r.runCtx = nil
+	r.setLoop = false
+	// Parse kwargs: debug, loop_factory. Positional not allowed except self.
+	nkw := len(kwnames)
+	posCount := len(args) - nkw
+	if posCount > 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "Runner() takes no positional arguments"))
+		return val.NoneVal()
+	}
+	for i, kn := range kwnames {
+		v := args[posCount+i]
+		switch kn.AsString() {
+		case "debug":
+			r.debug = v
+		case "loop_factory":
+			r.loopFactory = v
+		default:
+			ctx.Raise(val.NewException(val.TypeErrorType, "Runner() got an unexpected keyword argument '"+kn.AsString()+"'"))
+			return val.NoneVal()
+		}
+	}
+	return val.NoneVal()
+}
+
+func runnerLazyInit(ctx *val.ExecContext, r *pyRunner, e *Engine) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == 2 {
+		return errRunnerClosed
+	}
+	if r.state == 1 {
+		return nil
+	}
+	// Create loop with its own VM (ownsVM=True) so multiple run() calls reuse the loop.
+	// Using the caller VM would be consumed by RunUntilCompleteIn (sets l.vm=nil).
+	var loop *EventLoop
+	if !r.loopFactory.IsNone() && r.loopFactory.HeaderPtr() != nil {
+		// Call factory with no args.
+		factoryRes := ctx.Call(r.loopFactory, nil, nil)
+		if ctx.HasException() {
+			return errRunnerFactoryFailed
+		}
+		// If result wraps an EventLoop, use it.
+		if factoryRes.HeaderPtr() != nil {
+			// Try pyEventLoop extraction via type name.
+			if factoryRes.Type() != nil && factoryRes.Type().Name == "_EventLoop" {
+				// asEventLoopObj is in stdlib_asyncio_sync.go (same package).
+				loop = asEventLoopObj(factoryRes).loop
+			}
+		}
+		if loop == nil {
+			loop = NewEventLoop(e, e.asyncMode)
+		}
+	} else {
+		loop = NewEventLoop(e, e.asyncMode)
+	}
+	// Debug flag ignored (no loop debug support), stored for compat.
+	r.loop = loop
+	r.loopVal = newPyEventLoopVal(loop)
+	// Copy current context for persistence across run() calls.
+	if ctx != nil && ctx.VM != nil {
+		if vm, ok := ctx.VM.(*VM); ok {
+			r.runCtx = vm.ActiveContext().ShallowCopy()
+		}
+	}
+	if r.runCtx == nil {
+		r.runCtx = val.NewPyContext()
+	}
+	// Set as current event loop once (mirrors CPython set_event_loop).
+	if !r.setLoop {
+		SetCurrentEventLoop(loop)
+		if ctx != nil && ctx.VM != nil {
+			if vm, ok := ctx.VM.(*VM); ok {
+				vm.eventLoop = loop
+			}
+		}
+		r.setLoop = true
+	}
+	r.state = 1
+	return nil
+}
+
+func runnerEnter(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "__enter__() missing self"))
+		return val.NoneVal()
+	}
+	r := asRunner(args[0])
+	if r == nil {
+		ctx.Raise(val.NewException(val.TypeErrorType, "__enter__() missing self"))
+		return val.NoneVal()
+	}
+	var e *Engine
+	if ctx != nil && ctx.VM != nil {
+		if vm, ok := ctx.VM.(*VM); ok {
+			e = vm.engine
+		}
+	}
+	if e == nil {
+		e = DefaultEngine()
+	}
+	if err := runnerLazyInit(ctx, r, e); err != nil {
+		if err == errRunnerClosed {
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+			return val.NoneVal()
+		}
+		return val.NoneVal()
+	}
+	return args[0]
+}
+
+func runnerExit(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "__exit__() missing self"))
+		return val.NoneVal()
+	}
+	r := asRunner(args[0])
+	if r == nil {
+		return val.NoneVal()
+	}
+	runnerDoClose(ctx, r)
+	return val.NoneVal()
+}
+
+func runnerClose(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "close() missing self"))
+		return val.NoneVal()
+	}
+	r := asRunner(args[0])
+	if r == nil {
+		return val.NoneVal()
+	}
+	runnerDoClose(ctx, r)
+	return val.NoneVal()
+}
+
+func runnerDoClose(ctx *val.ExecContext, r *pyRunner) {
+	r.mu.Lock()
+	if r.state != 1 {
+		r.mu.Unlock()
+		return
+	}
+	loop := r.loop
+	r.mu.Unlock()
+	// Cancel all tasks.
+	if loop != nil {
+		for _, t := range loop.AllTasks() {
+			t.Cancel(val.NewException(CancelledErrorType, ""))
+		}
+		// Best-effort drain: run a no-op to let cancellations propagate if loop not running.
+		// Avoid running if already running (close called from within loop).
+		if !loop.IsRunning() {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				// Run trivial coroutine to pump cancellations.
+				// Use a completed future to avoid creating tasks.
+				fut := val.NewFutureVal()
+				fut.AsFuture().SetResult(val.NoneVal())
+				_, _ = loop.RunUntilComplete(fut)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+	r.mu.Lock()
+	r.state = 2
+	r.loop = nil
+	r.loopVal = val.NoneVal()
+	r.runCtx = nil
+	wasSet := r.setLoop
+	r.setLoop = false
+	r.mu.Unlock()
+	if wasSet {
+		SetCurrentEventLoop(nil)
+		if ctx != nil && ctx.VM != nil {
+			if vm, ok := ctx.VM.(*VM); ok {
+				vm.eventLoop = nil
+			}
+		}
+	}
+}
+
+func runnerGetLoop(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "get_loop() missing self"))
+		return val.NoneVal()
+	}
+	r := asRunner(args[0])
+	if r == nil {
+		ctx.Raise(val.NewException(val.TypeErrorType, "get_loop() missing self"))
+		return val.NoneVal()
+	}
+	r.mu.Lock()
+	st := r.state
+	loop := r.loop
+	loopVal := r.loopVal
+	r.mu.Unlock()
+	if st == 2 {
+		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+		return val.NoneVal()
+	}
+	if st != 1 || loop == nil {
+		var e *Engine
+		if ctx != nil && ctx.VM != nil {
+			if vm, ok := ctx.VM.(*VM); ok {
+				e = vm.engine
+			}
+		}
+		if e == nil {
+			e = DefaultEngine()
+		}
+		if err := runnerLazyInit(ctx, r, e); err != nil {
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+			return val.NoneVal()
+		}
+		r.mu.Lock()
+		loop = r.loop
+		loopVal = r.loopVal
+		r.mu.Unlock()
+	}
+	if loopVal.HeaderPtr() != nil {
+		return loopVal
+	}
+	return newPyEventLoopVal(loop)
+}
+
+func runnerRun(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "run() missing self"))
+		return val.NoneVal()
+	}
+	r := asRunner(args[0])
+	if r == nil {
+		ctx.Raise(val.NewException(val.TypeErrorType, "run() missing self"))
+		return val.NoneVal()
+	}
+	// Parse coro + context kw.
+	nkw := len(kwnames)
+	posCount := len(args) - nkw
+	if posCount < 2 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "run() missing 1 required positional argument: 'coro'"))
+		return val.NoneVal()
+	}
+	coro := args[1]
+	var contextVal = val.NoneVal()
+	// Additional positional beyond coro not allowed.
+	if posCount > 2 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "run() takes 2 positional arguments but more were given"))
+		return val.NoneVal()
+	}
+	for i, kn := range kwnames {
+		if kn.AsString() == "context" {
+			contextVal = args[posCount+i]
+		} else {
+			ctx.Raise(val.NewException(val.TypeErrorType, "run() got an unexpected keyword argument '"+kn.AsString()+"'"))
+			return val.NoneVal()
+		}
+	}
+	// Reject nested run inside running loop.
+	if cur := GetCurrentEventLoopCtx(ctx); cur != nil && cur.IsRunning() {
+		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner.run() cannot be called from a running event loop"))
+		return val.NoneVal()
+	}
+	r.mu.Lock()
+	if r.state == 2 {
+		r.mu.Unlock()
+		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+		return val.NoneVal()
+	}
+	r.mu.Unlock()
+	var e *Engine
+	if ctx != nil && ctx.VM != nil {
+		if vm, ok := ctx.VM.(*VM); ok {
+			e = vm.engine
+		}
+	}
+	if e == nil {
+		e = DefaultEngine()
+	}
+	if err := runnerLazyInit(ctx, r, e); err != nil {
+		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+		return val.NoneVal()
+	}
+	r.mu.Lock()
+	loop := r.loop
+	storedCtx := r.runCtx
+	r.mu.Unlock()
+	if loop == nil {
+		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+		return val.NoneVal()
+	}
+	// RunUntilCompleteIn consumes loop.vm (sets nil); ensure valid VM for this run.
+	if loop.vm == nil {
+		loop.vm = e.AcquireVM()
+		loop.ownsVM = true
+		loop.vm.eventLoop = loop
+	}
+	// Determine parent context.
+	var parent *val.PyContext
+	if !contextVal.IsNone() && contextVal.HeaderPtr() != nil {
+		if contextVal.Type() == contextType {
+			parent = asContext(contextVal).Ctx
+		} else {
+			ctx.Raise(val.NewException(val.TypeErrorType, "context must be a Context or None"))
+			return val.NoneVal()
+		}
+	} else {
+		parent = storedCtx
+	}
+	// Validate awaitable.
+	isAwait := false
+	if coro.IsCoroutine() || coro.IsTask() || coro.IsFuture() {
+		isAwait = true
+	} else if aw, ok := vmGetAttrSafe(ctx, coro, "__await__"); ok && !aw.IsNone() && !aw.IsUnbound() {
+		isAwait = true
+	}
+	if !isAwait {
+		if coro.IsCoroutine() {
+			isAwait = true
+		}
+	}
+	if !isAwait {
+		// Check isawaitable via inspect-like logic: coroutine/task/future or __await__.
+		ctx.Raise(val.NewException(val.TypeErrorType, "An asyncio.Future, a coroutine or an awaitable is required"))
+		return val.NoneVal()
+	}
+	res, err := loop.RunUntilCompleteIn(coro, parent)
+	if err != nil {
+		if ctx != nil && !ctx.HasException() {
+			if pyErr, ok := err.(*asyncPyError); ok {
+				ctx.Raise(pyErr.exc)
+			} else if msg, ok := strings.CutPrefix(err.Error(), "TypeError: "); ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, msg))
+			} else {
+				ctx.Raise(val.NewException(val.RuntimeErrorType, err.Error()))
+			}
+		}
+		return val.NoneVal()
+	}
+	return res
+}
+
+var (
+	errRunnerClosed        = errors.New("Runner is closed")    //nolint:staticcheck // must match CPython message
+	errRunnerFactoryFailed = errors.New("loop_factory failed") //nolint:staticcheck // internal only
+)
 
 func newPyStreamReader(conn net.Conn) val.Value {
 	sr := &pyStreamReader{
@@ -371,6 +795,7 @@ func (e *Engine) createAsyncioModule() val.Value {
 	// Classes
 	mod.Dict.Set(val.InternString("Future"), val.TypeVal(val.FutureType))
 	mod.Dict.Set(val.InternString("Task"), val.TypeVal(val.TaskType))
+	mod.Dict.Set(val.InternString("Runner"), val.TypeVal(RunnerType))
 	mod.Dict.Set(val.InternString("StreamReader"), val.TypeVal(StreamReaderType))
 	mod.Dict.Set(val.InternString("StreamWriter"), val.TypeVal(StreamWriterType))
 	mod.Dict.Set(val.InternString("Server"), val.TypeVal(ServerType))

@@ -337,6 +337,244 @@ var fileBufferPool = sync.Pool{
 	},
 }
 
+// parseReadSize parses an optional size argument: missing/None/negative -> -1.
+func parseReadSize(args []val.Value, idx int) int {
+	if len(args) <= idx || args[idx].IsNone() {
+		return -1
+	}
+	if args[idx].IsInt64() {
+		return int(args[idx].AsInt64())
+	}
+	return -1
+}
+
+// writableBufferSlice returns the writable byte slice for readinto targets.
+// ok==false means target is not a writable bytes-like object.
+func writableBufferSlice(target val.Value) (dst []byte, typeName string, ok bool) {
+	switch {
+	case target.IsByteArray():
+		return target.AsByteArray().Data, "bytearray", true
+	case target.IsMemoryView():
+		mv := target.AsMemoryView()
+		if mv.ReadOnly {
+			return nil, "memoryview", false
+		}
+		if mv.ItemSize != 0 && mv.ItemSize != 1 {
+			return nil, "memoryview", false
+		}
+		shape := mv.Shape
+		if len(shape) == 0 {
+			if mv.NDim > 1 {
+				return nil, "memoryview", false
+			}
+			// 1-D fast path: Stride0 of 0 means default contiguous.
+			if mv.Stride0 != 0 && mv.Stride0 != max(mv.ItemSize, 1) {
+				return nil, "memoryview", false
+			}
+			return mv.Buf, "memoryview", true
+		}
+		strides := mv.Strides
+		if len(strides) == 0 {
+			strides = val.CContiguousStrides(shape, max(mv.ItemSize, 1))
+			_ = strides
+			return mv.Buf, "memoryview", true
+		}
+		if !val.IsCContiguous(shape, strides, max(mv.ItemSize, 1)) {
+			return nil, "memoryview", false
+		}
+		return mv.Buf, "memoryview", true
+	default:
+		name := "object"
+		if target.HeaderPtr() != nil && target.Type() != nil {
+			name = target.Type().Name
+		}
+		return nil, name, false
+	}
+}
+
+func readintoTypeName(target val.Value) string {
+	if target.HeaderPtr() != nil && target.Type() != nil {
+		return target.Type().Name
+	}
+	return "object"
+}
+
+// bufferedPeekBufName is the private instance attribute holding BufferedReader
+// lookahead bytes. It is never part of the public API.
+func bufferedPeekKey() val.Value { return val.InternString("_fython_peekbuf") }
+
+func bufferedGetPeek(self val.Value) []byte {
+	if !self.IsInstance() {
+		return nil
+	}
+	if v, ok := self.AsInstance().GetAttr(bufferedPeekKey()); ok && v.IsBytes() {
+		b := v.AsBytes().Data
+		if len(b) == 0 {
+			return nil
+		}
+		return b
+	}
+	return nil
+}
+
+func bufferedSetPeek(self val.Value, buf []byte) {
+	if !self.IsInstance() {
+		return
+	}
+	if len(buf) == 0 {
+		self.AsInstance().SetAttr(bufferedPeekKey(), val.NewBytesVal(nil))
+		return
+	}
+	cp := make([]byte, len(buf))
+	copy(cp, buf)
+	self.AsInstance().SetAttr(bufferedPeekKey(), val.NewBytesVal(cp))
+}
+
+func bufferedClearPeek(self val.Value) {
+	if !self.IsInstance() {
+		return
+	}
+	self.AsInstance().SetAttr(bufferedPeekKey(), val.NewBytesVal(nil))
+}
+
+// bufferedReadFromRaw reads up to size bytes from raw (size<0 means all).
+// It prefers readinto when available to match CPython fast paths.
+func bufferedReadFromRaw(ctx *val.ExecContext, rawVal val.Value, size int) val.Value {
+	if readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto); hasReadinto {
+		if size >= 0 {
+			if size == 0 {
+				return val.NewBytesVal(nil)
+			}
+			buf := val.NewByteArrayVal(make([]byte, size))
+			nVal := ctx.Invoke2(readintoFn, rawVal, buf)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if nVal.IsNone() {
+				return val.NewBytesVal(nil)
+			}
+			n := int(nVal.AsInt64())
+			if n <= 0 {
+				return val.NewBytesVal(nil)
+			}
+			return val.NewBytesVal(buf.AsByteArray().Data[:n])
+		}
+		var out []byte
+		for {
+			chunk := val.NewByteArrayVal(make([]byte, 8192))
+			nVal := ctx.Invoke2(readintoFn, rawVal, chunk)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if nVal.IsNone() || nVal.AsInt64() == 0 {
+				break
+			}
+			n := int(nVal.AsInt64())
+			out = append(out, chunk.AsByteArray().Data[:n]...)
+			if n < 8192 {
+				break
+			}
+		}
+		return val.NewBytesVal(out)
+	}
+	if readFn, _, hasRead := rawVal.Type().LookupMRO(nameRead); hasRead {
+		if size >= 0 {
+			res := ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(size)))
+			if res.IsBytes() {
+				return res
+			}
+			return res
+		}
+		return ctx.Invoke1(readFn, rawVal)
+	}
+	ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no read or readinto"))
+	return val.NoneVal()
+}
+
+// ioBaseReadline implements IOBase/BufferedIOBase readline via peek+read.
+// It works for any object exposing read/peek (bytes-returning).
+func ioBaseReadline(ctx *val.ExecContext, self val.Value, limit int) val.Value {
+	if limit == 0 {
+		return val.NewBytesVal(nil)
+	}
+	// Fast path: use peek to grab a chunk when available.
+	if peekFn, _, hasPeek := self.Type().LookupMRO(val.InternString("peek")); hasPeek {
+		// Avoid infinite recursion when self.peek is this same function:
+		// only use peek if it resolves to a different function object.
+		if curFn, _, hasCur := self.Type().LookupMRO(nameReadline); !hasCur || curFn.HeaderPtr() == nil || peekFn.HeaderPtr() == nil || curFn.HeaderPtr() != peekFn.HeaderPtr() {
+			peeked := ctx.Invoke1(peekFn, self)
+			if !ctx.HasException() && peeked.IsBytes() {
+				data := peeked.AsBytes().Data
+				if len(data) > 0 {
+					nl := bytes.IndexByte(data, '\n')
+					end := len(data)
+					if nl >= 0 {
+						end = nl + 1
+					}
+					if limit >= 0 && end > limit {
+						end = limit
+					}
+					if readFn, _, hasRead := self.Type().LookupMRO(val.InternString("read")); hasRead {
+						got := ctx.Invoke2(readFn, self, val.Int64Val(int64(end)))
+						if !ctx.HasException() {
+							return got
+						}
+						ctx.ClearException()
+					}
+				} else if len(data) == 0 {
+					return val.NewBytesVal(nil)
+				}
+			} else if ctx.HasException() {
+				ctx.ClearException()
+			}
+		}
+	}
+	// Byte-at-a-time fallback via read(1)/readinto(1).
+	var line []byte
+	readFn, _, hasRead := self.Type().LookupMRO(val.InternString("read"))
+	readintoFn, _, hasReadinto := self.Type().LookupMRO(nameReadinto)
+	for limit < 0 || len(line) < limit {
+		var b byte
+		var got bool
+		switch {
+		case hasReadinto:
+			one := val.NewByteArrayVal(make([]byte, 1))
+			nVal := ctx.Invoke2(readintoFn, self, one)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if nVal.IsNone() || nVal.AsInt64() == 0 {
+				got = false
+				break
+			}
+			b = one.AsByteArray().Data[0]
+			got = true
+		case hasRead:
+			res := ctx.Invoke2(readFn, self, val.Int64Val(1))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if !res.IsBytes() || len(res.AsBytes().Data) == 0 {
+				got = false
+				break
+			}
+			b = res.AsBytes().Data[0]
+			got = true
+		default:
+			ctx.Raise(val.NewException(val.AttributeErrorType, "object has no read or readinto"))
+			return val.NoneVal()
+		}
+		if !got {
+			break
+		}
+		line = append(line, b)
+		if b == '\n' {
+			break
+		}
+	}
+	return val.NewBytesVal(line)
+}
+
 func (pf *pyFile) flushLocked() error {
 	if len(pf.writeBuf) > 0 && pf.f != nil {
 		_, err := pf.f.Write(pf.writeBuf)
@@ -664,21 +902,86 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
+			size := parseReadSize(args, 1)
+			if size == 0 {
+				return val.NewBytesVal(nil)
+			}
 			if bio.pos >= len(bio.buf) {
 				return val.NewBytesVal(nil)
 			}
 			start := bio.pos
 			nl := bytes.IndexByte(bio.buf[start:], '\n')
+			var end int
 			if nl >= 0 {
-				end := start + nl + 1
-				bio.pos = end
-				res := make([]byte, end-start)
-				copy(res, bio.buf[start:end])
-				return val.NewBytesVal(res)
+				end = start + nl + 1
+			} else {
+				end = len(bio.buf)
 			}
-			bio.pos = len(bio.buf)
-			res := make([]byte, len(bio.buf)-start)
-			copy(res, bio.buf[start:])
+			if size >= 0 && start+size < end {
+				end = start + size
+			}
+			bio.pos = end
+			res := make([]byte, end-start)
+			copy(res, bio.buf[start:end])
+			return val.NewBytesVal(res)
+		}))
+
+		BytesIOType.Dict.Set(val.InternString("readinto"), val.NewBuiltinFuncVal("readinto", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "readinto() takes exactly one argument"))
+				return val.NoneVal()
+			}
+			bio := (*pyBytesIO)(val.AsPointer(args[0]))
+			bio.mu.Lock()
+			defer bio.mu.Unlock()
+			if bio.isClosed {
+				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
+				return val.NoneVal()
+			}
+			dst, _, ok := writableBufferSlice(args[1])
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "readinto() argument must be read-write bytes-like object, not "+readintoTypeName(args[1])))
+				return val.NoneVal()
+			}
+			if len(dst) == 0 || bio.pos >= len(bio.buf) {
+				return val.Int64Val(0)
+			}
+			n := copy(dst, bio.buf[bio.pos:])
+			bio.pos += n
+			return val.Int64Val(int64(n))
+		}))
+		// readinto1 is a single-call alias of readinto for BytesIO.
+		readintoFn, _ := BytesIOType.Dict.Get(val.InternString("readinto"))
+		BytesIOType.Dict.Set(val.InternString("readinto1"), readintoFn)
+
+		BytesIOType.Dict.Set(val.InternString("read1"), val.NewBuiltinFuncVal("read1", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "read1() takes at least 0 arguments"))
+				return val.NoneVal()
+			}
+			bio := (*pyBytesIO)(val.AsPointer(args[0]))
+			isMT := val.IsMultiThreaded()
+			if isMT {
+				bio.mu.Lock()
+				defer bio.mu.Unlock()
+			}
+			if bio.isClosed {
+				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
+				return val.NoneVal()
+			}
+			n := parseReadSize(args, 1)
+			if bio.pos >= len(bio.buf) {
+				return val.NewBytesVal(nil)
+			}
+			if n < 0 || bio.pos+n > len(bio.buf) {
+				n = len(bio.buf) - bio.pos
+			}
+			if n <= 0 {
+				return val.NewBytesVal(nil)
+			}
+			res := make([]byte, n)
+			copy(res, bio.buf[bio.pos:bio.pos+n])
+			bio.pos += n
 			return val.NewBytesVal(res)
 		}))
 
@@ -690,7 +993,9 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
+			hint := parseReadSize(args, 1)
 			var lines []val.Value
+			var total int
 			for bio.pos < len(bio.buf) {
 				start := bio.pos
 				nl := bytes.IndexByte(bio.buf[start:], '\n')
@@ -704,6 +1009,10 @@ func initIOTypes() {
 				res := make([]byte, end-start)
 				copy(res, bio.buf[start:end])
 				lines = append(lines, val.NewBytesVal(res))
+				total += end - start
+				if hint > 0 && total >= hint {
+					break
+				}
 			}
 			return val.NewListVal(lines...)
 		}))
@@ -736,6 +1045,35 @@ func initIOTypes() {
 				return val.NoneVal()
 			}
 			return BytesIOType.Slots.TpIter(ctx, args[0])
+		}))
+		BytesIOType.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "__next__() missing self"))
+				return val.NoneVal()
+			}
+			bio := (*pyBytesIO)(val.AsPointer(args[0]))
+			bio.mu.Lock()
+			defer bio.mu.Unlock()
+			if bio.isClosed {
+				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
+				return val.NoneVal()
+			}
+			if bio.pos >= len(bio.buf) {
+				ctx.Raise(val.NewException(val.StopIterationType, ""))
+				return val.NoneVal()
+			}
+			start := bio.pos
+			nl := bytes.IndexByte(bio.buf[start:], '\n')
+			var end int
+			if nl >= 0 {
+				end = start + nl + 1
+			} else {
+				end = len(bio.buf)
+			}
+			bio.pos = end
+			res := make([]byte, end-start)
+			copy(res, bio.buf[start:end])
+			return val.NewBytesVal(res)
 		}))
 
 		BytesIOType.Dict.Set(val.InternString("truncate"), val.NewBuiltinFuncVal("truncate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1662,12 +2000,14 @@ func initIOTypes() {
 		FileType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			pf := (*pyFile)(val.AsPointer(args[0]))
 			pf.mu.Lock()
+			if pf.isClosed {
+				pf.mu.Unlock()
+				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
+				return val.NoneVal()
+			}
 			var flushErr error
-			if !pf.isClosed && pf.f != nil {
+			if pf.f != nil {
 				flushErr = pf.flushLocked()
-				if flushErr == nil {
-					_ = pf.f.Sync()
-				}
 			}
 			pf.mu.Unlock()
 			if flushErr != nil {
@@ -2044,6 +2384,102 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		return val.NoneVal()
 	}))
+	ioBaseReadlineFn := val.NewBuiltinFuncVal("readline", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "readline() missing self"))
+			return val.NoneVal()
+		}
+		return ioBaseReadline(ctx, args[0], parseReadSize(args, 1))
+	})
+	ioBaseType.Dict.Set(val.InternString("readline"), ioBaseReadlineFn)
+	ioBaseType.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "readlines() missing self"))
+			return val.NoneVal()
+		}
+		hint := parseReadSize(args, 1)
+		var lines []val.Value
+		var total int
+		readlineFn, _, hasReadline := args[0].Type().LookupMRO(nameReadline)
+		for {
+			var line val.Value
+			if hasReadline {
+				line = ctx.Invoke1(readlineFn, args[0])
+			} else {
+				line = ioBaseReadline(ctx, args[0], -1)
+			}
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if line.IsBytes() && len(line.AsBytes().Data) == 0 {
+				break
+			}
+			if line.IsAnyString() && len(line.AsString()) == 0 {
+				break
+			}
+			if line.IsNone() {
+				break
+			}
+			lines = append(lines, line)
+			if line.IsBytes() {
+				total += len(line.AsBytes().Data)
+			} else if line.IsAnyString() {
+				total += len(line.AsString())
+			}
+			if hint > 0 && total >= hint {
+				break
+			}
+		}
+		return val.NewListVal(lines...)
+	}))
+	ioBaseIterNext := func(ctx *val.ExecContext, self val.Value) (val.Value, bool) {
+		readlineFn, _, hasReadline := self.Type().LookupMRO(nameReadline)
+		var line val.Value
+		if hasReadline {
+			line = ctx.Invoke1(readlineFn, self)
+		} else {
+			line = ioBaseReadline(ctx, self, -1)
+		}
+		if ctx.HasException() {
+			return val.NoneVal(), false
+		}
+		if line.IsBytes() && len(line.AsBytes().Data) == 0 {
+			return val.NoneVal(), false
+		}
+		if line.IsAnyString() && len(line.AsString()) == 0 {
+			return val.NoneVal(), false
+		}
+		if line.IsNone() {
+			return val.NoneVal(), false
+		}
+		return line, true
+	}
+	ioBaseType.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
+		return val.NewIterValWithNext(func() (val.Value, bool) {
+			return ioBaseIterNext(ctx, o)
+		})
+	}
+	ioBaseType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "__iter__() missing self"))
+			return val.NoneVal()
+		}
+		return ioBaseType.Slots.TpIter(ctx, args[0])
+	}))
+	ioBaseType.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "__next__() missing self"))
+			return val.NoneVal()
+		}
+		v, ok := ioBaseIterNext(ctx, args[0])
+		if !ok {
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.StopIterationType, ""))
+			}
+			return val.NoneVal()
+		}
+		return v
+	}))
 
 	invokeIOSeek := func(ctx *val.ExecContext, rawVal val.Value, args []val.Value) val.Value {
 		seekFn, _, ok := rawVal.Type().LookupMRO(nameSeek)
@@ -2092,6 +2528,112 @@ func (e *Engine) createIOModule() val.Value {
 	rawIOBaseType := val.MustNewType("RawIOBase", []*val.PyType{ioBaseType}, nil)
 	bufferedIOBaseType := val.MustNewType("BufferedIOBase", []*val.PyType{ioBaseType}, nil)
 	textIOBaseType := val.MustNewType("TextIOBase", []*val.PyType{ioBaseType}, nil)
+	for _, baseTp := range []*val.PyType{rawIOBaseType, bufferedIOBaseType, textIOBaseType} {
+		baseTp.Dict.Set(val.InternString("readline"), ioBaseReadlineFn)
+		baseTp.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) == 0 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "readlines() missing self"))
+				return val.NoneVal()
+			}
+			hint := parseReadSize(args, 1)
+			var lines []val.Value
+			var total int
+			for {
+				line := ioBaseReadline(ctx, args[0], -1)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if line.IsBytes() && len(line.AsBytes().Data) == 0 {
+					break
+				}
+				if line.IsAnyString() && len(line.AsString()) == 0 {
+					break
+				}
+				lines = append(lines, line)
+				if line.IsBytes() {
+					total += len(line.AsBytes().Data)
+				} else if line.IsAnyString() {
+					total += len(line.AsString())
+				}
+				if hint > 0 && total >= hint {
+					break
+				}
+			}
+			return val.NewListVal(lines...)
+		}))
+		baseTp.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "__iter__() missing self"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			return val.NewIterValWithNext(func() (val.Value, bool) {
+				line := ioBaseReadline(ctx, self, -1)
+				if ctx.HasException() {
+					return val.NoneVal(), false
+				}
+				if line.IsBytes() && len(line.AsBytes().Data) == 0 {
+					return val.NoneVal(), false
+				}
+				if line.IsAnyString() && len(line.AsString()) == 0 {
+					return val.NoneVal(), false
+				}
+				return line, true
+			})
+		}))
+		baseTp.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "__next__() missing self"))
+				return val.NoneVal()
+			}
+			line := ioBaseReadline(ctx, args[0], -1)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if line.IsBytes() && len(line.AsBytes().Data) == 0 {
+				ctx.Raise(val.NewException(val.StopIterationType, ""))
+				return val.NoneVal()
+			}
+			if line.IsAnyString() && len(line.AsString()) == 0 {
+				ctx.Raise(val.NewException(val.StopIterationType, ""))
+				return val.NoneVal()
+			}
+			return line
+		}))
+	}
+	bufferedIOBaseType.Dict.Set(val.InternString("read1"), val.NewBuiltinFuncVal("read1", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "read1() missing self"))
+			return val.NoneVal()
+		}
+		size := parseReadSize(args, 1)
+		if readFn, _, ok := args[0].Type().LookupMRO(val.InternString("read")); ok {
+			if size >= 0 {
+				return ctx.Invoke2(readFn, args[0], val.Int64Val(int64(size)))
+			}
+			return ctx.Invoke1(readFn, args[0])
+		}
+		ctx.Raise(val.NewException(val.AttributeErrorType, "object has no read"))
+		return val.NoneVal()
+	}))
+	bufferedIOBaseType.Dict.Set(val.InternString("peek"), val.NewBuiltinFuncVal("peek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "peek() missing self"))
+			return val.NoneVal()
+		}
+		size := parseReadSize(args, 1)
+		if readFn, _, ok := args[0].Type().LookupMRO(val.InternString("read")); ok {
+			var n int64 = 8192
+			if size >= 0 {
+				n = int64(size)
+				if n == 0 {
+					return val.NewBytesVal(nil)
+				}
+			}
+			return ctx.Invoke2(readFn, args[0], val.Int64Val(n))
+		}
+		return val.NewBytesVal(nil)
+	}))
 
 	// BufferedReader
 	bufferedReaderType := val.MustNewType("BufferedReader", []*val.PyType{bufferedIOBaseType}, nil)
@@ -2102,6 +2644,7 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		inst := val.NewInstanceOfType(bufferedReaderType)
 		inst.AsInstance().SetAttr(nameRaw, args[0])
+		inst.AsInstance().SetAttr(bufferedPeekKey(), val.NewBytesVal(nil))
 		return inst
 	}
 	bufferedReaderType.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2109,60 +2652,161 @@ func (e *Engine) createIOModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "read() missing self"))
 			return val.NoneVal()
 		}
-		rawVal, _ := args[0].AsInstance().GetAttr(nameRaw)
-		size := -1
-		if len(args) > 1 && !args[1].IsNone() {
-			size = int(args[1].AsInt64())
+		self := args[0]
+		rawVal, _ := self.AsInstance().GetAttr(nameRaw)
+		size := parseReadSize(args, 1)
+		peeked := bufferedGetPeek(self)
+		if size == 0 {
+			return val.NewBytesVal(nil)
 		}
-		readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto)
-		if hasReadinto {
-			if size >= 0 {
-				buf := val.NewByteArrayVal(make([]byte, size))
-				nVal := ctx.Invoke2(readintoFn, rawVal, buf)
-				n := int(nVal.AsInt64())
-				return val.NewBytesVal(buf.AsByteArray().Data[:n])
+		if size < 0 {
+			// All: peeked + rest of raw.
+			rest := bufferedReadFromRaw(ctx, rawVal, -1)
+			if ctx.HasException() {
+				return val.NoneVal()
 			}
-			var accumulated []byte
-			for {
-				chunk := val.NewByteArrayVal(make([]byte, 8192))
-				nVal := ctx.Invoke2(readintoFn, rawVal, chunk)
-				if nVal.IsNone() || nVal.AsInt64() == 0 {
-					break
-				}
-				n := int(nVal.AsInt64())
-				accumulated = append(accumulated, chunk.AsByteArray().Data[:n]...)
+			if len(peeked) == 0 {
+				return rest
 			}
-			return val.NewBytesVal(accumulated)
+			if !rest.IsBytes() {
+				return rest
+			}
+			out := make([]byte, 0, len(peeked)+len(rest.AsBytes().Data))
+			out = append(out, peeked...)
+			out = append(out, rest.AsBytes().Data...)
+			bufferedClearPeek(self)
+			return val.NewBytesVal(out)
 		}
-		if readFn, _, hasRead := rawVal.Type().LookupMRO(nameRead); hasRead {
-			if size >= 0 {
-				return ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(size)))
-			}
-			return ctx.Invoke1(readFn, rawVal)
+		// Sized: drain peeked first.
+		if len(peeked) >= size {
+			out := make([]byte, size)
+			copy(out, peeked[:size])
+			bufferedSetPeek(self, peeked[size:])
+			return val.NewBytesVal(out)
 		}
-		ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no read or readinto"))
-		return val.NoneVal()
+		need := size - len(peeked)
+		chunk := bufferedReadFromRaw(ctx, rawVal, need)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		var chunkBytes []byte
+		if chunk.IsBytes() {
+			chunkBytes = chunk.AsBytes().Data
+		}
+		out := make([]byte, 0, len(peeked)+len(chunkBytes))
+		out = append(out, peeked...)
+		out = append(out, chunkBytes...)
+		bufferedClearPeek(self)
+		return val.NewBytesVal(out)
 	}))
 	bufferedReaderType.Dict.Set(val.InternString("readline"), val.NewBuiltinFuncVal("readline", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) == 0 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "readline() missing self"))
 			return val.NoneVal()
 		}
-		rawVal, _ := args[0].AsInstance().GetAttr(nameRaw)
-		readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto)
+		self := args[0]
+		rawVal, _ := self.AsInstance().GetAttr(nameRaw)
+		limit := parseReadSize(args, 1)
+		if limit == 0 {
+			return val.NewBytesVal(nil)
+		}
+		peeked := bufferedGetPeek(self)
+		if nl := bytes.IndexByte(peeked, '\n'); nl >= 0 {
+			end := nl + 1
+			if limit >= 0 && end > limit {
+				end = limit
+			}
+			out := make([]byte, end)
+			copy(out, peeked[:end])
+			bufferedSetPeek(self, peeked[end:])
+			return val.NewBytesVal(out)
+		}
+		if limit >= 0 && len(peeked) >= limit {
+			out := make([]byte, limit)
+			copy(out, peeked[:limit])
+			bufferedSetPeek(self, peeked[limit:])
+			return val.NewBytesVal(out)
+		}
 		var line []byte
-		if hasReadinto {
-			oneByte := val.NewByteArrayVal(make([]byte, 1))
+		line = append(line, peeked...)
+		bufferedClearPeek(self)
+		// Prefer raw.readline when available (handles BytesIO efficiently).
+		if readlineFn, _, hasReadline := rawVal.Type().LookupMRO(nameReadline); hasReadline {
+			// Drain remaining limit via raw.readline in chunks.
 			for {
-				nVal := ctx.Invoke2(readintoFn, rawVal, oneByte)
+				want := -1
+				if limit >= 0 {
+					want = limit - len(line)
+					if want <= 0 {
+						break
+					}
+				}
+				var res val.Value
+				if want >= 0 {
+					res = ctx.Invoke2(readlineFn, rawVal, val.Int64Val(int64(want)))
+				} else {
+					res = ctx.Invoke1(readlineFn, rawVal)
+				}
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if !res.IsBytes() || len(res.AsBytes().Data) == 0 {
+					break
+				}
+				line = append(line, res.AsBytes().Data...)
+				if bytes.IndexByte(res.AsBytes().Data, '\n') >= 0 {
+					break
+				}
+				if limit >= 0 && len(line) >= limit {
+					break
+				}
+				// If raw returned without newline but no more data, stop.
+				if len(res.AsBytes().Data) == 0 {
+					break
+				}
+			}
+			return val.NewBytesVal(line)
+		}
+		// Fallback: readinto(1) or read(1) loop.
+		readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto)
+		readFn, _, hasRead := rawVal.Type().LookupMRO(val.InternString("read"))
+		for limit < 0 || len(line) < limit {
+			var b byte
+			var ok bool
+			switch {
+			case hasReadinto:
+				one := val.NewByteArrayVal(make([]byte, 1))
+				nVal := ctx.Invoke2(readintoFn, rawVal, one)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
 				if nVal.IsNone() || nVal.AsInt64() == 0 {
+					ok = false
 					break
 				}
-				b := oneByte.AsByteArray().Data[0]
-				line = append(line, b)
-				if b == '\n' {
+				b = one.AsByteArray().Data[0]
+				ok = true
+			case hasRead:
+				res := ctx.Invoke2(readFn, rawVal, val.Int64Val(1))
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if !res.IsBytes() || len(res.AsBytes().Data) == 0 {
+					ok = false
 					break
 				}
+				b = res.AsBytes().Data[0]
+				ok = true
+			default:
+				ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no read or readinto"))
+				return val.NoneVal()
+			}
+			if !ok {
+				break
+			}
+			line = append(line, b)
+			if b == '\n' {
+				break
 			}
 		}
 		return val.NewBytesVal(line)
@@ -2172,12 +2816,212 @@ func (e *Engine) createIOModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "readinto() takes 1 argument"))
 			return val.NoneVal()
 		}
-		rawVal, _ := args[0].AsInstance().GetAttr(nameRaw)
-		if fn, _, ok := rawVal.Type().LookupMRO(nameReadinto); ok {
-			return ctx.Invoke2(fn, rawVal, args[1])
+		self := args[0]
+		rawVal, _ := self.AsInstance().GetAttr(nameRaw)
+		dst, _, ok := writableBufferSlice(args[1])
+		if !ok {
+			ctx.Raise(val.NewException(val.TypeErrorType, "readinto() argument must be read-write bytes-like object, not "+readintoTypeName(args[1])))
+			return val.NoneVal()
 		}
-		ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no readinto"))
+		if len(dst) == 0 {
+			return val.Int64Val(0)
+		}
+		peeked := bufferedGetPeek(self)
+		n := copy(dst, peeked)
+		if n < len(dst) {
+			// Read remainder directly into dst[n:].
+			if readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto); hasReadinto {
+				// Invoke raw readinto on a temporary then copy (avoid aliasing).
+				tmp := val.NewByteArrayVal(make([]byte, len(dst)-n))
+				nVal := ctx.Invoke2(readintoFn, rawVal, tmp)
+				if ctx.HasException() {
+					// Preserve peeked consumption.
+					bufferedSetPeek(self, peeked[n:])
+					return val.NoneVal()
+				}
+				var m int
+				if !nVal.IsNone() {
+					m = int(nVal.AsInt64())
+					if m > 0 {
+						copy(dst[n:], tmp.AsByteArray().Data[:m])
+					}
+				}
+				n += max(m, 0)
+			} else if readFn, _, hasRead := rawVal.Type().LookupMRO(val.InternString("read")); hasRead {
+				res := ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(len(dst)-n)))
+				if ctx.HasException() {
+					bufferedSetPeek(self, peeked[n:])
+					return val.NoneVal()
+				}
+				if res.IsBytes() && len(res.AsBytes().Data) > 0 {
+					m := copy(dst[n:], res.AsBytes().Data)
+					n += m
+				}
+			} else {
+				ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no readinto"))
+				return val.NoneVal()
+			}
+		}
+		if n >= len(peeked) {
+			bufferedClearPeek(self)
+		} else {
+			bufferedSetPeek(self, peeked[n:])
+		}
+		return val.Int64Val(int64(n))
+	}))
+	bufferedReaderType.Dict.Set(val.InternString("read1"), val.NewBuiltinFuncVal("read1", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "read1() missing self"))
+			return val.NoneVal()
+		}
+		self := args[0]
+		rawVal, _ := self.AsInstance().GetAttr(nameRaw)
+		size := parseReadSize(args, 1)
+		peeked := bufferedGetPeek(self)
+		if size == 0 {
+			return val.NewBytesVal(nil)
+		}
+		if len(peeked) > 0 {
+			if size < 0 || len(peeked) <= size {
+				bufferedClearPeek(self)
+				out := make([]byte, len(peeked))
+				copy(out, peeked)
+				return val.NewBytesVal(out)
+			}
+			out := make([]byte, size)
+			copy(out, peeked[:size])
+			bufferedSetPeek(self, peeked[size:])
+			return val.NewBytesVal(out)
+		}
+		// Single underlying call.
+		if readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto); hasReadinto {
+			want := size
+			if want < 0 {
+				want = 8192
+			}
+			if want == 0 {
+				return val.NewBytesVal(nil)
+			}
+			buf := val.NewByteArrayVal(make([]byte, want))
+			nVal := ctx.Invoke2(readintoFn, rawVal, buf)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if nVal.IsNone() {
+				return val.NewBytesVal(nil)
+			}
+			n := int(nVal.AsInt64())
+			if n <= 0 {
+				return val.NewBytesVal(nil)
+			}
+			return val.NewBytesVal(buf.AsByteArray().Data[:n])
+		}
+		if readFn, _, hasRead := rawVal.Type().LookupMRO(val.InternString("read")); hasRead {
+			if size >= 0 {
+				return ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(size)))
+			}
+			return ctx.Invoke1(readFn, rawVal)
+		}
+		ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no read or readinto"))
 		return val.NoneVal()
+	}))
+	bufferedReaderType.Dict.Set(val.InternString("peek"), val.NewBuiltinFuncVal("peek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "peek() missing self"))
+			return val.NoneVal()
+		}
+		self := args[0]
+		rawVal, _ := self.AsInstance().GetAttr(nameRaw)
+		size := parseReadSize(args, 1)
+		peeked := bufferedGetPeek(self)
+		if len(peeked) > 0 {
+			out := make([]byte, len(peeked))
+			copy(out, peeked)
+			return val.NewBytesVal(out)
+		}
+		if size == 0 {
+			return val.NewBytesVal(nil)
+		}
+		want := max(8192, size)
+		chunk := bufferedReadFromRaw(ctx, rawVal, want)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		if !chunk.IsBytes() || len(chunk.AsBytes().Data) == 0 {
+			return val.NewBytesVal(nil)
+		}
+		bufferedSetPeek(self, chunk.AsBytes().Data)
+		out := make([]byte, len(chunk.AsBytes().Data))
+		copy(out, chunk.AsBytes().Data)
+		return val.NewBytesVal(out)
+	}))
+	bufferedReaderType.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "readlines() missing self"))
+			return val.NoneVal()
+		}
+		hint := parseReadSize(args, 1)
+		readlineFn, _, _ := args[0].Type().LookupMRO(nameReadline)
+		var lines []val.Value
+		var total int
+		for {
+			line := ctx.Invoke1(readlineFn, args[0])
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if !line.IsBytes() || len(line.AsBytes().Data) == 0 {
+				break
+			}
+			total += len(line.AsBytes().Data)
+			lines = append(lines, line)
+			if hint > 0 && total >= hint {
+				break
+			}
+		}
+		return val.NewListVal(lines...)
+	}))
+	bufferedReaderType.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
+		return val.NewIterValWithNext(func() (val.Value, bool) {
+			readlineFn, _, hasReadline := o.Type().LookupMRO(nameReadline)
+			if !hasReadline {
+				return val.NoneVal(), false
+			}
+			line := ctx.Invoke1(readlineFn, o)
+			if ctx.HasException() {
+				return val.NoneVal(), false
+			}
+			if !line.IsBytes() || len(line.AsBytes().Data) == 0 {
+				return val.NoneVal(), false
+			}
+			return line, true
+		})
+	}
+	bufferedReaderType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "__iter__() missing self"))
+			return val.NoneVal()
+		}
+		return bufferedReaderType.Slots.TpIter(ctx, args[0])
+	}))
+	bufferedReaderType.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "__next__() missing self"))
+			return val.NoneVal()
+		}
+		readlineFn, _, hasReadline := args[0].Type().LookupMRO(nameReadline)
+		if !hasReadline {
+			ctx.Raise(val.NewException(val.TypeErrorType, "object is not iterable"))
+			return val.NoneVal()
+		}
+		line := ctx.Invoke1(readlineFn, args[0])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		if !line.IsBytes() || len(line.AsBytes().Data) == 0 {
+			ctx.Raise(val.NewException(val.StopIterationType, ""))
+			return val.NoneVal()
+		}
+		return line
 	}))
 	bufferedReaderType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
@@ -2234,7 +3078,11 @@ func (e *Engine) createIOModule() val.Value {
 			return val.NoneVal()
 		}
 		rawVal, _ := args[0].AsInstance().GetAttr(nameRaw)
-		return invokeIOSeek(ctx, rawVal, args)
+		res := invokeIOSeek(ctx, rawVal, args)
+		if !ctx.HasException() {
+			bufferedClearPeek(args[0])
+		}
+		return res
 	}))
 	bufferedReaderType.Dict.Set(val.InternString("tell"), val.NewBuiltinFuncVal("tell", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) == 0 {
@@ -2242,7 +3090,16 @@ func (e *Engine) createIOModule() val.Value {
 			return val.NoneVal()
 		}
 		rawVal, _ := args[0].AsInstance().GetAttr(nameRaw)
-		return invokeIOTell(ctx, rawVal)
+		res := invokeIOTell(ctx, rawVal)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		if res.IsInt64() {
+			if peeked := bufferedGetPeek(args[0]); len(peeked) > 0 {
+				return val.Int64Val(res.AsInt64() - int64(len(peeked)))
+			}
+		}
+		return res
 	}))
 
 	// BufferedWriter

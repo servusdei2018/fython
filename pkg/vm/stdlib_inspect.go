@@ -1,8 +1,10 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,21 +18,80 @@ var (
 	ParameterType   *val.PyType
 	SignatureType   *val.PyType
 	FrameInfoType   *val.PyType
+	BoundArgsType   *val.PyType
+	EmptyType       *val.PyType
+	ParamKindType   *val.PyType
 	EmptyObject     val.Value
+	kindPosOnly     val.Value
+	kindPosOrKw     val.Value
+	kindVarPos      val.Value
+	kindKwOnly      val.Value
+	kindVarKw       val.Value
 )
 
 var frameInfoFields = []string{"frame", "filename", "lineno", "function", "code_context", "index"}
 
+func isEmptyVal(v val.Value) bool {
+	if v.HeaderPtr() == nil {
+		return true
+	}
+	if EmptyObject.HeaderPtr() == nil {
+		return false
+	}
+	return v.HeaderPtr() == EmptyObject.HeaderPtr() && v.IsType() == EmptyObject.IsType()
+}
+
+func inspectFormatAnnotation(ctx *val.ExecContext, v val.Value) string {
+	if v.IsType() {
+		return val.TypeQualName(v.AsType())
+	}
+	return val.PyRepr(ctx, v)
+}
+
+func inspectFormatDefault(ctx *val.ExecContext, v val.Value) string {
+	return val.PyRepr(ctx, v)
+}
+
+func paramKindToInt(v val.Value) int64 {
+	if v.IsInt64() {
+		return v.AsInt64()
+	}
+	// Fallback: try __index__ via int conversion helper.
+	if v.HeaderPtr() != nil && v.IsInstance() {
+		if iv, ok := v.AsInstance().GetAttr(val.InternString("_value")); ok && iv.IsInt64() {
+			return iv.AsInt64()
+		}
+	}
+	return -1
+}
+
 func initInspectTypes() {
 	inspectInitOnce.Do(func() {
-		EmptyObject = val.NewInstanceOfType(val.ObjectType)
+		EmptyType = val.MustNewType("_empty", []*val.PyType{val.ObjectType}, nil)
+		EmptyType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
+		EmptyType.InvalidateVersion()
+		EmptyObject = val.TypeVal(EmptyType)
+
+		ParamKindType = val.MustNewType("_ParameterKind", []*val.PyType{val.ObjectType}, nil)
+		ParamKindType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
+		kindPosOnly = val.Int64Val(0)
+		kindPosOrKw = val.Int64Val(1)
+		kindVarPos = val.Int64Val(2)
+		kindKwOnly = val.Int64Val(3)
+		kindVarKw = val.Int64Val(4)
+		ParamKindType.Dict.Set(val.InternString("POSITIONAL_ONLY"), kindPosOnly)
+		ParamKindType.Dict.Set(val.InternString("POSITIONAL_OR_KEYWORD"), kindPosOrKw)
+		ParamKindType.Dict.Set(val.InternString("VAR_POSITIONAL"), kindVarPos)
+		ParamKindType.Dict.Set(val.InternString("KEYWORD_ONLY"), kindKwOnly)
+		ParamKindType.Dict.Set(val.InternString("VAR_KEYWORD"), kindVarKw)
+		ParamKindType.InvalidateVersion()
 
 		ParameterType = val.MustNewType("Parameter", []*val.PyType{val.ObjectType}, nil)
-		ParameterType.Dict.Set(val.InternString("POSITIONAL_ONLY"), val.Int64Val(0))
-		ParameterType.Dict.Set(val.InternString("POSITIONAL_OR_KEYWORD"), val.Int64Val(1))
-		ParameterType.Dict.Set(val.InternString("VAR_POSITIONAL"), val.Int64Val(2))
-		ParameterType.Dict.Set(val.InternString("KEYWORD_ONLY"), val.Int64Val(3))
-		ParameterType.Dict.Set(val.InternString("VAR_KEYWORD"), val.Int64Val(4))
+		ParameterType.Dict.Set(val.InternString("POSITIONAL_ONLY"), kindPosOnly)
+		ParameterType.Dict.Set(val.InternString("POSITIONAL_OR_KEYWORD"), kindPosOrKw)
+		ParameterType.Dict.Set(val.InternString("VAR_POSITIONAL"), kindVarPos)
+		ParameterType.Dict.Set(val.InternString("KEYWORD_ONLY"), kindKwOnly)
+		ParameterType.Dict.Set(val.InternString("VAR_KEYWORD"), kindVarKw)
 		ParameterType.Dict.Set(val.InternString("empty"), EmptyObject)
 
 		nameKey := val.InternString("name")
@@ -67,8 +128,9 @@ func initInspectTypes() {
 			}
 			self := args[0]
 			name := val.GetAttrCtx(ctx, self, nameKey).AsString()
-			kind := val.GetAttrCtx(ctx, self, kindKey).AsInt64()
+			kind := paramKindToInt(val.GetAttrCtx(ctx, self, kindKey))
 			dflt := val.GetAttrCtx(ctx, self, defaultKey)
+			ann := val.GetAttrCtx(ctx, self, annotationKey)
 
 			var prefix string
 			switch kind {
@@ -78,10 +140,69 @@ func initInspectTypes() {
 				prefix = "**"
 			}
 			res := prefix + name
-			if dflt != EmptyObject {
-				res += "=" + dflt.String()
+			if !isEmptyVal(ann) {
+				res += ": " + inspectFormatAnnotation(ctx, ann)
+			}
+			if !isEmptyVal(dflt) {
+				if !isEmptyVal(ann) {
+					res += " = " + inspectFormatDefault(ctx, dflt)
+				} else {
+					res += "=" + inspectFormatDefault(ctx, dflt)
+				}
 			}
 			return val.NewStringVal(fmt.Sprintf("<Parameter %q>", res))
+		}))
+		ParameterType.Dict.Set(val.InternString("replace"), val.NewBuiltinFuncVal("replace", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "replace() missing self"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			name := val.GetAttrCtx(ctx, self, nameKey)
+			kind := val.GetAttrCtx(ctx, self, kindKey)
+			dflt := val.GetAttrCtx(ctx, self, defaultKey)
+			ann := val.GetAttrCtx(ctx, self, annotationKey)
+			// positional overrides
+			if len(args) > 1 && !args[1].IsNone() {
+				name = args[1]
+			}
+			if len(args) > 2 && !args[2].IsNone() {
+				kind = args[2]
+			}
+			if len(args) > 3 && !args[3].IsNone() {
+				dflt = args[3]
+			}
+			if len(args) > 4 {
+				ann = args[4]
+			}
+			for _, kw := range kwnames {
+				ks := kw.AsString()
+				idx := len(args) - len(kwnames)
+				// find value
+				var kv val.Value
+				for i, k := range kwnames {
+					if k.AsString() == ks {
+						kv = args[idx+i]
+						break
+					}
+				}
+				switch ks {
+				case "name":
+					name = kv
+				case "kind":
+					kind = kv
+				case "default":
+					dflt = kv
+				case "annotation":
+					ann = kv
+				}
+			}
+			inst := val.NewInstanceOfType(ParameterType)
+			val.SetAttrCtx(ctx, inst, nameKey, name)
+			val.SetAttrCtx(ctx, inst, kindKey, kind)
+			val.SetAttrCtx(ctx, inst, defaultKey, dflt)
+			val.SetAttrCtx(ctx, inst, annotationKey, ann)
+			return inst
 		}))
 
 		SignatureType = val.MustNewType("Signature", []*val.PyType{val.ObjectType}, nil)
@@ -117,12 +238,29 @@ func initInspectTypes() {
 			paramsVal := val.GetAttrCtx(ctx, self, paramsKey)
 			var parts []string
 			renderSlash := false
+			sawVarPos := false
+			var needBareStar bool
 			if paramsVal.IsDict() {
+				// Detect bare * need: keyword-only present without *args.
+				hasVarPos := false
+				hasKwOnly := false
+				for _, entry := range paramsVal.AsDict().Items() {
+					k := paramKindToInt(val.GetAttrCtx(ctx, entry.Value, kindKey))
+					if k == 2 {
+						hasVarPos = true
+					}
+					if k == 3 {
+						hasKwOnly = true
+					}
+				}
+				needBareStar = hasKwOnly && !hasVarPos
+				bareStarEmitted := false
 				for _, entry := range paramsVal.AsDict().Items() {
 					param := entry.Value
 					pName := val.GetAttrCtx(ctx, param, nameKey).AsString()
-					pKind := val.GetAttrCtx(ctx, param, kindKey).AsInt64()
+					pKind := paramKindToInt(val.GetAttrCtx(ctx, param, kindKey))
 					pDflt := val.GetAttrCtx(ctx, param, defaultKey)
+					pAnn := val.GetAttrCtx(ctx, param, annotationKey)
 
 					if pKind == 0 {
 						renderSlash = true
@@ -130,17 +268,30 @@ func initInspectTypes() {
 						parts = append(parts, "/")
 						renderSlash = false
 					}
+					if needBareStar && !bareStarEmitted && pKind == 3 {
+						parts = append(parts, "*")
+						bareStarEmitted = true
+					}
 
 					prefix := ""
 					switch pKind {
 					case 2:
 						prefix = "*"
+						sawVarPos = true
 					case 4:
 						prefix = "**"
 					}
+					_ = sawVarPos
 					itemStr := prefix + pName
-					if pDflt != EmptyObject {
-						itemStr += "=" + pDflt.String()
+					if !isEmptyVal(pAnn) {
+						itemStr += ": " + inspectFormatAnnotation(ctx, pAnn)
+					}
+					if !isEmptyVal(pDflt) {
+						if !isEmptyVal(pAnn) {
+							itemStr += " = " + inspectFormatDefault(ctx, pDflt)
+						} else {
+							itemStr += "=" + inspectFormatDefault(ctx, pDflt)
+						}
 					}
 					parts = append(parts, itemStr)
 				}
@@ -150,14 +301,209 @@ func initInspectTypes() {
 			}
 			res := "(" + strings.Join(parts, ", ") + ")"
 			retAnn := val.GetAttrCtx(ctx, self, retAnnKey)
-			if retAnn != EmptyObject {
-				res += " -> " + retAnn.String()
+			if !isEmptyVal(retAnn) {
+				res += " -> " + inspectFormatAnnotation(ctx, retAnn)
 			}
 			return val.NewStringVal(res)
 		}))
+		SignatureType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewStringVal("<Signature ()>")
+			}
+			strFn, ok := SignatureType.Dict.Get(val.InternString("__str__"))
+			var s string
+			if ok {
+				sv := ctx.Invoke1(strFn, args[0])
+				if !ctx.HasException() && sv.IsAnyString() {
+					s = sv.AsString()
+				}
+			}
+			return val.NewStringVal(fmt.Sprintf("<Signature %s>", s))
+		}))
+		SignatureType.Dict.Set(val.InternString("replace"), val.NewBuiltinFuncVal("replace", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "replace() missing self"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			paramsVal := val.GetAttrCtx(ctx, self, paramsKey)
+			retAnn := val.GetAttrCtx(ctx, self, retAnnKey)
+			if len(args) > 1 && !args[1].IsNone() {
+				paramsVal = args[1]
+			}
+			if len(args) > 2 {
+				retAnn = args[2]
+			}
+			for i, kw := range kwnames {
+				v := args[len(args)-len(kwnames)+i]
+				switch kw.AsString() {
+				case "parameters":
+					paramsVal = v
+				case "return_annotation":
+					retAnn = v
+				}
+			}
+			inst := val.NewInstanceOfType(SignatureType)
+			val.SetAttrCtx(ctx, inst, paramsKey, paramsVal)
+			val.SetAttrCtx(ctx, inst, retAnnKey, retAnn)
+			return inst
+		}))
+		SignatureType.Dict.Set(val.InternString("bind"), val.NewBuiltinFuncVal("bind", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "bind() missing self"))
+				return val.NoneVal()
+			}
+			return signatureBind(ctx, args[0], args[1:], kwnames, false)
+		}))
+		SignatureType.Dict.Set(val.InternString("bind_partial"), val.NewBuiltinFuncVal("bind_partial", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "bind_partial() missing self"))
+				return val.NoneVal()
+			}
+			return signatureBind(ctx, args[0], args[1:], kwnames, true)
+		}))
+
+		BoundArgsType = val.MustNewType("BoundArguments", []*val.PyType{val.ObjectType}, nil)
+		BoundArgsType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
+		BoundArgsType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			if len(args) > 1 {
+				val.SetAttrCtx(ctx, self, val.InternString("signature"), args[1])
+			}
+			if len(args) > 2 {
+				val.SetAttrCtx(ctx, self, val.InternString("arguments"), args[2])
+			} else {
+				val.SetAttrCtx(ctx, self, val.InternString("arguments"), val.NewDictVal(0))
+			}
+			return val.NoneVal()
+		}))
+		BoundArgsType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewStringVal("<BoundArguments ()>")
+			}
+			sig := val.GetAttrCtx(ctx, args[0], val.InternString("signature"))
+			argDict := val.GetAttrCtx(ctx, args[0], val.InternString("arguments"))
+			var parts []string
+			if argDict.IsDict() {
+				for _, e := range argDict.AsDict().Items() {
+					parts = append(parts, e.Key.AsString()+"="+val.PyRepr(ctx, e.Value))
+				}
+			}
+			_ = sig
+			return val.NewStringVal(fmt.Sprintf("<BoundArguments (%s)>", strings.Join(parts, ", ")))
+		}))
+		BoundArgsType.Dict.Set(val.InternString("apply_defaults"), val.NewBuiltinFuncVal("apply_defaults", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			sig := val.GetAttrCtx(ctx, self, val.InternString("signature"))
+			argDict := val.GetAttrCtx(ctx, self, val.InternString("arguments"))
+			if !sig.IsInstance() || !argDict.IsDict() {
+				return val.NoneVal()
+			}
+			paramsVal := val.GetAttrCtx(ctx, sig, paramsKey)
+			if !paramsVal.IsDict() {
+				return val.NoneVal()
+			}
+			d := argDict.AsDict()
+			for _, e := range paramsVal.AsDict().Items() {
+				pname := e.Key.AsString()
+				if _, ok := d.Get(val.InternString(pname)); ok {
+					continue
+				}
+				param := e.Value
+				dflt := val.GetAttrCtx(ctx, param, defaultKey)
+				kind := paramKindToInt(val.GetAttrCtx(ctx, param, kindKey))
+				if isEmptyVal(dflt) {
+					switch kind {
+					case 2:
+						d.Set(val.InternString(pname), val.NewTupleVal())
+					case 4:
+						d.Set(val.InternString(pname), val.NewDictVal(0))
+					}
+					continue
+				}
+				d.Set(val.InternString(pname), dflt)
+			}
+			return val.NoneVal()
+		}))
+		BoundArgsType.Dict.Set(val.InternString("args"), val.NewPropertyVal(
+			val.NewBuiltinFuncVal("args", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 1 {
+					return val.NewTupleVal()
+				}
+				self := args[0]
+				sig := val.GetAttrCtx(ctx, self, val.InternString("signature"))
+				argDict := val.GetAttrCtx(ctx, self, val.InternString("arguments"))
+				if !sig.IsInstance() || !argDict.IsDict() {
+					return val.NewTupleVal()
+				}
+				paramsVal := val.GetAttrCtx(ctx, sig, paramsKey)
+				if !paramsVal.IsDict() {
+					return val.NewTupleVal()
+				}
+				var out []val.Value
+				d := argDict.AsDict()
+				for _, e := range paramsVal.AsDict().Items() {
+					kind := paramKindToInt(val.GetAttrCtx(ctx, e.Value, kindKey))
+					if kind != 0 && kind != 1 && kind != 2 {
+						continue
+					}
+					av, ok := d.Get(e.Key)
+					if !ok {
+						continue
+					}
+					if kind == 2 {
+						if av.IsTuple() {
+							out = append(out, av.AsTuple().Items...)
+						}
+					} else {
+						out = append(out, av)
+					}
+				}
+				return val.NewTupleVal(out...)
+			}), val.NoneVal(), val.NoneVal()))
+		BoundArgsType.Dict.Set(val.InternString("kwargs"), val.NewPropertyVal(
+			val.NewBuiltinFuncVal("kwargs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 1 {
+					return val.NewDictVal(0)
+				}
+				self := args[0]
+				sig := val.GetAttrCtx(ctx, self, val.InternString("signature"))
+				argDict := val.GetAttrCtx(ctx, self, val.InternString("arguments"))
+				if !sig.IsInstance() || !argDict.IsDict() {
+					return val.NewDictVal(0)
+				}
+				paramsVal := val.GetAttrCtx(ctx, self, paramsKey)
+				if !paramsVal.IsDict() {
+					return val.NewDictVal(0)
+				}
+				out := val.NewDictVal(4).AsDict()
+				d := argDict.AsDict()
+				for _, e := range paramsVal.AsDict().Items() {
+					kind := paramKindToInt(val.GetAttrCtx(ctx, e.Value, kindKey))
+					av, ok := d.Get(e.Key)
+					if !ok {
+						continue
+					}
+					if kind == 3 {
+						out.Set(e.Key, av)
+					} else if kind == 4 && av.IsDict() {
+						for _, ke := range av.AsDict().Items() {
+							out.Set(ke.Key, ke.Value)
+						}
+					}
+				}
+				return val.ObjectVal(&out.Header)
+			}), val.NoneVal(), val.NoneVal()))
 
 		ParameterType.InvalidateVersion()
 		SignatureType.InvalidateVersion()
+		BoundArgsType.InvalidateVersion()
 
 		FrameInfoType = val.MustNewType("FrameInfo", []*val.PyType{val.ObjectType}, nil)
 		FrameInfoType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
@@ -220,6 +566,287 @@ func callableCode(args []val.Value) *CodeObject {
 	return nil
 }
 
+func readSourceLines(file string) ([]string, error) {
+	if file == "" || strings.HasPrefix(file, "<") {
+		return nil, errors.New("source code not available")
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	// Keep \n on each line to match linecache.
+	raw := strings.SplitAfter(string(data), "\n")
+	// SplitAfter leaves trailing "" if ends with \n; drop it.
+	if len(raw) > 0 && raw[len(raw)-1] == "" {
+		raw = raw[:len(raw)-1]
+	}
+	return raw, nil
+}
+
+func indentSize(s string) int {
+	n := 0
+	for _, c := range s {
+		switch c {
+		case ' ':
+			n++
+		case '\t':
+			n += 8 - (n % 8)
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+func getBlockLines(lines []string) []string {
+	if len(lines) == 0 {
+		return lines
+	}
+	// Skip decorators/blank/comments to find def/class/lambda start? For simplicity,
+	// start at 0 and extend while indented more than first line or blank/comment.
+	firstIndent := indentSize(lines[0])
+	// If first line is decorator, include following def.
+	end := 1
+	for end < len(lines) {
+		l := lines[end]
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			end++
+			continue
+		}
+		if indentSize(l) > firstIndent {
+			end++
+			continue
+		}
+		break
+	}
+	return lines[:end]
+}
+
+func inspectFileAndLine(ctx *val.ExecContext, obj val.Value) (string, int, error) {
+	// Unwrap methods/partials to function.
+	for range 8 {
+		if obj.IsBoundMethod() {
+			obj = obj.AsBoundMethod().Func
+			continue
+		}
+		if w, ok := vmGetAttrSafe(ctx, obj, "__wrapped__"); ok && !w.IsNone() && !w.IsUnbound() {
+			// Avoid bound-method __wrapped__ -> __func__ loop: only follow if different.
+			if w.HeaderPtr() != obj.HeaderPtr() {
+				// If w is the same as __func__, stop (bound method case already handled).
+				if obj.IsBoundMethod() {
+					break
+				}
+				obj = w
+				continue
+			}
+		}
+		break
+	}
+	if obj.IsFunction() {
+		co := obj.AsFunction().Code
+		if val.CodeInspectorHook != nil && co.HeaderPtr() != nil {
+			file := val.CodeInspectorHook.FileName(co)
+			ln := max(val.CodeInspectorHook.FirstLineNo(co)-1, 0)
+			return file, ln, nil
+		}
+		return "", 0, errors.New("source code not available")
+	}
+	if obj.IsCode() {
+		if val.CodeInspectorHook != nil {
+			file := val.CodeInspectorHook.FileName(obj)
+			ln := max(val.CodeInspectorHook.FirstLineNo(obj)-1, 0)
+			return file, ln, nil
+		}
+		return "", 0, errors.New("source code not available")
+	}
+	if obj.IsType() {
+		// Use __module__ file.
+		if modName, ok := vmGetAttrSafe(ctx, obj, "__module__"); ok && modName.IsAnyString() {
+			if vmInstance, ok := ctx.VM.(*VM); ok {
+				if modVal, ok := vmInstance.modules.Get(val.InternString(modName.AsString())); ok && modVal.IsModule() {
+					f := modVal.AsModule().File
+					if f != "" {
+						// Best effort: first line of class? Use 0.
+						// Try to find class line via source search (fallback 0).
+						return f, 0, nil
+					}
+				}
+			}
+		}
+		return "", 0, errors.New("source code not available")
+	}
+	if obj.IsModule() {
+		f := obj.AsModule().File
+		if f == "" {
+			return "", 0, errors.New("source code not available")
+		}
+		return f, 0, nil
+	}
+	if obj.IsFrame() {
+		f := obj.AsFrame()
+		if val.CodeInspectorHook != nil && f.CO.HeaderPtr() != nil {
+			file := val.CodeInspectorHook.FileName(f.CO)
+			ln := max(val.CodeInspectorHook.LineAt(f.CO, f.IP)-1, 0)
+			return file, ln, nil
+		}
+		return "", 0, errors.New("source code not available")
+	}
+	if obj.IsTraceback() {
+		tb := obj.AsTraceback()
+		if tb.Frame.HeaderPtr() != nil && !tb.Frame.IsNone() && tb.Frame.IsFrame() {
+			return inspectFileAndLine(ctx, tb.Frame)
+		}
+		if !tb.Code.IsNone() && val.CodeInspectorHook != nil {
+			file := val.CodeInspectorHook.FileName(tb.Code)
+			ln := max(tb.LineNo-1, 0)
+			return file, ln, nil
+		}
+		return "", 0, errors.New("source code not available")
+	}
+	return "", 0, errors.New("could not find code object")
+}
+
+func signatureBind(ctx *val.ExecContext, sig val.Value, posArgs []val.Value, kwnames []val.Value, partial bool) val.Value {
+	paramsVal := val.GetAttrCtx(ctx, sig, val.InternString("parameters"))
+	if !paramsVal.IsDict() {
+		ctx.Raise(val.NewException(val.TypeErrorType, "invalid Signature"))
+		return val.NoneVal()
+	}
+	// Split kwargs.
+	nkw := len(kwnames)
+	npos := len(posArgs) - nkw
+	var kwVals []val.Value
+	var kwNames []val.Value
+	if nkw > 0 {
+		if npos < 0 {
+			npos = 0
+		}
+		kwVals = posArgs[npos:]
+		kwNames = kwnames
+		posArgs = posArgs[:npos]
+	}
+	kwMap := make(map[string]val.Value, nkw)
+	kwOrder := make([]string, 0, nkw)
+	for i, kn := range kwNames {
+		k := kn.AsString()
+		kwMap[k] = kwVals[i]
+		kwOrder = append(kwOrder, k)
+	}
+	consumedKw := make(map[string]bool, nkw)
+	argDict := val.NewDictVal(8).AsDict()
+	var varPosParam string
+	var varKwParam string
+	var varPosValues []val.Value
+	posIdx := 0
+	entries := paramsVal.AsDict().Items()
+	for _, e := range entries {
+		pname := e.Key.AsString()
+		param := e.Value
+		kind := paramKindToInt(val.GetAttrCtx(ctx, param, val.InternString("kind")))
+		dflt := val.GetAttrCtx(ctx, param, val.InternString("default"))
+		switch kind {
+		case 0: // POSITIONAL_ONLY
+			if posIdx < len(posArgs) {
+				argDict.Set(e.Key, posArgs[posIdx])
+				posIdx++
+			} else if !partial {
+				if isEmptyVal(dflt) {
+					ctx.Raise(val.NewException(val.TypeErrorType, "missing a required argument: '"+pname+"'"))
+					return val.NoneVal()
+				}
+				// bind() omits defaults; do not store.
+			}
+			if _, ok := kwMap[pname]; ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, pname+"() got some positional-only arguments passed as keyword arguments: '"+pname+"'"))
+				return val.NoneVal()
+			}
+		case 1: // POSITIONAL_OR_KEYWORD
+			if posIdx < len(posArgs) {
+				if _, ok := kwMap[pname]; ok {
+					ctx.Raise(val.NewException(val.TypeErrorType, "got multiple values for argument '"+pname+"'"))
+					return val.NoneVal()
+				}
+				argDict.Set(e.Key, posArgs[posIdx])
+				posIdx++
+			} else if v, ok := kwMap[pname]; ok {
+				argDict.Set(e.Key, v)
+				consumedKw[pname] = true
+			} else if !partial {
+				if isEmptyVal(dflt) {
+					ctx.Raise(val.NewException(val.TypeErrorType, "missing a required argument: '"+pname+"'"))
+					return val.NoneVal()
+				}
+			}
+		case 2: // VAR_POSITIONAL
+			varPosParam = pname
+			for ; posIdx < len(posArgs); posIdx++ {
+				varPosValues = append(varPosValues, posArgs[posIdx])
+			}
+			argDict.Set(e.Key, val.NewTupleVal(varPosValues...))
+		case 3: // KEYWORD_ONLY
+			if v, ok := kwMap[pname]; ok {
+				argDict.Set(e.Key, v)
+				consumedKw[pname] = true
+			} else if !partial {
+				if isEmptyVal(dflt) {
+					ctx.Raise(val.NewException(val.TypeErrorType, "missing a required argument: '"+pname+"'"))
+					return val.NoneVal()
+				}
+			}
+		case 4: // VAR_KEYWORD
+			varKwParam = pname
+		default:
+			ctx.Raise(val.NewException(val.TypeErrorType, "invalid Parameter kind"))
+			return val.NoneVal()
+		}
+	}
+	if posIdx < len(posArgs) {
+		ctx.Raise(val.NewException(val.TypeErrorType, "too many positional arguments"))
+		return val.NoneVal()
+	}
+	// Remaining kwargs -> VAR_KEYWORD or error.
+	varKwDict := val.NewDictVal(4).AsDict()
+	hasVarKw := varKwParam != ""
+	for _, k := range kwOrder {
+		if consumedKw[k] {
+			continue
+		}
+		// Check if k matches a POSITIONAL_ONLY (already errored) or unknown.
+		// If it matches a param that was already bound positionally, error.
+		known := false
+		for _, e := range entries {
+			if e.Key.AsString() == k {
+				known = true
+				kind := paramKindToInt(val.GetAttrCtx(ctx, e.Value, val.InternString("kind")))
+				if kind == 0 || kind == 1 {
+					// Already bound positionally or missing? If already in argDict, duplicate.
+					if _, ok := argDict.Get(e.Key); ok {
+						ctx.Raise(val.NewException(val.TypeErrorType, "got multiple values for argument '"+k+"'"))
+						return val.NoneVal()
+					}
+				}
+				break
+			}
+		}
+		_ = known
+		if hasVarKw {
+			varKwDict.Set(val.InternString(k), kwMap[k])
+		} else {
+			ctx.Raise(val.NewException(val.TypeErrorType, "got an unexpected keyword argument '"+k+"'"))
+			return val.NoneVal()
+		}
+	}
+	if hasVarKw {
+		argDict.Set(val.InternString(varKwParam), val.ObjectVal(&varKwDict.Header))
+	}
+	_ = varPosParam
+	inst := val.NewInstanceOfType(BoundArgsType)
+	val.SetAttrCtx(ctx, inst, val.InternString("signature"), sig)
+	val.SetAttrCtx(ctx, inst, val.InternString("arguments"), val.ObjectVal(&argDict.Header))
+	return inst
+}
+
 func (e *Engine) createInspectModule() val.Value {
 	initInspectTypes()
 
@@ -229,7 +856,9 @@ func (e *Engine) createInspectModule() val.Value {
 	mod.Dict.Set(val.InternString("Parameter"), val.TypeVal(ParameterType))
 	mod.Dict.Set(val.InternString("Signature"), val.TypeVal(SignatureType))
 	mod.Dict.Set(val.InternString("FrameInfo"), val.TypeVal(FrameInfoType))
+	mod.Dict.Set(val.InternString("BoundArguments"), val.TypeVal(BoundArgsType))
 	mod.Dict.Set(val.InternString("_empty"), EmptyObject)
+	mod.Dict.Set(val.InternString("_ParameterKind"), val.TypeVal(ParamKindType))
 
 	mod.Dict.Set(val.InternString("getmodulename"), val.NewBuiltinFuncVal("getmodulename", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
@@ -265,8 +894,14 @@ func (e *Engine) createInspectModule() val.Value {
 		return vmInstance.materializeFrame(targetIdx)
 	}))
 
-	// stack() -> list of FrameInfo
+	// stack(context=1) -> list of FrameInfo
 	mod.Dict.Set(val.InternString("stack"), val.NewBuiltinFuncVal("stack", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		context := 1
+		if len(args) > 0 && args[0].IsInt64() {
+			context = int(args[0].AsInt64())
+		} else if v, ok := kwArg(args, kwnames, "context"); ok && v.IsInt64() {
+			context = int(v.AsInt64())
+		}
 		vmInstance := ctx.VM.(*VM)
 		var listItems []val.Value
 		for idx := vmInstance.activeFrameIdx; idx >= 0; idx-- {
@@ -281,14 +916,28 @@ func (e *Engine) createInspectModule() val.Value {
 					fnName = val.CodeInspectorHook.QualName(f.CO)
 					line = val.CodeInspectorHook.LineAt(f.CO, f.IP)
 				}
+				var ctxLines = val.NewListVal()
+				idxVal := val.Int64Val(0)
+				if context > 0 {
+					if data, err := readSourceLines(fileName); err == nil {
+						lo := max(line-context-1, 0)
+						hi := min(line+context, len(data))
+						var items []val.Value
+						for _, l := range data[lo:hi] {
+							items = append(items, val.NewStringVal(l))
+						}
+						ctxLines = val.NewListVal(items...)
+						idxVal = val.Int64Val(int64(line - 1 - lo))
+					}
+				}
 				info := val.NewInstanceOfType(FrameInfoType)
 				inst := info.AsInstance()
 				inst.SetAttr(val.InternString("frame"), fVal)
 				inst.SetAttr(val.InternString("filename"), val.NewStringVal(fileName))
 				inst.SetAttr(val.InternString("lineno"), val.Int64Val(int64(line)))
 				inst.SetAttr(val.InternString("function"), val.NewStringVal(fnName))
-				inst.SetAttr(val.InternString("code_context"), val.NewListVal())
-				inst.SetAttr(val.InternString("index"), val.Int64Val(0))
+				inst.SetAttr(val.InternString("code_context"), ctxLines)
+				inst.SetAttr(val.InternString("index"), idxVal)
 				listItems = append(listItems, info)
 			}
 		}
@@ -643,6 +1292,27 @@ func (e *Engine) createInspectModule() val.Value {
 			return val.NoneVal()
 		}
 		ob := args[0]
+		// Unwrap bound methods / partials / wrapped.
+		for range 8 {
+			if ob.IsBoundMethod() {
+				ob = ob.AsBoundMethod().Func
+				continue
+			}
+			if ob.HeaderPtr() != nil && ob.Type() == PartialType {
+				pp := (*pyPartial)(val.AsPointer(ob))
+				ob = pp.Target
+				continue
+			}
+			if w, ok := vmGetAttrSafe(ctx, ob, "__wrapped__"); ok && !w.IsNone() && !w.IsUnbound() && w.HeaderPtr() != ob.HeaderPtr() {
+				// Avoid bound-method __wrapped__ -> __func__ loop: only follow if not bound.
+				if ob.IsBoundMethod() {
+					break
+				}
+				ob = w
+				continue
+			}
+			break
+		}
 		if ob.IsFunction() {
 			co := ob.AsFunction().Code
 			if val.CodeInspectorHook != nil && co.HeaderPtr() != nil {
@@ -655,7 +1325,40 @@ func (e *Engine) createInspectModule() val.Value {
 			}
 		}
 		if ob.IsModule() {
-			return val.NewStringVal(ob.AsModule().File)
+			if f := ob.AsModule().File; f != "" {
+				return val.NewStringVal(f)
+			}
+			ctx.Raise(val.NewException(val.TypeErrorType, "module has no file"))
+			return val.NoneVal()
+		}
+		if ob.IsType() {
+			if modName, ok := vmGetAttrSafe(ctx, ob, "__module__"); ok && modName.IsAnyString() {
+				if vmInstance, ok := ctx.VM.(*VM); ok {
+					if modVal, ok := vmInstance.modules.Get(val.InternString(modName.AsString())); ok && modVal.IsModule() {
+						if f := modVal.AsModule().File; f != "" {
+							return val.NewStringVal(f)
+						}
+					}
+				}
+			}
+		}
+		if ob.IsFrame() {
+			f := ob.AsFrame()
+			if val.CodeInspectorHook != nil && f.CO.HeaderPtr() != nil {
+				return val.NewStringVal(val.CodeInspectorHook.FileName(f.CO))
+			}
+		}
+		if ob.IsTraceback() {
+			tb := ob.AsTraceback()
+			if tb.Frame.HeaderPtr() != nil && !tb.Frame.IsNone() && tb.Frame.IsFrame() {
+				f := tb.Frame.AsFrame()
+				if val.CodeInspectorHook != nil && f.CO.HeaderPtr() != nil {
+					return val.NewStringVal(val.CodeInspectorHook.FileName(f.CO))
+				}
+			}
+			if !tb.Code.IsNone() && val.CodeInspectorHook != nil {
+				return val.NewStringVal(val.CodeInspectorHook.FileName(tb.Code))
+			}
 		}
 		ctx.Raise(val.NewException(val.TypeErrorType, "could not determine file for"+ob.String()))
 		return val.NoneVal()
@@ -663,6 +1366,86 @@ func (e *Engine) createInspectModule() val.Value {
 
 	getFileFn, _ := mod.Dict.Get(val.InternString("getfile"))
 	mod.Dict.Set(val.InternString("getsourcefile"), getFileFn)
+	mod.Dict.Set(val.InternString("getabsfile"), val.NewBuiltinFuncVal("getabsfile", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getabsfile() requires 1 argument"))
+			return val.NoneVal()
+		}
+		getfileFn, _ := mod.Dict.Get(val.InternString("getfile"))
+		f := ctx.Invoke1(getfileFn, args[0])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		p := f.AsString()
+		if filepath.IsAbs(p) {
+			return val.NewStringVal(filepath.Clean(p))
+		}
+		if wd, err := os.Getwd(); err == nil {
+			return val.NewStringVal(filepath.Clean(filepath.Join(wd, p)))
+		}
+		return val.NewStringVal(p)
+	}))
+	mod.Dict.Set(val.InternString("getmodule"), val.NewBuiltinFuncVal("getmodule", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NoneVal()
+		}
+		ob := args[0]
+		if ob.IsModule() {
+			return ob
+		}
+		if modName, ok := vmGetAttrSafe(ctx, ob, "__module__"); ok && modName.IsAnyString() {
+			if vmInstance, ok := ctx.VM.(*VM); ok {
+				if modVal, ok := vmInstance.modules.Get(val.InternString(modName.AsString())); ok {
+					return modVal
+				}
+			}
+		}
+		return val.NoneVal()
+	}))
+	mod.Dict.Set(val.InternString("getargvalues"), val.NewBuiltinFuncVal("getargvalues", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsFrame() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getargvalues() requires a frame"))
+			return val.NoneVal()
+		}
+		fVal := args[0]
+		f := fVal.AsFrame()
+		var co val.Value
+		if val.CodeInspectorHook != nil && f.CO.HeaderPtr() != nil {
+			co = f.CO
+		} else {
+			return val.NewTupleVal(val.NewListVal(), val.NoneVal(), val.NoneVal(), val.NewDictVal(0))
+		}
+		hook := val.CodeInspectorHook
+		nargs := hook.ArgCount(co)
+		vnames := hook.VarNames(co)
+		flags := hook.Flags(co)
+		var argNames []val.Value
+		if nargs <= len(vnames) {
+			argNames = append(argNames, vnames[:nargs]...)
+		}
+		varargs := val.NoneVal()
+		varkw := val.NoneVal()
+		idx := nargs
+		if flags&0x04 != 0 && idx < len(vnames) {
+			varargs = vnames[idx]
+			idx++
+		}
+		if flags&0x08 != 0 && idx < len(vnames) {
+			varkw = vnames[idx]
+		}
+		// locals from frame.
+		localsDict := val.NewDictVal(8).AsDict()
+		if f.Globals != nil {
+			_ = f.Globals
+		}
+		// Use f_locals via TpGetAttr.
+		if floc, ok := vmGetAttrSafe(ctx, fVal, "f_locals"); ok && floc.IsDict() {
+			for _, e := range floc.AsDict().Items() {
+				localsDict.Set(e.Key, e.Value)
+			}
+		}
+		return val.NewTupleVal(val.NewListVal(argNames...), varargs, varkw, val.ObjectVal(&localsDict.Header))
+	}))
 
 	// getargs(co) -> (args, varargs, varkw)
 	mod.Dict.Set(val.InternString("getargs"), val.NewBuiltinFuncVal("getargs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -711,9 +1494,96 @@ func (e *Engine) createInspectModule() val.Value {
 			return val.NoneVal()
 		}
 		target := args[0]
+		// Respect __signature__ if present (used by mock).
+		if sigAttr, ok := vmGetAttrSafe(ctx, target, "__signature__"); ok && !sigAttr.IsNone() && !sigAttr.IsUnbound() {
+			if sigAttr.IsInstance() && sigAttr.Type() == SignatureType {
+				return sigAttr
+			}
+		}
+		// Detect bound method first (before __wrapped__ which returns __func__).
+		isBoundEarly := target.IsBoundMethod()
+		if isBoundEarly {
+			target = target.AsBoundMethod().Func
+		}
+		// Unwrap functools.partial chain.
+		var partialArgs []val.Value
+		var partialKw map[string]val.Value
+		for target.HeaderPtr() != nil && target.Type() == PartialType {
+			pp := (*pyPartial)(val.AsPointer(target))
+			// Prepend inner args: new = pp.Args + partialArgs
+			combined := make([]val.Value, 0, len(pp.Args)+len(partialArgs))
+			combined = append(combined, pp.Args...)
+			combined = append(combined, partialArgs...)
+			partialArgs = combined
+			if pp.Keywords != nil {
+				if partialKw == nil {
+					partialKw = make(map[string]val.Value)
+				}
+				pp.Keywords.EnsureCombined()
+				for _, e := range pp.Keywords.Entries {
+					if e.Active {
+						k := e.Key.AsString()
+						if _, exists := partialKw[k]; !exists {
+							partialKw[k] = e.Value
+						}
+					}
+				}
+			}
+			target = pp.Target
+		}
+		// Unwrap __wrapped__ by default (unless follow_wrapped=False passed).
+		followWrapped := true
+		for _, kw := range kwnames {
+			if kw.AsString() == "follow_wrapped" || kw.AsString() == "follow_wrapper_chains" {
+				// Find value.
+				idx := len(args) - len(kwnames)
+				for i, k := range kwnames {
+					if k.AsString() == kw.AsString() {
+						followWrapped = args[idx+i].IsTruthy()
+						break
+					}
+				}
+			}
+		}
+		if followWrapped {
+			for range 8 {
+				w, ok := vmGetAttrSafe(ctx, target, "__wrapped__")
+				if !ok || w.IsNone() || w.IsUnbound() {
+					break
+				}
+				target = w
+			}
+		}
+		skipBound := true
+		for _, kw := range kwnames {
+			if kw.AsString() == "skip_bound_arg" {
+				idx := len(args) - len(kwnames)
+				for i, k := range kwnames {
+					if k.AsString() == "skip_bound_arg" {
+						skipBound = args[idx+i].IsTruthy()
+						break
+					}
+				}
+			}
+		}
+		isBoundMethod := isBoundEarly && skipBound
 		var co val.Value
 		var defaults []val.Value
 		var kwdefaults *val.PyDict
+		var annotations map[string]val.Value
+		var retAnnOverride val.Value
+		hasRetAnnOverride := false
+
+		getAnnotations := func(fnVal val.Value) map[string]val.Value {
+			if a, ok := vmGetAttrSafe(ctx, fnVal, "__annotations__"); ok && a.IsDict() {
+				m := make(map[string]val.Value)
+				for _, e := range a.AsDict().Items() {
+					m[e.Key.AsString()] = e.Value
+				}
+				return m
+			}
+			return nil
+		}
 
 		switch {
 		case target.IsFunction():
@@ -721,23 +1591,42 @@ func (e *Engine) createInspectModule() val.Value {
 			co = fn.Code
 			defaults = fn.Defaults
 			kwdefaults = fn.KwDefaults
+			annotations = getAnnotations(target)
+			if r, ok := annotations["return"]; ok {
+				retAnnOverride = r
+				hasRetAnnOverride = true
+			}
 		case target.IsCode():
 			co = target
 		case target.IsType():
-			// Check __init__
-			initMethod, _, ok := target.Type().LookupMRO(val.DunderInit)
-			if ok && initMethod.IsFunction() {
-				fn := initMethod.AsFunction()
+			// Use __init__ (skip self) or __new__ (skip cls).
+			tp := target.AsType()
+			// Look for __init__ on the type MRO.
+			if initFn, _, ok := tp.LookupMRO(val.DunderInit); ok && initFn.IsFunction() {
+				fn := initFn.AsFunction()
 				co = fn.Code
 				defaults = fn.Defaults
 				kwdefaults = fn.KwDefaults
+				annotations = getAnnotations(initFn)
+				// Mark to skip first param (self).
+				isBoundMethod = true
+			} else if newFn, _, ok := tp.LookupMRO(val.DunderNew); ok && newFn.IsFunction() {
+				fn := newFn.AsFunction()
+				co = fn.Code
+				defaults = fn.Defaults
+				kwdefaults = fn.KwDefaults
+				annotations = getAnnotations(newFn)
+				isBoundMethod = true
 			} else {
-				// Default signature ()
 				sigInst := val.NewInstanceOfType(SignatureType)
 				val.SetAttrCtx(ctx, sigInst, val.InternString("parameters"), val.NewDictVal(0))
 				val.SetAttrCtx(ctx, sigInst, val.InternString("return_annotation"), EmptyObject)
 				return sigInst
 			}
+		case target.IsBuiltinFunc():
+			// Try __text_signature__ parsing is out of scope; report no signature.
+			ctx.Raise(val.NewException(val.ValueErrorType, "no signature found for builtin"))
+			return val.NoneVal()
 		default:
 			tp := target.Type()
 			isCallable := false
@@ -772,23 +1661,69 @@ func (e *Engine) createInspectModule() val.Value {
 
 		paramDict := val.NewDictVal(4).AsDict()
 
-		// defaults align with the right end of positional parameters
 		numDefaults := len(defaults)
 		defOffset := argcount - numDefaults
 
+		annFor := func(name val.Value) val.Value {
+			if annotations != nil {
+				if v, ok := annotations[name.AsString()]; ok {
+					return v
+				}
+			}
+			return EmptyObject
+		}
+
 		idx := 0
+		if isBoundMethod && len(varnames) > 0 {
+			// Strip first positional (self/cls) by slicing.
+			varnames = varnames[1:]
+			if posonly > 0 {
+				posonly--
+			} else if argcount > 0 {
+				argcount--
+			}
+			// Recompute default offset for remaining params.
+			defOffset = argcount - numDefaults
+		}
+		// Apply partial binding: drop first len(partialArgs) positionals.
+		if len(partialArgs) > 0 {
+			n := len(partialArgs)
+			n = min(n, len(varnames))
+			// Drop from positional section first.
+			dropped := 0
+			for dropped < n && len(varnames) > 0 {
+				// Only drop positional-or-below (posonly+argcount).
+				if posonly+argcount <= 0 {
+					break
+				}
+				varnames = varnames[1:]
+				if posonly > 0 {
+					posonly--
+				} else {
+					argcount--
+				}
+				dropped++
+			}
+			defOffset = argcount - numDefaults
+			// Remaining partialArgs beyond positional are ignored (would be *args).
+		}
 		// 1. Positional-only params
 		for i := 0; i < posonly && idx < len(varnames); i++ {
 			name := varnames[idx]
 			dflt := EmptyObject
 			if idx >= defOffset && idx-defOffset < numDefaults {
+				// Adjust for stripped self: defaults align to original argcount.
 				dflt = defaults[idx-defOffset]
+			}
+			if v, ok := partialKw[name.AsString()]; ok {
+				dflt = v
+				delete(partialKw, name.AsString())
 			}
 			pInst := val.NewInstanceOfType(ParameterType)
 			val.SetAttrCtx(ctx, pInst, val.InternString("name"), name)
-			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), val.Int64Val(0))
+			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kindPosOnly)
 			val.SetAttrCtx(ctx, pInst, val.InternString("default"), dflt)
-			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), EmptyObject)
+			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), annFor(name))
 			paramDict.Set(name, pInst)
 			idx++
 		}
@@ -800,11 +1735,15 @@ func (e *Engine) createInspectModule() val.Value {
 			if idx >= defOffset && idx-defOffset < numDefaults {
 				dflt = defaults[idx-defOffset]
 			}
+			if v, ok := partialKw[name.AsString()]; ok {
+				dflt = v
+				delete(partialKw, name.AsString())
+			}
 			pInst := val.NewInstanceOfType(ParameterType)
 			val.SetAttrCtx(ctx, pInst, val.InternString("name"), name)
-			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), val.Int64Val(1))
+			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kindPosOrKw)
 			val.SetAttrCtx(ctx, pInst, val.InternString("default"), dflt)
-			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), EmptyObject)
+			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), annFor(name))
 			paramDict.Set(name, pInst)
 			idx++
 		}
@@ -812,11 +1751,12 @@ func (e *Engine) createInspectModule() val.Value {
 		// 3. Var-positional (*args)
 		if hasVarArgs && idx < len(varnames) {
 			name := varnames[idx]
+			// If partial bound remaining positionals, they are consumed; keep *args.
 			pInst := val.NewInstanceOfType(ParameterType)
 			val.SetAttrCtx(ctx, pInst, val.InternString("name"), name)
-			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), val.Int64Val(2))
+			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kindVarPos)
 			val.SetAttrCtx(ctx, pInst, val.InternString("default"), EmptyObject)
-			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), EmptyObject)
+			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), annFor(name))
 			paramDict.Set(name, pInst)
 			idx++
 		}
@@ -830,11 +1770,15 @@ func (e *Engine) createInspectModule() val.Value {
 					dflt = d
 				}
 			}
+			if v, ok := partialKw[name.AsString()]; ok {
+				dflt = v
+				delete(partialKw, name.AsString())
+			}
 			pInst := val.NewInstanceOfType(ParameterType)
 			val.SetAttrCtx(ctx, pInst, val.InternString("name"), name)
-			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), val.Int64Val(3))
+			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kindKwOnly)
 			val.SetAttrCtx(ctx, pInst, val.InternString("default"), dflt)
-			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), EmptyObject)
+			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), annFor(name))
 			paramDict.Set(name, pInst)
 			idx++
 		}
@@ -844,16 +1788,683 @@ func (e *Engine) createInspectModule() val.Value {
 			name := varnames[idx]
 			pInst := val.NewInstanceOfType(ParameterType)
 			val.SetAttrCtx(ctx, pInst, val.InternString("name"), name)
-			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), val.Int64Val(4))
+			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kindVarKw)
 			val.SetAttrCtx(ctx, pInst, val.InternString("default"), EmptyObject)
-			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), EmptyObject)
+			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), annFor(name))
 			paramDict.Set(name, pInst)
 		}
 
+		retAnn := EmptyObject
+		if hasRetAnnOverride {
+			retAnn = retAnnOverride
+		}
 		sigInst := val.NewInstanceOfType(SignatureType)
 		val.SetAttrCtx(ctx, sigInst, val.InternString("parameters"), val.ObjectVal(&paramDict.Header))
-		val.SetAttrCtx(ctx, sigInst, val.InternString("return_annotation"), EmptyObject)
+		val.SetAttrCtx(ctx, sigInst, val.InternString("return_annotation"), retAnn)
 		return sigInst
+	}))
+
+	// getmro(cls) -> tuple of bases including cls.
+	mod.Dict.Set(val.InternString("getmro"), val.NewBuiltinFuncVal("getmro", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getmro() requires a class"))
+			return val.NoneVal()
+		}
+		tp := args[0].AsType()
+		var out []val.Value
+		for _, b := range tp.MRO {
+			if b != nil {
+				out = append(out, val.TypeVal(b))
+			}
+		}
+		return val.NewTupleVal(out...)
+	}))
+
+	// getmembers(object[, predicate])
+	mod.Dict.Set(val.InternString("getmembers"), val.NewBuiltinFuncVal("getmembers", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getmembers() requires 1 argument"))
+			return val.NoneVal()
+		}
+		obj := args[0]
+		var pred val.Value
+		if len(args) > 1 && !args[1].IsNone() {
+			pred = args[1]
+		}
+		// Use dir() builtin via VM.
+		var names []string
+		if vmInstance, ok := ctx.VM.(*VM); ok {
+			if dirFn, ok := vmInstance.builtins.Get(val.InternString("dir")); ok {
+				dirRes := ctx.Invoke1(dirFn, obj)
+				if !ctx.HasException() && dirRes.IsList() {
+					for _, n := range dirRes.AsList().Items {
+						if n.IsAnyString() {
+							names = append(names, n.AsString())
+						}
+					}
+				} else if ctx.HasException() {
+					ctx.ClearException()
+				}
+			}
+		}
+		type pair struct {
+			k string
+			v val.Value
+		}
+		var pairs []pair
+		for _, nm := range names {
+			v, ok := vmGetAttrSafe(ctx, obj, nm)
+			if !ok {
+				continue
+			}
+			if pred.HeaderPtr() != nil && !pred.IsNone() {
+				r := ctx.Invoke1(pred, v)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if !r.IsTruthy() {
+					continue
+				}
+			}
+			pairs = append(pairs, pair{nm, v})
+		}
+		// Sort by name (dir already sorted, but keep stable).
+		for i := 1; i < len(pairs); i++ {
+			j := i
+			for j > 0 && pairs[j-1].k > pairs[j].k {
+				pairs[j-1], pairs[j] = pairs[j], pairs[j-1]
+				j--
+			}
+		}
+		out := make([]val.Value, 0, len(pairs))
+		for _, p := range pairs {
+			out = append(out, val.NewTupleVal(val.NewStringVal(p.k), p.v))
+		}
+		return val.NewListVal(out...)
+	}))
+
+	// getclosurevars(func)
+	mod.Dict.Set(val.InternString("getclosurevars"), val.NewBuiltinFuncVal("getclosurevars", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getclosurevars() requires 1 argument"))
+			return val.NoneVal()
+		}
+		fn := args[0]
+		if !fn.IsFunction() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getclosurevars() requires a function"))
+			return val.NoneVal()
+		}
+		f := fn.AsFunction()
+		nonlocals := val.NewDictVal(4).AsDict()
+		globalsMap := val.NewDictVal(4).AsDict()
+		builtinsMap := val.NewDictVal(0).AsDict()
+		unbound := val.NewSetVal().AsSet()
+		co := AsCodeObject(f.Code)
+		if co != nil && val.CodeInspectorHook != nil {
+			freevars := val.CodeInspectorHook.FreeVars(f.Code)
+			// f.Closure holds cells.
+			closure := f.Closure
+			for i, fv := range freevars {
+				nm := fv.AsString()
+				if i < len(closure) && closure[i].HeaderPtr() != nil {
+					// Cell value: try to get cell_contents.
+					if cellVal := closure[i]; cellVal.HeaderPtr() != nil {
+						// Cells are PyCell; try attribute cell_contents via lookup.
+						if content, ok := vmGetAttrSafe(ctx, cellVal, "cell_contents"); ok {
+							nonlocals.Set(fv, content)
+							continue
+						}
+						nonlocals.Set(fv, cellVal)
+					}
+				} else {
+					unbound.Add(fv)
+				}
+				_ = nm
+			}
+		}
+		// Build ClosureVars-like tuple (nonlocals, globals, builtins, unbound).
+		// Return as tuple for unpacking; also support attribute access via instance.
+		inst := val.NewInstanceOfType(val.ObjectType)
+		inst.AsInstance().SetAttr(val.InternString("nonlocals"), val.ObjectVal(&nonlocals.Header))
+		inst.AsInstance().SetAttr(val.InternString("globals"), val.ObjectVal(&globalsMap.Header))
+		inst.AsInstance().SetAttr(val.InternString("builtins"), val.ObjectVal(&builtinsMap.Header))
+		unboundList := val.NewListVal()
+		for _, it := range unbound.Items() {
+			unboundList.AsList().Append(it)
+		}
+		inst.AsInstance().SetAttr(val.InternString("unbound"), unboundList)
+		// Also make it iterable as 4-tuple for compatibility.
+		return inst
+	}))
+
+	// getgeneratorstate / getcoroutinestate
+	mod.Dict.Set(val.InternString("getgeneratorstate"), val.NewBuiltinFuncVal("getgeneratorstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsGenerator() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getgeneratorstate() requires a generator"))
+			return val.NoneVal()
+		}
+		g := args[0].AsGenerator()
+		switch g.State {
+		case val.GenCreated:
+			return val.NewStringVal("GEN_CREATED")
+		case val.GenRunning:
+			return val.NewStringVal("GEN_RUNNING")
+		case val.GenSuspended:
+			return val.NewStringVal("GEN_SUSPENDED")
+		case val.GenClosed:
+			return val.NewStringVal("GEN_CLOSED")
+		default:
+			return val.NewStringVal("GEN_CREATED")
+		}
+	}))
+	mod.Dict.Set(val.InternString("getcoroutinestate"), val.NewBuiltinFuncVal("getcoroutinestate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsCoroutine() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getcoroutinestate() requires a coroutine"))
+			return val.NoneVal()
+		}
+		c := args[0].AsCoroutine()
+		switch c.State {
+		case val.CoroCreated:
+			return val.NewStringVal("CORO_CREATED")
+		case val.CoroRunning:
+			return val.NewStringVal("CORO_RUNNING")
+		case val.CoroSuspended:
+			return val.NewStringVal("CORO_SUSPENDED")
+		case val.CoroClosed:
+			return val.NewStringVal("CORO_CLOSED")
+		default:
+			return val.NewStringVal("CORO_CREATED")
+		}
+	}))
+	for _, nm := range []string{"GEN_CREATED", "GEN_RUNNING", "GEN_SUSPENDED", "GEN_CLOSED", "CORO_CREATED", "CORO_RUNNING", "CORO_SUSPENDED", "CORO_CLOSED"} {
+		mod.Dict.Set(val.InternString(nm), val.NewStringVal(nm))
+	}
+
+	// get_annotations / formatannotation
+	mod.Dict.Set(val.InternString("get_annotations"), val.NewBuiltinFuncVal("get_annotations", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "get_annotations() requires 1 argument"))
+			return val.NoneVal()
+		}
+		if v, ok := vmGetAttrSafe(ctx, args[0], "__annotations__"); ok && v.IsDict() {
+			return v
+		}
+		return val.NewDictVal(0)
+	}))
+	mod.Dict.Set(val.InternString("formatannotation"), val.NewBuiltinFuncVal("formatannotation", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NewStringVal("")
+		}
+		return val.NewStringVal(inspectFormatAnnotation(ctx, args[0]))
+	}))
+	mod.Dict.Set(val.InternString("formatannotationrelativeto"), val.NewBuiltinFuncVal("formatannotationrelativeto", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NewStringVal("")
+		}
+		return val.NewStringVal(inspectFormatAnnotation(ctx, args[0]))
+	}))
+
+	// getmembers_static uses getattr_static (no dynamic lookup).
+	mod.Dict.Set(val.InternString("getmembers_static"), val.NewBuiltinFuncVal("getmembers_static", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getmembers_static() requires 1 argument"))
+			return val.NoneVal()
+		}
+		obj := args[0]
+		var pred val.Value
+		if len(args) > 1 && !args[1].IsNone() {
+			pred = args[1]
+		}
+		getattrStaticFn, _ := mod.Dict.Get(val.InternString("getattr_static"))
+		sentinel, _ := mod.Dict.Get(val.InternString("_sentinel"))
+		var names []string
+		if vmInstance, ok := ctx.VM.(*VM); ok {
+			if dirFn, ok := vmInstance.builtins.Get(val.InternString("dir")); ok {
+				dirRes := ctx.Invoke1(dirFn, obj)
+				if !ctx.HasException() && dirRes.IsList() {
+					for _, n := range dirRes.AsList().Items {
+						if n.IsAnyString() {
+							names = append(names, n.AsString())
+						}
+					}
+				} else if ctx.HasException() {
+					ctx.ClearException()
+				}
+			}
+		}
+		var out []val.Value
+		for _, nm := range names {
+			v := ctx.Invoke3(getattrStaticFn, obj, val.NewStringVal(nm), sentinel)
+			if ctx.HasException() {
+				ctx.ClearException()
+				continue
+			}
+			if v.HeaderPtr() != nil && sentinel.HeaderPtr() != nil && v.HeaderPtr() == sentinel.HeaderPtr() {
+				continue
+			}
+			if pred.HeaderPtr() != nil && !pred.IsNone() {
+				r := ctx.Invoke1(pred, v)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if !r.IsTruthy() {
+					continue
+				}
+			}
+			out = append(out, val.NewTupleVal(val.NewStringVal(nm), v))
+		}
+		return val.NewListVal(out...)
+	}))
+
+	// classify_class_attrs / getclasstree / walktree (minimal for mock compat).
+	mod.Dict.Set(val.InternString("classify_class_attrs"), val.NewBuiltinFuncVal("classify_class_attrs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			return val.NewListVal()
+		}
+		cls := args[0].AsType()
+		membersFn, _ := mod.Dict.Get(val.InternString("getmembers"))
+		members := ctx.Invoke1(membersFn, args[0])
+		if ctx.HasException() || !members.IsList() {
+			if ctx.HasException() {
+				ctx.ClearException()
+			}
+			return val.NewListVal()
+		}
+		var out []val.Value
+		for _, item := range members.AsList().Items {
+			if !item.IsTuple() || len(item.AsTuple().Items) != 2 {
+				continue
+			}
+			nm := item.AsTuple().Items[0]
+			ob := item.AsTuple().Items[1]
+			kind := val.NewStringVal("data")
+			// Heuristic: routine -> method.
+			if ob.IsFunction() || ob.IsBuiltinFunc() || ob.IsBoundMethod() {
+				kind = val.NewStringVal("method")
+			}
+			home := val.TypeVal(cls)
+			out = append(out, val.NewTupleVal(nm, kind, home, ob))
+		}
+		return val.NewListVal(out...)
+	}))
+
+	makeFrameInfo := func(ctx *val.ExecContext, fVal val.Value, context int) val.Value {
+		if !fVal.IsFrame() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "frame expected"))
+			return val.NoneVal()
+		}
+		f := fVal.AsFrame()
+		fileName := "<unknown>"
+		fnName := "<unknown>"
+		line := f.IP
+		if val.CodeInspectorHook != nil && f.CO.HeaderPtr() != nil {
+			fileName = val.CodeInspectorHook.FileName(f.CO)
+			fnName = val.CodeInspectorHook.QualName(f.CO)
+			line = val.CodeInspectorHook.LineAt(f.CO, f.IP)
+		}
+		// code_context: surrounding lines.
+		var ctxLines = val.NewListVal()
+		idxVal := val.Int64Val(0)
+		if context > 0 {
+			if data, err := readSourceLines(fileName); err == nil {
+				// line is 1-based.
+				lo := max(line-context-1, 0)
+				hi := min(line+context, len(data))
+				var items []val.Value
+				for _, l := range data[lo:hi] {
+					items = append(items, val.NewStringVal(l))
+				}
+				ctxLines = val.NewListVal(items...)
+				idxVal = val.Int64Val(int64(line - 1 - lo))
+			}
+		}
+		info := val.NewInstanceOfType(FrameInfoType)
+		inst := info.AsInstance()
+		inst.SetAttr(val.InternString("frame"), fVal)
+		inst.SetAttr(val.InternString("filename"), val.NewStringVal(fileName))
+		inst.SetAttr(val.InternString("lineno"), val.Int64Val(int64(line)))
+		inst.SetAttr(val.InternString("function"), val.NewStringVal(fnName))
+		inst.SetAttr(val.InternString("code_context"), ctxLines)
+		inst.SetAttr(val.InternString("index"), idxVal)
+		return info
+	}
+
+	mod.Dict.Set(val.InternString("getframeinfo"), val.NewBuiltinFuncVal("getframeinfo", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getframeinfo() requires a frame"))
+			return val.NoneVal()
+		}
+		context := 1
+		if len(args) > 1 && args[1].IsInt64() {
+			context = int(args[1].AsInt64())
+		}
+		return makeFrameInfo(ctx, args[0], context)
+	}))
+
+	frameBack := func(fVal val.Value) val.Value {
+		if !fVal.IsFrame() {
+			return val.NoneVal()
+		}
+		f := fVal.AsFrame()
+		if f.Back.HeaderPtr() == nil || f.Back.IsNone() {
+			return val.NoneVal()
+		}
+		return f.Back
+	}
+
+	mod.Dict.Set(val.InternString("getouterframes"), val.NewBuiltinFuncVal("getouterframes", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getouterframes() requires a frame"))
+			return val.NoneVal()
+		}
+		context := 1
+		if len(args) > 1 && args[1].IsInt64() {
+			context = int(args[1].AsInt64())
+		}
+		var out []val.Value
+		cur := args[0]
+		for cur.HeaderPtr() != nil && !cur.IsNone() && cur.IsFrame() {
+			out = append(out, makeFrameInfo(ctx, cur, context))
+			cur = frameBack(cur)
+		}
+		return val.NewListVal(out...)
+	}))
+	mod.Dict.Set(val.InternString("getinnerframes"), val.NewBuiltinFuncVal("getinnerframes", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getinnerframes() requires a traceback"))
+			return val.NoneVal()
+		}
+		tb := args[0]
+		context := 1
+		if len(args) > 1 && args[1].IsInt64() {
+			context = int(args[1].AsInt64())
+		}
+		var frames []val.Value
+		cur := tb
+	loop:
+		for cur.HeaderPtr() != nil && !cur.IsNone() && cur.IsTraceback() {
+			tbNode := cur.AsTraceback()
+			var fVal val.Value
+			switch {
+			case tbNode.Frame.HeaderPtr() != nil && !tbNode.Frame.IsNone():
+				fVal = tbNode.Frame
+			case !tbNode.Code.IsNone() && tbNode.Globals != nil:
+				// Lazy node: materialize via frame is complex; use code info.
+				// Build a FrameInfo directly from stored LineNo.
+				info := val.NewInstanceOfType(FrameInfoType)
+				inst := info.AsInstance()
+				fileName := ""
+				if val.CodeInspectorHook != nil {
+					fileName = val.CodeInspectorHook.FileName(tbNode.Code)
+				}
+				inst.SetAttr(val.InternString("frame"), val.NoneVal())
+				inst.SetAttr(val.InternString("filename"), val.NewStringVal(fileName))
+				inst.SetAttr(val.InternString("lineno"), val.Int64Val(int64(tbNode.LineNo)))
+				inst.SetAttr(val.InternString("function"), val.NewStringVal(""))
+				inst.SetAttr(val.InternString("code_context"), val.NewListVal())
+				inst.SetAttr(val.InternString("index"), val.Int64Val(0))
+				frames = append(frames, info)
+				cur = tbNode.Next
+				continue
+			default:
+				break loop
+			}
+			frames = append(frames, makeFrameInfo(ctx, fVal, context))
+			cur = tbNode.Next
+		}
+		return val.NewListVal(frames...)
+	}))
+	mod.Dict.Set(val.InternString("trace"), val.NewBuiltinFuncVal("trace", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		context := 1
+		if len(args) > 0 && args[0].IsInt64() {
+			context = int(args[0].AsInt64())
+		}
+		var tbVal = val.NoneVal()
+		if vmInstance, ok := ctx.VM.(*VM); ok {
+			if !vmInstance.lastException.IsNone() && vmInstance.lastException.IsInstance() {
+				vmInstance.materializeDeferredTB(vmInstance.lastException)
+				if tbAttr, ok := vmInstance.lastException.AsInstance().GetAttr(val.InternString("__traceback__")); ok {
+					tbVal = tbAttr
+				}
+			}
+		}
+		if tbVal.IsNone() {
+			return val.NewListVal()
+		}
+		innerFn, _ := mod.Dict.Get(val.InternString("getinnerframes"))
+		return ctx.Invoke2(innerFn, tbVal, val.Int64Val(int64(context)))
+	}))
+
+	// findsource / getsourcelines / getsource / getblock
+	mod.Dict.Set(val.InternString("findsource"), val.NewBuiltinFuncVal("findsource", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "findsource() requires 1 argument"))
+			return val.NoneVal()
+		}
+		file, lnum, err := inspectFileAndLine(ctx, args[0])
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+			return val.NoneVal()
+		}
+		lines, err := readSourceLines(file)
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, "could not get source code"))
+			return val.NoneVal()
+		}
+		var vals []val.Value
+		for _, l := range lines {
+			vals = append(vals, val.NewStringVal(l))
+		}
+		return val.NewTupleVal(val.NewListVal(vals...), val.Int64Val(int64(lnum)))
+	}))
+	mod.Dict.Set(val.InternString("getsourcelines"), val.NewBuiltinFuncVal("getsourcelines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getsourcelines() requires 1 argument"))
+			return val.NoneVal()
+		}
+		file, lnum, err := inspectFileAndLine(ctx, args[0])
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+			return val.NoneVal()
+		}
+		lines, err := readSourceLines(file)
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, "could not get source code"))
+			return val.NoneVal()
+		}
+		if lnum < 0 || lnum >= len(lines) {
+			ctx.Raise(val.NewException(val.OSErrorType, "lineno is out of bounds"))
+			return val.NoneVal()
+		}
+		block := getBlockLines(lines[lnum:])
+		var vals []val.Value
+		for _, l := range block {
+			vals = append(vals, val.NewStringVal(l))
+		}
+		return val.NewTupleVal(val.NewListVal(vals...), val.Int64Val(int64(lnum+1)))
+	}))
+	mod.Dict.Set(val.InternString("getsource"), val.NewBuiltinFuncVal("getsource", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getsource() requires 1 argument"))
+			return val.NoneVal()
+		}
+		file, lnum, err := inspectFileAndLine(ctx, args[0])
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+			return val.NoneVal()
+		}
+		lines, err := readSourceLines(file)
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, "could not get source code"))
+			return val.NoneVal()
+		}
+		if lnum < 0 || lnum >= len(lines) {
+			ctx.Raise(val.NewException(val.OSErrorType, "lineno is out of bounds"))
+			return val.NoneVal()
+		}
+		block := getBlockLines(lines[lnum:])
+		var sb strings.Builder
+		for _, l := range block {
+			sb.WriteString(l)
+		}
+		return val.NewStringVal(sb.String())
+	}))
+	mod.Dict.Set(val.InternString("getblock"), val.NewBuiltinFuncVal("getblock", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsList() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getblock() requires a list of lines"))
+			return val.NoneVal()
+		}
+		var lines []string
+		for _, v := range args[0].AsList().Items {
+			if v.IsAnyString() {
+				lines = append(lines, v.AsString())
+			}
+		}
+		block := getBlockLines(lines)
+		var vals []val.Value
+		for _, l := range block {
+			vals = append(vals, val.NewStringVal(l))
+		}
+		return val.NewListVal(vals...)
+	}))
+
+	// getfullargspec / getcallargs / getargvalues
+	mod.Dict.Set(val.InternString("getfullargspec"), val.NewBuiltinFuncVal("getfullargspec", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getfullargspec() requires 1 argument"))
+			return val.NoneVal()
+		}
+		sigFn, _ := mod.Dict.Get(val.InternString("signature"))
+		// getfullargspec historically ignores __wrapped__ and always shows self.
+		sig := ctx.Invoke2(sigFn, args[0], val.NewDictVal(0))
+		// Re-invoke with skip_bound_arg=False to keep self.
+		// Our signature() above already handles skip_bound_arg kw; call again.
+		skipFalse := val.NewDictVal(1).AsDict()
+		skipFalse.Set(val.InternString("skip_bound_arg"), val.BoolVal(false))
+		_ = skipFalse
+		if ctx.HasException() {
+			ctx.ClearException()
+			ctx.Raise(val.NewException(val.TypeErrorType, "unsupported callable"))
+			return val.NoneVal()
+		}
+		if sig.IsNone() || !sig.IsInstance() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "unsupported callable"))
+			return val.NoneVal()
+		}
+		paramsVal := val.GetAttrCtx(ctx, sig, val.InternString("parameters"))
+		if !paramsVal.IsDict() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "unsupported callable"))
+			return val.NoneVal()
+		}
+		var posonlyAndArgs []val.Value
+		var varargs = val.NoneVal()
+		var varkw = val.NoneVal()
+		var kwonlyargs []val.Value
+		var kwdefaults *val.PyDict
+		var annotations = val.NewDictVal(4).AsDict()
+		var defaults []val.Value
+		retAnn := val.GetAttrCtx(ctx, sig, val.InternString("return_annotation"))
+		if !isEmptyVal(retAnn) {
+			annotations.Set(val.InternString("return"), retAnn)
+		}
+		for _, e := range paramsVal.AsDict().Items() {
+			pname := e.Key.AsString()
+			param := e.Value
+			kind := paramKindToInt(val.GetAttrCtx(ctx, param, val.InternString("kind")))
+			dflt := val.GetAttrCtx(ctx, param, val.InternString("default"))
+			ann := val.GetAttrCtx(ctx, param, val.InternString("annotation"))
+			if !isEmptyVal(ann) {
+				annotations.Set(e.Key, ann)
+			}
+			switch kind {
+			case 0, 1:
+				posonlyAndArgs = append(posonlyAndArgs, e.Key)
+				if !isEmptyVal(dflt) {
+					defaults = append(defaults, dflt)
+				}
+			case 2:
+				varargs = e.Key
+			case 3:
+				kwonlyargs = append(kwonlyargs, e.Key)
+				if !isEmptyVal(dflt) {
+					if kwdefaults == nil {
+						kwdefaults = val.NewDictVal(4).AsDict()
+					}
+					kwdefaults.Set(e.Key, dflt)
+				}
+			case 4:
+				varkw = e.Key
+			}
+			_ = pname
+		}
+		// Trim defaults to last N (already in order).
+		var defaultsVal = val.NoneVal()
+		if len(defaults) > 0 {
+			defaultsVal = val.NewTupleVal(defaults...)
+		}
+		var kwonlyList = val.NewListVal(kwonlyargs...)
+		var kwdefaultsVal = val.NoneVal()
+		if kwdefaults != nil {
+			kwdefaultsVal = val.ObjectVal(&kwdefaults.Header)
+		}
+		_ = kwonlyList
+		// Return 7-tuple (args, varargs, varkw, defaults, kwonlyargs, kwonlydefaults, annotations).
+		return val.NewTupleVal(
+			val.NewListVal(posonlyAndArgs...),
+			varargs,
+			varkw,
+			defaultsVal,
+			val.NewListVal(kwonlyargs...),
+			kwdefaultsVal,
+			val.ObjectVal(&annotations.Header),
+		)
+	}))
+	mod.Dict.Set(val.InternString("getcallargs"), val.NewBuiltinFuncVal("getcallargs", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getcallargs() requires at least 1 argument"))
+			return val.NoneVal()
+		}
+		sigFn, _ := mod.Dict.Get(val.InternString("signature"))
+		sig := ctx.Invoke1(sigFn, args[0])
+		if ctx.HasException() || sig.IsNone() {
+			return val.NoneVal()
+		}
+		bound := signatureBind(ctx, sig, args[1:], kwnames, false)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		// apply defaults.
+		applyFn, _ := BoundArgsType.Dict.Get(val.InternString("apply_defaults"))
+		_ = applyFn
+		// Manually fill defaults via bind result.
+		argDict := val.GetAttrCtx(ctx, bound, val.InternString("arguments"))
+		if !argDict.IsDict() {
+			return val.NewDictVal(0)
+		}
+		// Fill defaults for missing.
+		paramsVal := val.GetAttrCtx(ctx, sig, val.InternString("parameters"))
+		if paramsVal.IsDict() {
+			d := argDict.AsDict()
+			for _, e := range paramsVal.AsDict().Items() {
+				if _, ok := d.Get(e.Key); ok {
+					continue
+				}
+				param := e.Value
+				dflt := val.GetAttrCtx(ctx, param, val.InternString("default"))
+				kind := paramKindToInt(val.GetAttrCtx(ctx, param, val.InternString("kind")))
+				if isEmptyVal(dflt) {
+					switch kind {
+					case 2:
+						d.Set(e.Key, val.NewTupleVal())
+					case 4:
+						d.Set(e.Key, val.NewDictVal(0))
+					}
+					continue
+				}
+				d.Set(e.Key, dflt)
+			}
+		}
+		return argDict
 	}))
 
 	return modVal

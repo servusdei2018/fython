@@ -833,6 +833,11 @@ func (vm *VM) callFromHook(ctx *val.ExecContext, callable val.Value, argBase int
 			}
 		} else {
 			if fn, _, ok := callable.Type().LookupMRO(val.DunderCall); ok && fn.HeaderPtr() != nil && !fn.IsUnbound() {
+				// NoBind builtins (e.g. _typing._idfunc as NewType.__call__) must not
+				// receive self: f(5) is f.__call__(5), not type(f).__call__(f, 5).
+				if fn.IsBuiltinFunc() && fn.AsBuiltinFunc().NoBind {
+					return vm.callFromHook(ctx, fn, argBase, nargs, kwnames)
+				}
 				if argBase+1+nargs >= len(ctx.Stack) {
 					if len(ctx.Stack) > 0 && len(vm.stack) > 0 && &ctx.Stack[0] == &vm.stack[0] {
 						vm.stack = ensureStack(vm.stack, argBase+1+nargs+256)

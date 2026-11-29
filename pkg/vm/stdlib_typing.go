@@ -175,7 +175,7 @@ func (e *Engine) createTypingModule() val.Value {
 	modVal := val.NewModuleVal("_typing", "")
 	mod := modVal.AsModule()
 	d := mod.Dict
-	d.Set(val.InternString("_idfunc"), val.NewBuiltinFuncVal("_idfunc", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	d.Set(val.InternString("_idfunc"), val.NewModuleFuncVal("_idfunc", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "_idfunc() missing 1 required positional argument"))
 			return val.NoneVal()
@@ -742,6 +742,9 @@ func unionArgRepr(ctx *val.ExecContext, v val.Value) string {
 	if v.IsNone() {
 		return "None"
 	}
+	if v.IsEllipsis() {
+		return "..."
+	}
 	if v.IsType() {
 		if v.AsType() == val.NoneType {
 			return "None"
@@ -810,10 +813,12 @@ func installUnionMethods() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "__hash__() missing self"))
 			return val.NoneVal()
 		}
-		var acc uint64 = 0x9e3779b9
+		// Order-insensitive to match CPython: hash(int|None)==hash(None|int).
+		var acc uint64
 		for _, a := range asUnion(args[0]).Args {
-			acc ^= uint64(val.HashValue(a)) + 0x9e3779b9 + (acc << 6) + (acc >> 2)
+			acc ^= uint64(val.HashValue(a)) + 0x9e3779b9
 		}
+		acc ^= uint64(len(asUnion(args[0]).Args)) * 0x9e3779b9
 		return val.Int64Val(int64(acc))
 	}))
 	UnionType.Dict.Set(val.InternString("__instancecheck__"), val.NewBuiltinFuncVal("UnionType.__instancecheck__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

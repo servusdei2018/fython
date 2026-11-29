@@ -1459,6 +1459,21 @@ func (vm *VM) unwindReg(st *loopState, rc *RegCode, faultRegIP, entryFrameIdx in
 			}
 			if matched != nil {
 				t1PC := curRC.tier1PC(curIP)
+				if deferTB && co != nil && len(vm.deferredTBs) == 0 {
+					// Same-frame direct raise caught in the raising frame:
+					// record it lazily (Tier-1 unwind does the same), since
+					// the pop path below never runs for this frame.
+					vm.deferredTBs = append(vm.deferredTBs, deferredTBEntry{
+						co:      co,
+						ip:      t1PC,
+						globals: st.globals,
+						cells:   st.cells,
+					})
+					if vm.deferredTBExc != exc {
+						vm.deferredTBExc = exc
+						vm.deferredTBBound = false
+					}
+				}
 				if matched.PushLasti && matched.TargetReg > 0 {
 					st.stack[st.base+int(matched.TargetReg)-1] = val.Int64Val(int64(t1PC))
 				}

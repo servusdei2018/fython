@@ -1554,33 +1554,52 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "__import__() takes at least 1 argument")
 		}
+		pa := posArgs(args, kwnames)
 		name := args[0].AsString()
+		if len(pa) > 0 {
+			name = pa[0].AsString()
+		}
 		level := 0
 		var callerGlobals *val.PyDict
 		var fromList []string
-
-		if len(args) > 1 && args[1].IsDict() {
-			callerGlobals = args[1].AsDict()
-		}
-		if len(args) > 3 {
-			flVal := args[3]
-			if flVal.IsList() {
-				for _, item := range flVal.AsList().Items {
+		parseFromList := func(v val.Value) {
+			if v.IsList() {
+				for _, item := range v.AsList().Items {
 					if item.IsAnyString() {
 						fromList = append(fromList, item.AsString())
 					}
 				}
-			} else if flVal.IsTuple() {
-				for _, item := range flVal.AsTuple().Items {
+			} else if v.IsTuple() {
+				for _, item := range v.AsTuple().Items {
 					if item.IsAnyString() {
 						fromList = append(fromList, item.AsString())
 					}
 				}
 			}
 		}
-		if len(args) > 4 && args[4].IsInt64() {
-			level = int(args[4].AsInt64())
+
+		if len(pa) > 1 && pa[1].IsDict() {
+			callerGlobals = pa[1].AsDict()
 		}
+		if len(pa) > 3 {
+			parseFromList(pa[3])
+		}
+		if len(pa) > 4 && pa[4].IsInt64() {
+			level = int(pa[4].AsInt64())
+		}
+		// Keyword overrides.
+		if v, ok := kwArg(args, kwnames, "globals"); ok && v.IsDict() {
+			callerGlobals = v.AsDict()
+		}
+		if v, ok := kwArg(args, kwnames, "fromlist"); ok && !v.IsNone() {
+			fromList = nil
+			parseFromList(v)
+		}
+		if v, ok := kwArg(args, kwnames, "level"); ok && v.IsInt64() {
+			level = int(v.AsInt64())
+		}
+		// Also support 'locals' kw (ignored, but must not confuse positional parsing).
+		// Note: 'locals' is args[2], no effect on import.
 
 		vmInstance := ctx.VM.(*VM)
 		returnLeaf := len(fromList) > 0

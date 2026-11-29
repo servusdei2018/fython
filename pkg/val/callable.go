@@ -8521,7 +8521,7 @@ func initTypes() {
 		inst := NewInstanceOfType(SentinelType)
 		inst.AsInstance().SetAttr(strAttrName, nameVal)
 		if reprVal.IsNone() {
-			reprVal = NewStringVal("<" + nameVal.AsString() + ">")
+			reprVal = NewStringVal(nameVal.AsString())
 		}
 		inst.AsInstance().SetAttr(strUnderscoreRepr, reprVal)
 		return inst
