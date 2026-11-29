@@ -7849,6 +7849,71 @@ func initTypes() {
 		}
 		return o
 	}
+	RangeType.Slots.MpSubscript = func(ctx *ExecContext, o, key Value) Value {
+		if o.ptr != &tagRange {
+			return raiseTypeError(ctx, "'range' object is not subscriptable")
+		}
+		start := int64(o.RangeStart())
+		stop := int64(o.RangeStop())
+		n := max(stop-start, 0)
+		if key.IsSlice() {
+			sl := key.AsSlice()
+			s, e, st, _, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, int(n))
+			if err != nil {
+				return raiseTypeError(ctx, err.Error())
+			}
+			if st == 1 {
+				return RangeVal(int32(start+int64(s)), int32(start+int64(e)))
+			}
+			out := make([]Value, 0)
+			for i := s; (st > 0 && i < e) || (st < 0 && i > e); i += st {
+				out = append(out, Int64Val(start+int64(i)))
+			}
+			return NewListVal(out...)
+		}
+		var idx int64
+		switch {
+		case key.IsInt64():
+			idx = key.AsInt64()
+		case key.IsBool():
+			if key.AsBool() {
+				idx = 1
+			}
+		case key.IsBigInt():
+			bi := &key.AsBigInt().Val
+			if !bi.IsInt64() {
+				return RaiseIndexError(ctx, "range index out of range")
+			}
+			idx = bi.Int64()
+		default:
+			if tp := key.Type(); tp != nil {
+				if idxFn, _, ok := tp.LookupMRO(InternString("__index__")); ok {
+					res := ctx.Invoke1(idxFn, key)
+					if ctx != nil && ctx.HasException() {
+						return NoneVal()
+					}
+					if res.IsInt64() {
+						idx = res.AsInt64()
+						break
+					}
+					if res.IsBool() {
+						if res.AsBool() {
+							idx = 1
+						}
+						break
+					}
+				}
+			}
+			return raiseTypeError(ctx, "range indices must be integers")
+		}
+		if idx < 0 {
+			idx += n
+		}
+		if idx < 0 || idx >= n {
+			return RaiseIndexError(ctx, "range index out of range")
+		}
+		return Int64Val(start + idx)
+	}
 	RangeType.Slots.TpIterNext = func(ctx *ExecContext, o Value) (Value, IterStatus) {
 		if o.IsIter() {
 			it := o.AsIter()

@@ -4232,6 +4232,7 @@ func (c *Compiler) compilePatternInSlot(patID PatternID, subjSlot int, failJumps
 		// 3. Subpatterns
 		for i, subPatID := range subPats {
 			if int32(i) == pat.StarIdx {
+				c.emitOp(vm.OP_BUILD_LIST, 0, 0)
 				c.emitOp(vm.OP_LOAD_FAST, 0, uint16(subjSlot))
 				startConst := c.constPool.Add(val.Int64Val(int64(i)))
 				c.emitOp(vm.OP_LOAD_CONST, 0, startConst)
@@ -4245,6 +4246,7 @@ func (c *Compiler) compilePatternInSlot(patID PatternID, subjSlot int, failJumps
 				}
 				c.emitOp(vm.OP_BUILD_SLICE, 0, 2)
 				c.emitOp(vm.OP_BINARY_SUBSCR, 0, 0)
+				c.emitOp(vm.OP_LIST_EXTEND, 0, 1)
 				subSlot := c.allocTempLocal()
 				c.emitOp(vm.OP_STORE_FAST, 0, uint16(subSlot))
 				if err := c.compilePatternInSlot(subPatID, subSlot, failJumps); err != nil {
@@ -4309,6 +4311,14 @@ func (c *Compiler) compilePatternInSlot(patID PatternID, subjSlot int, failJumps
 
 		if pat.Name != "" {
 			c.emitOp(vm.OP_LOAD_FAST, 0, uint16(subjSlot))
+			c.emitOp(vm.OP_BUILD_MAP_UNPACK, 0, 1)
+			for _, k := range keys {
+				c.emitOp(vm.OP_DUP_TOP, 0, 0)
+				if err := c.compileExpr(k); err != nil {
+					return err
+				}
+				c.emitOp(vm.OP_DELETE_SUBSCR, 0, 0)
+			}
 			if err := c.compileNameStore(pat.Name); err != nil {
 				return err
 			}

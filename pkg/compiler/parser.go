@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1421,6 +1422,15 @@ func (p *Parser) parseMatchStmt() (StmtID, error) {
 			Body:    p.arena.StmtSlices[caseBody],
 		})
 	}
+	for i := 0; i+1 < len(cases); i++ {
+		if cases[i].Guard == ExprNone && p.isIrrefutablePattern(cases[i].Pattern) {
+			name, isWild := p.irrefutableName(cases[i].Pattern)
+			if isWild || name == "_" {
+				return StmtNone, errors.New("SyntaxError: wildcard makes remaining patterns unreachable")
+			}
+			return StmtNone, fmt.Errorf("SyntaxError: name capture '%s' makes remaining patterns unreachable", name)
+		}
+	}
 	if _, err := p.expect(TOKEN_DEDENT); err != nil {
 		return StmtNone, err
 	}
@@ -1435,6 +1445,144 @@ func (p *Parser) parseMatchStmt() (StmtID, error) {
 		Expr1: subject,
 		Extra: matchIdx,
 	}), nil
+}
+
+func (p *Parser) collectPatternBindings(patID PatternID, out map[string]struct{}) {
+	if patID == PatternNone {
+		return
+	}
+	pat := p.arena.GetPattern(patID)
+	if pat == nil {
+		return
+	}
+	switch pat.Kind {
+	case PatternKindCapture:
+		if pat.Name != "" && pat.Name != "_" {
+			out[pat.Name] = struct{}{}
+		}
+	case PatternKindWildcard:
+	case PatternKindAs:
+		p.collectPatternBindings(PatternID(pat.Expr1), out)
+		if pat.Name != "" && pat.Name != "_" {
+			out[pat.Name] = struct{}{}
+		}
+	case PatternKindOr:
+		// Union for generic collection; strict consistency checked separately.
+		for _, sub := range p.arena.GetPatternSlice(PatternSlice{Start: pat.Extra, Count: uint32(pat.Expr1)}) {
+			p.collectPatternBindings(sub, out)
+		}
+	case PatternKindSequence:
+		for _, sub := range p.arena.GetPatternSlice(PatternSlice{Start: pat.Extra, Count: uint32(pat.Expr1)}) {
+			p.collectPatternBindings(sub, out)
+		}
+	case PatternKindMapping:
+		for _, sub := range p.arena.GetPatternSlice(PatternSlice{Start: pat.Extra, Count: uint32(pat.Expr2)}) {
+			p.collectPatternBindings(sub, out)
+		}
+		if pat.Name != "" && pat.Name != "_" {
+			out[pat.Name] = struct{}{}
+		}
+	case PatternKindClass:
+		posCount := uint32(pat.Expr2) >> 16
+		kwCount := uint32(pat.Expr2) & 0xFFFF
+		posPats := p.arena.PatternIDs[pat.Extra : pat.Extra+posCount]
+		for _, sub := range posPats {
+			p.collectPatternBindings(sub, out)
+		}
+		kwPats := p.arena.PatternIDs[pat.Extra+posCount : pat.Extra+posCount+kwCount]
+		for _, sub := range kwPats {
+			p.collectPatternBindings(sub, out)
+		}
+	}
+}
+
+func (p *Parser) patternBindingsSet(patID PatternID) map[string]struct{} {
+	out := make(map[string]struct{})
+	p.collectPatternBindings(patID, out)
+	return out
+}
+
+func sameBindingSet(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Parser) checkOrBindings(pats []PatternID) error {
+	if len(pats) < 2 {
+		return nil
+	}
+	first := p.patternBindingsSet(pats[0])
+	for _, sub := range pats[1:] {
+		if !sameBindingSet(first, p.patternBindingsSet(sub)) {
+			return errors.New("SyntaxError: alternative patterns bind different names")
+		}
+	}
+	return nil
+}
+
+func (p *Parser) isIrrefutablePattern(patID PatternID) bool {
+	if patID == PatternNone {
+		return false
+	}
+	pat := p.arena.GetPattern(patID)
+	if pat == nil {
+		return false
+	}
+	switch pat.Kind {
+	case PatternKindCapture, PatternKindWildcard:
+		return true
+	case PatternKindAs:
+		return p.isIrrefutablePattern(PatternID(pat.Expr1))
+	case PatternKindOr:
+		return slices.ContainsFunc(p.arena.GetPatternSlice(PatternSlice{Start: pat.Extra, Count: uint32(pat.Expr1)}), p.isIrrefutablePattern)
+	default:
+		return false
+	}
+}
+
+func (p *Parser) irrefutableName(patID PatternID) (string, bool) {
+	pat := p.arena.GetPattern(patID)
+	if pat == nil {
+		return "", false
+	}
+	switch pat.Kind {
+	case PatternKindWildcard:
+		return "_", true
+	case PatternKindCapture:
+		return pat.Name, false
+	case PatternKindAs:
+		if pat.Name != "" {
+			return pat.Name, false
+		}
+		return p.irrefutableName(PatternID(pat.Expr1))
+	case PatternKindOr:
+		for _, sub := range p.arena.GetPatternSlice(PatternSlice{Start: pat.Extra, Count: uint32(pat.Expr1)}) {
+			if p.isIrrefutablePattern(sub) {
+				return p.irrefutableName(sub)
+			}
+		}
+	}
+	return "", false
+}
+
+func (p *Parser) checkOrReachability(pats []PatternID) error {
+	for i := 0; i+1 < len(pats); i++ {
+		if p.isIrrefutablePattern(pats[i]) {
+			name, isWild := p.irrefutableName(pats[i])
+			if isWild || name == "_" {
+				return errors.New("SyntaxError: wildcard makes remaining patterns unreachable")
+			}
+			return fmt.Errorf("SyntaxError: name capture '%s' makes remaining patterns unreachable", name)
+		}
+	}
+	return nil
 }
 
 func (p *Parser) parsePattern() (PatternID, error) {
@@ -1453,6 +1601,12 @@ func (p *Parser) parsePattern() (PatternID, error) {
 			if !p.match(TOKEN_PIPE) {
 				break
 			}
+		}
+		if err := p.checkOrBindings(pats); err != nil {
+			return PatternNone, err
+		}
+		if err := p.checkOrReachability(pats); err != nil {
+			return PatternNone, err
 		}
 		patSlice := p.arena.AddPatternSlice(pats)
 		return p.arena.AllocPattern(ASTPattern{
@@ -1481,6 +1635,43 @@ func (p *Parser) parsePatternAs() (PatternID, error) {
 		}), nil
 	}
 	return pat, nil
+}
+
+func (p *Parser) tryParseComplexTail(real ExprID) (ExprID, bool) {
+	if real == ExprNone {
+		return ExprNone, false
+	}
+	if p.cur.Type != TOKEN_PLUS && p.cur.Type != TOKEN_MINUS {
+		return ExprNone, false
+	}
+	if p.peek().Type != TOKEN_IMAG {
+		return ExprNone, false
+	}
+	re := p.arena.GetExpr(real)
+	if re == nil {
+		return ExprNone, false
+	}
+	switch re.Kind {
+	case ExprKindInt, ExprKindFloat, ExprKindBigInt, ExprKindImag, ExprKindUnary:
+	default:
+		return ExprNone, false
+	}
+	op := p.cur.Type
+	p.advance()
+	imag, err := p.parseAtom()
+	if err != nil {
+		return ExprNone, false
+	}
+	ie := p.arena.GetExpr(imag)
+	if ie == nil || ie.Kind != ExprKindImag {
+		return ExprNone, false
+	}
+	return p.arena.AllocExpr(ASTExpr{
+		Kind:  ExprKindBinary,
+		Op:    uint8(op),
+		Left:  real,
+		Right: imag,
+	}), true
 }
 
 func (p *Parser) parsePatternAtom() (PatternID, error) {
@@ -1525,6 +1716,9 @@ func (p *Parser) parsePatternAtom() (PatternID, error) {
 		if err != nil {
 			return PatternNone, err
 		}
+		if complexExpr, ok := p.tryParseComplexTail(atom); ok {
+			atom = complexExpr
+		}
 		return p.arena.AllocPattern(ASTPattern{
 			Kind:  PatternKindValue,
 			Expr1: atom,
@@ -1541,6 +1735,9 @@ func (p *Parser) parsePatternAtom() (PatternID, error) {
 			Op:   uint8(TOKEN_MINUS),
 			Left: num,
 		})
+		if complexExpr, ok := p.tryParseComplexTail(neg); ok {
+			neg = complexExpr
+		}
 		return p.arena.AllocPattern(ASTPattern{
 			Kind:  PatternKindValue,
 			Expr1: neg,
@@ -1612,6 +1809,120 @@ func (p *Parser) parseSequencePattern(closeTok TokenType) (PatternID, error) {
 	}), nil
 }
 
+func (p *Parser) isValidMappingKey(exprID ExprID) bool {
+	e := p.arena.GetExpr(exprID)
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case ExprKindInt, ExprKindFloat, ExprKindBigInt, ExprKindImag, ExprKindString, ExprKindBool, ExprKindNoneLit:
+		return true
+	case ExprKindUnary:
+		if e.Op == uint8(TOKEN_MINUS) || e.Op == uint8(TOKEN_PLUS) {
+			return p.isValidMappingKey(e.Left)
+		}
+		return false
+	case ExprKindBinary:
+		if e.Op == uint8(TOKEN_PLUS) || e.Op == uint8(TOKEN_MINUS) {
+			l, r := p.arena.GetExpr(e.Left), p.arena.GetExpr(e.Right)
+			if l == nil || r == nil {
+				return false
+			}
+			// Complex literal: one side Imag, other numeric.
+			isNum := func(k ExprKind) bool {
+				return k == ExprKindInt || k == ExprKindFloat || k == ExprKindBigInt || k == ExprKindImag
+			}
+			if (l.Kind == ExprKindImag && isNum(r.Kind)) || (r.Kind == ExprKindImag && isNum(l.Kind)) {
+				return true
+			}
+			// Unary-wrapped numerics.
+			if l.Kind == ExprKindUnary || r.Kind == ExprKindUnary {
+				return true
+			}
+		}
+		return false
+	case ExprKindName, ExprKindAttribute:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Parser) mappingKeyNumericValue(exprID ExprID) (float64, bool, bool) {
+	// Returns (floatVal, isNumeric, isFloatLike). Bool counts as numeric.
+	e := p.arena.GetExpr(exprID)
+	if e == nil {
+		return 0, false, false
+	}
+	switch e.Kind {
+	case ExprKindBool:
+		if e.Op == 1 {
+			return 1, true, false
+		}
+		return 0, true, false
+	case ExprKindInt:
+		if int(e.Extra) < len(p.arena.IntConsts) {
+			return float64(p.arena.IntConsts[e.Extra]), true, false
+		}
+	case ExprKindBigInt:
+		if int(e.Extra) < len(p.arena.BigConsts) {
+			bi := p.arena.BigConsts[e.Extra]
+			f, _ := new(big.Float).SetInt(bi).Float64()
+			return f, true, false
+		}
+	case ExprKindFloat:
+		if int(e.Extra) < len(p.arena.FloatConsts) {
+			return p.arena.FloatConsts[e.Extra], true, true
+		}
+	case ExprKindUnary:
+		if v, ok, _ := p.mappingKeyNumericValue(e.Left); ok {
+			return -v, true, false
+		}
+	}
+	return 0, false, false
+}
+
+func (p *Parser) mappingKeysEqual(a, b ExprID) bool {
+	ea, eb := p.arena.GetExpr(a), p.arena.GetExpr(b)
+	if ea == nil || eb == nil {
+		return false
+	}
+	// Numeric equality: 1 == True == 1.0
+	if va, oka, _ := p.mappingKeyNumericValue(a); oka {
+		if vb, okb, _ := p.mappingKeyNumericValue(b); okb {
+			return va == vb
+		}
+		return false
+	}
+	if _, okb, _ := p.mappingKeyNumericValue(b); okb {
+		return false
+	}
+	if ea.Kind == ExprKindString && eb.Kind == ExprKindString {
+		sa := string(p.src[ea.Start:ea.End])
+		sb := string(p.src[eb.Start:eb.End])
+		return decodeStringToken(sa) == decodeStringToken(sb)
+	}
+	if ea.Kind == ExprKindNoneLit && eb.Kind == ExprKindNoneLit {
+		return true
+	}
+	// Identical source for other literals (covers duplicate strings with same quotes).
+	if ea.Kind == eb.Kind {
+		return string(p.src[ea.Start:ea.End]) == string(p.src[eb.Start:eb.End])
+	}
+	return false
+}
+
+func (p *Parser) mappingKeyRepr(exprID ExprID) string {
+	e := p.arena.GetExpr(exprID)
+	if e == nil {
+		return ""
+	}
+	if e.Kind == ExprKindString {
+		return decodeStringToken(string(p.src[e.Start:e.End]))
+	}
+	return string(p.src[e.Start:e.End])
+}
+
 func (p *Parser) parseMappingPattern() (PatternID, error) {
 	p.advance() // '{'
 	var keys []ExprID
@@ -1624,12 +1935,23 @@ func (p *Parser) parseMappingPattern() (PatternID, error) {
 				return PatternNone, err
 			}
 			restName = p.tokenText(nameTok)
+			if restName == "_" {
+				return PatternNone, errors.New("SyntaxError: invalid syntax")
+			}
 			p.match(TOKEN_COMMA)
 			break
 		}
 		keyExpr, err := p.parseTernary()
 		if err != nil {
 			return PatternNone, err
+		}
+		if !p.isValidMappingKey(keyExpr) {
+			return PatternNone, errors.New("SyntaxError: invalid syntax")
+		}
+		for _, prev := range keys {
+			if p.mappingKeysEqual(prev, keyExpr) {
+				return PatternNone, fmt.Errorf("SyntaxError: mapping pattern checks duplicate key (%s)", p.mappingKeyRepr(keyExpr))
+			}
 		}
 		if _, err := p.expect(TOKEN_COLON); err != nil {
 			return PatternNone, err
@@ -1668,11 +1990,15 @@ func (p *Parser) parseClassPattern(clsExpr ExprID) (PatternID, error) {
 			parsingKW = true
 			nameTok := p.advance()
 			p.advance() // '='
+			kwName := p.tokenText(nameTok)
+			if slices.Contains(kwNames, kwName) {
+				return PatternNone, fmt.Errorf("SyntaxError: attribute name repeated in class pattern: %s", kwName)
+			}
 			valPat, err := p.parsePattern()
 			if err != nil {
 				return PatternNone, err
 			}
-			kwNames = append(kwNames, p.tokenText(nameTok))
+			kwNames = append(kwNames, kwName)
 			kwPats = append(kwPats, valPat)
 		} else {
 			if parsingKW {

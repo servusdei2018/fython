@@ -1,6 +1,8 @@
 package vm
 
 import (
+	"strconv"
+
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -147,8 +149,7 @@ func (vm *VM) opBuildClass(st *loopState, inst uint32, ip, sp int) (int, int, lo
 func (vm *VM) opMatchSequence(st *loopState, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
 	subject := stack[sp-1]
-	isSeq := (subject.IsList() || subject.IsTuple()) && !subject.IsString() && !subject.IsBytes()
-	stack[sp] = val.BoolVal(isSeq)
+	stack[sp] = val.BoolVal(vm.isMatchSequence(subject))
 	sp++
 	ip++
 	return ip, sp, ctlNext
@@ -158,8 +159,7 @@ func (vm *VM) opMatchSequence(st *loopState, ip, sp int) (int, int, loopCtl) {
 func (vm *VM) opMatchMapping(st *loopState, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
 	subject := stack[sp-1]
-	isMap := subject.IsDict()
-	stack[sp] = val.BoolVal(isMap)
+	stack[sp] = val.BoolVal(vm.isMatchMapping(subject))
 	sp++
 	ip++
 	return ip, sp, ctlNext
@@ -171,33 +171,72 @@ func (vm *VM) opMatchKeys(st *loopState, ip, sp int) (int, int, loopCtl) {
 	keysTuple := stack[sp-1]
 	subject := stack[sp-2]
 	sp--
-	if subject.IsDict() && keysTuple.IsTuple() {
-		d := subject.AsDict()
+	if keysTuple.IsTuple() {
 		keys := keysTuple.AsTuple().Items
-		var vals []val.Value
-		allFound := true
-		for _, k := range keys {
-			if v, ok := d.Get(k); ok {
-				vals = append(vals, v)
-			} else {
-				allFound = false
-				break
+		if subject.IsDict() {
+			d := subject.AsDict()
+			var vals []val.Value
+			allFound := true
+			for _, k := range keys {
+				if v, ok := d.Get(k); ok {
+					vals = append(vals, v)
+				} else {
+					allFound = false
+					break
+				}
 			}
+			if allFound {
+				stack[sp-1] = val.NewTupleVal(vals...)
+				stack[sp] = val.BoolVal(true)
+				sp++
+			} else {
+				stack[sp-1] = val.NoneVal()
+				stack[sp] = val.BoolVal(false)
+				sp++
+			}
+			ip++
+			return ip, sp, ctlNext
 		}
-		if allFound {
-			stack[sp-1] = val.NewTupleVal(vals...)
-			stack[sp] = val.BoolVal(true)
-			sp++
-		} else {
-			stack[sp-1] = val.NoneVal()
-			stack[sp] = val.BoolVal(false)
-			sp++
+		if vm.isMatchMapping(subject) {
+			st.stack = stack
+			st.ip = ip
+			vm.execCtx.SP = sp
+			vals := make([]val.Value, 0, len(keys))
+			ok := true
+			for _, k := range keys {
+				v := val.GetItemCtx(&vm.execCtx, subject, k)
+				if vm.execCtx.HasException() {
+					if val.IsInstance(vm.execCtx.ActiveException, val.KeyErrorType) ||
+						val.IsInstance(vm.execCtx.ActiveException, val.AttributeErrorType) {
+						vm.execCtx.ClearException()
+						ok = false
+						break
+					}
+					exc := vm.execCtx.ActiveException
+					vm.execCtx.ClearException()
+					st.syncStackFromExecCtx(vm, stack)
+					st.raiseExc = exc
+					return ip, sp, ctlRaise
+				}
+				vals = append(vals, v)
+			}
+			stack = st.syncStackFromExecCtx(vm, stack)
+			if ok {
+				stack[sp-1] = val.NewTupleVal(vals...)
+				stack[sp] = val.BoolVal(true)
+				sp++
+			} else {
+				stack[sp-1] = val.NoneVal()
+				stack[sp] = val.BoolVal(false)
+				sp++
+			}
+			ip++
+			return ip, sp, ctlReload
 		}
-	} else {
-		stack[sp-1] = val.NoneVal()
-		stack[sp] = val.BoolVal(false)
-		sp++
 	}
+	stack[sp-1] = val.NoneVal()
+	stack[sp] = val.BoolVal(false)
+	sp++
 	ip++
 	return ip, sp, ctlNext
 }
@@ -210,36 +249,69 @@ func (vm *VM) opMatchClass(st *loopState, inst uint32, ip, sp int) (int, int, lo
 	clsType := stack[sp-2]
 	subject := stack[sp-3]
 	sp -= 2
-	isInst := subject.IsInstance() && clsType.IsType() && val.IsSubclass(subject.Type(), clsType.AsType())
-	if isInst {
-		instObj := subject.AsInstance()
+	if !clsType.IsType() {
+		st.stack = stack
+		st.ip = ip
+		vm.execCtx.SP = sp
+		vm.execCtx.Raise(val.NewException(val.TypeErrorType, "class pattern must refer to a class"))
+		st.syncStackFromExecCtx(vm, stack)
+		exc := vm.execCtx.ActiveException
+		vm.execCtx.ClearException()
+		st.raiseExc = exc
+		return ip, sp, ctlRaise
+	}
+	cls := clsType.AsType()
+	if !val.IsSubclass(subject.Type(), cls) {
+		stack[sp-1] = val.NoneVal()
+		stack[sp] = val.BoolVal(false)
+		sp++
+		ip++
+		return ip, sp, ctlNext
+	}
+	// Builtin self-matching classes: single positional sub-pattern matches the subject itself.
+	if vm.isSelfMatchClass(cls) {
+		if nargs > 1 {
+			st.stack = stack
+			st.ip = ip
+			vm.execCtx.SP = sp
+			vm.execCtx.Raise(val.NewException(val.TypeErrorType, cls.Name+"() accepts 1 positional sub-pattern ("+strconv.Itoa(nargs)+" given)"))
+			st.syncStackFromExecCtx(vm, stack)
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			st.raiseExc = exc
+			return ip, sp, ctlRaise
+		}
 		var vals []val.Value
 		ok := true
-		if nargs > 0 {
-			if matchArgs, hasMA := clsType.AsType().Dict.Get(nameMatchArgs); hasMA && matchArgs.IsTuple() {
-				maItems := matchArgs.AsTuple().Items
-				for i := range nargs {
-					if i < len(maItems) {
-						attrName := maItems[i]
-						if v, found := instObj.GetAttr(attrName); found {
-							vals = append(vals, v)
-						} else {
-							ok = false
-							break
-						}
-					}
-				}
-			}
+		if nargs == 1 {
+			vals = append(vals, subject)
 		}
 		if ok && kwTuple.IsTuple() {
+			st.stack = stack
+			st.ip = ip
+			vm.execCtx.SP = sp
 			for _, kw := range kwTuple.AsTuple().Items {
-				if v, found := instObj.GetAttr(kw); found {
+				v, found := val.LookupAttrOptional(&vm.execCtx, subject, kw)
+				if vm.execCtx.HasException() {
+					if val.IsInstance(vm.execCtx.ActiveException, val.AttributeErrorType) {
+						vm.execCtx.ClearException()
+						found = false
+					} else {
+						exc := vm.execCtx.ActiveException
+						vm.execCtx.ClearException()
+						st.syncStackFromExecCtx(vm, stack)
+						st.raiseExc = exc
+						return ip, sp, ctlRaise
+					}
+				}
+				if found {
 					vals = append(vals, v)
 				} else {
 					ok = false
 					break
 				}
 			}
+			stack = st.syncStackFromExecCtx(vm, stack)
 		}
 		if ok {
 			stack[sp-1] = val.NewTupleVal(vals...)
@@ -250,11 +322,194 @@ func (vm *VM) opMatchClass(st *loopState, inst uint32, ip, sp int) (int, int, lo
 			stack[sp] = val.BoolVal(false)
 			sp++
 		}
+		ip++
+		return ip, sp, ctlReload
+	}
+	var vals []val.Value
+	ok := true
+	if nargs > 0 {
+		var maItems []val.Value
+		if ma, _, found := cls.LookupMRO(nameMatchArgs); found && ma.IsTuple() {
+			maItems = ma.AsTuple().Items
+		}
+		if len(maItems) < nargs {
+			want := strconv.Itoa(len(maItems))
+			patWord := "sub-patterns"
+			if len(maItems) == 1 {
+				patWord = "sub-pattern"
+			}
+			st.stack = stack
+			st.ip = ip
+			vm.execCtx.SP = sp
+			vm.execCtx.Raise(val.NewException(val.TypeErrorType, cls.Name+"() accepts "+want+" positional "+patWord+" ("+strconv.Itoa(nargs)+" given)"))
+			st.syncStackFromExecCtx(vm, stack)
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			st.raiseExc = exc
+			return ip, sp, ctlRaise
+		}
+		st.stack = stack
+		st.ip = ip
+		vm.execCtx.SP = sp
+		for i := range nargs {
+			attrName := maItems[i]
+			v, found := val.LookupAttrOptional(&vm.execCtx, subject, attrName)
+			if vm.execCtx.HasException() {
+				if val.IsInstance(vm.execCtx.ActiveException, val.AttributeErrorType) {
+					vm.execCtx.ClearException()
+					found = false
+				} else {
+					exc := vm.execCtx.ActiveException
+					vm.execCtx.ClearException()
+					st.syncStackFromExecCtx(vm, stack)
+					st.raiseExc = exc
+					return ip, sp, ctlRaise
+				}
+			}
+			if found {
+				vals = append(vals, v)
+			} else {
+				ok = false
+				break
+			}
+		}
+		stack = st.syncStackFromExecCtx(vm, stack)
+	}
+	if ok && kwTuple.IsTuple() {
+		st.stack = stack
+		st.ip = ip
+		vm.execCtx.SP = sp
+		for _, kw := range kwTuple.AsTuple().Items {
+			v, found := val.LookupAttrOptional(&vm.execCtx, subject, kw)
+			if vm.execCtx.HasException() {
+				if val.IsInstance(vm.execCtx.ActiveException, val.AttributeErrorType) {
+					vm.execCtx.ClearException()
+					found = false
+				} else {
+					exc := vm.execCtx.ActiveException
+					vm.execCtx.ClearException()
+					st.syncStackFromExecCtx(vm, stack)
+					st.raiseExc = exc
+					return ip, sp, ctlRaise
+				}
+			}
+			if found {
+				vals = append(vals, v)
+			} else {
+				ok = false
+				break
+			}
+		}
+		stack = st.syncStackFromExecCtx(vm, stack)
+	}
+	if ok {
+		stack[sp-1] = val.NewTupleVal(vals...)
+		stack[sp] = val.BoolVal(true)
+		sp++
 	} else {
 		stack[sp-1] = val.NoneVal()
 		stack[sp] = val.BoolVal(false)
 		sp++
 	}
 	ip++
-	return ip, sp, ctlNext
+	return ip, sp, ctlReload
+}
+
+func (vm *VM) isSelfMatchClass(cls *val.PyType) bool {
+	if cls == nil {
+		return false
+	}
+	for _, bt := range []*val.PyType{val.BoolType, val.ByteArrayType, val.BytesType, val.DictType, val.FloatType, val.FrozenSetType, val.IntType, val.ListType, val.SetType, val.StrType, val.TupleType} {
+		if cls == bt || val.IsSubclass(cls, bt) {
+			// Only when __match_args__ is not overridden in the subclass chain.
+			if _, _, found := cls.LookupMRO(nameMatchArgs); found {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (vm *VM) isMatchMapping(subject val.Value) bool {
+	if subject.IsDict() {
+		return true
+	}
+	tp := subject.Type()
+	if tp == nil {
+		return false
+	}
+	return vm.abcIsInstance(subject, "Mapping")
+}
+
+func (vm *VM) isMatchSequence(subject val.Value) bool {
+	tp := subject.Type()
+	if tp == nil {
+		return false
+	}
+	if tp == val.StrType || tp == val.BytesType || tp == val.ByteArrayType {
+		return false
+	}
+	if val.IsSubclass(tp, val.StrType) || val.IsSubclass(tp, val.BytesType) || val.IsSubclass(tp, val.ByteArrayType) {
+		return false
+	}
+	if subject.IsDict() {
+		return false
+	}
+	if subject.IsList() || subject.IsTuple() || subject.IsRange() || subject.IsMemoryView() {
+		return true
+	}
+	if tp == DequeType || (arrayType != nil && tp == arrayType) {
+		return true
+	}
+	if vm.isMatchMapping(subject) {
+		return false
+	}
+	return vm.abcIsInstance(subject, "Sequence")
+}
+
+func (vm *VM) abcIsInstance(subject val.Value, abcName string) bool {
+	sub := subject.Type()
+	if sub == nil {
+		return false
+	}
+	var candidates []*val.PyType
+	abcMu.RLock()
+	for cls := range abcData {
+		if cls.Name == abcName {
+			candidates = append(candidates, cls)
+		}
+	}
+	abcMu.RUnlock()
+	ctx := &vm.execCtx
+	for _, cls := range candidates {
+		if abcSubclassCheck(ctx, cls, sub) {
+			if ctx.HasException() {
+				ctx.ClearException()
+				continue
+			}
+			return true
+		}
+		if ctx.HasException() {
+			ctx.ClearException()
+		}
+		// Direct MRO name fallback (covers inheritance when registry scan misses).
+		for _, base := range sub.MRO {
+			if base != nil && base.Name == abcName {
+				return true
+			}
+		}
+	}
+	// __class__ spoofing support (mirrors checkIsInstance).
+	if subject.IsInstance() {
+		if spoofed, ok := subject.AsInstance().GetAttr(nameClass); ok && spoofed.IsType() {
+			spoofedTp := spoofed.AsType()
+			for _, cls := range candidates {
+				if val.IsSubclass(spoofedTp, cls) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
