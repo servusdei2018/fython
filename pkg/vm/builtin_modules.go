@@ -41,7 +41,6 @@ func init() {
 		},
 		"_weakref":          func(vm *VM) val.Value { return vm.engine.createWeakrefCModule() },
 		"weakref":           func(vm *VM) val.Value { return vm.engine.createWeakrefModule() },
-		"traceback":         func(vm *VM) val.Value { return vm.engine.createTracebackModule() },
 		"inspect":           func(vm *VM) val.Value { return vm.engine.createInspectModule() },
 		"gc":                func(vm *VM) val.Value { return vm.engine.createGCModule() },
 		"types":             func(vm *VM) val.Value { return vm.engine.createTypesModule() },

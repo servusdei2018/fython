@@ -53,18 +53,19 @@ type Symbol struct {
 
 // Scope represents a lexical environment in the symbol table tree.
 type Scope struct {
-	Kind           ScopeKind
-	Name           string
-	Parent         *Scope
-	Children       []*Scope
-	Symbols        map[string]*Symbol
-	Bound          map[string]bool
-	ExplicitG      map[string]bool // global x
-	ExplicitNL     map[string]bool // nonlocal x
-	Used           map[string]bool
-	IsGenerator    bool
-	IsCoroutine    bool
-	HasAnnotations bool
+	Kind              ScopeKind
+	Name              string
+	Parent            *Scope
+	Children          []*Scope
+	Symbols           map[string]*Symbol
+	Bound             map[string]bool
+	ExplicitG         map[string]bool // global x
+	ExplicitNL        map[string]bool // nonlocal x
+	Used              map[string]bool
+	IsGenerator       bool
+	IsCoroutine       bool
+	HasAnnotations    bool
+	FutureAnnotations bool // from __future__ import annotations (PEP 563)
 
 	// PEP 649: AnnScope is the synthetic __annotate__(format) function scope
 	// owning every annotation expression of this module or class body.
@@ -150,8 +151,24 @@ func NewScope(kind ScopeKind, name string, parent *Scope) *Scope {
 	}
 	if parent != nil {
 		parent.Children = append(parent.Children, s)
+		if parent.FutureAnnotations {
+			s.FutureAnnotations = true
+		}
 	}
 	return s
+}
+
+// hasFutureAnnotations reports PEP 563 mode by walking to the module root.
+func (s *Scope) hasFutureAnnotations() bool {
+	for cur := s; cur != nil; cur = cur.Parent {
+		if cur.FutureAnnotations {
+			return true
+		}
+		if cur.Kind == ScopeModule {
+			return cur.FutureAnnotations
+		}
+	}
+	return false
 }
 
 // SymbolTable performs two-pass lexical scope resolution on an AST.
@@ -564,6 +581,20 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 					target = alias.AsName
 				}
 				st.recordBind(st.cur, target, st.condDepth)
+			}
+			// PEP 563: from __future__ import annotations enables stringified
+			// annotations module-wide. Flag the module root so codegen can
+			// stringify instead of deferring via __annotate__.
+			if impFrom.Module == "__future__" {
+				for _, alias := range st.arena.GetAliasSlice(impFrom.Aliases) {
+					if alias.Name == "annotations" {
+						st.top.FutureAnnotations = true
+						if st.cur != nil {
+							st.cur.FutureAnnotations = true
+						}
+						break
+					}
+				}
 			}
 		}
 

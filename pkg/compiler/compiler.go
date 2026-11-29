@@ -94,6 +94,119 @@ type Compiler struct {
 	compCellRemap  map[string]string
 }
 
+func (c *Compiler) isFutureAnnotations() bool {
+	if c == nil || c.scope == nil {
+		return false
+	}
+	return c.scope.hasFutureAnnotations()
+}
+
+// annotationString returns the PEP 563 string form of an annotation expression
+// by unparsing the AST. It matches CPython ast.unparse normalization
+// (e.g. list[ int ] -> list[int]) instead of using the raw source slice.
+func (c *Compiler) annotationString(id ExprID) string {
+	if id == ExprNone {
+		return ""
+	}
+	expr := c.arena.GetExpr(id)
+	if expr == nil {
+		return ""
+	}
+	switch expr.Kind {
+	case ExprKindName:
+		if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
+			return string(c.src[expr.Start:expr.End])
+		}
+		return ""
+	case ExprKindAttribute:
+		left := c.annotationString(expr.Left)
+		attr := ""
+		if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
+			attr = string(c.src[expr.Start:expr.End])
+		}
+		if left == "" {
+			return attr
+		}
+		return left + "." + attr
+	case ExprKindSubscript:
+		left := c.annotationString(expr.Left)
+		idx := c.annotationString(expr.Right)
+		return left + "[" + idx + "]"
+	case ExprKindTuple:
+		slice := c.arena.ExprSlices[expr.Extra]
+		elems := c.arena.GetExprSlice(slice)
+		parts := make([]string, 0, len(elems))
+		for _, e := range elems {
+			parts = append(parts, c.annotationString(e))
+		}
+		return strings.Join(parts, ", ")
+	case ExprKindList:
+		slice := c.arena.ExprSlices[expr.Extra]
+		elems := c.arena.GetExprSlice(slice)
+		parts := make([]string, 0, len(elems))
+		for _, e := range elems {
+			parts = append(parts, c.annotationString(e))
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case ExprKindBinary:
+		left := c.annotationString(expr.Left)
+		right := c.annotationString(expr.Right)
+		op := "|"
+		if TokenType(expr.Op) != TOKEN_PIPE {
+			// Fallback to raw slice for non-union operators.
+			if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
+				return strings.TrimSpace(string(c.src[expr.Start:expr.End]))
+			}
+		}
+		return left + " " + op + " " + right
+	case ExprKindCall:
+		call := &c.arena.Calls[expr.Extra]
+		fn := c.annotationString(call.Func)
+		posArgs := c.arena.GetExprSlice(call.PosArgs)
+		kwNames := c.arena.GetIdentSlice(call.KWNames)
+		kwArgs := c.arena.GetExprSlice(call.KWArgs)
+		var parts []string
+		for _, a := range posArgs {
+			parts = append(parts, c.annotationString(a))
+		}
+		for i, kw := range kwArgs {
+			if i < len(kwNames) {
+				parts = append(parts, kwNames[i]+"="+c.annotationString(kw))
+			} else {
+				parts = append(parts, c.annotationString(kw))
+			}
+		}
+		return fn + "(" + strings.Join(parts, ", ") + ")"
+	case ExprKindUnary:
+		operand := c.annotationString(expr.Left)
+		if TokenType(expr.Op) == TOKEN_NOT {
+			return "not " + operand
+		}
+		if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
+			// Preserve unary symbol from source start (e.g. - , ~).
+			raw := strings.TrimSpace(string(c.src[expr.Start:expr.End]))
+			if raw != "" {
+				return raw
+			}
+		}
+		return operand
+	case ExprKindEllipsis:
+		return "..."
+	case ExprKindString, ExprKindInt, ExprKindFloat, ExprKindImag, ExprKindBigInt, ExprKindBool, ExprKindNoneLit:
+		if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
+			return strings.TrimSpace(string(c.src[expr.Start:expr.End]))
+		}
+		return ""
+	default:
+		// Fallback: raw source slice trimmed. Covers constants and any
+		// unhandled form without evaluating (so undefined names stay strings).
+		if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
+			return strings.TrimSpace(string(c.src[expr.Start:expr.End]))
+		}
+		return ""
+	}
+}
+
 func buildLineStarts(src []byte) []int {
 	starts := make([]int, 1, max(16, len(src)/40+2))
 	for i, b := range src {
@@ -124,34 +237,23 @@ func (c *Compiler) setSourcePos(pos uint32) {
 }
 
 func (c *Compiler) nextChildScope(kind ScopeKind, name string) *Scope {
+	// Direct children only: symtab appends each lambda/function/genexp as a
+	// direct child of its enclosing scope in visit order. Recursing into
+	// sibling subtrees (old findNestedScope fallback) could return a scope
+	// from the wrong branch and desync the cursor after constant-fold pruning.
+	// Callers must handle nil (return SyntaxError) instead of dereferencing.
 	for i := c.nextChildIdx; i < len(c.scope.Children); i++ {
 		child := c.scope.Children[i]
 		if child.Kind == kind && (name == "" || child.Name == name) {
 			c.nextChildIdx = i + 1
 			return child
 		}
-		if found := findNestedScope(child, kind, name); found != nil {
-			return found
-		}
 	}
-	for _, child := range c.scope.Children {
+	for i := 0; i < c.nextChildIdx && i < len(c.scope.Children); i++ {
+		child := c.scope.Children[i]
 		if child.Kind == kind && (name == "" || child.Name == name) {
+			c.nextChildIdx = i + 1
 			return child
-		}
-		if found := findNestedScope(child, kind, name); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func findNestedScope(root *Scope, kind ScopeKind, name string) *Scope {
-	for _, child := range root.Children {
-		if child.Kind == kind && (name == "" || child.Name == name) {
-			return child
-		}
-		if found := findNestedScope(child, kind, name); found != nil {
-			return found
 		}
 	}
 	return nil
@@ -708,6 +810,22 @@ func (c *Compiler) compileStmt(stmtID StmtID) error {
 				return err
 			}
 		}
+		// PEP 563: eager stringified __annotations__ update.
+		if c.isFutureAnnotations() {
+			if entry := c.scope.AnnByStmt[stmtID]; entry != nil {
+				// VM STORE_SUBSCR expects [value, obj, key].
+				strIdx := c.constPool.Add(val.NewStringVal(c.annotationString(entry.Expr)))
+				c.emitOp(vm.OP_LOAD_CONST, 0, strIdx)
+				if err := c.compileNameLoad("__annotations__"); err != nil {
+					return err
+				}
+				keyIdx := c.constPool.Add(val.InternString(entry.Name))
+				c.emitOp(vm.OP_LOAD_CONST, 0, keyIdx)
+				c.emitOp(vm.OP_STORE_SUBSCR, 0, 0)
+				return nil
+			}
+			return nil
+		}
 		// PEP 649: the annotation itself is evaluated lazily by the
 		// synthesized __annotate__. Annotations nested in control flow only
 		// record that they were reached.
@@ -1058,6 +1176,9 @@ func (c *Compiler) closureSlot(name string) (uint16, error) {
 }
 
 func (c *Compiler) emitLoadClosure(name string) error {
+	if c.scope == nil {
+		return errors.New("SyntaxError: missing scope for closure load")
+	}
 	if hidden, ok := c.compCellRemap[name]; ok {
 		if sym := c.scope.Symbols[hidden]; sym != nil {
 			c.emitOp(vm.OP_LOAD_CLOSURE, 0, uint16(sym.Offset))
@@ -1079,6 +1200,9 @@ func (c *Compiler) emitLoadClosure(name string) error {
 }
 
 func (c *Compiler) compileNameLoad(name string) error {
+	if c.scope == nil {
+		return errors.New("SyntaxError: missing scope for name load")
+	}
 	if name == "__debug__" {
 		idx := c.constPool.Add(val.BoolVal(c.optimize == 0))
 		c.emitOp(vm.OP_LOAD_CONST, 0, idx)
@@ -1147,6 +1271,9 @@ func (c *Compiler) compileNameLoad(name string) error {
 }
 
 func (c *Compiler) compileNameStore(name string) error {
+	if c.scope == nil {
+		return errors.New("SyntaxError: missing scope for name store")
+	}
 	if name == "__debug__" {
 		return errors.New("SyntaxError: cannot assign to __debug__")
 	}
@@ -1651,6 +1778,9 @@ func frameLocalCount(s *Scope) int {
 }
 
 func (c *Compiler) allocTempLocal() int {
+	if c.scope == nil {
+		return 0
+	}
 	// len(FastLocals) is not a free slot. Captured parameters are omitted
 	// from that slice but still consume frame slots, so indexing by length
 	// overwrites the last real local. Which name sorts last follows map
@@ -2122,6 +2252,9 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 
 	// Find child scope matching function name
 	fnScope := c.nextChildScope(ScopeFunction, fnDef.Name)
+	if fnScope == nil {
+		return errors.New("SyntaxError: missing function scope")
+	}
 
 	firstLine, _ := c.offsetToLineCol(stmt.Start)
 	qualName := c.qualnamePrefix + fnDef.Name
@@ -2351,12 +2484,16 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 		pNames := c.arena.GetIdentSlice(fnDef.ParamNames)
 		pTypes := c.arena.GetExprSlice(fnDef.ParamTypes)
 		pairCount := uint16(0)
+		isFuture := c.isFutureAnnotations()
 		for i, pName := range pNames {
 			if i < len(pTypes) && pTypes[i] != ExprNone {
 				pName = strings.TrimLeft(pName, "*")
 				_, pNameIdx := annCompiler.constPool.InternName(pName)
 				annCompiler.emitOp(vm.OP_LOAD_CONST, 0, pNameIdx)
-				if err := annCompiler.compileExpr(pTypes[i]); err != nil {
+				if isFuture {
+					strVal := val.NewStringVal(c.annotationString(pTypes[i]))
+					annCompiler.emitOp(vm.OP_LOAD_CONST, 0, annCompiler.constPool.Add(strVal))
+				} else if err := annCompiler.compileExpr(pTypes[i]); err != nil {
 					return err
 				}
 				pairCount++
@@ -2365,7 +2502,10 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 		if fnDef.Returns != ExprNone {
 			_, retNameIdx := annCompiler.constPool.InternName("return")
 			annCompiler.emitOp(vm.OP_LOAD_CONST, 0, retNameIdx)
-			if err := annCompiler.compileExpr(fnDef.Returns); err != nil {
+			if isFuture {
+				strVal := val.NewStringVal(c.annotationString(fnDef.Returns))
+				annCompiler.emitOp(vm.OP_LOAD_CONST, 0, annCompiler.constPool.Add(strVal))
+			} else if err := annCompiler.compileExpr(fnDef.Returns); err != nil {
 				return err
 			}
 			pairCount++
@@ -2467,6 +2607,9 @@ func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
 	}
 
 	clsScope := c.nextChildScope(ScopeClass, clsDef.Name)
+	if clsScope == nil {
+		return errors.New("SyntaxError: missing class scope")
+	}
 
 	firstLine, _ := c.offsetToLineCol(stmt.Start)
 	clsQualName := c.qualnamePrefix + clsDef.Name
@@ -2509,15 +2652,29 @@ func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
 	}
 
 	if clsScope != nil && clsScope.HasAnnotations {
-		// PEP 649: capture the class namespace for the deferred __annotate__.
-		subCompiler.emitOp(vm.OP_LOAD_LOCALS, 0, 0)
-		if err := subCompiler.compileNameStore(annClassDictName); err != nil {
-			return err
-		}
-		if clsScope.AnnHasCond {
-			subCompiler.emitOp(vm.OP_BUILD_SET, 0, 0)
-			if err := subCompiler.compileNameStore(annCondAnnotations); err != nil {
+		if subCompiler.isFutureAnnotations() {
+			// PEP 563: eager __annotations__ dict, no __classdict__ capture.
+			subCompiler.emitOp(vm.OP_BUILD_MAP, 0, 0)
+			if err := subCompiler.compileNameStore("__annotations__"); err != nil {
 				return err
+			}
+			if clsScope.AnnHasCond {
+				subCompiler.emitOp(vm.OP_BUILD_SET, 0, 0)
+				if err := subCompiler.compileNameStore(annCondAnnotations); err != nil {
+					return err
+				}
+			}
+		} else {
+			// PEP 649: capture the class namespace for the deferred __annotate__.
+			subCompiler.emitOp(vm.OP_LOAD_LOCALS, 0, 0)
+			if err := subCompiler.compileNameStore(annClassDictName); err != nil {
+				return err
+			}
+			if clsScope.AnnHasCond {
+				subCompiler.emitOp(vm.OP_BUILD_SET, 0, 0)
+				if err := subCompiler.compileNameStore(annCondAnnotations); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -2536,7 +2693,7 @@ func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
 			return err
 		}
 	}
-	if clsScope != nil && clsScope.HasAnnotations {
+	if clsScope != nil && clsScope.HasAnnotations && !subCompiler.isFutureAnnotations() {
 		if err := subCompiler.emitAnnotateFunction(); err != nil {
 			return err
 		}
@@ -4666,6 +4823,9 @@ func (c *Compiler) compileGenExp(expr *ASTExpr) error {
 
 	// 2. Find child scope for genexpr
 	genScope := c.nextChildScope(ScopeFunction, "<genexpr>")
+	if genScope == nil {
+		return errors.New("SyntaxError: missing genexpr scope")
+	}
 
 	// 3. Subcompiler for genexpr
 	if len(c.lineStarts) == 0 {
@@ -4883,6 +5043,9 @@ func (c *Compiler) compileLambda(expr *ASTExpr) error {
 	}
 
 	lambdaScope := c.nextChildScope(ScopeFunction, "<lambda>")
+	if lambdaScope == nil {
+		return errors.New("SyntaxError: missing lambda scope")
+	}
 
 	firstLine, _ := c.offsetToLineCol(expr.Start)
 	lambdaQualName := c.qualnamePrefix + "<lambda>"
@@ -5014,7 +5177,21 @@ func (c *Compiler) compileLambda(expr *ASTExpr) error {
 
 // emitModuleAnnotatePrologue installs the module's deferred __annotate__ (and
 // the __conditional_annotations__ set) before any other module code runs.
+// Under PEP 563 (from __future__ import annotations) it instead initializes
+// an empty __annotations__ dict for eager stringified updates and skips
+// __annotate__ synthesis entirely.
 func (c *Compiler) emitModuleAnnotatePrologue() error {
+	if c.isFutureAnnotations() {
+		c.emitOp(vm.OP_BUILD_MAP, 0, 0)
+		if err := c.compileNameStore("__annotations__"); err != nil {
+			return err
+		}
+		if c.scope.AnnHasCond {
+			c.emitOp(vm.OP_BUILD_SET, 0, 0)
+			return c.compileNameStore(annCondAnnotations)
+		}
+		return nil
+	}
 	if err := c.emitAnnotateFunction(); err != nil {
 		return err
 	}

@@ -235,7 +235,7 @@ func (e *Engine) createTimeModule() val.Value {
 		return newStructTimeVal(vals9, val.NewStringVal(name), val.Int64Val(int64(off)), true)
 	}
 
-	mod.Dict.Set(val.InternString("localtime"), val.NewBuiltinFuncVal("localtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	mod.Dict.Set(val.InternString("localtime"), val.NewModuleFuncVal("localtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		t, ok := parseTimeArg(ctx, args)
 		if !ok {
 			return val.NoneVal()
@@ -243,12 +243,76 @@ func (e *Engine) createTimeModule() val.Value {
 		return timeToStructTime(t.Local())
 	}))
 
-	mod.Dict.Set(val.InternString("gmtime"), val.NewBuiltinFuncVal("gmtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	mod.Dict.Set(val.InternString("gmtime"), val.NewModuleFuncVal("gmtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		t, ok := parseTimeArg(ctx, args)
 		if !ok {
 			return val.NoneVal()
 		}
 		return timeToStructTime(t.UTC())
+	}))
+
+	mod.Dict.Set(val.InternString("strftime"), val.NewModuleFuncVal("strftime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		idx := 0
+		if len(pa) > 0 && pa[0].IsType() {
+			idx = 1
+		}
+		if len(pa)-idx < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "strftime() takes at least 1 argument"))
+			return val.NoneVal()
+		}
+		if !pa[idx].IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "strftime() argument 1 must be str"))
+			return val.NoneVal()
+		}
+		format := pa[idx].AsString()
+		var vals []int64
+		if len(pa)-idx >= 2 {
+			tup := pa[idx+1]
+			if tup.IsTuple() {
+				for _, it := range tup.AsTuple().Items {
+					if it.IsInt64() {
+						vals = append(vals, it.AsInt64())
+					} else {
+						vals = append(vals, 0)
+					}
+				}
+			}
+		}
+		if len(vals) < 9 {
+			now := time.Now()
+			vals = []int64{int64(now.Year()), int64(now.Month()), int64(now.Day()), int64(now.Hour()), int64(now.Minute()), int64(now.Second()), 0, 0, 0}
+		}
+		year, mon, day := int(vals[0]), int(vals[1]), int(vals[2])
+		hour, min, sec := int(vals[3]), int(vals[4]), int(vals[5])
+		var sb strings.Builder
+		for i := 0; i < len(format); i++ {
+			if format[i] != '%' || i+1 >= len(format) {
+				sb.WriteByte(format[i])
+				continue
+			}
+			i++
+			switch format[i] {
+			case 'Y':
+				fmt.Fprintf(&sb, "%04d", year)
+			case 'm':
+				fmt.Fprintf(&sb, "%02d", mon)
+			case 'd':
+				fmt.Fprintf(&sb, "%02d", day)
+			case 'H':
+				fmt.Fprintf(&sb, "%02d", hour)
+			case 'M':
+				fmt.Fprintf(&sb, "%02d", min)
+			case 'S':
+				fmt.Fprintf(&sb, "%02d", sec)
+			case '%':
+				sb.WriteByte('%')
+			default:
+				sb.WriteByte('%')
+				sb.WriteByte(format[i])
+			}
+		}
+		return val.NewStringVal(sb.String())
 	}))
 
 	mod.Dict.Set(val.InternString("strptime"), val.NewBuiltinFuncVal("strptime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

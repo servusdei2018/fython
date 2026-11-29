@@ -427,13 +427,6 @@ func (vm *VM) buildClass(classBody, nameVal val.Value, origBases []val.Value, kw
 	if qualName == "" {
 		qualName = co.Name
 	}
-	if qualName != "" {
-		if namespace.IsDict() {
-			namespace.AsDict().Set(nameQualname, val.InternString(qualName))
-		} else {
-			val.SetItemCtx(&vm.execCtx, namespace, nameQualname, val.InternString(qualName))
-		}
-	}
 	vm.runClassBodyWithLocals(co, globals, namespace, bodyCells)
 
 	// PEP 487: __init_subclass__ and __class_getitem__ defined in a class body
@@ -461,6 +454,14 @@ func (vm *VM) buildClass(classBody, nameVal val.Value, origBases []val.Value, kw
 		metaCallable = val.TypeVal(meta)
 	}
 	newClsVal := vm.Vectorcall(metaCallable, createArgs, createKWNames)
+	if newClsVal.IsType() {
+		t := newClsVal.AsType()
+		if qualName != "" {
+			t.QualName = qualName
+		} else if t.QualName == "" {
+			t.QualName = t.Name
+		}
+	}
 
 	// Step 6: Bind __class__ Closure Cell
 	if classCellIdx >= 0 {
@@ -1543,6 +1544,7 @@ func (vm *VM) initBuiltins() {
 		return val.NoneVal()
 	})
 	lenVal.AsBuiltinFunc().FastID = val.BuiltinFastLen
+	lenVal.AsBuiltinFunc().NoBind = true
 	vm.builtinLen = lenVal
 	vm.builtins.Set(val.InternString("len"), lenVal)
 	if vm.strBuildBuf == nil {
@@ -3171,7 +3173,26 @@ func (vm *VM) unwind(st *loopState, ip int) (int, int, loopCtl) {
 				}
 			}
 			if matched != nil {
-				if deferTB && deferredInlineCallee != nil {
+				if deferTB && len(vm.deferredTBs) == 0 {
+					// Same-frame direct raise (try: 1/0 except in same frame):
+					// record the raising frame lazily so e.__traceback__ is
+					// not None. Deep chains already have deferred entries;
+					// leave them untouched to preserve ordering.
+					vm.deferredTBs = append(vm.deferredTBs, deferredTBEntry{
+						co:            faultCO,
+						ip:            faultIP,
+						globals:       st.globals,
+						cells:         st.cells,
+						inlineCallee:  deferredInlineCallee,
+						inlineIP:      deferredInlineIP,
+						inlineGlobals: deferredInlineGlobals,
+						inlineCells:   deferredInlineCells,
+					})
+					if vm.deferredTBExc != exc {
+						vm.deferredTBExc = exc
+						vm.deferredTBBound = false
+					}
+				} else if deferTB && deferredInlineCallee != nil {
 					vm.deferredTBs = append(vm.deferredTBs, deferredTBEntry{
 						inlineCallee:  deferredInlineCallee,
 						inlineIP:      deferredInlineIP,
@@ -5845,6 +5866,9 @@ func newIterCheckedCtx(ctx *val.ExecContext, obj val.Value) val.Value {
 	tp := obj.Type()
 	it := val.NewIterVal(obj)
 	if it.IsIter() && it.AsIter().Kind == val.IterKindInvalid {
+		if seq := val.NewSeqIter(ctx, obj); seq.IsIter() {
+			return seq
+		}
 		if tp.Slots.TpIterNext == nil && tp.Slots.SqItem == nil {
 			if _, _, ok := tp.LookupMRO(nameNext); !ok {
 				if _, _, ok := tp.LookupMRO(nameGetitem); !ok {

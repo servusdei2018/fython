@@ -639,6 +639,11 @@ func (c *Compiler) exprHasScopeOrSuspend(id ExprID) bool {
 	case ExprKindListComp, ExprKindDictComp, ExprKindSetComp, ExprKindGeneratorExp:
 		// Comprehensions may contain walrus/yield/await; treat conservatively.
 		return true
+	case ExprKindLambda:
+		// Lambdas introduce a child scope; constant-folding a branch that
+		// contains one would desync nextChildScope cursor from symtab order
+		// (P0-3 SIGSEGV). Treat conservatively like comprehensions.
+		return true
 	default:
 		return false
 	}

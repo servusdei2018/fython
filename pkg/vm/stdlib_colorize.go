@@ -26,8 +26,16 @@ func colorizeTheme() val.Value {
 	for _, name := range []string{"node", "field", "attribute", "string", "number", "keyword", "reset"} {
 		astTheme.AsInstance().SetAttr(val.InternString(name), blank)
 	}
+	tbTheme := val.NewInstanceOfType(val.ObjectType)
+	for _, name := range []string{
+		"filename", "line_no", "frame", "reset", "type", "message", "note",
+		"error_highlight", "error_range", "caret", "fail", "warn",
+	} {
+		tbTheme.AsInstance().SetAttr(val.InternString(name), blank)
+	}
 	theme := val.NewInstanceOfType(val.ObjectType)
 	theme.AsInstance().SetAttr(val.InternString("unittest"), unit)
 	theme.AsInstance().SetAttr(val.InternString("ast"), astTheme)
+	theme.AsInstance().SetAttr(val.InternString("traceback"), tbTheme)
 	return theme
 }

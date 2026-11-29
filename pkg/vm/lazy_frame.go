@@ -6,6 +6,26 @@ import (
 
 func init() {
 	val.LazyFrameHook = materializeLazyFrame
+	val.CallerModuleHook = callerModuleValue
+}
+
+// callerModuleValue returns the caller's __name__ for type().__module__ inference.
+func callerModuleValue(ctx *val.ExecContext) val.Value {
+	if ctx == nil || ctx.VM == nil {
+		return val.NoneVal()
+	}
+	vm, ok := ctx.VM.(*VM)
+	if !ok || vm == nil {
+		return val.NoneVal()
+	}
+	g := vm.currentGlobals()
+	if g == nil {
+		return val.NoneVal()
+	}
+	if v, ok := g.Get(val.InternString("__name__")); ok {
+		return v
+	}
+	return val.NoneVal()
 }
 
 // materializeLazyFrame implements val.LazyFrameHook: it builds the *PyFrame

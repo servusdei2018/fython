@@ -129,7 +129,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	d.Set(val.InternString("abs"), val.BuiltinAbsVal)
 
 	// len
-	d.Set(val.InternString("len"), val.NewBuiltinFuncVal("len", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	d.Set(val.InternString("len"), val.NewModuleFuncVal("len", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) == 0 {
 			return val.RaiseTypeError(ctx, "len() takes exactly one argument")
 		}
@@ -1791,7 +1791,16 @@ func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
 			}
 			o = res
 		} else if iterFn, _, ok := o.Type().LookupMRO(nameIter); ok && !iterFn.IsNone() && !isPrimitiveIterable(o) {
-			res := ctx.Invoke1(iterFn, o)
+			var res val.Value
+			if !iterFn.IsFunction() && !iterFn.IsBuiltinFunc() {
+				bound := val.BindDunder(ctx, iterFn, o)
+				if ctx != nil && ctx.HasException() {
+					return nil
+				}
+				res = ctx.Invoke0(bound)
+			} else {
+				res = ctx.Invoke1(iterFn, o)
+			}
 			if ctx != nil && ctx.HasException() {
 				return nil
 			}
@@ -1829,6 +1838,22 @@ func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
 		}).AsIter()
 	}
 	if nextFn, _, ok := tp.LookupMRO(nameNext); ok {
+		if !nextFn.IsFunction() && !nextFn.IsBuiltinFunc() {
+			bound := val.BindDunder(ctx, nextFn, o)
+			if ctx != nil && ctx.HasException() {
+				return nil
+			}
+			return val.NewIterValWithNext(func() (val.Value, bool) {
+				v := ctx.Invoke0(bound)
+				if ctx != nil && ctx.HasException() {
+					if val.IsInstance(ctx.ActiveException, val.StopIterationType) {
+						ctx.ClearException()
+					}
+					return val.NoneVal(), false
+				}
+				return v, true
+			}).AsIter()
+		}
 		return val.NewIterValWithNext(func() (val.Value, bool) {
 			v := ctx.Invoke1(nextFn, o)
 			if ctx != nil && ctx.HasException() {
@@ -1839,6 +1864,9 @@ func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
 			}
 			return v, true
 		}).AsIter()
+	}
+	if seq := val.NewSeqIter(ctx, o); seq.IsIter() {
+		return seq.AsIter()
 	}
 	val.RaiseTypeError(ctx, "'"+tp.Name+"' object is not iterable")
 	return nil

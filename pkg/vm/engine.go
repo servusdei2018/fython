@@ -320,7 +320,7 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string) {
 		val.InternString("_io"), val.InternString("io"), val.InternString("os"),
 		val.InternString("time"), val.InternString("math"), val.InternString("json"),
 		val.InternString("gc"), val.InternString("_weakref"), val.InternString("weakref"),
-		val.InternString("traceback"), val.InternString("inspect"), val.InternString("asyncio"),
+		val.InternString("inspect"), val.InternString("asyncio"),
 		val.InternString("_thread"), val.InternString("_typing"), val.InternString("_colorize"),
 		val.InternString("_contextvars"), val.InternString("unicodedata"), val.InternString("_datetime"),
 		val.InternString("binascii"), val.InternString("_hashlib"), val.InternString("_struct"),
