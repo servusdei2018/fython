@@ -4,6 +4,9 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -13,6 +16,7 @@ var (
 	mpProcessType *val.PyType
 	mpQueueType   *val.PyType
 	mpLockType    *val.PyType
+	mpRLockType   *val.PyType
 	mpEventType   *val.PyType
 	mpValueType   *val.PyType
 	mpArrayType   *val.PyType
@@ -20,19 +24,30 @@ var (
 	mpContextType *val.PyType
 )
 
+var (
+	_ [0 - unsafe.Offsetof(pyProcess{}.inst)]byte
+	_ [0 - unsafe.Offsetof(pyQueue{}.inst)]byte
+	_ [0 - unsafe.Offsetof(pyLock{}.inst)]byte
+	_ [0 - unsafe.Offsetof(pyRLock{}.inst)]byte
+	_ [0 - unsafe.Offsetof(pyEvent{}.inst)]byte
+)
+
 // pyProcess is the native payload of a multiprocessing.Process object.
 type pyProcess struct {
-	inst    val.PyInstance // must be first: Header lives at offset 0
-	target  val.Value
-	args    []val.Value
-	kwargs  *val.PyDict
-	done    chan struct{}
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	exit    int64
-	pid     int64
-	name    string
+	inst       val.PyInstance // must be first: Header lives at offset 0
+	target     val.Value
+	args       []val.Value
+	kwargs     *val.PyDict
+	done       chan struct{}
+	mu         sync.Mutex
+	started    bool
+	closed     bool
+	exit       int64
+	pid        int64
+	name       string
+	cancel     chan struct{}
+	cancelOnce sync.Once
+	terminated atomic.Bool
 }
 
 // pyQueue is the native payload of a multiprocessing.Queue object.
@@ -45,14 +60,25 @@ type pyQueue struct {
 // pyLock is the native payload of a multiprocessing.Lock object.
 type pyLock struct {
 	inst val.PyInstance // must be first: Header lives at offset 0
-	mu   sync.Mutex
+	ch   chan struct{}
+}
+
+// pyRLock is the native payload of a multiprocessing.RLock object.
+type pyRLock struct {
+	inst   val.PyInstance // must be first: Header lives at offset 0
+	mu     sync.Mutex
+	cond   *sync.Cond
+	owner  int64
+	count  int
+	wakeCh chan struct{}
 }
 
 // pyEvent is the native payload of a multiprocessing.Event object.
 type pyEvent struct {
-	inst val.PyInstance // must be first: Header lives at offset 0
-	ch   chan struct{}
-	once sync.Once
+	inst   val.PyInstance // must be first: Header lives at offset 0
+	mu     sync.Mutex
+	flag   bool
+	waitCh chan struct{}
 }
 
 // pyShared holds a value that is shared between the processes.
@@ -84,6 +110,8 @@ func initMultiprocessingTypes() {
 	mpQueueType.Dict.Set(val.InternString("__module__"), val.InternString("multiprocessing"))
 	mpLockType = val.MustNewType("Lock", []*val.PyType{val.ObjectType}, nil)
 	mpLockType.Dict.Set(val.InternString("__module__"), val.InternString("multiprocessing"))
+	mpRLockType = val.MustNewType("RLock", []*val.PyType{val.ObjectType}, nil)
+	mpRLockType.Dict.Set(val.InternString("__module__"), val.InternString("multiprocessing"))
 	mpEventType = val.MustNewType("Event", []*val.PyType{val.ObjectType}, nil)
 	mpEventType.Dict.Set(val.InternString("__module__"), val.InternString("multiprocessing"))
 	mpValueType = val.MustNewType("Value", []*val.PyType{val.ObjectType}, nil)
@@ -102,20 +130,24 @@ func initMultiprocessingTypes() {
 			p.target = args[0]
 		}
 		if len(args) > 1 {
-			p.args = args[1:]
+			p.args = append([]val.Value(nil), args[1:]...)
 		}
 		for i, k := range kwnames {
-			if k.AsString() == "target" && i+1 < len(args) {
-				p.target = args[i+1]
+			valIdx := len(args) - len(kwnames) + i
+			if valIdx < 0 || valIdx >= len(args) {
+				continue
 			}
-			if k.AsString() == "args" && i+1 < len(args) {
-				p.args = pySeqItems(args[i+1])
-			}
-			if k.AsString() == "kwargs" && i+1 < len(args) && args[i+1].IsDict() {
-				p.kwargs = args[i+1].AsDict()
-			}
-			if k.AsString() == "name" && i+1 < len(args) {
-				p.name = args[i+1].AsString()
+			switch k.AsString() {
+			case "target":
+				p.target = args[valIdx]
+			case "args":
+				p.args = pySeqItems(args[valIdx])
+			case "kwargs":
+				if args[valIdx].IsDict() {
+					p.kwargs = args[valIdx].AsDict()
+				}
+			case "name":
+				p.name = args[valIdx].AsString()
 			}
 		}
 		return val.ObjectVal(&p.inst.Header)
@@ -126,13 +158,24 @@ func initMultiprocessingTypes() {
 		return val.ObjectVal(&q.inst.Header)
 	}
 
-	mpLockType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		l := &pyLock{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mpLockType}, Shape: mpLockType.RootShape}}
+	newMPLock := func(tp *val.PyType) val.Value {
+		l := &pyLock{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: tp}, Shape: tp.RootShape}, ch: make(chan struct{}, 1)}
+		l.ch <- struct{}{}
 		return val.ObjectVal(&l.inst.Header)
 	}
 
+	mpLockType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return newMPLock(mpLockType)
+	}
+
+	mpRLockType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		r := &pyRLock{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mpRLockType}, Shape: mpRLockType.RootShape}, wakeCh: make(chan struct{})}
+		r.cond = sync.NewCond(&r.mu)
+		return val.ObjectVal(&r.inst.Header)
+	}
+
 	mpEventType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		e := &pyEvent{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mpEventType}, Shape: mpEventType.RootShape}, ch: make(chan struct{}, 1)}
+		e := &pyEvent{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mpEventType}, Shape: mpEventType.RootShape}, waitCh: make(chan struct{})}
 		return val.ObjectVal(&e.inst.Header)
 	}
 
@@ -177,11 +220,15 @@ func initMultiprocessingTypes() {
 		p.started = true
 		p.pid = int64(os.Getpid())
 		p.done = make(chan struct{})
+		p.cancel = make(chan struct{})
+		p.exit = 0
 		target := p.target
-		callArgs := p.args
+		callArgs := append([]val.Value(nil), p.args...)
 		callKwargs := p.kwargs
 		done := p.done
+		cancel := p.cancel
 		p.mu.Unlock()
+		workerID := int64(mpProcessCounter())
 		go func() {
 			defer close(done)
 			if target.IsNone() {
@@ -194,11 +241,36 @@ func initMultiprocessingTypes() {
 					kw = append(kw, k, v)
 				}
 			}
-			runVM, _ := ctx.VM.(*VM)
-			if runVM == nil {
-				return
+			wctx, release := val.AcquireExecContextHook()
+			defer release()
+			wctx.ThreadID = workerID
+			fullArgs := append(append([]val.Value{}, callArgs...), kw...)
+			var res val.Value
+			func() {
+				defer func() {
+					_ = recover()
+				}()
+				if tpCall := target.Type().Slots.TpCall; tpCall != nil {
+					res = tpCall(wctx, target, fullArgs, nil)
+				}
+			}()
+			_ = res
+			p.mu.Lock()
+			terminated := p.terminated.Load()
+			hasErr := wctx.HasException()
+			switch {
+			case terminated:
+				p.exit = -15
+			case hasErr:
+				p.exit = 1
+			default:
+				p.exit = 0
 			}
-			runVM.Call(target, append(append([]val.Value{}, callArgs...), kw...)...)
+			p.mu.Unlock()
+			select {
+			case <-cancel:
+			default:
+			}
 		}()
 		return val.NoneVal()
 	}))
@@ -207,9 +279,33 @@ func initMultiprocessingTypes() {
 		p := (*pyProcess)(val.AsPointer(args[0]))
 		p.mu.Lock()
 		done := p.done
+		cancel := p.cancel
 		p.mu.Unlock()
-		if done != nil {
-			<-done
+		if done == nil {
+			return val.NoneVal()
+		}
+		numPosEv := len(args) - len(kwnames)
+		var timeout time.Duration = -1
+		if numPosEv > 1 && !args[1].IsNone() {
+			if args[1].IsFloat64() {
+				timeout = time.Duration(args[1].AsFloat64() * float64(time.Second))
+			} else if args[1].IsInt64() {
+				timeout = time.Duration(args[1].AsInt64()) * time.Second
+			}
+		}
+		if timeout < 0 {
+			select {
+			case <-done:
+			case <-cancel:
+			}
+			return val.NoneVal()
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-cancel:
+		case <-timer.C:
 		}
 		return val.NoneVal()
 	}))
@@ -221,8 +317,13 @@ func initMultiprocessingTypes() {
 		if !p.started || p.done == nil {
 			return val.BoolVal(false)
 		}
+		if p.terminated.Load() {
+			return val.BoolVal(false)
+		}
 		select {
 		case <-p.done:
+			return val.BoolVal(false)
+		case <-p.cancel:
 			return val.BoolVal(false)
 		default:
 			return val.BoolVal(true)
@@ -230,6 +331,23 @@ func initMultiprocessingTypes() {
 	}))
 
 	mpProcessType.Dict.Set(val.InternString("terminate"), val.NewBuiltinFuncVal("Process.terminate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		p := (*pyProcess)(val.AsPointer(args[0]))
+		p.mu.Lock()
+		cancel := p.cancel
+		started := p.started
+		p.mu.Unlock()
+		if !started {
+			return val.NoneVal()
+		}
+		p.terminated.Store(true)
+		p.mu.Lock()
+		p.exit = -15
+		p.mu.Unlock()
+		p.cancelOnce.Do(func() {
+			if cancel != nil {
+				close(cancel)
+			}
+		})
 		return val.NoneVal()
 	}))
 
@@ -293,13 +411,116 @@ func initMultiprocessingTypes() {
 			ctx.Raise(val.NewException(val.TypeErrorType, "put() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		q.ch <- args[1]
-		return val.NoneVal()
+		numPosPut := len(args) - len(kwnames)
+		block := true
+		var timeout time.Duration = -1
+		if numPosPut > 2 {
+			block = args[2].IsTruthy()
+		}
+		if numPosPut > 3 && !args[3].IsNone() {
+			if args[3].IsFloat64() {
+				timeout = time.Duration(args[3].AsFloat64() * float64(time.Second))
+			} else if args[3].IsInt64() {
+				timeout = time.Duration(args[3].AsInt64()) * time.Second
+			}
+		}
+		for i, kw := range kwnames {
+			valIdx := len(args) - len(kwnames) + i
+			if valIdx < 0 || valIdx >= len(args) {
+				continue
+			}
+			switch kw.AsString() {
+			case "block":
+				block = args[valIdx].IsTruthy()
+			case "timeout":
+				if !args[valIdx].IsNone() {
+					if args[valIdx].IsFloat64() {
+						timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+					} else if args[valIdx].IsInt64() {
+						timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+					}
+				}
+			}
+		}
+		if !block {
+			select {
+			case q.ch <- args[1]:
+				return val.NoneVal()
+			default:
+				ctx.Raise(val.NewException(queueEmptyType, "Queue is full"))
+				return val.NoneVal()
+			}
+		}
+		if timeout < 0 {
+			q.ch <- args[1]
+			return val.NoneVal()
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case q.ch <- args[1]:
+			return val.NoneVal()
+		case <-timer.C:
+			ctx.Raise(val.NewException(queueEmptyType, "Queue is full"))
+			return val.NoneVal()
+		}
 	}))
 
 	mpQueueType.Dict.Set(val.InternString("get"), val.NewBuiltinFuncVal("Queue.get", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		initQueueModule()
 		q := (*pyQueue)(val.AsPointer(args[0]))
-		return <-q.ch
+		numPos := len(args) - len(kwnames)
+		block := true
+		var timeout time.Duration = -1
+		if numPos > 1 {
+			block = args[1].IsTruthy()
+		}
+		if numPos > 2 && !args[2].IsNone() {
+			if args[2].IsFloat64() {
+				timeout = time.Duration(args[2].AsFloat64() * float64(time.Second))
+			} else if args[2].IsInt64() {
+				timeout = time.Duration(args[2].AsInt64()) * time.Second
+			}
+		}
+		for i, kw := range kwnames {
+			valIdx := len(args) - len(kwnames) + i
+			if valIdx < 0 || valIdx >= len(args) {
+				continue
+			}
+			switch kw.AsString() {
+			case "block":
+				block = args[valIdx].IsTruthy()
+			case "timeout":
+				if !args[valIdx].IsNone() {
+					if args[valIdx].IsFloat64() {
+						timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+					} else if args[valIdx].IsInt64() {
+						timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+					}
+				}
+			}
+		}
+		if !block {
+			select {
+			case v := <-q.ch:
+				return v
+			default:
+				ctx.Raise(val.NewException(queueEmptyType, "Queue is empty"))
+				return val.NoneVal()
+			}
+		}
+		if timeout < 0 {
+			return <-q.ch
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case v := <-q.ch:
+			return v
+		case <-timer.C:
+			ctx.Raise(val.NewException(queueEmptyType, "Queue is empty"))
+			return val.NoneVal()
+		}
 	}))
 
 	mpQueueType.Dict.Set(val.InternString("qsize"), val.NewBuiltinFuncVal("Queue.qsize", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -315,65 +536,325 @@ func initMultiprocessingTypes() {
 	// The lock methods.
 	mpLockType.Dict.Set(val.InternString("acquire"), val.NewBuiltinFuncVal("Lock.acquire", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		l := (*pyLock)(val.AsPointer(args[0]))
-		l.mu.Lock()
-		return val.BoolVal(true)
+		numPos := len(args) - len(kwnames)
+		blocking := true
+		var timeout time.Duration = -1
+		if numPos > 1 {
+			blocking = args[1].IsTruthy()
+		}
+		if numPos > 2 && !args[2].IsNone() {
+			if args[2].IsFloat64() {
+				timeout = time.Duration(args[2].AsFloat64() * float64(time.Second))
+			} else if args[2].IsInt64() {
+				timeout = time.Duration(args[2].AsInt64()) * time.Second
+			}
+		}
+		for i, kw := range kwnames {
+			valIdx := len(args) - len(kwnames) + i
+			if valIdx < 0 || valIdx >= len(args) {
+				continue
+			}
+			switch kw.AsString() {
+			case "blocking":
+				blocking = args[valIdx].IsTruthy()
+			case "timeout":
+				if !args[valIdx].IsNone() {
+					if args[valIdx].IsFloat64() {
+						timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+					} else if args[valIdx].IsInt64() {
+						timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+					}
+				}
+			}
+		}
+		if !blocking {
+			select {
+			case <-l.ch:
+				return val.BoolVal(true)
+			default:
+				return val.BoolVal(false)
+			}
+		}
+		if timeout < 0 {
+			<-l.ch
+			return val.BoolVal(true)
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-l.ch:
+			return val.BoolVal(true)
+		case <-timer.C:
+			return val.BoolVal(false)
+		}
 	}))
 
 	mpLockType.Dict.Set(val.InternString("release"), val.NewBuiltinFuncVal("Lock.release", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		l := (*pyLock)(val.AsPointer(args[0]))
-		l.mu.Unlock()
-		return val.NoneVal()
+		select {
+		case l.ch <- struct{}{}:
+			return val.NoneVal()
+		default:
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "release unlocked lock"))
+			return val.NoneVal()
+		}
 	}))
 
 	mpLockType.Dict.Set(val.InternString("locked"), val.NewBuiltinFuncVal("Lock.locked", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.BoolVal(false)
+		l := (*pyLock)(val.AsPointer(args[0]))
+		return val.BoolVal(len(l.ch) == 0)
 	}))
 
 	mpLockType.Dict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("Lock.__enter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		l := (*pyLock)(val.AsPointer(args[0]))
-		l.mu.Lock()
+		<-l.ch
 		return args[0]
 	}))
 
 	mpLockType.Dict.Set(val.InternString("__exit__"), val.NewBuiltinFuncVal("Lock.__exit__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		l := (*pyLock)(val.AsPointer(args[0]))
-		l.mu.Unlock()
+		select {
+		case l.ch <- struct{}{}:
+			return val.NoneVal()
+		default:
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "release unlocked lock"))
+			return val.NoneVal()
+		}
+	}))
+
+	mpRLockType.Dict.Set(val.InternString("acquire"), val.NewBuiltinFuncVal("RLock.acquire", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		r := (*pyRLock)(val.AsPointer(args[0]))
+		ident := int64(1)
+		if ctx != nil && ctx.ThreadID != 0 {
+			ident = ctx.ThreadID
+		}
+		numPos := len(args) - len(kwnames)
+		blocking := true
+		var timeout time.Duration = -1
+		if numPos > 1 {
+			blocking = args[1].IsTruthy()
+		}
+		if numPos > 2 && !args[2].IsNone() {
+			if args[2].IsFloat64() {
+				timeout = time.Duration(args[2].AsFloat64() * float64(time.Second))
+			} else if args[2].IsInt64() {
+				timeout = time.Duration(args[2].AsInt64()) * time.Second
+			}
+		}
+		r.mu.Lock()
+		if r.owner == ident {
+			r.count++
+			r.mu.Unlock()
+			return val.BoolVal(true)
+		}
+		if r.owner == 0 {
+			r.owner = ident
+			r.count = 1
+			r.mu.Unlock()
+			return val.BoolVal(true)
+		}
+		if !blocking {
+			r.mu.Unlock()
+			return val.BoolVal(false)
+		}
+		if timeout < 0 {
+			ch := r.wakeCh
+			for r.owner != 0 && r.owner != ident {
+				r.mu.Unlock()
+				<-ch
+				r.mu.Lock()
+				ch = r.wakeCh
+			}
+			if r.owner == ident {
+				r.count++
+			} else {
+				r.owner = ident
+				r.count = 1
+			}
+			r.mu.Unlock()
+			return val.BoolVal(true)
+		}
+		deadline := time.Now().Add(timeout)
+		ch := r.wakeCh
+		for r.owner != 0 && r.owner != ident {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				r.mu.Unlock()
+				return val.BoolVal(false)
+			}
+			r.mu.Unlock()
+			timer := time.NewTimer(rem)
+			select {
+			case <-ch:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+			}
+			r.mu.Lock()
+			if r.owner == 0 || r.owner == ident {
+				break
+			}
+			if time.Until(deadline) <= 0 {
+				r.mu.Unlock()
+				return val.BoolVal(false)
+			}
+			ch = r.wakeCh
+		}
+		if r.owner == ident {
+			r.count++
+		} else {
+			r.owner = ident
+			r.count = 1
+		}
+		r.mu.Unlock()
+		return val.BoolVal(true)
+	}))
+
+	mpRLockType.Dict.Set(val.InternString("release"), val.NewBuiltinFuncVal("RLock.release", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		r := (*pyRLock)(val.AsPointer(args[0]))
+		ident := int64(1)
+		if ctx != nil && ctx.ThreadID != 0 {
+			ident = ctx.ThreadID
+		}
+		r.mu.Lock()
+		if r.owner != ident {
+			r.mu.Unlock()
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "cannot release un-acquired lock"))
+			return val.NoneVal()
+		}
+		r.count--
+		if r.count == 0 {
+			r.owner = 0
+			r.cond.Signal()
+			close(r.wakeCh)
+			r.wakeCh = make(chan struct{})
+		}
+		r.mu.Unlock()
+		return val.NoneVal()
+	}))
+
+	mpRLockType.Dict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("RLock.__enter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		r := (*pyRLock)(val.AsPointer(args[0]))
+		ident := int64(1)
+		if ctx != nil && ctx.ThreadID != 0 {
+			ident = ctx.ThreadID
+		}
+		r.mu.Lock()
+		ch := r.wakeCh
+		for r.owner != 0 && r.owner != ident {
+			r.mu.Unlock()
+			<-ch
+			r.mu.Lock()
+			ch = r.wakeCh
+		}
+		if r.owner == ident {
+			r.count++
+		} else {
+			r.owner = ident
+			r.count = 1
+		}
+		r.mu.Unlock()
+		return args[0]
+	}))
+
+	mpRLockType.Dict.Set(val.InternString("__exit__"), val.NewBuiltinFuncVal("RLock.__exit__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		r := (*pyRLock)(val.AsPointer(args[0]))
+		ident := int64(1)
+		if ctx != nil && ctx.ThreadID != 0 {
+			ident = ctx.ThreadID
+		}
+		r.mu.Lock()
+		if r.owner != ident {
+			r.mu.Unlock()
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "cannot release un-acquired lock"))
+			return val.NoneVal()
+		}
+		r.count--
+		if r.count == 0 {
+			r.owner = 0
+			r.cond.Signal()
+			close(r.wakeCh)
+			r.wakeCh = make(chan struct{})
+		}
+		r.mu.Unlock()
 		return val.NoneVal()
 	}))
 
 	// The event methods.
 	mpEventType.Dict.Set(val.InternString("set"), val.NewBuiltinFuncVal("Event.set", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		e := (*pyEvent)(val.AsPointer(args[0]))
-		e.once.Do(func() { e.ch <- struct{}{} })
+		e.mu.Lock()
+		if !e.flag {
+			e.flag = true
+			close(e.waitCh)
+		}
+		e.mu.Unlock()
 		return val.NoneVal()
 	}))
 
 	mpEventType.Dict.Set(val.InternString("clear"), val.NewBuiltinFuncVal("Event.clear", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		e := (*pyEvent)(val.AsPointer(args[0]))
-		select {
-		case <-e.ch:
-		default:
+		e.mu.Lock()
+		if e.flag {
+			e.flag = false
+			e.waitCh = make(chan struct{})
 		}
+		e.mu.Unlock()
 		return val.NoneVal()
 	}))
 
 	mpEventType.Dict.Set(val.InternString("is_set"), val.NewBuiltinFuncVal("Event.is_set", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		e := (*pyEvent)(val.AsPointer(args[0]))
-		select {
-		case <-e.ch:
-			return val.BoolVal(true)
-		default:
-			return val.BoolVal(false)
-		}
+		e.mu.Lock()
+		v := e.flag
+		e.mu.Unlock()
+		return val.BoolVal(v)
 	}))
 
 	mpEventType.Dict.Set(val.InternString("wait"), val.NewBuiltinFuncVal("Event.wait", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		e := (*pyEvent)(val.AsPointer(args[0]))
-		select {
-		case <-e.ch:
+		numPosEv := len(args) - len(kwnames)
+		var timeout time.Duration = -1
+		if numPosEv > 1 && !args[1].IsNone() {
+			if args[1].IsFloat64() {
+				timeout = time.Duration(args[1].AsFloat64() * float64(time.Second))
+			} else if args[1].IsInt64() {
+				timeout = time.Duration(args[1].AsInt64()) * time.Second
+			}
+		}
+		e.mu.Lock()
+		if e.flag {
+			e.mu.Unlock()
 			return val.BoolVal(true)
-		default:
-			return val.BoolVal(false)
+		}
+		if timeout < 0 {
+			ch := e.waitCh
+			e.mu.Unlock()
+			<-ch
+			e.mu.Lock()
+			v := e.flag
+			e.mu.Unlock()
+			return val.BoolVal(v)
+		}
+		ch := e.waitCh
+		e.mu.Unlock()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ch:
+			e.mu.Lock()
+			v := e.flag
+			e.mu.Unlock()
+			return val.BoolVal(v)
+		case <-timer.C:
+			e.mu.Lock()
+			v := e.flag
+			e.mu.Unlock()
+			return val.BoolVal(v)
 		}
 	}))
 
@@ -464,7 +945,7 @@ func initMultiprocessingTypes() {
 		return val.NoneVal()
 	}))
 
-	for _, tp := range []*val.PyType{mpProcessType, mpQueueType, mpLockType, mpEventType, mpValueType, mpArrayType, mpPoolType, mpContextType} {
+	for _, tp := range []*val.PyType{mpProcessType, mpQueueType, mpLockType, mpRLockType, mpEventType, mpValueType, mpArrayType, mpPoolType, mpContextType} {
 		tp.InvalidateVersion()
 	}
 }
@@ -492,7 +973,7 @@ func (e *Engine) createMultiprocessingModule() val.Value {
 	mod.Dict.Set(val.InternString("Queue"), val.TypeVal(mpQueueType))
 	mod.Dict.Set(val.InternString("SimpleQueue"), val.TypeVal(mpQueueType))
 	mod.Dict.Set(val.InternString("Lock"), val.TypeVal(mpLockType))
-	mod.Dict.Set(val.InternString("RLock"), val.TypeVal(mpLockType))
+	mod.Dict.Set(val.InternString("RLock"), val.TypeVal(mpRLockType))
 	mod.Dict.Set(val.InternString("Event"), val.TypeVal(mpEventType))
 	mod.Dict.Set(val.InternString("Value"), val.TypeVal(mpValueType))
 	mod.Dict.Set(val.InternString("Array"), val.TypeVal(mpArrayType))

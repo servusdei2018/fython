@@ -26,16 +26,18 @@ type lockState struct {
 }
 
 type rlockState struct {
-	mu    sync.Mutex
-	cond  *sync.Cond
-	owner int64
-	count int
+	mu     sync.Mutex
+	cond   *sync.Cond
+	owner  int64
+	count  int
+	wakeCh chan struct{}
 }
 
 type condState struct {
-	lock val.Value
-	mu   sync.Mutex
-	cond *sync.Cond
+	lock    val.Value
+	mu      sync.Mutex
+	cond    *sync.Cond
+	waiters []chan struct{}
 }
 
 var (
@@ -94,12 +96,13 @@ func initThreadModule() {
 			if !ok {
 				return val.NoneVal()
 			}
+			numPos := len(args) - len(kwnames)
 			blocking := true
 			var timeout time.Duration = -1
-			if len(args) > 1 {
+			if numPos > 1 {
 				blocking = args[1].IsTruthy()
 			}
-			if len(args) > 2 && !args[2].IsNone() {
+			if numPos > 2 && !args[2].IsNone() {
 				if args[2].IsFloat64() {
 					timeout = time.Duration(args[2].AsFloat64() * float64(time.Second))
 				} else if args[2].IsInt64() {
@@ -136,10 +139,12 @@ func initThreadModule() {
 				<-st.sem
 				return val.BoolVal(true)
 			}
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
 			select {
 			case <-st.sem:
 				return val.BoolVal(true)
-			case <-time.After(timeout):
+			case <-timer.C:
 				return val.BoolVal(false)
 			}
 		}))
@@ -216,7 +221,7 @@ func initThreadModule() {
 			if v, ok := rlockStateMap.Load(inst); ok {
 				return v.(*rlockState), true
 			}
-			st := &rlockState{}
+			st := &rlockState{wakeCh: make(chan struct{})}
 			st.cond = sync.NewCond(&st.mu)
 			rlockStateMap.Store(inst, st)
 			return st, true
@@ -225,7 +230,7 @@ func initThreadModule() {
 		threadRLockType = val.MustNewType("RLock", []*val.PyType{val.ObjectType}, nil)
 		threadRLockType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			inst := val.NewInstanceOfType(threadRLockType)
-			st := &rlockState{}
+			st := &rlockState{wakeCh: make(chan struct{})}
 			st.cond = sync.NewCond(&st.mu)
 			rlockStateMap.Store(inst.AsInstance(), st)
 			return inst
@@ -241,33 +246,54 @@ func initThreadModule() {
 				return val.NoneVal()
 			}
 			ident := getCurrentThreadIdent(ctx)
+			numPos := len(args) - len(kwnames)
 			blocking := true
 			var timeout time.Duration = -1
 
-			if len(args) > 1 {
+			if numPos > 1 {
 				blocking = args[1].IsTruthy()
 			}
-			if len(args) > 2 && !args[2].IsNone() {
+			if numPos > 2 && !args[2].IsNone() {
 				if args[2].IsFloat64() {
 					timeout = time.Duration(args[2].AsFloat64() * float64(time.Second))
 				} else if args[2].IsInt64() {
 					timeout = time.Duration(args[2].AsInt64()) * time.Second
 				}
 			}
+			for i, kw := range kwnames {
+				valIdx := len(args) - len(kwnames) + i
+				if valIdx < 0 || valIdx >= len(args) {
+					continue
+				}
+				switch kw.AsString() {
+				case "blocking":
+					blocking = args[valIdx].IsTruthy()
+				case "timeout":
+					if !args[valIdx].IsNone() {
+						if args[valIdx].IsFloat64() {
+							timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+						} else if args[valIdx].IsInt64() {
+							timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+						}
+					}
+				}
+			}
 
 			st.mu.Lock()
-			defer st.mu.Unlock()
 
 			if st.owner == ident {
 				st.count++
+				st.mu.Unlock()
 				return val.BoolVal(true)
 			}
 			if st.owner == 0 {
 				st.owner = ident
 				st.count = 1
+				st.mu.Unlock()
 				return val.BoolVal(true)
 			}
 			if !blocking {
+				st.mu.Unlock()
 				return val.BoolVal(false)
 			}
 
@@ -277,37 +303,47 @@ func initThreadModule() {
 				}
 				st.owner = ident
 				st.count = 1
+				st.mu.Unlock()
 				return val.BoolVal(true)
 			}
 
 			deadline := time.Now().Add(timeout)
+			ch := st.wakeCh
 			for st.owner != 0 {
 				rem := time.Until(deadline)
 				if rem <= 0 {
+					st.mu.Unlock()
 					return val.BoolVal(false)
 				}
-				done := make(chan struct{})
-				go func() {
-					st.mu.Lock()
-					defer st.mu.Unlock()
-					for st.owner != 0 && time.Now().Before(deadline) {
-						st.cond.Wait()
-					}
-					close(done)
-				}()
 				st.mu.Unlock()
+				timer := time.NewTimer(rem)
 				select {
-				case <-done:
-					st.mu.Lock()
-				case <-time.After(rem):
-					st.mu.Lock()
-					if st.owner != 0 {
-						return val.BoolVal(false)
+				case <-ch:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
+				case <-timer.C:
+				}
+				st.mu.Lock()
+				if st.owner == 0 || st.owner == ident {
+					break
+				}
+				ch = st.wakeCh
+				if rem2 := time.Until(deadline); rem2 <= 0 {
+					st.mu.Unlock()
+					return val.BoolVal(false)
 				}
 			}
-			st.owner = ident
-			st.count = 1
+			if st.owner == ident {
+				st.count++
+			} else {
+				st.owner = ident
+				st.count = 1
+			}
+			st.mu.Unlock()
 			return val.BoolVal(true)
 		}))
 
@@ -323,9 +359,9 @@ func initThreadModule() {
 			ident := getCurrentThreadIdent(ctx)
 
 			st.mu.Lock()
-			defer st.mu.Unlock()
 
 			if st.owner != ident {
+				st.mu.Unlock()
 				ctx.Raise(val.NewException(val.RuntimeErrorType, "cannot release un-acquired lock"))
 				return val.NoneVal()
 			}
@@ -333,7 +369,10 @@ func initThreadModule() {
 			if st.count == 0 {
 				st.owner = 0
 				st.cond.Signal()
+				close(st.wakeCh)
+				st.wakeCh = make(chan struct{})
 			}
+			st.mu.Unlock()
 			return val.NoneVal()
 		}))
 
@@ -383,6 +422,8 @@ func initThreadModule() {
 			if st.count == 0 {
 				st.owner = 0
 				st.cond.Signal()
+				close(st.wakeCh)
+				st.wakeCh = make(chan struct{})
 			}
 			st.mu.Unlock()
 			return val.NoneVal()
@@ -416,7 +457,7 @@ func initThreadModule() {
 				lockVal = args[0]
 			} else {
 				lockVal = val.NewInstanceOfType(threadRLockType)
-				rst := &rlockState{}
+				rst := &rlockState{wakeCh: make(chan struct{})}
 				rst.cond = sync.NewCond(&rst.mu)
 				rlockStateMap.Store(lockVal.AsInstance(), rst)
 			}
@@ -467,46 +508,67 @@ func initThreadModule() {
 			if !ok {
 				return val.NoneVal()
 			}
+			numPos := len(args) - len(kwnames)
 			var timeout time.Duration = -1
-			if len(args) > 1 && !args[1].IsNone() {
+			if numPos > 1 && !args[1].IsNone() {
 				if args[1].IsFloat64() {
 					timeout = time.Duration(args[1].AsFloat64() * float64(time.Second))
 				} else if args[1].IsInt64() {
 					timeout = time.Duration(args[1].AsInt64()) * time.Second
 				}
 			}
+			for i, kw := range kwnames {
+				valIdx := len(args) - len(kwnames) + i
+				if valIdx < 0 || valIdx >= len(args) {
+					continue
+				}
+				if kw.AsString() == "timeout" && !args[valIdx].IsNone() {
+					if args[valIdx].IsFloat64() {
+						timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+					} else if args[valIdx].IsInt64() {
+						timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+					}
+				}
+			}
 
+			ch := make(chan struct{}, 1)
+			st.mu.Lock()
+			st.waiters = append(st.waiters, ch)
+			st.mu.Unlock()
 			// Release lock
 			if relFn, _, ok := st.lock.Type().LookupMRO(val.InternString("release")); ok {
 				ctx.Invoke1(relFn, st.lock)
 			}
-			defer func() {
-				// Re-acquire lock
+			reacquire := func() {
 				if acqFn, _, ok := st.lock.Type().LookupMRO(val.InternString("acquire")); ok {
 					ctx.Invoke1(acqFn, st.lock)
 				}
-			}()
-
-			st.mu.Lock()
-			if timeout < 0 {
-				st.cond.Wait()
+			}
+			removeWaiter := func() {
+				st.mu.Lock()
+				for i, w := range st.waiters {
+					if w == ch {
+						st.waiters = append(st.waiters[:i], st.waiters[i+1:]...)
+						break
+					}
+				}
 				st.mu.Unlock()
+			}
+			if timeout < 0 {
+				<-ch
+				reacquire()
 				return val.BoolVal(true)
 			}
 
-			done := make(chan struct{})
-			go func() {
-				st.mu.Lock()
-				st.cond.Wait()
-				st.mu.Unlock()
-				close(done)
-			}()
-			st.mu.Unlock()
-
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
 			select {
-			case <-done:
+			case <-ch:
+				reacquire()
 				return val.BoolVal(true)
-			case <-time.After(timeout):
+			case <-timer.C:
+				removeWaiter()
+				reacquire()
 				return val.BoolVal(false)
 			}
 		}))
@@ -520,13 +582,39 @@ func initThreadModule() {
 			if !ok {
 				return val.NoneVal()
 			}
+			n := 1
+			if len(args) > 1 && args[1].IsInt64() {
+				n = int(args[1].AsInt64())
+			}
 			st.mu.Lock()
-			st.cond.Broadcast()
+			for i := 0; i < n && len(st.waiters) > 0; i++ {
+				w := st.waiters[0]
+				st.waiters = st.waiters[1:]
+				select {
+				case w <- struct{}{}:
+				default:
+				}
+			}
 			st.mu.Unlock()
 			return val.NoneVal()
 		}))
 
-		threadCondDict.Set(val.InternString("notify_all"), threadCondDict.Items()[len(threadCondDict.Items())-1].Value)
+		threadCondDict.Set(val.InternString("notify_all"), val.NewBuiltinFuncVal("Condition.notify_all", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			st, ok := getCondState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			st.mu.Lock()
+			for _, w := range st.waiters {
+				select {
+				case w <- struct{}{}:
+				default:
+				}
+			}
+			st.waiters = nil
+			st.mu.Unlock()
+			return val.NoneVal()
+		}))
 		threadCondDict.Set(val.InternString("notifyAll"), threadCondDict.Items()[len(threadCondDict.Items())-1].Value)
 
 		threadCondDict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("Condition.__enter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -710,9 +798,16 @@ func initThreadModule() {
 			}
 
 			if timeout >= 0 {
+				timer := time.NewTimer(timeout)
 				select {
 				case <-st.done:
-				case <-time.After(timeout):
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+				case <-timer.C:
 				}
 			} else {
 				<-st.done
@@ -844,16 +939,22 @@ func (e *Engine) createThreadingModule() val.Value {
 	eventTypeDict := val.NewDictVal(8).AsDict()
 	eventType := val.MustNewType("Event", []*val.PyType{val.ObjectType}, eventTypeDict)
 	type eventState struct {
-		flag bool
-		cond *sync.Cond
-		mu   sync.Mutex
+		flag   bool
+		cond   *sync.Cond
+		mu     sync.Mutex
+		waitCh chan struct{}
 	}
 	var eventStateMap sync.Map
 
+	newEventState := func() *eventState {
+		es := &eventState{waitCh: make(chan struct{})}
+		es.cond = sync.NewCond(&es.mu)
+		return es
+	}
+
 	eventType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		inst := val.NewInstanceOfType(eventType)
-		es := &eventState{}
-		es.cond = sync.NewCond(&es.mu)
+		es := newEventState()
 		eventStateMap.Store(inst.AsInstance(), es)
 		return inst
 	}
@@ -866,8 +967,7 @@ func (e *Engine) createThreadingModule() val.Value {
 		if v, ok := eventStateMap.Load(self.AsInstance()); ok {
 			return v.(*eventState), true
 		}
-		es := &eventState{}
-		es.cond = sync.NewCond(&es.mu)
+		es := newEventState()
 		eventStateMap.Store(self.AsInstance(), es)
 		return es, true
 	}
@@ -889,8 +989,10 @@ func (e *Engine) createThreadingModule() val.Value {
 			return val.NoneVal()
 		}
 		es.mu.Lock()
-		es.flag = true
-		es.cond.Broadcast()
+		if !es.flag {
+			es.flag = true
+			close(es.waitCh)
+		}
 		es.mu.Unlock()
 		return val.NoneVal()
 	}))
@@ -901,7 +1003,10 @@ func (e *Engine) createThreadingModule() val.Value {
 			return val.NoneVal()
 		}
 		es.mu.Lock()
-		es.flag = false
+		if es.flag {
+			es.flag = false
+			es.waitCh = make(chan struct{})
+		}
 		es.mu.Unlock()
 		return val.NoneVal()
 	}))
@@ -911,42 +1016,65 @@ func (e *Engine) createThreadingModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
+		numPos := len(args) - len(kwnames)
 		var timeout time.Duration = -1
-		if len(args) > 1 && !args[1].IsNone() {
+		if numPos > 1 && !args[1].IsNone() {
 			if args[1].IsFloat64() {
 				timeout = time.Duration(args[1].AsFloat64() * float64(time.Second))
 			} else if args[1].IsInt64() {
 				timeout = time.Duration(args[1].AsInt64()) * time.Second
 			}
 		}
+		for i, kw := range kwnames {
+			valIdx := len(args) - len(kwnames) + i
+			if valIdx < 0 || valIdx >= len(args) {
+				continue
+			}
+			if kw.AsString() == "timeout" && !args[valIdx].IsNone() {
+				if args[valIdx].IsFloat64() {
+					timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+				} else if args[valIdx].IsInt64() {
+					timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+				}
+			}
+		}
 
 		es.mu.Lock()
-		defer es.mu.Unlock()
 		if es.flag {
+			es.mu.Unlock()
 			return val.BoolVal(true)
 		}
 		if timeout < 0 {
+			ch := es.waitCh
 			for !es.flag {
-				es.cond.Wait()
+				es.mu.Unlock()
+				<-ch
+				es.mu.Lock()
+				if es.flag {
+					break
+				}
+				ch = es.waitCh
 			}
-			return val.BoolVal(es.flag)
+			v := es.flag
+			es.mu.Unlock()
+			return val.BoolVal(v)
 		}
 
-		// Wait with timeout
-		done := make(chan struct{})
-		go func() {
-			es.mu.Lock()
-			for !es.flag {
-				es.cond.Wait()
-			}
-			es.mu.Unlock()
-			close(done)
-		}()
+		ch := es.waitCh
+		es.mu.Unlock()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
 		select {
-		case <-done:
-			return val.BoolVal(true)
-		case <-time.After(timeout):
-			return val.BoolVal(es.flag)
+		case <-ch:
+			es.mu.Lock()
+			v := es.flag
+			es.mu.Unlock()
+			return val.BoolVal(v)
+		case <-timer.C:
+			es.mu.Lock()
+			v := es.flag
+			es.mu.Unlock()
+			return val.BoolVal(v)
 		}
 	}))
 
@@ -957,8 +1085,15 @@ func (e *Engine) createThreadingModule() val.Value {
 		isBounded bool
 		mu        sync.Mutex
 		cond      *sync.Cond
+		wakeCh    chan struct{}
 	}
 	var semStateMap sync.Map
+
+	newSemaphoreState := func(v int64, max int64, bounded bool) *semaphoreState {
+		st := &semaphoreState{value: v, maxValue: max, isBounded: bounded, wakeCh: make(chan struct{})}
+		st.cond = sync.NewCond(&st.mu)
+		return st
+	}
 
 	semTypeDict := val.NewDictVal(8).AsDict()
 	semType := val.MustNewType("Semaphore", []*val.PyType{val.ObjectType}, semTypeDict)
@@ -972,8 +1107,7 @@ func (e *Engine) createThreadingModule() val.Value {
 			ctx.Raise(val.NewException(val.ValueErrorType, "semaphore initial value must be >= 0"))
 			return val.NoneVal()
 		}
-		st := &semaphoreState{value: v}
-		st.cond = sync.NewCond(&st.mu)
+		st := newSemaphoreState(v, v, false)
 		semStateMap.Store(inst.AsInstance(), st)
 		return inst
 	}
@@ -986,8 +1120,7 @@ func (e *Engine) createThreadingModule() val.Value {
 		if v, ok := semStateMap.Load(self.AsInstance()); ok {
 			return v.(*semaphoreState), true
 		}
-		st := &semaphoreState{value: 1}
-		st.cond = sync.NewCond(&st.mu)
+		st := newSemaphoreState(1, 1, false)
 		semStateMap.Store(self.AsInstance(), st)
 		return st, true
 	}
@@ -997,51 +1130,100 @@ func (e *Engine) createThreadingModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
+		numPos := len(args) - len(kwnames)
 		blocking := true
 		var timeout time.Duration = -1
-		if len(args) > 1 {
+		if numPos > 1 {
 			blocking = args[1].IsTruthy()
 		}
-		if len(args) > 2 && !args[2].IsNone() {
+		if numPos > 2 && !args[2].IsNone() {
 			if args[2].IsFloat64() {
 				timeout = time.Duration(args[2].AsFloat64() * float64(time.Second))
 			} else if args[2].IsInt64() {
 				timeout = time.Duration(args[2].AsInt64()) * time.Second
 			}
 		}
+		for i, kw := range kwnames {
+			valIdx := len(args) - len(kwnames) + i
+			if valIdx < 0 || valIdx >= len(args) {
+				continue
+			}
+			switch kw.AsString() {
+			case "blocking":
+				blocking = args[valIdx].IsTruthy()
+			case "timeout":
+				if !args[valIdx].IsNone() {
+					if args[valIdx].IsFloat64() {
+						timeout = time.Duration(args[valIdx].AsFloat64() * float64(time.Second))
+					} else if args[valIdx].IsInt64() {
+						timeout = time.Duration(args[valIdx].AsInt64()) * time.Second
+					}
+				}
+			}
+		}
 
 		st.mu.Lock()
-		defer st.mu.Unlock()
 		if !blocking {
 			if st.value > 0 {
 				st.value--
+				st.mu.Unlock()
 				return val.BoolVal(true)
 			}
+			st.mu.Unlock()
 			return val.BoolVal(false)
 		}
+		if st.value > 0 {
+			st.value--
+			st.mu.Unlock()
+			return val.BoolVal(true)
+		}
 		if timeout < 0 {
+			ch := st.wakeCh
 			for st.value <= 0 {
-				st.cond.Wait()
+				st.mu.Unlock()
+				<-ch
+				st.mu.Lock()
+				if st.value > 0 {
+					break
+				}
+				ch = st.wakeCh
 			}
 			st.value--
+			st.mu.Unlock()
 			return val.BoolVal(true)
 		}
 
-		done := make(chan struct{})
-		go func() {
-			st.mu.Lock()
-			for st.value <= 0 {
-				st.cond.Wait()
+		deadline := time.Now().Add(timeout)
+		ch := st.wakeCh
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				st.mu.Unlock()
+				return val.BoolVal(false)
 			}
 			st.mu.Unlock()
-			close(done)
-		}()
-		select {
-		case <-done:
-			st.value--
-			return val.BoolVal(true)
-		case <-time.After(timeout):
-			return val.BoolVal(false)
+			timer := time.NewTimer(rem)
+			select {
+			case <-ch:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+			}
+			st.mu.Lock()
+			if st.value > 0 {
+				st.value--
+				st.mu.Unlock()
+				return val.BoolVal(true)
+			}
+			if time.Until(deadline) <= 0 {
+				st.mu.Unlock()
+				return val.BoolVal(false)
+			}
+			ch = st.wakeCh
 		}
 	}))
 
@@ -1061,9 +1243,8 @@ func (e *Engine) createThreadingModule() val.Value {
 			return val.NoneVal()
 		}
 		st.value += n
-		for range n {
-			st.cond.Signal()
-		}
+		close(st.wakeCh)
+		st.wakeCh = make(chan struct{})
 		st.mu.Unlock()
 		return val.NoneVal()
 	}))
@@ -1074,8 +1255,12 @@ func (e *Engine) createThreadingModule() val.Value {
 			return val.NoneVal()
 		}
 		st.mu.Lock()
+		ch := st.wakeCh
 		for st.value <= 0 {
-			st.cond.Wait()
+			st.mu.Unlock()
+			<-ch
+			st.mu.Lock()
+			ch = st.wakeCh
 		}
 		st.value--
 		st.mu.Unlock()
@@ -1089,7 +1274,8 @@ func (e *Engine) createThreadingModule() val.Value {
 		}
 		st.mu.Lock()
 		st.value++
-		st.cond.Signal()
+		close(st.wakeCh)
+		st.wakeCh = make(chan struct{})
 		st.mu.Unlock()
 		return val.NoneVal()
 	}))
@@ -1106,8 +1292,7 @@ func (e *Engine) createThreadingModule() val.Value {
 			ctx.Raise(val.NewException(val.ValueErrorType, "semaphore initial value must be >= 0"))
 			return val.NoneVal()
 		}
-		st := &semaphoreState{value: v, maxValue: v, isBounded: true}
-		st.cond = sync.NewCond(&st.mu)
+		st := newSemaphoreState(v, v, true)
 		semStateMap.Store(inst.AsInstance(), st)
 		return inst
 	}
