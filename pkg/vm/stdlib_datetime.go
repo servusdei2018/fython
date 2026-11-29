@@ -1155,6 +1155,29 @@ func initTimezoneType() {
 		return val.NewStringVal(fmt.Sprintf("datetime.timezone(%s)", val.PyRepr(ctx, td)))
 	}))
 
+	timezoneType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		tz := (*pyTimezone)(val.AsPointer(args[0]))
+		if tz.named {
+			return val.NewStringVal(tz.name)
+		}
+		us := tzOffsetMicros(tz)
+		if us == 0 {
+			return val.NewStringVal("UTC")
+		}
+		sign := "+"
+		if us < 0 {
+			sign = "-"
+			us = -us
+		}
+		h := us / 3600000000
+		m := (us % 3600000000) / 60000000
+		sec := (us % 60000000) / 1000000
+		if sec == 0 {
+			return val.NewStringVal(fmt.Sprintf("UTC%s%02d:%02d", sign, h, m))
+		}
+		return val.NewStringVal(fmt.Sprintf("UTC%s%02d:%02d:%02d", sign, h, m, sec))
+	}))
+
 	utcTimezoneVal = newTimezoneVal(0, 0, "UTC", true)
 	timezoneType.Dict.Set(val.InternString("utc"), utcTimezoneVal)
 	timezoneType.InvalidateVersion()

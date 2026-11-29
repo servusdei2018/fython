@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
-	"strings"
-	"unicode/utf8"
 	"unsafe"
 )
 
@@ -100,40 +98,7 @@ func (e *UnicodeDecodeDetail) Error() string {
 }
 
 func DecodeBytesToString(data []byte, encoding string) (string, error) {
-	if encoding == "" || encoding == "utf-8" || encoding == "utf8" || encoding == "UTF-8" {
-		return string(data), nil
-	}
-	norm := strings.ToLower(encoding)
-	norm = strings.ReplaceAll(norm, "-", "_")
-	norm = strings.ReplaceAll(norm, " ", "_")
-
-	switch norm {
-	case "", "utf_8", "utf8", "u8", "utf_8_sig", "utf8_sig":
-		return string(data), nil
-	case "latin_1", "latin1", "iso_8859_1", "iso8859_1", "8859", "cp819", "raw_unicode_escape":
-		if IsASCIIBytes(data) {
-			return string(data), nil
-		}
-		runes := make([]rune, len(data))
-		for i, b := range data {
-			runes[i] = rune(b)
-		}
-		return string(runes), nil
-	case "ascii", "us_ascii":
-		if IsASCIIBytes(data) {
-			return string(data), nil
-		}
-		for i, b := range data {
-			if b > 127 {
-				cp := append([]byte(nil), data...)
-				return "", &UnicodeDecodeDetail{Encoding: "ascii", Object: cp, Start: i, End: i + 1, Reason: "ordinal not in range(128)"}
-			}
-		}
-		return string(data), nil
-	default:
-		_ = utf8.RuneCount(data)
-		return string(data), nil
-	}
+	return DecodeBytesWithErrors(data, encoding, "strict")
 }
 
 //go:noinline
@@ -1038,6 +1003,38 @@ func initBytesMethods() {
 		t.Dict.Set(InternString("replace"), NewBuiltinFuncVal("replace", replaceFn))
 		t.Dict.Set(InternString("split"), NewBuiltinFuncVal("split", splitFn))
 		t.Dict.Set(InternString("rsplit"), NewBuiltinFuncVal("rsplit", rsplitFn))
+		t.Dict.Set(InternString("splitlines"), NewBuiltinFuncVal("splitlines", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			self := bytesSelf("splitlines", args)
+			keepends := false
+			npos := len(args) - len(kwnames)
+			if npos >= 2 {
+				keepends = args[1].IsTruthy()
+			} else {
+				for i, kn := range kwnames {
+					var name string
+					if kn.IsAnyString() {
+						name = kn.AsString()
+					} else if kn.IsInlineStr() {
+						name = kn.AsString()
+					}
+					if name == "keepends" {
+						keepends = args[npos+i].IsTruthy()
+					}
+				}
+			}
+			parts := bytesSplitLinesStrict(self, keepends)
+			out := make([]Value, len(parts))
+			isBA := args[0].IsByteArray()
+			for i, p := range parts {
+				cp := append([]byte(nil), p...)
+				if isBA {
+					out[i] = NewByteArrayVal(cp)
+				} else {
+					out[i] = NewBytesVal(cp)
+				}
+			}
+			return NewListFromOwnedSlice(out)
+		}))
 		t.Dict.Set(InternString("strip"), NewBuiltinFuncVal("strip", stripFn))
 		t.Dict.Set(InternString("lstrip"), NewBuiltinFuncVal("lstrip", lstripFn))
 		t.Dict.Set(InternString("rstrip"), NewBuiltinFuncVal("rstrip", rstripFn))

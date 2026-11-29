@@ -1052,7 +1052,21 @@ func (vm *VM) opCompareSlow(st *loopState, inst uint32, ip, sp int) (int, int, l
 		case b.IsTuple() && bType == val.TupleType:
 			items := b.AsTuple().Items
 			for i := range items {
-				if items[i] == a || val.Equals(items[i], a) {
+				if items[i] == a {
+					found = true
+					break
+				}
+				r := val.RichCompare(&vm.execCtx, items[i], a, val.CmpEQ)
+				if vm.execCtx.HasException() {
+					vm.execCtx.ClearException()
+					// Fall back to structural equality on exception to avoid uncatchable path
+					if val.Equals(items[i], a) {
+						found = true
+						break
+					}
+					continue
+				}
+				if r.IsTruthy() {
 					found = true
 					break
 				}
@@ -1062,9 +1076,22 @@ func (vm *VM) opCompareSlow(st *loopState, inst uint32, ip, sp int) (int, int, l
 			}
 			handled = true
 		case b.IsList() && bType == val.ListType:
-			items := b.AsList().Items
+			items := b.AsList().CopyItems()
 			for i := range items {
-				if items[i] == a || val.Equals(items[i], a) {
+				if items[i] == a {
+					found = true
+					break
+				}
+				r := val.RichCompare(&vm.execCtx, items[i], a, val.CmpEQ)
+				if vm.execCtx.HasException() {
+					vm.execCtx.ClearException()
+					if val.Equals(items[i], a) {
+						found = true
+						break
+					}
+					continue
+				}
+				if r.IsTruthy() {
 					found = true
 					break
 				}

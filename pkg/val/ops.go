@@ -863,6 +863,10 @@ func RichCompare(ctx *ExecContext, a, b Value, op uint8) Value {
 		}
 	}
 
+	if isBytesLike(a) && isBytesLike(b) {
+		return bytesOrderRichCompare(a, b, op)
+	}
+
 	// Python data model: if __ne__ is not defined, delegate != to negated ==
 	if op == CmpNEQ && ((aType != nil && aType.dunderEq.ptr != nil) || (bType != nil && bType.dunderEq.ptr != nil)) {
 		return BoolVal(!RichCompare(ctx, a, b, CmpEQ).IsTruthy())
@@ -1731,12 +1735,25 @@ func InCtx(ctx *ExecContext, item, container Value) Value {
 		return BoolVal(container.AsSet().Contains(item))
 	}
 	if container.IsList() && cType == ListType {
-		items := container.AsList().Items
+		items := container.AsList().CopyItems()
 		if (item.IsInlineStr() || item.IsInt64()) && slices.Contains(items, item) {
 			return BoolVal(true)
 		}
 		for i := range items {
-			if items[i] == item || Equals(items[i], item) {
+			if items[i] == item {
+				return BoolVal(true)
+			}
+			var eq bool
+			if ctx != nil {
+				r := RichCompare(ctx, items[i], item, CmpEQ)
+				if ctx.HasException() {
+					return NoneVal()
+				}
+				eq = r.IsTruthy()
+			} else {
+				eq = Equals(items[i], item)
+			}
+			if eq {
 				return BoolVal(true)
 			}
 		}
@@ -1748,7 +1765,20 @@ func InCtx(ctx *ExecContext, item, container Value) Value {
 			return BoolVal(true)
 		}
 		for i := range items {
-			if items[i] == item || Equals(items[i], item) {
+			if items[i] == item {
+				return BoolVal(true)
+			}
+			var eq bool
+			if ctx != nil {
+				r := RichCompare(ctx, items[i], item, CmpEQ)
+				if ctx.HasException() {
+					return NoneVal()
+				}
+				eq = r.IsTruthy()
+			} else {
+				eq = Equals(items[i], item)
+			}
+			if eq {
 				return BoolVal(true)
 			}
 		}
@@ -1849,7 +1879,20 @@ func InCtx(ctx *ExecContext, item, container Value) Value {
 		if status == IterExhausted {
 			return BoolVal(false)
 		}
-		if elem == item || Equals(elem, item) {
+		if elem == item {
+			return BoolVal(true)
+		}
+		var eq bool
+		if ctx != nil {
+			r := RichCompare(ctx, elem, item, CmpEQ)
+			if ctx.HasException() {
+				return BoolVal(false)
+			}
+			eq = r.IsTruthy()
+		} else {
+			eq = Equals(elem, item)
+		}
+		if eq {
 			return BoolVal(true)
 		}
 	}

@@ -210,8 +210,8 @@ assert check_not_in(999) is True
 	}{
 		{"make_tuple", vm.OP_BUILD_TUPLE, val.KindTuple},
 		{"loop_const_list", vm.OP_BUILD_LIST, val.KindTuple},
-		{"check_in", vm.OP_BUILD_TUPLE, val.KindSet},
-		{"check_not_in", vm.OP_BUILD_LIST, val.KindSet},
+		{"check_in", vm.OP_BUILD_TUPLE, val.KindTuple},
+		{"check_not_in", vm.OP_BUILD_LIST, val.KindTuple},
 	} {
 		fnVal, ok := v.GetGlobal(tc.name)
 		if !ok {

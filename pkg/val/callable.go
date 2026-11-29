@@ -3028,7 +3028,52 @@ func bytesTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value
 		return NewMappedBytesFromBytes(mv.Buf)
 	}
 	if arg.IsAnyString() {
-		return NewMappedBytesFromString(arg.AsString())
+		// bytes(str) without encoding is an error; with encoding, use codec
+		var encStr string
+		errStr := "strict"
+		if len(args) >= 2 && !args[1].IsNone() {
+			if e, ok := strMethodArg(args[1]); ok {
+				encStr = e
+			} else {
+				ctx.Raise(NewException(TypeErrorType, "bytes() argument 'encoding' must be str"))
+				return NoneVal()
+			}
+		} else {
+			ctx.Raise(NewException(TypeErrorType, "string argument without an encoding"))
+			return NoneVal()
+		}
+		if len(args) >= 3 && !args[2].IsNone() {
+			if e, ok := strMethodArg(args[2]); ok {
+				errStr = e
+			}
+		}
+		// kwnames for encoding/errors (rare for bytes(), but handle)
+		if len(kwnames) > 0 {
+			npos := len(args) - len(kwnames)
+			for i, kn := range kwnames {
+				name := kn.AsString()
+				v := args[npos+i]
+				if name == "encoding" && !v.IsNone() {
+					if e, ok := strMethodArg(v); ok {
+						encStr = e
+					}
+				} else if name == "errors" && !v.IsNone() {
+					if e, ok := strMethodArg(v); ok {
+						errStr = e
+					}
+				}
+			}
+		}
+		s, _ := strMethodArg(arg)
+		b, err := EncodeStringToBytes(s, encStr, errStr)
+		if err != nil {
+			if detail, ok := err.(*UnicodeEncodeDetail); ok {
+				return RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(NewException(LookupErrorType, err.Error()))
+			return NoneVal()
+		}
+		return NewBytesVal(b)
 	}
 	if arg.IsList() {
 		items := arg.AsList().Items
@@ -3109,7 +3154,34 @@ func byteArrayTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []V
 		return NewMappedByteArrayFromBytes(mv.Buf)
 	}
 	if arg.IsAnyString() {
-		return NewMappedByteArrayFromString(arg.AsString())
+		var encStr string
+		errStr := "strict"
+		if len(args) >= 2 && !args[1].IsNone() {
+			if e, ok := strMethodArg(args[1]); ok {
+				encStr = e
+			} else {
+				ctx.Raise(NewException(TypeErrorType, "bytearray() argument 'encoding' must be str"))
+				return NoneVal()
+			}
+		} else {
+			ctx.Raise(NewException(TypeErrorType, "string argument without an encoding"))
+			return NoneVal()
+		}
+		if len(args) >= 3 && !args[2].IsNone() {
+			if e, ok := strMethodArg(args[2]); ok {
+				errStr = e
+			}
+		}
+		s, _ := strMethodArg(arg)
+		b, err := EncodeStringToBytes(s, encStr, errStr)
+		if err != nil {
+			if detail, ok := err.(*UnicodeEncodeDetail); ok {
+				return RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(NewException(LookupErrorType, err.Error()))
+			return NoneVal()
+		}
+		return NewByteArrayVal(b)
 	}
 	if arg.IsList() {
 		items := arg.AsList().Items
@@ -3270,7 +3342,62 @@ func codeTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 				}
 				return NewIterVal(NewTupleVal(items...))
 			})
+		case "replace":
+			orig := obj
+			return NewBuiltinFuncVal("replace", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+				if CodeReplaceHook == nil {
+					ctx.Raise(NewException(AttributeErrorType, "'code' object has no attribute 'replace'"))
+					return NoneVal()
+				}
+				npos := len(args) - len(kwnames)
+				if npos != 0 {
+					ctx.Raise(NewException(TypeErrorType, "replace() takes no positional arguments"))
+					return NoneVal()
+				}
+				names := make([]string, len(kwnames))
+				for i, kn := range kwnames {
+					names[i] = kn.AsString()
+				}
+				var vals []Value
+				if len(kwnames) > 0 {
+					vals = make([]Value, len(kwnames))
+					copy(vals, args[len(args)-len(kwnames):])
+				}
+				newCode, ok := CodeReplaceHook(ctx, orig, names, vals)
+				if !ok {
+					return NoneVal()
+				}
+				return newCode
+			})
 		}
+	}
+	if nameStr == "replace" {
+		orig := obj
+		return NewBuiltinFuncVal("replace", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if CodeReplaceHook == nil {
+				ctx.Raise(NewException(AttributeErrorType, "'code' object has no attribute 'replace'"))
+				return NoneVal()
+			}
+			npos := len(args) - len(kwnames)
+			if npos != 0 {
+				ctx.Raise(NewException(TypeErrorType, "replace() takes no positional arguments"))
+				return NoneVal()
+			}
+			names := make([]string, len(kwnames))
+			for i, kn := range kwnames {
+				names[i] = kn.AsString()
+			}
+			var vals []Value
+			if len(kwnames) > 0 {
+				vals = make([]Value, len(kwnames))
+				copy(vals, args[len(args)-len(kwnames):])
+			}
+			newCode, ok := CodeReplaceHook(ctx, orig, names, vals)
+			if !ok {
+				return NoneVal()
+			}
+			return newCode
+		})
 	}
 	ctx.Raise(NewException(AttributeErrorType, "'code' object has no attribute '"+nameStr+"'"))
 	return NoneVal()
@@ -6805,7 +6932,52 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "descriptor 'encode' of 'str' object needs an argument"))
 			return NoneVal()
 		}
-		return NewBytesVal([]byte(args[0].AsString()))
+		s, ok := strMethodArg(args[0])
+		if !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor 'encode' requires a 'str' object"))
+			return NoneVal()
+		}
+		encStr := "utf-8"
+		errStr := "strict"
+		npos := len(args) - len(kwnames)
+		if npos >= 2 && !args[1].IsNone() {
+			if e, ok := strMethodArg(args[1]); ok {
+				encStr = e
+			} else {
+				ctx.Raise(NewException(TypeErrorType, "encode() argument 'encoding' must be str"))
+				return NoneVal()
+			}
+		}
+		if npos >= 3 && !args[2].IsNone() {
+			if e, ok := strMethodArg(args[2]); ok {
+				errStr = e
+			} else {
+				ctx.Raise(NewException(TypeErrorType, "encode() argument 'errors' must be str"))
+				return NoneVal()
+			}
+		}
+		for i, kn := range kwnames {
+			name := kn.AsString()
+			v := args[npos+i]
+			if name == "encoding" && !v.IsNone() {
+				if e, ok := strMethodArg(v); ok {
+					encStr = e
+				}
+			} else if name == "errors" && !v.IsNone() {
+				if e, ok := strMethodArg(v); ok {
+					errStr = e
+				}
+			}
+		}
+		b, err := EncodeStringToBytes(s, encStr, errStr)
+		if err != nil {
+			if detail, ok := err.(*UnicodeEncodeDetail); ok {
+				return RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(NewException(LookupErrorType, err.Error()))
+			return NoneVal()
+		}
+		return NewBytesVal(b)
 	}))
 
 	initStrExtraMethods()
@@ -6989,7 +7161,7 @@ func initTypes() {
 		if len(args) < 2 {
 			return BoolVal(false)
 		}
-		return BoolVal(args[0].AsList().Contains(args[1]))
+		return BoolVal(listContainsCtx(ctx, args[0].AsList(), args[1]))
 	}))
 	ListType.Dict.Set(InternString("index"), NewBuiltinFuncVal("index", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 2 {
@@ -7746,12 +7918,7 @@ func initTypes() {
 		if len(args) < 2 {
 			return BoolVal(false)
 		}
-		for _, it := range args[0].AsTuple().Items {
-			if Equals(it, args[1]) {
-				return BoolVal(true)
-			}
-		}
-		return BoolVal(false)
+		return BoolVal(tupleContainsCtx(ctx, args[0].AsTuple().Items, args[1]))
 	}))
 	TupleType.Dict.Set(DunderEq, NewBuiltinFuncVal("tuple.__eq__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 2 || !args[0].IsTuple() || !args[1].IsTuple() {
@@ -10712,6 +10879,7 @@ func initTypes() {
 	BytesType.Slots.NbAdd = bytesNbAdd
 	BytesType.Slots.NbMul = bytesNbMul
 	BytesType.Slots.TpCall = bytesTpCall
+	BytesType.Slots.TpRichCompare = bytesRichCompare
 	BytesType.Slots.TpIter = func(ctx *ExecContext, o Value) Value { return NewIterVal(o) }
 	BytesType.Dict.Set(DunderIter, NewBuiltinFuncVal("__iter__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
@@ -10767,22 +10935,37 @@ func initTypes() {
 		b := args[0].AsBytes()
 		npos := len(args) - len(kwnames)
 		encStr := "utf-8"
+		errStr := "strict"
 		if npos >= 2 && !args[1].IsNone() {
-			if s, ok := unwrapStrVal(args[1]); ok {
+			if s, ok := strMethodArg(args[1]); ok {
 				encStr = s
 			}
 		}
+		if npos >= 3 && !args[2].IsNone() {
+			if s, ok := strMethodArg(args[2]); ok {
+				errStr = s
+			}
+		}
 		for i, kn := range kwnames {
-			name, _ := unwrapStrVal(kn)
-			if name == "encoding" {
-				if s, ok := unwrapStrVal(args[npos+i]); ok {
+			name := kn.AsString()
+			switch name {
+			case "encoding":
+				if s, ok := strMethodArg(args[npos+i]); ok {
 					encStr = s
+				}
+			case "errors":
+				if s, ok := strMethodArg(args[npos+i]); ok {
+					errStr = s
 				}
 			}
 		}
-		decoded, err := DecodeBytesToString(b.Data, encStr)
+		decoded, err := DecodeBytesWithErrors(b.Data, encStr, errStr)
 		if err != nil {
-			return raiseUnicodeDecodeErr(ctx, err, encStr, b.Data)
+			if detail, ok := err.(*UnicodeDecodeDetail); ok {
+				return RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(NewException(LookupErrorType, err.Error()))
+			return NoneVal()
 		}
 		return NewStringVal(decoded)
 	}))
@@ -10819,6 +11002,7 @@ func initTypes() {
 	ByteArrayType.Slots.NbAdd = byteArrayNbAdd
 	ByteArrayType.Slots.NbMul = byteArrayNbMul
 	ByteArrayType.Slots.TpCall = byteArrayTpCall
+	ByteArrayType.Slots.TpRichCompare = bytesRichCompare
 	ByteArrayType.Slots.TpIter = func(ctx *ExecContext, o Value) Value { return NewIterVal(o) }
 	ByteArrayType.Dict.Set(DunderIter, NewBuiltinFuncVal("__iter__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
@@ -10905,22 +11089,37 @@ func initTypes() {
 		ba.mu.RUnlock()
 		npos := len(args) - len(kwnames)
 		encStr := "utf-8"
+		errStr := "strict"
 		if npos >= 2 && !args[1].IsNone() {
-			if s, ok := unwrapStrVal(args[1]); ok {
+			if s, ok := strMethodArg(args[1]); ok {
 				encStr = s
 			}
 		}
+		if npos >= 3 && !args[2].IsNone() {
+			if s, ok := strMethodArg(args[2]); ok {
+				errStr = s
+			}
+		}
 		for i, kn := range kwnames {
-			name, _ := unwrapStrVal(kn)
-			if name == "encoding" {
-				if s, ok := unwrapStrVal(args[npos+i]); ok {
+			name := kn.AsString()
+			switch name {
+			case "encoding":
+				if s, ok := strMethodArg(args[npos+i]); ok {
 					encStr = s
+				}
+			case "errors":
+				if s, ok := strMethodArg(args[npos+i]); ok {
+					errStr = s
 				}
 			}
 		}
-		decoded, err := DecodeBytesToString(data, encStr)
+		decoded, err := DecodeBytesWithErrors(data, encStr, errStr)
 		if err != nil {
-			return raiseUnicodeDecodeErr(ctx, err, encStr, data)
+			if detail, ok := err.(*UnicodeDecodeDetail); ok {
+				return RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(NewException(LookupErrorType, err.Error()))
+			return NoneVal()
 		}
 		return NewStringVal(decoded)
 	}))

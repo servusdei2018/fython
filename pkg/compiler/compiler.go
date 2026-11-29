@@ -2966,13 +2966,29 @@ func (c *Compiler) compileExpr(exprID ExprID) error {
 		}
 		hoistedRHS := false
 		if expr.Op == vm.CMP_IN || expr.Op == vm.CMP_NOT_IN {
-			if rhs := c.arena.GetExpr(expr.Right); rhs != nil &&
-				(rhs.Kind == ExprKindTuple || rhs.Kind == ExprKindList || rhs.Kind == ExprKindSet) {
-				slice := c.arena.ExprSlices[rhs.Extra]
-				if setVal, ok := c.tryBuildConstSet(c.arena.GetExprSlice(slice)); ok {
-					idx := c.constPool.Add(setVal)
-					c.emitOp(vm.OP_LOAD_CONST, 0, idx)
-					hoistedRHS = true
+			if rhs := c.arena.GetExpr(expr.Right); rhs != nil {
+				switch rhs.Kind {
+				case ExprKindTuple, ExprKindList, ExprKindSet:
+					if int(rhs.Extra) < len(c.arena.ExprSlices) {
+						slice := c.arena.ExprSlices[rhs.Extra]
+						if slice.Start+slice.Count <= uint32(len(c.arena.ExprIDs)) {
+							elemIDs := c.arena.ExprIDs[slice.Start : slice.Start+slice.Count]
+							switch rhs.Kind {
+							case ExprKindTuple, ExprKindList:
+								if tupVal, ok := c.tryBuildConstTuple(elemIDs); ok {
+									idx := c.constPool.Add(tupVal)
+									c.emitOp(vm.OP_LOAD_CONST, 0, idx)
+									hoistedRHS = true
+								}
+							case ExprKindSet:
+								if setVal, ok := c.tryBuildConstSet(elemIDs); ok {
+									idx := c.constPool.Add(setVal)
+									c.emitOp(vm.OP_LOAD_CONST, 0, idx)
+									hoistedRHS = true
+								}
+							}
+						}
+					}
 				}
 			}
 		}

@@ -1230,11 +1230,32 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "ord() takes exactly one argument")
 		}
-		s := args[0].AsString()
-		if len([]rune(s)) != 1 {
-			return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(len(s))+" found")
+		a := args[0]
+		switch {
+		case a.IsAnyString():
+			s := a.AsString()
+			if len([]rune(s)) != 1 {
+				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(len([]rune(s)))+" found")
+			}
+			return val.Int64Val(int64([]rune(s)[0]))
+		case a.IsBytes():
+			b := a.AsBytes().Data
+			if len(b) != 1 {
+				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(len(b))+" found")
+			}
+			return val.Int64Val(int64(b[0]))
+		case a.IsByteArray():
+			if bv, ok := val.ByteArraySingleByte(a); ok {
+				return val.Int64Val(int64(bv))
+			}
+			return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(val.ByteArrayLen(a))+" found")
+		default:
+			s := a.AsString()
+			if len([]rune(s)) != 1 {
+				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(len(s))+" found")
+			}
+			return val.Int64Val(int64([]rune(s)[0]))
 		}
-		return val.Int64Val(int64([]rune(s)[0]))
 	}))
 
 	d.Set(val.InternString("divmod"), val.NewBuiltinFuncVal("divmod", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

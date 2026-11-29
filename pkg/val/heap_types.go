@@ -6686,6 +6686,11 @@ type CodeInspector interface {
 // CodeInspectorHook is configured by pkg/vm to resolve CodeObject metadata from KindCode Values.
 var CodeInspectorHook CodeInspector
 
+// CodeReplaceHook clones a KindCode value with replaced fields.
+// names and values are parallel keyword arguments (e.g. co_name).
+// Returns (newCode, true) on success; on failure it raises via ctx and returns (Value{}, false).
+var CodeReplaceHook func(ctx *ExecContext, code Value, names []string, values []Value) (Value, bool)
+
 // PyFrame represents a lazily-materialized Python execution frame on the heap.
 // Header MUST be at byte offset 0.
 type PyFrame struct {
