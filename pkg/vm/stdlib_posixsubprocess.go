@@ -3,14 +3,100 @@
 package vm
 
 import (
-	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
+
+//go:noinline
+func forkExecToStr(v val.Value) string {
+	if v.IsBytes() {
+		return string(v.AsBytes().Data)
+	}
+	if v.IsByteArray() {
+		return string(v.AsByteArray().Data)
+	}
+	if v.IsAnyString() {
+		return v.AsString()
+	}
+	return ""
+}
+
+//go:noinline
+func forkExecPyFDs(items []val.Value) []int {
+	out := make([]int, 0, len(items))
+	for _, it := range items {
+		if it.IsInt64() || it.IsBool() {
+			out = append(out, int(it.AsInt64()))
+		}
+	}
+	return out
+}
+
+//go:noinline
+func forkExecFdsToKeep(args []val.Value) []int {
+	if len(args) <= 3 {
+		return nil
+	}
+	v := args[3]
+	var items []val.Value
+	switch {
+	case v.IsTuple():
+		items = v.AsTuple().Items
+	case v.IsList():
+		items = v.AsList().Items
+	default:
+		return nil
+	}
+	return forkExecPyFDs(items)
+}
+
+//go:noinline
+func forkExecCloseFds(args []val.Value) bool {
+	if len(args) <= 2 {
+		return true
+	}
+	return args[2].IsTruthy()
+}
+
+//go:noinline
+func resolveChildStdFile(pyFD int, stdFile *os.File, stdName string, temps *[]*os.File) *os.File {
+	if pyFD < 0 {
+		if pyFD == -3 {
+			f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+			if err == nil && f != nil {
+				*temps = append(*temps, f)
+				return f
+			}
+			return stdFile
+		}
+		return stdFile
+	}
+	if f, ok := pyFileForFD(pyFD); ok && f != nil {
+		return f
+	}
+	return os.NewFile(uintptr(pyFD), stdName)
+}
+
+//go:noinline
+func resolveChildKeepFile(pyFD int, temps *[]*os.File) *os.File {
+	if pyFD < 0 {
+		if pyFD == -3 {
+			f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+			if err == nil && f != nil {
+				*temps = append(*temps, f)
+				return f
+			}
+		}
+		return nil
+	}
+	if f, ok := pyFileForFD(pyFD); ok && f != nil {
+		return f
+	}
+	return os.NewFile(uintptr(pyFD), "passfd")
+}
 
 func (e *Engine) createPosixSubprocessModule() val.Value {
 	modVal := val.NewModuleVal("_posixsubprocess", "Subprocess execution support")
@@ -22,28 +108,15 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 			return val.NoneVal()
 		}
 
-		toStr := func(v val.Value) string {
-			if v.IsBytes() {
-				return string(v.AsBytes().Data)
-			}
-			if v.IsByteArray() {
-				return string(v.AsByteArray().Data)
-			}
-			if v.IsAnyString() {
-				return v.AsString()
-			}
-			return ""
-		}
-
 		// 0: args
 		var argv []string
 		if args[0].IsList() {
 			for _, item := range args[0].AsList().Items {
-				argv = append(argv, toStr(item))
+				argv = append(argv, forkExecToStr(item))
 			}
 		} else if args[0].IsTuple() {
 			for _, item := range args[0].AsTuple().Items {
-				argv = append(argv, toStr(item))
+				argv = append(argv, forkExecToStr(item))
 			}
 		}
 
@@ -51,11 +124,11 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 		var executables []string
 		if args[1].IsList() {
 			for _, item := range args[1].AsList().Items {
-				executables = append(executables, toStr(item))
+				executables = append(executables, forkExecToStr(item))
 			}
 		} else if args[1].IsTuple() {
 			for _, item := range args[1].AsTuple().Items {
-				executables = append(executables, toStr(item))
+				executables = append(executables, forkExecToStr(item))
 			}
 		}
 
@@ -80,10 +153,13 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 			resolvedExe = targetExe
 		}
 
+		closeFds := forkExecCloseFds(args)
+		fdsToKeep := forkExecFdsToKeep(args)
+
 		// 4: cwd
 		cwd := ""
 		if len(args) > 4 && !args[4].IsNone() {
-			cwd = toStr(args[4])
+			cwd = forkExecToStr(args[4])
 		}
 
 		// 5: env_list
@@ -91,11 +167,11 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 		if len(args) > 5 && !args[5].IsNone() {
 			if args[5].IsList() {
 				for _, item := range args[5].AsList().Items {
-					envList = append(envList, toStr(item))
+					envList = append(envList, forkExecToStr(item))
 				}
 			} else if args[5].IsTuple() {
 				for _, item := range args[5].AsTuple().Items {
-					envList = append(envList, toStr(item))
+					envList = append(envList, forkExecToStr(item))
 				}
 			}
 		} else {
@@ -106,28 +182,68 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 		p2cread := int(args[6].AsInt64())
 		c2pwrite := int(args[9].AsInt64())
 		errwrite := int(args[11].AsInt64())
-		errpipeWrite := int(args[13].AsInt64())
+
+		errpipeRead := -1
+		errpipeWrite := -1
+		if len(args) > 12 {
+			errpipeRead = int(args[12].AsInt64())
+		}
+		if len(args) > 13 {
+			errpipeWrite = int(args[13].AsInt64())
+		}
 
 		startNewSession := len(args) > 15 && args[15].IsTruthy()
 
-		var files []*os.File
-		// Stdin
-		if p2cread >= 0 {
-			files = append(files, os.NewFile(uintptr(p2cread), "stdin"))
-		} else {
-			files = append(files, os.Stdin)
+		var temps []*os.File
+		// Build sparse Files so child FD numbers are preserved:
+		// Files[k] becomes child FD k (nil entries are closed).
+		maxFD := 2
+		keepSet := make(map[int]bool)
+		for _, fd := range fdsToKeep {
+			if fd == errpipeRead || fd == errpipeWrite {
+				continue
+			}
+			if fd < 0 {
+				continue
+			}
+			if fd > maxFD {
+				maxFD = fd
+			}
+			keepSet[fd] = true
 		}
-		// Stdout
-		if c2pwrite >= 0 {
-			files = append(files, os.NewFile(uintptr(c2pwrite), "stdout"))
-		} else {
-			files = append(files, os.Stdout)
+		if !closeFds {
+			fdMutex.Lock()
+			keys := make([]int, 0, len(fdMap))
+			for k := range fdMap {
+				keys = append(keys, k)
+			}
+			fdMutex.Unlock()
+			for _, k := range keys {
+				if k < 0 || k == errpipeRead || k == errpipeWrite {
+					continue
+				}
+				if k > maxFD {
+					maxFD = k
+				}
+				keepSet[k] = true
+			}
 		}
-		// Stderr
-		if errwrite >= 0 {
-			files = append(files, os.NewFile(uintptr(errwrite), "stderr"))
+		files := make([]*os.File, maxFD+1)
+		files[0] = resolveChildStdFile(p2cread, os.Stdin, "stdin", &temps)
+		files[1] = resolveChildStdFile(c2pwrite, os.Stdout, "stdout", &temps)
+		if errwrite == c2pwrite && c2pwrite >= 0 {
+			files[2] = files[1]
 		} else {
-			files = append(files, os.Stderr)
+			files[2] = resolveChildStdFile(errwrite, os.Stderr, "stderr", &temps)
+		}
+		for fd := range keepSet {
+			if fd <= 2 {
+				continue
+			}
+			if fd < len(files) && files[fd] != nil {
+				continue
+			}
+			files[fd] = resolveChildKeepFile(fd, &temps)
 		}
 
 		attr := &os.ProcAttr{
@@ -138,18 +254,20 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 		}
 
 		proc, startErr := os.StartProcess(resolvedExe, argv, attr)
+		for _, tf := range temps {
+			_ = tf.Close()
+		}
 		if startErr != nil {
-			if errpipeWrite >= 0 {
-				excName := "FileNotFoundError"
-				errCode := "2"
-				if errors.Is(startErr, os.ErrPermission) {
-					excName = "PermissionError"
-					errCode = "d"
+			filename := targetExe
+			if cwd != "" {
+				if perr, ok := startErr.(*os.PathError); ok && perr.Op == "chdir" {
+					filename = cwd
+				} else if en := errnoOf(startErr); en == syscall.ENOENT && cwd != "" {
+					// Heuristic: StartProcess reports chdir failures as ENOENT.
+					filename = cwd
 				}
-				msg := fmt.Sprintf("%s:%s:%s", excName, errCode, startErr.Error())
-				_, _ = syscall.Write(errpipeWrite, []byte(msg))
 			}
-			return val.Int64Val(0)
+			return raiseOSError(ctx, startErr, filename)
 		}
 
 		return val.Int64Val(int64(proc.Pid))

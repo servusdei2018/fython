@@ -4093,7 +4093,10 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 			case nameRead:
 				if tp == FileType {
 					pf := (*pyFile)(val.AsPointer(receiver))
-					if !pf.isClosed && pf.f != nil {
+					// Binary-only fast path: text-mode reads must go through
+					// FileType.read so bytes are decoded with the wrapper's
+					// encoding/errors (strict raises UnicodeDecodeError).
+					if pf.binary && !pf.isClosed && pf.f != nil {
 						data, closed, err := pf.readAllBytes(val.IsMultiThreaded())
 						if !closed && (err == nil || len(data) > 0) {
 							stack[retSP] = pf.readResultVal(data)

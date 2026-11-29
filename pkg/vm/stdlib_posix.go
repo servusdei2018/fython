@@ -615,13 +615,9 @@ func installPosix(osMod *val.PyModule) {
 		if err != nil {
 			return raiseOSError(ctx, err, "")
 		}
-		rFd := int(r.Fd())
-		wFd := int(w.Fd())
-		fdMutex.Lock()
-		fdMap[rFd] = r
-		fdMap[wFd] = w
-		fdMutex.Unlock()
-		return val.NewTupleVal(val.Int64Val(int64(rFd)), val.Int64Val(int64(wFd)))
+		rSynth := allocSyntheticFD(r)
+		wSynth := allocSyntheticFD(w)
+		return val.NewTupleVal(val.Int64Val(int64(rSynth)), val.Int64Val(int64(wSynth)))
 	})
 
 	set("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -708,11 +704,18 @@ func installPosix(osMod *val.PyModule) {
 			return val.NoneVal()
 		}
 		oldfd := int(args[0].AsInt64())
-		newfd, err := syscall.Dup(oldfd)
+		real := realFDForPyFD(oldfd)
+		newReal, err := syscall.Dup(real)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
 		}
-		return val.Int64Val(int64(newfd))
+		nf := os.NewFile(uintptr(newReal), "dup")
+		if nf == nil {
+			_ = syscall.Close(newReal)
+			return raiseOSError(ctx, syscall.EBADF, "")
+		}
+		synth := allocSyntheticFD(nf)
+		return val.Int64Val(int64(synth))
 	})
 
 	set("dup2", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -722,8 +725,35 @@ func installPosix(osMod *val.PyModule) {
 		}
 		oldfd := int(args[0].AsInt64())
 		newfd := int(args[1].AsInt64())
-		if err := dup2Impl(oldfd, newfd); err != nil {
+		realOld := realFDForPyFD(oldfd)
+		if oldfd == newfd {
+			if _, ok := pyFileForFD(oldfd); ok {
+				return val.Int64Val(int64(newfd))
+			}
+			if err := dup2Impl(realOld, newfd); err != nil {
+				return raiseOSError(ctx, err, "")
+			}
+			return val.Int64Val(int64(newfd))
+		}
+		if fNew, ok := pyFileForFD(newfd); ok && fNew != nil {
+			realNew := int(fNew.Fd())
+			if err := dup2Impl(realOld, realNew); err != nil {
+				return raiseOSError(ctx, err, "")
+			}
+			return val.Int64Val(int64(newfd))
+		}
+		if err := dup2Impl(realOld, newfd); err != nil {
 			return raiseOSError(ctx, err, "")
+		}
+		nf := os.NewFile(uintptr(newfd), "dup2")
+		if nf != nil {
+			fdMutex.Lock()
+			if _, exists := fdMap[newfd]; !exists {
+				fdMap[newfd] = nf
+			} else {
+				_ = nf.Close()
+			}
+			fdMutex.Unlock()
 		}
 		return val.Int64Val(int64(newfd))
 	})

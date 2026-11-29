@@ -633,6 +633,310 @@ func (pf *pyFile) readResultVal(data []byte) val.Value {
 	return val.ObjectVal(&ps.Header)
 }
 
+//go:noinline
+func pyFileEncErrs(pf *pyFile) (string, string) {
+	enc := "utf-8"
+	errs := "strict"
+	if v, ok := pf.inst.GetAttr(nameEncoding); ok && v.IsAnyString() {
+		enc = v.AsString()
+	}
+	if v, ok := pf.inst.GetAttr(nameErrors); ok && v.IsAnyString() {
+		errs = v.AsString()
+	}
+	if enc == "" {
+		enc = "utf-8"
+	}
+	if errs == "" {
+		errs = "strict"
+	}
+	return enc, errs
+}
+
+//go:noinline
+func decodePyTextBytes(ctx *val.ExecContext, data []byte, enc, errs string) val.Value {
+	if enc == "" {
+		enc = "utf-8"
+	}
+	if errs == "" {
+		errs = "strict"
+	}
+	data = normalizeUniversalNewlines(data)
+	if len(data) == 0 {
+		return val.NewStringVal("")
+	}
+	s, err := val.DecodeBytesWithErrors(data, enc, errs)
+	if err != nil {
+		if ctx == nil {
+			return val.NoneVal()
+		}
+		if detail, ok := err.(*val.UnicodeDecodeDetail); ok {
+			return val.RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+		}
+		if ctx != nil {
+			ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
+		}
+		return val.NoneVal()
+	}
+	return val.NewStringVal(s)
+}
+
+//go:noinline
+func applyTextEncErrs(pf *pyFile, encVal val.Value, hasEnc bool, errsVal val.Value, hasErrs bool) {
+	if hasEnc && !encVal.IsNone() && encVal.IsAnyString() {
+		pf.inst.SetAttr(nameEncoding, val.NewStringVal(encVal.AsString()))
+	}
+	if hasErrs && !errsVal.IsNone() && errsVal.IsAnyString() {
+		pf.inst.SetAttr(nameErrors, val.NewStringVal(errsVal.AsString()))
+	}
+}
+
+//go:noinline
+func (pf *pyFile) readResultValCtx(ctx *val.ExecContext, data []byte) val.Value {
+	if pf.binary {
+		if len(data) == 0 {
+			return val.NewBytesVal(nil)
+		}
+		return val.NewBytesVal(data)
+	}
+	if ctx == nil {
+		// No context to raise on: decode losslessly when possible,
+		// otherwise signal failure with None rather than a lossy string.
+		enc, errs := pyFileEncErrs(pf)
+		s, derr := val.DecodeBytesWithErrors(normalizeUniversalNewlines(data), enc, errs)
+		if derr != nil {
+			return val.NoneVal()
+		}
+		if len(s) == 0 {
+			return val.NewStringVal("")
+		}
+		return val.NewStringVal(s)
+	}
+	enc, errs := pyFileEncErrs(pf)
+	return decodePyTextBytes(ctx, data, enc, errs)
+}
+
+//go:noinline
+func pyTextEncodingNorm(enc string) string {
+	enc = strings.ToLower(enc)
+	enc = strings.ReplaceAll(enc, "-", "_")
+	enc = strings.ReplaceAll(enc, " ", "_")
+	return enc
+}
+
+//go:noinline
+func pyTextIsLatin1(enc string) bool {
+	switch pyTextEncodingNorm(enc) {
+	case "latin_1", "latin1", "iso_8859_1", "iso8859_1", "8859", "cp819":
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func pyTextIsAscii(enc string) bool {
+	switch pyTextEncodingNorm(enc) {
+	case "ascii", "us_ascii", "646":
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func pyTextIsUTF8(enc string) bool {
+	switch pyTextEncodingNorm(enc) {
+	case "", "utf_8", "utf8", "u8", "utf_8_sig", "utf8_sig":
+		return true
+	}
+	return false
+}
+
+//go:noinline
+func pyFileReadTextSized(ctx *val.ExecContext, rdr *bufio.Reader, n int, enc, errs string) val.Value {
+	if n <= 0 {
+		return val.NewStringVal("")
+	}
+	if pyTextIsLatin1(enc) {
+		out := make([]byte, 0, n)
+		for len(out) < n {
+			b, err := rdr.ReadByte()
+			if err != nil {
+				break
+			}
+			if b == '\r' {
+				if peek, perr := rdr.Peek(1); perr == nil && len(peek) == 1 && peek[0] == '\n' {
+					_, _ = rdr.Discard(1)
+				}
+				out = append(out, '\n')
+				continue
+			}
+			out = append(out, b)
+		}
+		if len(out) == 0 {
+			return val.NewStringVal("")
+		}
+		s, derr := val.DecodeBytesWithErrors(out, enc, errs)
+		if derr != nil {
+			if detail, ok := derr.(*val.UnicodeDecodeDetail); ok {
+				return val.RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(val.NewException(val.ValueErrorType, derr.Error()))
+			return val.NoneVal()
+		}
+		return val.NewStringVal(s)
+	}
+	if pyTextIsAscii(enc) {
+		normErr := strings.ToLower(errs)
+		normErr = strings.ReplaceAll(normErr, "-", "")
+		normErr = strings.ReplaceAll(normErr, "_", "")
+		normErr = strings.ReplaceAll(normErr, " ", "")
+		if normErr == "" {
+			normErr = "strict"
+		}
+		out := make([]byte, 0, n)
+		for len(out) < n {
+			b, err := rdr.ReadByte()
+			if err != nil {
+				break
+			}
+			if b == '\r' {
+				if peek, perr := rdr.Peek(1); perr == nil && len(peek) == 1 && peek[0] == '\n' {
+					_, _ = rdr.Discard(1)
+				}
+				out = append(out, '\n')
+				continue
+			}
+			if b > 127 {
+				if normErr == "strict" {
+					raw := []byte{b}
+					return val.RaiseUnicodeDecodeError(ctx, enc, raw, 0, 1, "ordinal not in range(128)")
+				}
+				if normErr == "ignore" {
+					continue
+				}
+				out = append(out, 0xEF, 0xBF, 0xBD)
+				continue
+			}
+			out = append(out, b)
+		}
+		if len(out) == 0 {
+			return val.NewStringVal("")
+		}
+		return val.NewStringVal(string(out))
+	}
+	// UTF-8 and fallback: rune-based with strict validation.
+	normErr := strings.ToLower(errs)
+	normErr = strings.ReplaceAll(normErr, "-", "")
+	normErr = strings.ReplaceAll(normErr, "_", "")
+	normErr = strings.ReplaceAll(normErr, " ", "")
+	if normErr == "" {
+		normErr = "strict"
+	}
+	var out []byte
+	for count := 0; count < n; {
+		if avail := rdr.Buffered(); avail > 0 && normErr == "strict" && pyTextIsUTF8(enc) {
+			need := n - count
+			if avail > need {
+				avail = need
+			}
+			peeked, _ := rdr.Peek(avail)
+			asciiEnd := 0
+			for asciiEnd < len(peeked) {
+				c := peeked[asciiEnd]
+				if c >= 0x80 || c == '\r' {
+					break
+				}
+				asciiEnd++
+			}
+			if asciiEnd > 0 {
+				if out == nil {
+					out = make([]byte, 0, n)
+				}
+				out = append(out, peeked[:asciiEnd]...)
+				_, _ = rdr.Discard(asciiEnd)
+				count += asciiEnd
+				continue
+			}
+		}
+		r, size, err := rdr.ReadRune()
+		if err != nil {
+			break
+		}
+		if r == '\r' {
+			if b, perr := rdr.Peek(1); perr == nil && len(b) == 1 && b[0] == '\n' {
+				_, _ = rdr.Discard(1)
+			}
+			out = append(out, '\n')
+			count++
+			continue
+		}
+		if r == utf8.RuneError && size == 1 {
+			if normErr == "strict" {
+				// Report the actual offending byte. The bad byte was just
+				// consumed by ReadRune; unread it and re-read it raw. If
+				// unread fails, fall back to a placeholder (still raises).
+				raw := []byte{0xFF}
+				if uerr := rdr.UnreadRune(); uerr == nil {
+					if b, rerr := rdr.ReadByte(); rerr == nil {
+						raw = []byte{b}
+					}
+				}
+				return val.RaiseUnicodeDecodeError(ctx, enc, raw, 0, 1, "invalid start byte")
+			}
+			if normErr == "ignore" {
+				continue
+			}
+			out = utf8.AppendRune(out, utf8.RuneError)
+			count++
+			continue
+		}
+		out = utf8.AppendRune(out, r)
+		count++
+	}
+	if len(out) == 0 {
+		return val.NewStringVal("")
+	}
+	if !pyTextIsUTF8(enc) {
+		s, derr := val.DecodeBytesWithErrors(out, enc, errs)
+		if derr != nil {
+			if detail, ok := derr.(*val.UnicodeDecodeDetail); ok {
+				return val.RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			}
+			ctx.Raise(val.NewException(val.ValueErrorType, derr.Error()))
+			return val.NoneVal()
+		}
+		return val.NewStringVal(s)
+	}
+	s := unsafe.String(unsafe.SliceData(out), len(out))
+	ps := &val.PyString{
+		Header: val.ObjectHeader{
+			Kind: val.KindString,
+			Type: val.StrType,
+		},
+		Data: s,
+	}
+	return val.ObjectVal(&ps.Header)
+}
+
+//go:noinline
+func encodePyTextBytes(ctx *val.ExecContext, s, enc, errs string) ([]byte, bool) {
+	if enc == "" {
+		enc = "utf-8"
+	}
+	if errs == "" {
+		errs = "strict"
+	}
+	b, err := val.EncodeStringToBytes(s, enc, errs)
+	if err != nil {
+		if detail, ok := err.(*val.UnicodeEncodeDetail); ok {
+			val.RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+			return nil, false
+		}
+		ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
+		return nil, false
+	}
+	return b, true
+}
+
 func (pf *pyFile) readAllBytes(isMT bool) (data []byte, closed bool, err error) {
 	if isMT {
 		pf.mu.Lock()
@@ -676,52 +980,6 @@ func (pf *pyFile) readAllBytes(isMT bool) (data []byte, closed bool, err error) 
 	}
 	data, err = io.ReadAll(pf.ensureReader())
 	return data, false, err
-}
-
-func readFileTextRunes(rdr *bufio.Reader, n int) []byte {
-	var out []byte
-	for count := 0; count < n; {
-		// Fast path: inspect buffered bytes for a pure-ASCII, CR-free prefix.
-		if avail := rdr.Buffered(); avail > 0 {
-			need := n - count
-			if avail > need {
-				avail = need
-			}
-			peeked, _ := rdr.Peek(avail)
-			asciiEnd := 0
-			for asciiEnd < len(peeked) {
-				c := peeked[asciiEnd]
-				if c >= 0x80 || c == '\r' {
-					break
-				}
-				asciiEnd++
-			}
-			if asciiEnd > 0 {
-				if out == nil {
-					out = make([]byte, 0, n)
-				}
-				out = append(out, peeked[:asciiEnd]...)
-				_, _ = rdr.Discard(asciiEnd)
-				count += asciiEnd
-				continue
-			}
-		}
-		r, _, err := rdr.ReadRune()
-		if err != nil {
-			break
-		}
-		if r == '\r' {
-			if b, perr := rdr.Peek(1); perr == nil && len(b) == 1 && b[0] == '\n' {
-				_, _ = rdr.Discard(1)
-			}
-			out = append(out, '\n')
-			count++
-			continue
-		}
-		out = utf8.AppendRune(out, r)
-		count++
-	}
-	return out
 }
 
 // EnsureIOTypes initializes BytesIOType, StringIOType, and FileType.
@@ -1746,7 +2004,7 @@ func initIOTypes() {
 					}
 					return val.NewStringVal("")
 				}
-				return pf.readResultVal(content)
+				return pf.readResultValCtx(ctx, content)
 			}
 			if isMT {
 				pf.mu.Lock()
@@ -1785,22 +2043,17 @@ func initIOTypes() {
 				}
 				return val.NewBytesVal(buf[:readN])
 			}
-			out := readFileTextRunes(pf.ensureReader(), n)
+			enc, errs := pyFileEncErrs(pf)
+			rdr := pf.ensureReader()
 			if isMT {
+				// Copy needed state under lock, invoke outside? Decoding does
+				// not call back into Python, so holding the lock is safe.
+				// Keep lock held across the read to preserve position.
+				res := pyFileReadTextSized(ctx, rdr, n, enc, errs)
 				pf.mu.Unlock()
+				return res
 			}
-			if len(out) == 0 {
-				return val.NewStringVal("")
-			}
-			s := unsafe.String(unsafe.SliceData(out), len(out))
-			ps := &val.PyString{
-				Header: val.ObjectHeader{
-					Kind: val.KindString,
-					Type: val.StrType,
-				},
-				Data: s,
-			}
-			return val.ObjectVal(&ps.Header)
+			return pyFileReadTextSized(ctx, rdr, n, enc, errs)
 		}))
 
 		FileType.Dict.Set(val.InternString("readline"), val.NewBuiltinFuncVal("readline", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1822,7 +2075,7 @@ func initIOTypes() {
 				}
 				return val.NewStringVal("")
 			}
-			return pf.readResultVal(line)
+			return pf.readResultValCtx(ctx, line)
 		}))
 
 		FileType.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1842,7 +2095,11 @@ func initIOTypes() {
 			for {
 				line, err := rdr.ReadBytes('\n')
 				if len(line) > 0 {
-					lines = append(lines, pf.readResultVal(line))
+					v := pf.readResultValCtx(ctx, line)
+					if ctx.HasException() {
+						return val.NoneVal()
+					}
+					lines = append(lines, v)
 				}
 				if err != nil {
 					break
@@ -1963,11 +2220,18 @@ func initIOTypes() {
 				}
 				s := v.AsString()
 				nrunes := countRunes(s)
-				raw := unsafe.Slice(unsafe.StringData(s), len(s))
+				enc, errs := pyFileEncErrs(pf)
+				payload, ok := encodePyTextBytes(ctx, s, enc, errs)
+				if !ok {
+					if isMT {
+						pf.mu.Unlock()
+					}
+					return val.NoneVal()
+				}
 				if pf.newlineMode == fileNewlineNone || pf.newlineMode == fileNewlineLF {
-					pf.writeBuf = append(pf.writeBuf, raw...)
+					pf.writeBuf = append(pf.writeBuf, payload...)
 				} else {
-					pf.writeBuf = append(pf.writeBuf, translateFileNewlines(raw, pf.newlineMode)...)
+					pf.writeBuf = append(pf.writeBuf, translateFileNewlines(payload, pf.newlineMode)...)
 				}
 				var flushErr error
 				if pf.unbuffered || len(pf.writeBuf) >= 32768 {
@@ -2068,7 +2332,11 @@ func initIOTypes() {
 				if pf.binary {
 					return val.NewBytesVal(line), true
 				}
-				return val.NewStringVal(string(line)), true
+				v := pf.readResultValCtx(ctx, line)
+				if ctx.HasException() {
+					return val.NoneVal(), false
+				}
+				return v, true
 			})
 		}
 		FileType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2111,6 +2379,20 @@ func initIOTypes() {
 			if bufVal.Type() == FileType {
 				pf := (*pyFile)(val.AsPointer(bufVal))
 				pf.binary = false
+				pa := posArgs(args, kwnames)
+				var encVal, errsVal val.Value
+				var hasEnc, hasErrs bool
+				if len(pa) > 1 {
+					encVal, hasEnc = pa[1], true
+				} else if v, ok := kwArg(args, kwnames, "encoding"); ok {
+					encVal, hasEnc = v, true
+				}
+				if len(pa) > 2 {
+					errsVal, hasErrs = pa[2], true
+				} else if v, ok := kwArg(args, kwnames, "errors"); ok {
+					errsVal, hasErrs = v, true
+				}
+				applyTextEncErrs(pf, encVal, hasEnc, errsVal, hasErrs)
 				return bufVal
 			}
 			return bufVal
@@ -3288,6 +3570,20 @@ func (e *Engine) createIOModule() val.Value {
 		if cls == textIOWrapperType && len(args) > 1 && args[1].Type() == FileType {
 			pf := (*pyFile)(val.AsPointer(args[1]))
 			pf.binary = false
+			pa := posArgs(args, kwnames)
+			var encVal, errsVal val.Value
+			var hasEnc, hasErrs bool
+			if len(pa) > 2 {
+				encVal, hasEnc = pa[2], true
+			} else if v, ok := kwArg(args, kwnames, "encoding"); ok {
+				encVal, hasEnc = v, true
+			}
+			if len(pa) > 3 {
+				errsVal, hasErrs = pa[3], true
+			} else if v, ok := kwArg(args, kwnames, "errors"); ok {
+				errsVal, hasErrs = v, true
+			}
+			applyTextEncErrs(pf, encVal, hasEnc, errsVal, hasErrs)
 			return args[1]
 		}
 		return val.NewInstanceOfType(cls)
@@ -3382,7 +3678,15 @@ func (e *Engine) createIOModule() val.Value {
 			}
 		}
 		if res.IsBytes() {
-			return val.NewStringVal(string(res.AsBytes().Data))
+			enc := "utf-8"
+			errs := "strict"
+			if ev, ok := getAttrOrNone(ctx, args[0], nameEncoding); ok && ev.IsAnyString() {
+				enc = ev.AsString()
+			}
+			if ev, ok := getAttrOrNone(ctx, args[0], nameErrors); ok && ev.IsAnyString() {
+				errs = ev.AsString()
+			}
+			return decodePyTextBytes(ctx, res.AsBytes().Data, enc, errs)
 		}
 		return res
 	}))
@@ -3403,7 +3707,15 @@ func (e *Engine) createIOModule() val.Value {
 			}
 		}
 		if res.IsBytes() {
-			return val.NewStringVal(string(res.AsBytes().Data))
+			enc := "utf-8"
+			errs := "strict"
+			if ev, ok := getAttrOrNone(ctx, args[0], nameEncoding); ok && ev.IsAnyString() {
+				enc = ev.AsString()
+			}
+			if ev, ok := getAttrOrNone(ctx, args[0], nameErrors); ok && ev.IsAnyString() {
+				errs = ev.AsString()
+			}
+			return decodePyTextBytes(ctx, res.AsBytes().Data, enc, errs)
 		}
 		return res
 	}))
@@ -3419,17 +3731,26 @@ func (e *Engine) createIOModule() val.Value {
 		bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer)
 		strData := args[1].AsString()
 		nrunes := countRunes(strData)
+		enc := "utf-8"
+		errs := "strict"
+		if ev, ok := getAttrOrNone(ctx, args[0], nameEncoding); ok && ev.IsAnyString() {
+			enc = ev.AsString()
+		}
+		if ev, ok := getAttrOrNone(ctx, args[0], nameErrors); ok && ev.IsAnyString() {
+			errs = ev.AsString()
+		}
+		payload, okEnc := encodePyTextBytes(ctx, strData, enc, errs)
+		if !okEnc {
+			return val.NoneVal()
+		}
 		mode := fileNewlineNone
 		if nlVal, ok := getAttrOrNone(ctx, args[0], nameNewline); ok && !nlVal.IsNone() {
 			if m, valid := parseNewlineMode(nlVal, true); valid {
 				mode = m
 			}
 		}
-		var payload []byte
-		if mode == fileNewlineNone || mode == fileNewlineLF {
-			payload = []byte(strData)
-		} else {
-			payload = translateFileNewlines([]byte(strData), mode)
+		if mode != fileNewlineNone && mode != fileNewlineLF {
+			payload = translateFileNewlines(payload, mode)
 		}
 		bytesVal := val.NewBytesVal(payload)
 		if ok && !bufVal.IsNone() {

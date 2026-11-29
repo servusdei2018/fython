@@ -18,6 +18,45 @@ var (
 	fdMutex sync.Mutex
 )
 
+//go:noinline
+func pyFileForFD(fd int) (*os.File, bool) {
+	if fd == 0 {
+		return os.Stdin, true
+	}
+	if fd == 1 {
+		return os.Stdout, true
+	}
+	if fd == 2 {
+		return os.Stderr, true
+	}
+	fdMutex.Lock()
+	f, ok := fdMap[fd]
+	fdMutex.Unlock()
+	return f, ok
+}
+
+//go:noinline
+func allocSyntheticFD(f *os.File) int {
+	fdMutex.Lock()
+	defer fdMutex.Unlock()
+	for {
+		cand := fdNext
+		fdNext++
+		if _, exists := fdMap[cand]; !exists {
+			fdMap[cand] = f
+			return cand
+		}
+	}
+}
+
+//go:noinline
+func realFDForPyFD(fd int) int {
+	if f, ok := pyFileForFD(fd); ok && f != nil {
+		return int(f.Fd())
+	}
+	return fd
+}
+
 func (e *Engine) createOSModule() val.Value {
 	osModVal := val.NewModuleVal("os", "")
 	osMod := osModVal.AsModule()
@@ -218,11 +257,7 @@ func (e *Engine) createOSModule() val.Value {
 		if err != nil {
 			return raiseOSError(ctx, err, name)
 		}
-		fdMutex.Lock()
-		fd := fdNext
-		fdNext++
-		fdMap[fd] = f
-		fdMutex.Unlock()
+		fd := allocSyntheticFD(f)
 		return val.Int64Val(int64(fd))
 	}))
 
@@ -253,12 +288,17 @@ func (e *Engine) createOSModule() val.Value {
 			return val.NoneVal()
 		}
 		fd := int(args[0].AsInt64())
-		newFd, err := syscall.Dup(fd)
+		real := realFDForPyFD(fd)
+		newReal, err := syscall.Dup(real)
 		if err != nil {
-			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
-			return val.NoneVal()
+			return raiseOSError(ctx, err, "")
 		}
-		return val.Int64Val(int64(newFd))
+		nf := os.NewFile(uintptr(newReal), "dup")
+		if nf == nil {
+			return raiseOSError(ctx, syscall.EBADF, "")
+		}
+		synth := allocSyntheticFD(nf)
+		return val.Int64Val(int64(synth))
 	}))
 
 	osMod.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -268,15 +308,16 @@ func (e *Engine) createOSModule() val.Value {
 		}
 		fd := int(args[0].AsInt64())
 		n := int(args[1].AsInt64())
-		fdMutex.Lock()
-		f, ok := fdMap[fd]
-		fdMutex.Unlock()
-		if !ok {
-			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
-			return val.NoneVal()
+		if f, ok := pyFileForFD(fd); ok {
+			buf := make([]byte, n)
+			readN, err := f.Read(buf)
+			if err != nil && readN == 0 {
+				return val.NewBytesVal(nil)
+			}
+			return val.NewBytesVal(buf[:readN])
 		}
 		buf := make([]byte, n)
-		readN, err := f.Read(buf)
+		readN, err := syscall.Read(fd, buf)
 		if err != nil && readN == 0 {
 			return val.NewBytesVal(nil)
 		}
@@ -301,14 +342,14 @@ func (e *Engine) createOSModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
 			return val.NoneVal()
 		}
-		fdMutex.Lock()
-		f, ok := fdMap[fd]
-		fdMutex.Unlock()
-		if !ok {
-			ctx.Raise(val.NewException(val.OSErrorType, "[Errno 9] Bad file descriptor"))
-			return val.NoneVal()
+		if f, ok := pyFileForFD(fd); ok {
+			writtenN, err := f.Write(data)
+			if err != nil {
+				return raiseOSError(ctx, err, "")
+			}
+			return val.Int64Val(int64(writtenN))
 		}
-		writtenN, err := f.Write(data)
+		writtenN, err := syscall.Write(fd, data)
 		if err != nil {
 			return raiseOSError(ctx, err, "")
 		}
