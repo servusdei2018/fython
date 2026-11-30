@@ -1480,7 +1480,7 @@ func isEphemeralTupleLHSCmp(st *loopState, ip int) bool {
 		switch opk {
 		case OP_NOP:
 			// Trailing NOP emitted after fused OP_LOAD_FAST_ATTR / OP_LOAD_FAST_2.
-		case OP_LOAD_FAST, OP_LOAD_CONST, OP_LOAD_FAST_ATTR:
+		case OP_LOAD_FAST, OP_LOAD_CONST, OP_LOAD_FAST_ATTR, OP_LOAD_NAME, OP_LOAD_GLOBAL, OP_LOAD_DEREF:
 			depth++
 		case OP_LOAD_FAST_2, OP_LOAD_FAST_CONST:
 			depth += 2
@@ -1490,6 +1490,12 @@ func isEphemeralTupleLHSCmp(st *loopState, ip int) bool {
 				return false
 			}
 			depth = depth - cnt + 1
+		case OP_BINARY_SLICE:
+			// Pops container/start/stop, pushes the sliced result (net -2).
+			if depth < 3 {
+				return false
+			}
+			depth -= 2
 		default:
 			return false
 		}
