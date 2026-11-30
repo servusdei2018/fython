@@ -18,6 +18,7 @@ type threadState struct {
 	started bool
 	alive   bool
 	done    chan struct{}
+	ready   chan struct{}
 	mu      sync.Mutex
 }
 
@@ -682,6 +683,7 @@ func initThreadModule() {
 				name:   "Thread",
 				daemon: false,
 				done:   make(chan struct{}),
+				ready:  make(chan struct{}),
 			}
 
 			// Parse keyword arguments
@@ -753,9 +755,15 @@ func initThreadModule() {
 			callArgs := st.args
 			kwNames := st.kwnames
 			doneCh := st.done
+			readyCh := st.ready
 			ident := st.ident
 
 			go func() {
+				// Signal bootstrap completion before running target, without
+				// holding st.mu. Matches CPython's _started event: start()
+				// itself never blocks, so no deadlock when start() is called
+				// under a user lock.
+				close(readyCh)
 				defer close(doneCh)
 				defer func() {
 					st.mu.Lock()
