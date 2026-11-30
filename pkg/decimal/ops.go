@@ -2,6 +2,7 @@ package decimal
 
 import (
 	"math/big"
+	"math/bits"
 )
 
 // nanPropagate checks NaN operands. Returns result + true if handled.
@@ -32,7 +33,7 @@ func nanPropagate(a, b Decimal, ctx *Context) (Decimal, SignalSet, bool) {
 	if b.Kind == QNaN {
 		return b.Copy(), newSignalSet(), true
 	}
-	return Decimal{}, nil, false
+	return Decimal{}, 0, false
 }
 
 func singleNan(d Decimal) (Decimal, SignalSet, bool) {
@@ -42,7 +43,7 @@ func singleNan(d Decimal) (Decimal, SignalSet, bool) {
 	if d.Kind == QNaN {
 		return d.Copy(), newSignalSet(), true
 	}
-	return Decimal{}, nil, false
+	return Decimal{}, 0, false
 }
 
 // Add computes a+b.
@@ -62,6 +63,12 @@ func Add(a, b Decimal, ctx *Context) (Decimal, SignalSet) {
 			return newInf(a.Neg), newSignalSet()
 		}
 		return newInf(b.Neg), newSignalSet()
+	}
+	// Zero-allocation 128-bit fast path.
+	if a.Big == nil && b.Big == nil {
+		if r, sigs, ok := addFiniteU128(a, b, ctx); ok {
+			return r, sigs
+		}
 	}
 	// Align exponents: exp = min(a.Exp, b.Exp).
 	ca := a.CoeffBig()
@@ -114,6 +121,13 @@ func Mul(a, b Decimal, ctx *Context) (Decimal, SignalSet) {
 			return newQNaN(false, nil, false), newSignalSet(SigInvalidOperation)
 		}
 		return newInf(a.Neg != b.Neg), newSignalSet()
+	}
+	// Zero-allocation 128-bit fast path: both coefficients fit in 64 bits, so
+	// their product fits in 128 bits.
+	if a.Big == nil && b.Big == nil && a.Hi == 0 && b.Hi == 0 {
+		phi, plo := bits.Mul64(a.Lo, b.Lo)
+		exact := newFiniteU128(a.Neg != b.Neg, u128{phi, plo}, a.Exp+b.Exp)
+		return applyContextU128(exact, ctx)
 	}
 	ca := a.CoeffBig()
 	cb := b.CoeffBig()
@@ -277,14 +291,7 @@ func DivMod(a, b Decimal, ctx *Context) (Decimal, Decimal, SignalSet) {
 	// context (prec) to results. We'll apply.
 	qq, s1 := applyContext(q, ctx)
 	rr, s2 := applyContext(r, ctx)
-	merged := newSignalSet()
-	for k := range s1 {
-		merged[k] = true
-	}
-	for k := range s2 {
-		merged[k] = true
-	}
-	return qq, rr, merged
+	return qq, rr, s1 | s2
 }
 
 // FloorDiv computes a // b (floor).

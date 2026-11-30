@@ -40,20 +40,13 @@ func newDecimalVal(d decimal.Decimal) val.Value {
 
 func decimalWrapContext(c decimal.Context) val.Value {
 	n := &decimalCtxNative{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: decimalCtxType}, Shape: decimalCtxType.RootShape}, ctx: c}
-	v := val.ObjectVal(&n.inst.Header)
-	n.flagsObj = decimalFlagsDict(&n.ctx)
-	n.trapsObj = decimalTrapsDict(&n.ctx)
-	return v
+	return val.ObjectVal(&n.inst.Header)
 }
 
 func decimalFlagsDict(c *decimal.Context) val.Value {
 	d := val.NewDictVal(16).AsDict()
 	decimalEachSig(func(sig decimal.Signal, typ *val.PyType) {
-		on := false
-		if c.Flags != nil {
-			on = c.Flags[sig]
-		}
-		d.Set(val.TypeVal(typ), val.BoolVal(on))
+		d.Set(val.TypeVal(typ), val.BoolVal(c.Flags.Has(sig)))
 	})
 	return val.ObjectVal(&d.Header)
 }
@@ -61,11 +54,7 @@ func decimalFlagsDict(c *decimal.Context) val.Value {
 func decimalTrapsDict(c *decimal.Context) val.Value {
 	d := val.NewDictVal(16).AsDict()
 	decimalEachSig(func(sig decimal.Signal, typ *val.PyType) {
-		on := false
-		if c.Traps != nil {
-			on = c.Traps[sig]
-		}
-		d.Set(val.TypeVal(typ), val.BoolVal(on))
+		d.Set(val.TypeVal(typ), val.BoolVal(c.Traps.Has(sig)))
 	})
 	return val.ObjectVal(&d.Header)
 }

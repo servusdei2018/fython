@@ -47,8 +47,7 @@ func decimalCtxTpCall(exec *val.ExecContext, callable val.Value, args []val.Valu
 			return val.NoneVal()
 		}
 	}
-	n.flagsObj = decimalFlagsDict(&n.ctx)
-	n.trapsObj = decimalTrapsDict(&n.ctx)
+	// flags/traps dicts are materialized lazily on first read.
 	return w
 }
 
@@ -119,16 +118,13 @@ func decimalCtxSetField(exec *val.ExecContext, n *decimalCtxNative, name string,
 		}
 	case "flags":
 		// Expect dict mapping signal type -> bool? Or list? In CPython, flags is dict, assignment replaces? Actually Context(flags=[...])? Simplify: if dict, parse; if list, set those true?
-		if !decimalParseSignalDict(exec, v, n.ctx.Flags) {
+		if !decimalParseSignalDict(exec, v, &n.ctx.Flags) {
 			return false
 		}
 	case "traps":
-		if !decimalParseSignalDict(exec, v, n.ctx.Traps) {
+		if !decimalParseSignalDict(exec, v, &n.ctx.Traps) {
 			return false
 		}
-		// Refresh trapsObj after?
-		n.trapsObj = decimalTrapsDict(&n.ctx)
-		return true
 	default:
 		exec.Raise(val.NewException(val.AttributeErrorType, "'Context' object has no attribute '"+name+"'"))
 		return false
@@ -156,7 +152,7 @@ func decimalIntField(exec *val.ExecContext, v val.Value) (int64, bool) {
 	return 0, false
 }
 
-func decimalParseSignalDict(exec *val.ExecContext, v val.Value, out map[decimal.Signal]bool) bool {
+func decimalParseSignalDict(exec *val.ExecContext, v val.Value, out *decimal.SignalSet) bool {
 	if v.IsDict() {
 		d := v.AsDict()
 		// Iterate entries: keys are exception types, values bool.
@@ -164,7 +160,11 @@ func decimalParseSignalDict(exec *val.ExecContext, v val.Value, out map[decimal.
 		decimalEachSig(func(sig decimal.Signal, typ *val.PyType) {
 			k := val.TypeVal(typ)
 			if vv, ok := d.Get(k); ok {
-				out[sig] = vv.IsTruthy()
+				if vv.IsTruthy() {
+					*out |= sig.Mask()
+				} else {
+					*out &^= sig.Mask()
+				}
 			}
 		})
 		// Also handle ConversionSyntax etc mapping to InvalidOperation?
@@ -173,7 +173,11 @@ func decimalParseSignalDict(exec *val.ExecContext, v val.Value, out map[decimal.
 		for _, t := range []*val.PyType{decimalConversionType, decimalDivImpossibleType, decimalDivUndefinedType, decimalInvalidCtxType} {
 			k := val.TypeVal(t)
 			if vv, ok := d.Get(k); ok {
-				out[decimal.SigInvalidOperation] = vv.IsTruthy()
+				if vv.IsTruthy() {
+					*out |= decimal.SigInvalidOperation.Mask()
+				} else {
+					*out &^= decimal.SigInvalidOperation.Mask()
+				}
 			}
 		}
 		return true
@@ -216,9 +220,14 @@ func decimalCtxGetAttr(exec *val.ExecContext, obj, name val.Value) val.Value {
 		}
 		return val.Int64Val(0)
 	case "flags":
-		decimalRefreshFlags(n) // keep fresh on read
+		if !n.flagsObj.IsDict() {
+			n.flagsObj = decimalFlagsDict(&n.ctx)
+		}
 		return n.flagsObj
 	case "traps":
+		if !n.trapsObj.IsDict() {
+			n.trapsObj = decimalTrapsDict(&n.ctx)
+		}
 		return n.trapsObj
 	case "Etiny":
 		return val.Int64Val(n.ctx.Etiny())
@@ -245,7 +254,7 @@ func decimalCtxSetAttr(exec *val.ExecContext, obj, name, value val.Value) val.Va
 			exec.Raise(val.NewException(val.TypeErrorType, "flags must be dict"))
 			return val.NoneVal()
 		}
-		if !decimalParseSignalDict(exec, value, n.ctx.Flags) {
+		if !decimalParseSignalDict(exec, value, &n.ctx.Flags) {
 			return val.NoneVal()
 		}
 		n.flagsObj = value
@@ -256,13 +265,12 @@ func decimalCtxSetAttr(exec *val.ExecContext, obj, name, value val.Value) val.Va
 			exec.Raise(val.NewException(val.TypeErrorType, "traps must be dict"))
 			return val.NoneVal()
 		}
-		if n.ctx.Traps == nil {
-			n.ctx.Traps = map[decimal.Signal]bool{}
-		}
-		if !decimalParseSignalDict(exec, value, n.ctx.Traps) {
+		if !decimalParseSignalDict(exec, value, &n.ctx.Traps) {
 			return val.NoneVal()
 		}
 		n.trapsObj = value
+		n.trapsPtr = nil
+		n.trapsVer = 0
 		return val.NoneVal()
 	}
 	if !decimalCtxSetField(exec, n, s, value) {
@@ -371,6 +379,7 @@ func decimalSetContextFn(exec *val.ExecContext, callable val.Value, args []val.V
 	vm := exec.VM.(*VM)
 	act := vm.ActiveContext()
 	act.Set(decimalCtxKey, decimalCtxVar, val.ObjectVal(&cn.inst.Header))
+	vm.invalidateDecimalCtx()
 	return val.NoneVal()
 }
 
@@ -382,10 +391,6 @@ func decimalLocalContextFn(exec *val.ExecContext, callable val.Value, args []val
 			// Copy.
 			cp := cn.ctx.Copy()
 			base = &decimalCtxNative{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: decimalCtxType}, Shape: decimalCtxType.RootShape}, ctx: cp}
-			w := val.ObjectVal(&base.inst.Header)
-			base.flagsObj = decimalFlagsDict(&base.ctx)
-			base.trapsObj = decimalTrapsDict(&base.ctx)
-			_ = w
 		} else {
 			exec.Raise(val.NewException(val.TypeErrorType, "localcontext() argument must be Context or None"))
 			return val.NoneVal()
@@ -394,10 +399,6 @@ func decimalLocalContextFn(exec *val.ExecContext, callable val.Value, args []val
 		cur, _ := decimalActiveCtx(exec)
 		cp := cur.ctx.Copy()
 		base = &decimalCtxNative{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: decimalCtxType}, Shape: decimalCtxType.RootShape}, ctx: cp}
-		w := val.ObjectVal(&base.inst.Header)
-		base.flagsObj = decimalFlagsDict(&base.ctx)
-		base.trapsObj = decimalTrapsDict(&base.ctx)
-		_ = w
 	}
 	// Apply kwargs.
 	for _, kn := range kwnames {
@@ -407,8 +408,7 @@ func decimalLocalContextFn(exec *val.ExecContext, callable val.Value, args []val
 			return val.NoneVal()
 		}
 	}
-	base.flagsObj = decimalFlagsDict(&base.ctx)
-	base.trapsObj = decimalTrapsDict(&base.ctx)
+	// flags/traps dicts materialize lazily on first read.
 	// Wrap in local manager.
 	lm := &decimalLocalCtx{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: decimalLocalType}, Shape: decimalLocalType.RootShape}, next: val.ObjectVal(&base.inst.Header), hasNext: true}
 	// Save current active for enter/exit.
@@ -430,6 +430,7 @@ func decimalLocalEnter(exec *val.ExecContext, callable val.Value, args []val.Val
 		lm.saved = cur
 	}
 	act.Set(decimalCtxKey, decimalCtxVar, lm.next)
+	vm.invalidateDecimalCtx()
 	// Return the context object.
 	return lm.next
 }
@@ -443,6 +444,7 @@ func decimalLocalExit(exec *val.ExecContext, callable val.Value, args []val.Valu
 	vm := exec.VM.(*VM)
 	act := vm.ActiveContext()
 	act.Set(decimalCtxKey, decimalCtxVar, lm.saved)
+	vm.invalidateDecimalCtx()
 	return val.BoolVal(false)
 }
 
@@ -474,10 +476,8 @@ func decimalCtxClearFlagsFn(exec *val.ExecContext, callable val.Value, args []va
 		exec.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'Context' object"))
 		return val.NoneVal()
 	}
-	for k := range n.ctx.Flags {
-		n.ctx.Flags[k] = false
-	}
-	// flags refreshed on read
+	n.ctx.Flags = 0
+	decimalRefreshFlags(n)
 	return val.NoneVal()
 }
 
@@ -491,11 +491,10 @@ func decimalCtxClearTrapsFn(exec *val.ExecContext, callable val.Value, args []va
 		exec.Raise(val.NewException(val.TypeErrorType, "descriptor requires a 'Context' object"))
 		return val.NoneVal()
 	}
-	for k := range n.ctx.Traps {
-		n.ctx.Traps[k] = false
-	}
-	// Refresh traps dict.
-	n.trapsObj = decimalTrapsDict(&n.ctx)
+	n.ctx.Traps = 0
+	decimalRefreshTraps(n)
+	n.trapsPtr = nil
+	n.trapsVer = 0
 	return val.NoneVal()
 }
 

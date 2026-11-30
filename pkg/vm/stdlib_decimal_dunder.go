@@ -195,7 +195,7 @@ func decimalDunderDivmod(exec *val.ExecContext, callable val.Value, args []val.V
 	if !ok {
 		return val.NoneVal()
 	}
-	rv, ok := decimalApplyResult(exec, ctxN, r, decimal.SignalSet{})
+	rv, ok := decimalApplyResult(exec, ctxN, r, decimal.SignalSet(0))
 	if !ok {
 		return val.NoneVal()
 	}

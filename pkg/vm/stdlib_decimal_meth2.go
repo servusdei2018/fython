@@ -363,12 +363,12 @@ func decimalLogbFn(exec *val.ExecContext, callable val.Value, args []val.Value, 
 	d := n.dec
 	if d.Kind != decimal.Finite {
 		if d.Kind == decimal.SNaN {
-			return mustApply(exec, ctxN, d.Copy(), decimal.SignalSet{decimal.SigInvalidOperation: true})
+			return mustApply(exec, ctxN, d.Copy(), decimal.SigInvalidOperation.Mask())
 		}
 		return newDecimalVal(d.Copy())
 	}
 	if d.CoeffBig().Sign() == 0 {
-		return mustApply(exec, ctxN, newDecimalInf(true), decimal.SignalSet{decimal.SigDivisionByZero: true})
+		return mustApply(exec, ctxN, newDecimalInf(true), decimal.SigDivisionByZero.Mask())
 	}
 	adj := d.Exp + int64(len(d.CoeffBig().String())) - 1
 	r, _ := decimal.Parse(formatInt64(adj))
@@ -386,7 +386,7 @@ func decimalLogicalAndFn(exec *val.ExecContext, callable val.Value, args []val.V
 		return val.NoneVal()
 	}
 	r, sigs := decimal.LogicalOp(n.dec, other, "and", ctx)
-	if len(sigs) > 0 {
+	if sigs != 0 {
 		return mustApply(exec, ctxN, r, sigs)
 	}
 	return newDecimalVal(r)
@@ -399,7 +399,7 @@ func decimalLogicalInvertFn(exec *val.ExecContext, callable val.Value, args []va
 	}
 	_, ctx := decimalActiveCtx(exec)
 	r, sigs := decimal.LogicalOp(n.dec, n.dec, "invert", ctx)
-	if len(sigs) > 0 {
+	if sigs != 0 {
 		ctxN, _ := decimalActiveCtx(exec)
 		return mustApply(exec, ctxN, r, sigs)
 	}
@@ -417,7 +417,7 @@ func decimalLogicalOrFn(exec *val.ExecContext, callable val.Value, args []val.Va
 		return val.NoneVal()
 	}
 	r, sigs := decimal.LogicalOp(n.dec, other, "or", ctx)
-	if len(sigs) > 0 {
+	if sigs != 0 {
 		return mustApply(exec, ctxN, r, sigs)
 	}
 	return newDecimalVal(r)
@@ -434,7 +434,7 @@ func decimalLogicalXorFn(exec *val.ExecContext, callable val.Value, args []val.V
 		return val.NoneVal()
 	}
 	r, sigs := decimal.LogicalOp(n.dec, other, "xor", ctx)
-	if len(sigs) > 0 {
+	if sigs != 0 {
 		return mustApply(exec, ctxN, r, sigs)
 	}
 	return newDecimalVal(r)
@@ -589,11 +589,8 @@ func decimalQuantizeFn(exec *val.ExecContext, callable val.Value, args []val.Val
 	if _, trap := ctx.ShouldTrap(sigs); trap {
 		return mustApply(exec, ctxN, r, sigs)
 	}
-	for s := range sigs {
-		ctxN.ctx.Flags[s] = true
-	}
-	// flags refreshed on read
-	if sigs[decimal.SigInvalidOperation] {
+	decimalRecordFlags(ctxN, sigs)
+	if sigs.Has(decimal.SigInvalidOperation) {
 		return newDecimalVal(r)
 	}
 	return mustApply(exec, ctxN, r, sigs)
@@ -624,7 +621,7 @@ func decimalRotateFn(exec *val.ExecContext, callable val.Value, args []val.Value
 		return val.NoneVal()
 	}
 	r, sigs := decimal.ShiftOrRotate(n.dec, other, true, ctx)
-	if len(sigs) > 0 {
+	if sigs != 0 {
 		return mustApply(exec, ctxN, r, sigs)
 	}
 	return newDecimalVal(r)
@@ -667,7 +664,7 @@ func decimalShiftFn(exec *val.ExecContext, callable val.Value, args []val.Value,
 		return val.NoneVal()
 	}
 	r, sigs := decimal.ShiftOrRotate(n.dec, other, false, ctx)
-	if len(sigs) > 0 {
+	if sigs != 0 {
 		return mustApply(exec, ctxN, r, sigs)
 	}
 	return newDecimalVal(r)
@@ -733,10 +730,10 @@ func decimalToIntegralExactFn(exec *val.ExecContext, callable val.Value, args []
 	ctxN, ctx := decimalActiveCtx(exec)
 	r, _ := decimal.ToIntegral(n.dec, "", ctx)
 	if decimalCmp(n.dec, r) != 0 {
-		s := decimal.SignalSet{decimal.SigInexact: true, decimal.SigRounded: true}
+		s := decimal.SigInexact.Mask() | decimal.SigRounded.Mask()
 		return mustApply(exec, ctxN, r, s)
 	}
-	return mustApply(exec, ctxN, r, decimal.SignalSet{})
+	return mustApply(exec, ctxN, r, decimal.SignalSet(0))
 }
 
 func decimalToIntegralValueFn(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

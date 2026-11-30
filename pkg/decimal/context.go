@@ -1,7 +1,6 @@
 package decimal
 
 import (
-	"maps"
 	"math/big"
 )
 
@@ -32,13 +31,41 @@ const (
 	SigFloatOperation
 )
 
-// SignalSet is a set of signals from one operation.
-type SignalSet map[Signal]bool
+// numSignals is the number of defined signal conditions. Bit i of a
+// SignalSet corresponds to Signal(i).
+const numSignals = int(SigFloatOperation) + 1
+
+// SignalSet is a set of signals from one operation, stored as a bitmask.
+// Bit i is set when Signal(i) is raised. It is a value type so operations
+// do not allocate.
+type SignalSet uint16
+
+// Has reports whether sig is set.
+func (s SignalSet) Has(sig Signal) bool { return s&signalMask(sig) != 0 }
+
+// Mask returns the single-signal set containing sig.
+func (s Signal) Mask() SignalSet { return signalMask(s) }
+
+func signalMask(sig Signal) SignalSet {
+	if sig < 0 || int(sig) >= numSignals {
+		return 0
+	}
+	return SignalSet(1) << uint(sig)
+}
+
+// Each calls fn for every set signal, in signal declaration order.
+func (s SignalSet) Each(fn func(Signal)) {
+	for i := range numSignals {
+		if s&(SignalSet(1)<<uint(i)) != 0 {
+			fn(Signal(i))
+		}
+	}
+}
 
 func newSignalSet(sigs ...Signal) SignalSet {
-	m := make(SignalSet)
+	var m SignalSet
 	for _, s := range sigs {
-		m[s] = true
+		m |= signalMask(s)
 	}
 	return m
 }
@@ -51,16 +78,14 @@ type Context struct {
 	Emax     int64
 	Capitals bool
 	Clamp    bool
-	Flags    map[Signal]bool
-	Traps    map[Signal]bool
+	Flags    SignalSet
+	Traps    SignalSet
 }
 
-func defaultFlags() map[Signal]bool {
-	return map[Signal]bool{
-		SigClamped: false, SigInexact: false, SigRounded: false,
-		SigSubnormal: false, SigUnderflow: false, SigOverflow: false,
-		SigDivisionByZero: false, SigInvalidOperation: false, SigFloatOperation: false,
-	}
+func defaultFlags() SignalSet { return 0 }
+
+func defaultTraps() SignalSet {
+	return SigOverflow.Mask() | SigDivisionByZero.Mask() | SigInvalidOperation.Mask()
 }
 
 func DefaultContext() Context {
@@ -68,11 +93,7 @@ func DefaultContext() Context {
 		Prec: 28, Rounding: RoundHalfEven, Emin: -999999, Emax: 999999,
 		Capitals: true, Clamp: false,
 		Flags: defaultFlags(),
-		Traps: map[Signal]bool{
-			SigClamped: false, SigInexact: false, SigRounded: false,
-			SigSubnormal: false, SigUnderflow: false, SigOverflow: true,
-			SigDivisionByZero: true, SigInvalidOperation: true, SigFloatOperation: false,
-		},
+		Traps: defaultTraps(),
 	}
 }
 
@@ -81,11 +102,8 @@ func BasicContext() Context {
 		Prec: 9, Rounding: RoundHalfUp, Emin: -999999, Emax: 999999,
 		Capitals: true, Clamp: false,
 		Flags: defaultFlags(),
-		Traps: map[Signal]bool{
-			SigClamped: true, SigInexact: false, SigRounded: false,
-			SigSubnormal: false, SigUnderflow: true, SigOverflow: true,
-			SigDivisionByZero: true, SigInvalidOperation: true, SigFloatOperation: false,
-		},
+		Traps: SigClamped.Mask() | SigUnderflow.Mask() | SigOverflow.Mask() |
+			SigDivisionByZero.Mask() | SigInvalidOperation.Mask(),
 	}
 }
 
@@ -94,11 +112,7 @@ func ExtendedContext() Context {
 		Prec: 9, Rounding: RoundHalfEven, Emin: -999999, Emax: 999999,
 		Capitals: true, Clamp: false,
 		Flags: defaultFlags(),
-		Traps: map[Signal]bool{
-			SigClamped: false, SigInexact: false, SigRounded: false,
-			SigSubnormal: false, SigUnderflow: false, SigOverflow: false,
-			SigDivisionByZero: false, SigInvalidOperation: false, SigFloatOperation: false,
-		},
+		Traps: 0,
 	}
 }
 
@@ -127,11 +141,7 @@ func IEEEContext(bits int) Context {
 		Prec: prec, Rounding: RoundHalfEven, Emin: emin, Emax: emax,
 		Capitals: true, Clamp: true,
 		Flags: defaultFlags(),
-		Traps: map[Signal]bool{
-			SigClamped: false, SigInexact: false, SigRounded: false,
-			SigSubnormal: false, SigUnderflow: false, SigOverflow: false,
-			SigDivisionByZero: false, SigInvalidOperation: false, SigFloatOperation: false,
-		},
+		Traps: 0,
 	}
 }
 
@@ -141,21 +151,16 @@ func (c Context) Etiny() int64 { return c.Emin - c.Prec + 1 }
 // Etop returns Emax - prec + 1.
 func (c Context) Etop() int64 { return c.Emax - c.Prec + 1 }
 
-// Copy returns a deep copy.
-func (c Context) Copy() Context {
-	out := c
-	out.Flags = maps.Clone(c.Flags)
-	out.Traps = maps.Clone(c.Traps)
-	return out
-}
+// Copy returns a copy. Flags and Traps are value types, so the copy is deep.
+func (c Context) Copy() Context { return c }
 
 // shouldTrap reports whether any signal in set is trapped.
 func (c *Context) shouldTrap(sigs SignalSet) (Signal, bool) {
 	// Precedence: InvalidOperation, DivisionByZero, Overflow, Underflow,
 	// Subnormal, Inexact, Rounded, Clamped, FloatOperation.
-	order := []Signal{SigInvalidOperation, SigDivisionByZero, SigOverflow, SigUnderflow, SigSubnormal, SigInexact, SigRounded, SigClamped, SigFloatOperation}
+	order := [...]Signal{SigInvalidOperation, SigDivisionByZero, SigOverflow, SigUnderflow, SigSubnormal, SigInexact, SigRounded, SigClamped, SigFloatOperation}
 	for _, s := range order {
-		if sigs[s] && c.Traps[s] {
+		if sigs.Has(s) && c.Traps.Has(s) {
 			return s, true
 		}
 	}
@@ -193,13 +198,16 @@ func pow10(n int64) *big.Int {
 
 // applyContext rounds exact finite value to context prec and checks range.
 func applyContext(exact Decimal, ctx *Context) (Decimal, SignalSet) {
-	sigs := newSignalSet()
 	if exact.Kind != Finite {
-		return exact, sigs
+		return exact, 0
 	}
 	if ctx == nil {
-		return exact, sigs
+		return exact, 0
 	}
+	if exact.Big == nil {
+		return applyContextU128(exact, ctx)
+	}
+	var sigs SignalSet
 	prec := max(int(ctx.Prec), 1)
 	coeff := exact.CoeffBig()
 	exp := exact.Exp
@@ -207,15 +215,15 @@ func applyContext(exact Decimal, ctx *Context) (Decimal, SignalSet) {
 	if coeff.Sign() == 0 {
 		if exp > ctx.Emax {
 			exp = ctx.Emax
-			sigs[SigClamped] = true
+			sigs |= SigClamped.Mask()
 		}
 		if exp < ctx.Etiny() {
 			exp = ctx.Etiny()
-			sigs[SigClamped] = true
+			sigs |= SigClamped.Mask()
 		}
 		if ctx.Clamp && exp > ctx.Etop() {
 			exp = ctx.Etop()
-			sigs[SigClamped] = true
+			sigs |= SigClamped.Mask()
 		}
 		return newFinite(neg, coeff, exp), sigs
 	}
@@ -232,12 +240,12 @@ func applyContext(exact Decimal, ctx *Context) (Decimal, SignalSet) {
 			q.Add(q, big.NewInt(1))
 		}
 		if inexact {
-			sigs[SigInexact] = true
-			sigs[SigRounded] = true
+			sigs |= SigInexact.Mask()
+			sigs |= SigRounded.Mask()
 		}
-		sigs[SigSubnormal] = true
+		sigs |= SigSubnormal.Mask()
 		if inexact {
-			sigs[SigUnderflow] = true
+			sigs |= SigUnderflow.Mask()
 		}
 		if q.Sign() == 0 {
 			return newFinite(neg, q, etiny), sigs
@@ -268,8 +276,8 @@ func applyContext(exact Decimal, ctx *Context) (Decimal, SignalSet) {
 			exp += drop
 		}
 		if inexact {
-			sigs[SigInexact] = true
-			sigs[SigRounded] = true
+			sigs |= SigInexact.Mask()
+			sigs |= SigRounded.Mask()
 		}
 		coeff = q
 	}
@@ -342,9 +350,9 @@ func finishRange(d Decimal, ctx *Context, sigs SignalSet) (Decimal, SignalSet) {
 	adjusted := exp + int64(ndigits) - 1
 	if adjusted > ctx.Emax {
 		// Overflow.
-		sigs[SigOverflow] = true
-		sigs[SigInexact] = true
-		sigs[SigRounded] = true
+		sigs |= SigOverflow.Mask()
+		sigs |= SigInexact.Mask()
+		sigs |= SigRounded.Mask()
 		// GDA: if rounding would prevent overflow? Already rounded.
 		// Return Inf or max finite.
 		switch ctx.Rounding {
@@ -376,9 +384,9 @@ func finishRange(d Decimal, ctx *Context, sigs SignalSet) (Decimal, SignalSet) {
 	if adjusted < ctx.Emin {
 		// Subnormal (should have been handled if exp<etiny, but rounding
 		// may have produced fewer digits?).
-		sigs[SigSubnormal] = true
-		if sigs[SigInexact] {
-			sigs[SigUnderflow] = true
+		sigs |= SigSubnormal.Mask()
+		if sigs.Has(SigInexact) {
+			sigs |= SigUnderflow.Mask()
 		}
 		// Exact subnormal still signals Subnormal only.
 		// If below Etiny, clamp? Already at Etiny? If exp < Etiny, shift?
@@ -390,9 +398,9 @@ func finishRange(d Decimal, ctx *Context, sigs SignalSet) (Decimal, SignalSet) {
 			q, r := new(big.Int), new(big.Int)
 			q.QuoRem(coeff, divisor, r)
 			if r.Sign() != 0 {
-				sigs[SigInexact] = true
-				sigs[SigRounded] = true
-				sigs[SigUnderflow] = true
+				sigs |= SigInexact.Mask()
+				sigs |= SigRounded.Mask()
+				sigs |= SigUnderflow.Mask()
 				if decideIncrement(ctx.Rounding, neg, r, divisor, q) {
 					q.Add(q, big.NewInt(1))
 				}
@@ -412,7 +420,7 @@ func finishRange(d Decimal, ctx *Context, sigs SignalSet) (Decimal, SignalSet) {
 		if nd <= ctx.Prec {
 			coeff.Mul(coeff, pow10(shift))
 			exp = ctx.Etop()
-			sigs[SigClamped] = true
+			sigs |= SigClamped.Mask()
 		}
 	}
 	return newFinite(neg, coeff, exp), sigs

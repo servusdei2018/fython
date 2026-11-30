@@ -21,6 +21,12 @@ func Quantize(v, target Decimal, ctx *Context) (Decimal, SignalSet) {
 	}
 	// Target must be finite.
 	tExp := target.Exp
+	// Zero-allocation 128-bit fast path.
+	if v.Big == nil && target.Big == nil {
+		if r, sigs, ok := quantizeU128(v, target, ctx); ok {
+			return r, sigs
+		}
+	}
 	// Check prec: digits of result must fit prec? GDA quantize signals
 	// InvalidOperation if result needs more than prec digits.
 	ca := v.CoeffBig()
@@ -78,8 +84,8 @@ func Quantize(v, target Decimal, ctx *Context) (Decimal, SignalSet) {
 	}
 	sigs := newSignalSet()
 	if inexact {
-		sigs[SigInexact] = true
-		sigs[SigRounded] = true
+		sigs |= SigInexact.Mask()
+		sigs |= SigRounded.Mask()
 		// Quantize does not signal Underflow/Subnormal? Actually it can
 		// signal Subnormal/Underflow if result subnormal? Keep Inexact/Rounded.
 	}

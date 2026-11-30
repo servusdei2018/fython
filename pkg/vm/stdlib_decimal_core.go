@@ -13,35 +13,74 @@ import (
 func decimalActiveCtx(exec *val.ExecContext) (*decimalCtxNative, *decimal.Context) {
 	vm := exec.VM.(*VM)
 	act := vm.ActiveContext()
+	if vm.decimalCtxCache != nil && vm.decimalCtxHost == act {
+		return vm.decimalCtxCache, &vm.decimalCtxCache.ctx
+	}
 	if v, ok := act.Get(decimalCtxKey); ok {
 		if n, ok := asDecimalCtx(v); ok {
+			vm.decimalCtxCache = n
+			vm.decimalCtxHost = act
 			return n, &n.ctx
 		}
 	}
 	c := decimal.DefaultContext()
 	n := &decimalCtxNative{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: decimalCtxType}, Shape: decimalCtxType.RootShape}, ctx: c}
 	w := val.ObjectVal(&n.inst.Header)
-	n.flagsObj = decimalFlagsDict(&n.ctx)
-	n.trapsObj = decimalTrapsDict(&n.ctx)
 	act.Set(decimalCtxKey, decimalCtxVar, w)
+	vm.decimalCtxCache = n
+	vm.decimalCtxHost = act
 	return n, &n.ctx
 }
 
+// invalidateDecimalCtx drops the memoized active decimal context. Call after
+// any write to the decimal ContextVar binding on the current *val.PyContext
+// (setcontext / localcontext), since the host pointer is unchanged.
+func (vm *VM) invalidateDecimalCtx() {
+	vm.decimalCtxCache = nil
+	vm.decimalCtxHost = nil
+}
+
+// decimalRefreshFlags rewrites an already-materialized flags dict from the
+// context's flag bitmask. A nil flagsObj means ctx.flags has never been read;
+// the bitmask alone is authoritative until a read materializes the dict.
 func decimalRefreshFlags(n *decimalCtxNative) {
 	if n.flagsObj.IsDict() {
 		d := n.flagsObj.AsDict()
 		decimalEachSig(func(sig decimal.Signal, typ *val.PyType) {
-			on := false
-			if n.ctx.Flags != nil {
-				on = n.ctx.Flags[sig]
-			}
-			d.Set(val.TypeVal(typ), val.BoolVal(on))
+			d.Set(val.TypeVal(typ), val.BoolVal(n.ctx.Flags.Has(sig)))
 		})
+	}
+}
+
+// decimalRefreshTraps rewrites an already-materialized traps dict from the
+// context's trap bitmask.
+func decimalRefreshTraps(n *decimalCtxNative) {
+	if n.trapsObj.IsDict() {
+		d := n.trapsObj.AsDict()
+		decimalEachSig(func(sig decimal.Signal, typ *val.PyType) {
+			d.Set(val.TypeVal(typ), val.BoolVal(n.ctx.Traps.Has(sig)))
+		})
+	}
+}
+
+// decimalRecordFlags merges sigs into the context flag bitmask. When new flags
+// appear and a flags dict has already been materialized, the dict is kept live
+// so a cached reference (f = ctx.flags) observes the change. No dict writes
+// happen once a flag is already set, or before ctx.flags is first read.
+func decimalRecordFlags(n *decimalCtxNative, sigs decimal.SignalSet) {
+	if sigs == 0 {
+		return
+	}
+	newlySet := sigs &^ n.ctx.Flags
+	n.ctx.Flags |= sigs
+	if newlySet != 0 && n.flagsObj.IsDict() {
+		decimalRefreshFlags(n)
 	}
 }
 
 func decimalSyncTraps(n *decimalCtxNative) {
 	if !n.trapsObj.IsDict() {
+		// ctx.traps has never been materialized; the bitmask is authoritative.
 		return
 	}
 	d := n.trapsObj.AsDict()
@@ -50,16 +89,13 @@ func decimalSyncTraps(n *decimalCtxNative) {
 	if n.trapsPtr == ptr && n.trapsVer == ver {
 		return
 	}
+	var t decimal.SignalSet
 	decimalEachSig(func(sig decimal.Signal, typ *val.PyType) {
-		k := val.TypeVal(typ)
-		if v, ok := d.Get(k); ok {
-			on := v.IsTruthy()
-			if n.ctx.Traps == nil {
-				n.ctx.Traps = map[decimal.Signal]bool{}
-			}
-			n.ctx.Traps[sig] = on
+		if v, ok := d.Get(val.TypeVal(typ)); ok && v.IsTruthy() {
+			t |= sig.Mask()
 		}
 	})
+	n.ctx.Traps = t
 	n.trapsPtr = ptr
 	n.trapsVer = ver
 	// InvalidOperation traps also cover ConversionSyntax etc (same signal).
@@ -67,12 +103,7 @@ func decimalSyncTraps(n *decimalCtxNative) {
 
 func decimalApplyResult(exec *val.ExecContext, n *decimalCtxNative, res decimal.Decimal, sigs decimal.SignalSet) (val.Value, bool) {
 	decimalSyncTraps(n)
-	for s := range sigs {
-		if n.ctx.Flags == nil {
-			n.ctx.Flags = map[decimal.Signal]bool{}
-		}
-		n.ctx.Flags[s] = true
-	}
+	decimalRecordFlags(n, sigs)
 	if trapSig, ok := n.ctx.ShouldTrap(sigs); ok {
 		excType := decimalExcForSig(trapSig)
 		// Choose more specific InvalidOperation subtype when relevant.
@@ -132,16 +163,12 @@ func decimalFromVal(exec *val.ExecContext, v val.Value, allowFloat bool, ctxN *d
 		// FloatOperation trap?
 		if ctxN != nil {
 			decimalSyncTraps(ctxN)
-			if ctxN.ctx.Traps[decimal.SigFloatOperation] {
-				ctxN.ctx.Flags[decimal.SigFloatOperation] = true
-				// flags refreshed on read
+			if ctxN.ctx.Traps.Has(decimal.SigFloatOperation) {
+				decimalRecordFlags(ctxN, decimal.SigFloatOperation.Mask())
 				exec.Raise(val.NewException(decimalFloatOpType, "[FloatOperation]"))
 				return decimal.Decimal{}, false
 			}
-			if ctxN.ctx.Flags == nil {
-				ctxN.ctx.Flags = map[decimal.Signal]bool{}
-			}
-			ctxN.ctx.Flags[decimal.SigFloatOperation] = true
+			decimalRecordFlags(ctxN, decimal.SigFloatOperation.Mask())
 		}
 		return decimalFromFloatExact(f)
 	}
@@ -150,10 +177,9 @@ func decimalFromVal(exec *val.ExecContext, v val.Value, allowFloat bool, ctxN *d
 		d, err := decimal.Parse(s)
 		if err != nil {
 			if ctxN != nil {
-				ctxN.ctx.Flags[decimal.SigInvalidOperation] = true
-				// flags refreshed on read
+				decimalRecordFlags(ctxN, decimal.SigInvalidOperation.Mask())
 				decimalSyncTraps(ctxN)
-				if ctxN.ctx.Traps[decimal.SigInvalidOperation] {
+				if ctxN.ctx.Traps.Has(decimal.SigInvalidOperation) {
 					exec.Raise(val.NewException(decimalConversionType, "["+s+"]"))
 					return decimal.Decimal{}, false
 				}
