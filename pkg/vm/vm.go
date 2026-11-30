@@ -88,6 +88,32 @@ func sameConstStream(a, b []val.Value) bool {
 	return &a[0] == &b[0]
 }
 
+// Per-VM code-cache registry paging. A VM's inline caches are addressed by the
+// process-global code-object id, which can be arbitrarily large, so the
+// directory is split into fixed-size pages: a VM that touches only a few code
+// objects allocates only the directory prefix and the pages it actually uses
+// instead of a flat slice sized to the maximum id.
+const (
+	codeCachePageShift = 8
+	codeCachePageSize  = 1 << codeCachePageShift // 256 entries (2 KB per touched page)
+	codeCachePageMask  = codeCachePageSize - 1
+)
+
+// forEachCodeCache invokes fn for every live inline cache registered on vm,
+// skipping untouched pages and empty slots.
+func (vm *VM) forEachCodeCache(fn func(*VMCodeCache)) {
+	for _, page := range vm.codeCachePages {
+		if page == nil {
+			continue
+		}
+		for _, cache := range page {
+			if cache != nil {
+				fn(cache)
+			}
+		}
+	}
+}
+
 // RunCode executes a *CodeObject on the VM.
 func (vm *VM) RunCode(co *CodeObject) (res val.Value) {
 	vm.unhandledException = val.NoneVal()
@@ -2136,7 +2162,7 @@ func (vm *VM) releaseSmallDictFlag(d *val.PyDict, flag uint8) {
 	if d == nil || (d.Header.Flags&flag) == 0 || val.MultiThreadedFlag.Load() {
 		return
 	}
-	if d.Shared || d.Live != nil || d.Attrs != nil || d.IsSplit() || d.Header.Type != val.DictType {
+	if d.IsShared() || d.Live != nil || d.Attrs != nil || d.IsSplit() || d.Header.Type != val.DictType {
 		d.Header.Flags &^= val.FlagEphemeralDict | val.FlagEphemeralFrameDict
 		return
 	}
@@ -6043,7 +6069,7 @@ func (vm *VM) delSubscrSafe(obj, key val.Value) {
 func (vm *VM) unpackMapIntoSafe(resDict *val.PyDict, mapping val.Value) {
 	if mapping.IsDict() {
 		d := mapping.AsDict()
-		if !d.Shared && d.Live == nil && !val.MultiThreadedFlag.Load() {
+		if !d.IsShared() && d.Live == nil && !val.MultiThreadedFlag.Load() {
 			if d.IsSplit() {
 				sk := d.SplitKeys()
 				sv := d.SplitValues()
@@ -6144,7 +6170,7 @@ func (vm *VM) callFunctionExSafe(callable, argsVal, kwDictVal val.Value, hasKW b
 			copy(argsSlice, posArgs)
 		}
 		kwnames = make([]val.Value, 0, kwLen)
-		if d.Live == nil && !d.Shared && !val.MultiThreadedFlag.Load() {
+		if d.Live == nil && !d.IsShared() && !val.MultiThreadedFlag.Load() {
 			if d.IsSplit() {
 				sk := d.SplitKeys()
 				sv := d.SplitValues()

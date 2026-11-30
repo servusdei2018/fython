@@ -642,6 +642,7 @@ type VMCodeCache struct {
 	forIterUnpackGen    int32
 	regCode             *RegCode
 	regEntryInstalled   bool
+	regEntryBlocked     bool
 	regGlobals          *val.PyDict
 	regIC               []ICSlot
 	regAttrPIC          [][4]AttrPICEntry
@@ -823,6 +824,11 @@ func (c *VMCodeCache) installRegEntry(rc *RegCode) {
 		return
 	}
 	c.regCode = rc
+	// A failed entry guard permanently retires the Tier-1 entry patch for this
+	// cache: reinstalling OP_ENTER_REG would only bounce back into the guard.
+	if c.regEntryBlocked {
+		return
+	}
 	if c.regEntryInstalled {
 		return
 	}
@@ -1050,7 +1056,7 @@ type VM struct {
 	frames               []CallFrame
 	frameAux             []frameAux
 	maxFrameAuxLen       int
-	codeCaches           []*VMCodeCache
+	codeCachePages       []*[codeCachePageSize]*VMCodeCache
 	builtinRange         val.Value
 	builtinLen           val.Value
 	builtinOpen          val.Value
@@ -1215,16 +1221,26 @@ func (vm *VM) getCodeCacheSlow(co *CodeObject) *VMCodeCache {
 		}
 		return cache
 	}
+	// The process-global code-object id can be arbitrarily large, so the
+	// registry is paged: only the directory entries up to the highest touched
+	// page and the pages actually touched are allocated.
 	id := int(co.initID())
-	if id >= len(vm.codeCaches) {
-		newCaches := make([]*VMCodeCache, id+16)
-		copy(newCaches, vm.codeCaches)
-		vm.codeCaches = newCaches
+	pageIdx := id >> codeCachePageShift
+	slotIdx := id & codeCachePageMask
+	if pageIdx >= len(vm.codeCachePages) {
+		newPages := make([]*[codeCachePageSize]*VMCodeCache, pageIdx+1)
+		copy(newPages, vm.codeCachePages)
+		vm.codeCachePages = newPages
 	}
-	cache := vm.codeCaches[id]
+	page := vm.codeCachePages[pageIdx]
+	if page == nil {
+		page = &[codeCachePageSize]*VMCodeCache{}
+		vm.codeCachePages[pageIdx] = page
+	}
+	cache := page[slotIdx]
 	if cache == nil {
 		cache = &VMCodeCache{owner: vm, co: co}
-		vm.codeCaches[id] = cache
+		page[slotIdx] = cache
 	} else if cache.co == nil {
 		cache.co = co
 	}

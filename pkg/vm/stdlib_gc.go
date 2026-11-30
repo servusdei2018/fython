@@ -24,14 +24,11 @@ func (e *Engine) createGCModule() val.Value {
 				for i := range vmInstance.rootCache.ic {
 					vmInstance.rootCache.ic[i] = ICSlot{}
 				}
-				for _, cache := range vmInstance.codeCaches {
-					if cache == nil {
-						continue
-					}
+				vmInstance.forEachCodeCache(func(cache *VMCodeCache) {
 					for i := range cache.ic {
 						cache.ic[i] = ICSlot{}
 					}
-				}
+				})
 			}
 		}
 		runtime.GC()
