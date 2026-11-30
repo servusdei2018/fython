@@ -125,12 +125,46 @@ type PyDict struct {
 	filled     int32
 	mu         sync.RWMutex
 	mask       uint32
-	indexShift uint8 // 0: uint8 slots, 1: uint16 slots, 2: uint32 slots
-	// Shared marks a dictionary that several VMs can reach at the same
-	// time, such as the builtins of an engine. Such a dictionary always
-	// takes its lock, even when the runtime believes it is
-	// single-threaded.
-	Shared bool
+	// flags packs the sparse-index width in bits 8-9 (0: uint8 slots,
+	// 1: uint16 slots, 2: uint32 slots) together with the shared marker in
+	// bit 0, so a single atomic load serves both while PyDict keeps its
+	// 144-byte size. Several VMs can reach a shared dictionary, such as the
+	// builtins of an engine, and such a dictionary always takes its lock
+	// even when the runtime believes it is single-threaded. A weakref
+	// callback can mark a dictionary shared from another thread while the
+	// owning VM resizes it, so every access here uses sync/atomic.
+	flags atomic.Uint32
+}
+
+const (
+	dictFlagShared = uint32(1) << 0
+	dictShiftBits  = 8
+	dictShiftMask  = uint32(3) << dictShiftBits
+)
+
+// IsShared reports whether the dictionary is reachable from several VMs.
+func (d *PyDict) IsShared() bool { return d.flags.Load()&dictFlagShared != 0 }
+
+// MarkShared records that the dictionary is reachable from several VMs.
+func (d *PyDict) MarkShared() { d.flags.Or(dictFlagShared) }
+
+// slotShift reports the sparse-index width: 0 uint8, 1 uint16, 2 uint32.
+func (d *PyDict) slotShift() uint8 { return uint8(d.flags.Load()>>dictShiftBits) & 3 }
+
+// clearSlotShift resets the sparse-index width, preserving the shared marker
+// against a concurrent MarkShared.
+func (d *PyDict) clearSlotShift() { d.flags.And(^dictShiftMask) }
+
+// setSlotShift records a non-zero sparse-index width, preserving the shared
+// marker against a concurrent MarkShared.
+func (d *PyDict) setSlotShift(v uint8) {
+	for {
+		old := d.flags.Load()
+		next := (old &^ dictShiftMask) | uint32(v)<<dictShiftBits
+		if next == old || d.flags.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 // PyCell wraps a shared mutable Value on the heap for closures and nonlocal variables.
@@ -1071,7 +1105,7 @@ func (d *PyDict) promoteSplitToCombined() {
 	d.initTable(max(count, 4))
 	// Materialize entries directly; if tableCap matches sk.Mask+1 we can copy
 	// pre-computed indices directly without probing.
-	if int(d.mask)+1 == tableCap && d.indexShift == 0 && cap(d.Entries) >= count {
+	if int(d.mask)+1 == tableCap && d.slotShift() == 0 && cap(d.Entries) >= count {
 		entries := d.Entries[:count]
 		for i := range count {
 			entries[i] = DictEntry{
@@ -3634,7 +3668,7 @@ func (d *PyDict) initTable(minEntries int) {
 		b := &smallDictBacking{}
 		d.indices = b.indices[:]
 		d.mask = 7
-		d.indexShift = 0
+		d.clearSlotShift()
 		if cap(d.Entries) < len(b.entries) {
 			d.Entries = b.entries[:0]
 		}
@@ -3645,12 +3679,12 @@ func (d *PyDict) initTable(minEntries int) {
 			d.Entries = entries[:0]
 			d.indices = indices
 			d.mask = 15
-			d.indexShift = 0
+			d.clearSlotShift()
 		} else {
 			b := &dict16Backing{}
 			d.indices = b.indices[:]
 			d.mask = 15
-			d.indexShift = 0
+			d.clearSlotShift()
 			if cap(d.Entries) < Dict16EntryCap {
 				d.Entries = b.entries[:0]
 			}
@@ -3660,7 +3694,7 @@ func (d *PyDict) initTable(minEntries int) {
 		b := &dict32Backing{}
 		d.indices = b.indices[:]
 		d.mask = 31
-		d.indexShift = 0
+		d.clearSlotShift()
 		if cap(d.Entries) < Dict32EntryCap {
 			d.Entries = b.entries[:0]
 		}
@@ -3668,7 +3702,7 @@ func (d *PyDict) initTable(minEntries int) {
 		d.Header.Flags &^= FlagEphemeralDict | FlagEphemeralFrameDict
 		d.indices = make([]byte, int(tableCap)<<shift)
 		d.mask = tableCap - 1
-		d.indexShift = shift
+		d.setSlotShift(shift)
 		maxDense := int(tableCap) * 2 / 3
 		if cap(d.Entries) < maxDense {
 			d.Entries = make([]DictEntry, 0, maxDense)
@@ -3732,7 +3766,7 @@ func (d *PyDict) ReserveExact(n int) {
 	d.Header.Flags &^= FlagEphemeralDict | FlagEphemeralFrameDict
 	d.indices = make([]byte, int(tableCap)<<shift)
 	d.mask = tableCap - 1
-	d.indexShift = shift
+	d.setSlotShift(shift)
 	if cap(d.Entries) < n {
 		d.Entries = make([]DictEntry, 0, n)
 	}
@@ -3742,40 +3776,54 @@ func (d *PyDict) ReserveExact(n int) {
 }
 
 func (d *PyDict) readIndex(slot uint32) uint32 {
-	switch d.indexShift {
-	case 0:
+	// A table of at most 256 slots always uses byte indices (shift 0), and
+	// mask is tableCap-1, so the plain mask field distinguishes the byte
+	// case without an atomic load on this hot path.
+	if d.mask <= 255 {
 		return uint32(d.indices[slot])
-	case 1:
+	}
+	return d.readWideIndex(slot)
+}
+
+//go:noinline
+func (d *PyDict) readWideIndex(slot uint32) uint32 {
+	if d.slotShift() == 1 {
 		off := slot << 1
 		return uint32(d.indices[off]) | (uint32(d.indices[off+1]) << 8)
-	default:
-		off := slot << 2
-		return uint32(d.indices[off]) |
-			(uint32(d.indices[off+1]) << 8) |
-			(uint32(d.indices[off+2]) << 16) |
-			(uint32(d.indices[off+3]) << 24)
 	}
+	off := slot << 2
+	return uint32(d.indices[off]) |
+		(uint32(d.indices[off+1]) << 8) |
+		(uint32(d.indices[off+2]) << 16) |
+		(uint32(d.indices[off+3]) << 24)
 }
 
 func (d *PyDict) writeIndex(slot uint32, val uint32) {
-	switch d.indexShift {
-	case 0:
+	// See readIndex: mask <= 255 means byte-wide indices.
+	if d.mask <= 255 {
 		d.indices[slot] = uint8(val)
-	case 1:
+		return
+	}
+	d.writeWideIndex(slot, val)
+}
+
+//go:noinline
+func (d *PyDict) writeWideIndex(slot uint32, val uint32) {
+	if d.slotShift() == 1 {
 		off := slot << 1
 		d.indices[off] = uint8(val)
 		d.indices[off+1] = uint8(val >> 8)
-	default:
-		off := slot << 2
-		d.indices[off] = uint8(val)
-		d.indices[off+1] = uint8(val >> 8)
-		d.indices[off+2] = uint8(val >> 16)
-		d.indices[off+3] = uint8(val >> 24)
+		return
 	}
+	off := slot << 2
+	d.indices[off] = uint8(val)
+	d.indices[off+1] = uint8(val >> 8)
+	d.indices[off+2] = uint8(val >> 16)
+	d.indices[off+3] = uint8(val >> 24)
 }
 
 func (d *PyDict) maxIndexValue() int {
-	switch d.indexShift {
+	switch d.slotShift() {
 	case 0:
 		return 0xFF
 	case 1:
@@ -3818,7 +3866,7 @@ func (d *PyDict) resize(minEntries int) {
 		d.indices = make([]byte, int(tableCap)<<shift)
 	}
 	d.mask = tableCap - 1
-	d.indexShift = shift
+	d.setSlotShift(shift)
 	d.used = 0
 	d.filled = 0
 
@@ -3862,7 +3910,7 @@ func (d *PyDict) IsSmallInline() bool {
 // heap-allocating backing slices. Pooled structs arrive cleared via ResetForPool.
 func (d *PyDict) InitSmallInlineTable() {
 	d.mask = 7
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.used = 0
 	d.filled = 0
 	d.Entries = d.Entries[:0]
@@ -3879,7 +3927,7 @@ func (d *PyDict) ResetForPool() {
 	d.mask = 7
 	d.used = 0
 	d.filled = 0
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.VersionTag = 0
 	d.Header.Flags &^= FlagEphemeralDict | FlagEphemeralFrameDict
 }
@@ -3894,7 +3942,7 @@ func (d *PyDict) IsMediumPoolable() bool {
 // Pooled tables arrive cleared via ResetMediumForPool.
 func (d *PyDict) InitMediumTable() {
 	d.mask = 31
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.used = 0
 	d.filled = 0
 	d.Entries = d.Entries[:0]
@@ -3910,7 +3958,7 @@ func (d *PyDict) ResetMediumForPool() {
 	d.mask = 0
 	d.used = 0
 	d.filled = 0
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.VersionTag = 0
 	d.Header.Flags &^= FlagEphemeralDict | FlagEphemeralFrameDict
 }
@@ -3930,7 +3978,7 @@ func (d *PyDict) IsDict16Poolable() bool {
 // Pooled tables arrive cleared via ResetDict16ForPool.
 func (d *PyDict) InitDict16Table() {
 	d.mask = 15
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.used = 0
 	d.filled = 0
 	d.Entries = d.Entries[:0]
@@ -3950,7 +3998,7 @@ func (d *PyDict) ResetDict16ForPool() {
 	d.mask = 0
 	d.used = 0
 	d.filled = 0
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.VersionTag = 0
 	d.Header.Flags &^= FlagEphemeralDict | FlagEphemeralFrameDict
 }
@@ -3969,7 +4017,7 @@ func (d *PyDict) IsDict32Poolable() bool {
 // Pooled tables arrive cleared via ResetDict32ForPool.
 func (d *PyDict) InitDict32Table() {
 	d.mask = 31
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.used = 0
 	d.filled = 0
 	d.Entries = d.Entries[:0]
@@ -3988,7 +4036,7 @@ func (d *PyDict) ResetDict32ForPool() {
 	d.mask = 0
 	d.used = 0
 	d.filled = 0
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.VersionTag = 0
 	d.Header.Flags &^= FlagEphemeralDict | FlagEphemeralFrameDict
 }
@@ -4011,7 +4059,12 @@ var ReleaseDictTable16Hook func(entries []DictEntry, indices []byte)
 // the mutex is skipped entirely: the hot loop reads globals and builtins on
 // every instruction and the read/write lock shows up in profiles there.
 func (d *PyDict) lockDict() bool {
-	if !d.Shared && !MultiThreadedFlag.Load() {
+	return d.lockDictSlow()
+}
+
+//go:noinline
+func (d *PyDict) lockDictSlow() bool {
+	if !d.IsShared() && !MultiThreadedFlag.Load() {
 		return false
 	}
 	d.mu.Lock()
@@ -4020,7 +4073,7 @@ func (d *PyDict) lockDict() bool {
 
 // rlockDict takes the dictionary read lock when the runtime is multi-threaded.
 func (d *PyDict) rlockDict() bool {
-	if !d.Shared && !MultiThreadedFlag.Load() {
+	if !d.IsShared() && !MultiThreadedFlag.Load() {
 		return false
 	}
 	d.mu.RLock()
@@ -4135,7 +4188,7 @@ func (d *PyDict) setLocked(key, value Value) {
 			d.initTable(4)
 		}
 	}
-	if d.mask == 7 && d.indexShift == 0 {
+	if d.mask == 7 && d.slotShift() == 0 {
 		for i := range d.Entries {
 			e := &d.Entries[i]
 			if e.Active && (e.Key == key || dictKeyEqual(e.Key, key)) {
@@ -4154,7 +4207,7 @@ func (d *PyDict) setLocked(key, value Value) {
 	slot := h & mask
 	insertSlot := -1
 
-	if d.indexShift == 0 {
+	if d.slotShift() == 0 {
 		for {
 			raw := d.indices[slot]
 			if raw == dictIndexEmpty {
@@ -4242,7 +4295,7 @@ func (d *PyDict) setLocked(key, value Value) {
 func (d *PyDict) putUniqueHashed(key, value Value, h uint32) {
 	mask := d.mask
 	slot := h & mask
-	if d.indexShift == 0 {
+	if d.slotShift() == 0 {
 		for d.indices[slot] != dictIndexEmpty {
 			slot = (slot + 1) & mask
 		}
@@ -4298,7 +4351,7 @@ func (d *PyDict) PutNewHashed(key, value Value, h uint32) {
 		mask = d.mask
 		slot = h & mask
 	}
-	if d.indexShift == 0 {
+	if d.slotShift() == 0 {
 		for {
 			raw := d.indices[slot]
 			if raw == dictIndexEmpty {
@@ -4374,7 +4427,7 @@ func InitArenaDict(d *PyDict, capHint int, entries []DictEntry) {
 			clear(d.indices)
 			d.Entries = pooledEntries[:0]
 			d.mask = tableCap - 1
-			d.indexShift = 0
+			d.clearSlotShift()
 			d.VersionTag = 1
 			return
 		}
@@ -4383,7 +4436,7 @@ func InitArenaDict(d *PyDict, capHint int, entries []DictEntry) {
 		d.indices = make([]byte, int(tableCap))
 	}
 	d.mask = tableCap - 1
-	d.indexShift = 0
+	d.clearSlotShift()
 	d.Entries = entries[:0]
 	d.VersionTag = 1
 }
@@ -4413,7 +4466,7 @@ func (d *PyDict) GetWithSlot(key Value) (Value, int, bool) {
 
 // GetWithSlotHint checks the cached slot index first before falling back to full lookup.
 func (d *PyDict) GetWithSlotHint(key Value, slotHint int) (Value, int, bool) {
-	if !d.Shared && !MultiThreadedFlag.Load() && d.Live == nil && d.split == nil &&
+	if !d.IsShared() && !MultiThreadedFlag.Load() && d.Live == nil && d.split == nil &&
 		slotHint >= 0 && slotHint < len(d.Entries) {
 		e := &d.Entries[slotHint]
 		if e.Active && e.Key == key {
@@ -4449,7 +4502,7 @@ func (d *PyDict) GetWithSlotHint(key Value, slotHint int) (Value, int, bool) {
 // single-threaded, non-split, and non-live, falling back to Set otherwise.
 // Returns the resolved slot index (or -1 if unavailable).
 func (d *PyDict) SetWithSlotHint(key, value Value, slotHint int) int {
-	if !d.Shared && !MultiThreadedFlag.Load() && d.Live == nil && d.split == nil &&
+	if !d.IsShared() && !MultiThreadedFlag.Load() && d.Live == nil && d.split == nil &&
 		slotHint >= 0 && slotHint < len(d.Entries) {
 		e := &d.Entries[slotHint]
 		if e.Active && e.Key == key {
@@ -4478,7 +4531,7 @@ func (d *PyDict) getWithSlotLocked(key Value) (Value, int, bool) {
 		}
 		return NoneVal(), -1, false
 	}
-	if d.mask == 7 && d.indexShift == 0 {
+	if d.mask == 7 && d.slotShift() == 0 {
 		for i := range d.Entries {
 			e := &d.Entries[i]
 			if e.Active && (e.Key == key || dictKeyEqual(e.Key, key)) {
@@ -4492,7 +4545,7 @@ func (d *PyDict) getWithSlotLocked(key Value) (Value, int, bool) {
 	mask := d.mask
 	slot := h & mask
 
-	if d.indexShift == 0 {
+	if d.slotShift() == 0 {
 		for {
 			raw := d.indices[slot]
 			if raw == dictIndexEmpty {
@@ -4535,7 +4588,7 @@ func (d *PyDict) getLocked(key Value) (Value, bool) {
 		}
 		return NoneVal(), false
 	}
-	if d.mask == 7 && d.indexShift == 0 {
+	if d.mask == 7 && d.slotShift() == 0 {
 		for i := range d.Entries {
 			e := &d.Entries[i]
 			if e.Active && (e.Key == key || dictKeyEqual(e.Key, key)) {
@@ -4549,7 +4602,7 @@ func (d *PyDict) getLocked(key Value) (Value, bool) {
 	mask := d.mask
 	slot := h & mask
 
-	if d.indexShift == 0 {
+	if d.slotShift() == 0 {
 		for {
 			raw := d.indices[slot]
 			if raw == dictIndexEmpty {
@@ -4674,7 +4727,7 @@ func (d *PyDict) SetDefault(key, defVal Value) Value {
 	mask := d.mask
 	slot := h & mask
 	insertSlot := -1
-	if d.indexShift == 0 {
+	if d.slotShift() == 0 {
 		for {
 			raw := d.indices[slot]
 			if raw == dictIndexEmpty {
@@ -5215,7 +5268,7 @@ func NewFrozenSetFromDict(d *PyDict) Value {
 	if d.Len() == 0 && emptyFrozenSetSingleton != nil {
 		return emptyFrozenSetVal()
 	}
-	if d.Live == nil && !d.Shared && !setRaceEnabled && !MultiThreadedFlag.Load() {
+	if d.Live == nil && !d.IsShared() && !setRaceEnabled && !MultiThreadedFlag.Load() {
 		s := &PySet{
 			Header: ObjectHeader{Kind: KindSet, Type: FrozenSetType},
 		}
@@ -5252,7 +5305,7 @@ func SetVal(s *PySet) Value {
 // tombstone-free concrete dicts and a pre-sized PutNewHashed compaction path
 // when tombstones are present.
 func (d *PyDict) Copy() *PyDict {
-	if d.Live == nil && !d.Shared && !MultiThreadedFlag.Load() {
+	if d.Live == nil && !d.IsShared() && !MultiThreadedFlag.Load() {
 		if len(d.Entries) == 0 {
 			if sp := d.split; sp != nil {
 				sk := sp.keys
@@ -5284,22 +5337,23 @@ func (d *PyDict) Copy() *PyDict {
 				newD.used = d.used
 				newD.filled = d.filled
 				newD.mask = d.mask
-				newD.indexShift = d.indexShift
+				newD.setSlotShift(d.slotShift())
 				return newD
 			}
 			entries := make([]DictEntry, len(d.Entries), cap(d.Entries))
 			copy(entries, d.Entries)
 			indices := make([]byte, len(d.indices))
 			copy(indices, d.indices)
-			return &PyDict{
-				Header:     ObjectHeader{Kind: KindDict, Type: DictType},
-				Entries:    entries,
-				indices:    indices,
-				used:       d.used,
-				filled:     d.filled,
-				mask:       d.mask,
-				indexShift: d.indexShift,
+			copied := &PyDict{
+				Header:  ObjectHeader{Kind: KindDict, Type: DictType},
+				Entries: entries,
+				indices: indices,
+				used:    d.used,
+				filled:  d.filled,
+				mask:    d.mask,
 			}
+			copied.setSlotShift(d.slotShift())
+			return copied
 		}
 		var newD *PyDict
 		if d.used <= 5 {
@@ -5329,7 +5383,7 @@ func (d *PyDict) UpdateFromDict(other *PyDict) {
 	if other == d {
 		return
 	}
-	if d.Live == nil && other.Live == nil && !d.Shared && !other.Shared && !MultiThreadedFlag.Load() {
+	if d.Live == nil && other.Live == nil && !d.IsShared() && !other.IsShared() && !MultiThreadedFlag.Load() {
 		if other.used == 0 {
 			return
 		}
@@ -5367,7 +5421,7 @@ func (d *PyDict) UpdateFromDict(other *PyDict) {
 // NewSetFromDict creates a new PySet containing the keys of d, using a pre-sized
 // putUniqueHashed fast path for concrete single-threaded non-live dicts.
 func NewSetFromDict(d *PyDict) Value {
-	if d.Live == nil && !d.Shared && !setRaceEnabled && !MultiThreadedFlag.Load() {
+	if d.Live == nil && !d.IsShared() && !setRaceEnabled && !MultiThreadedFlag.Load() {
 		s := &PySet{
 			Header: ObjectHeader{Kind: KindSet, Type: SetType},
 		}
@@ -7192,7 +7246,7 @@ func (d *PyDict) ForEachActive(fn func(key, value Value) bool) {
 		}
 		return
 	}
-	if d.Shared || MultiThreadedFlag.Load() {
+	if d.IsShared() || MultiThreadedFlag.Load() {
 		for _, e := range d.ActiveEntries() {
 			if !fn(e.Key, e.Value) {
 				return
@@ -7232,7 +7286,7 @@ func (d *PyDict) ForEachActiveErr(fn func(key, value Value) error) error {
 		}
 		return nil
 	}
-	if d.Shared || MultiThreadedFlag.Load() {
+	if d.IsShared() || MultiThreadedFlag.Load() {
 		for _, e := range d.ActiveEntries() {
 			if err := fn(e.Key, e.Value); err != nil {
 				return err

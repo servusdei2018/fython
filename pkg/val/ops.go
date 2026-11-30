@@ -2184,7 +2184,7 @@ func BitOr(ctx *ExecContext, a, b Value) Value {
 		db := b.AsDict()
 		merged := NewDictVal(da.Len() + db.Len())
 		md := merged.AsDict()
-		if da.Live == nil && db.Live == nil && !da.Shared && !db.Shared && !MultiThreadedFlag.Load() {
+		if da.Live == nil && db.Live == nil && !da.IsShared() && !db.IsShared() && !MultiThreadedFlag.Load() {
 			if sp := da.split; sp != nil {
 				sk := sp.keys
 				for i := range sk.Count {

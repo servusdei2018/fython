@@ -111,7 +111,7 @@ func dictViewContains(ctx *ExecContext, dv *PyDictView, item Value) bool {
 	default: // DictViewValues
 		// Snapshot values under lock only when concurrent; otherwise scan live entries
 		// without holding locks across Python __eq__ callbacks.
-		if d.Live != nil || d.Shared || MultiThreadedFlag.Load() {
+		if d.Live != nil || d.IsShared() || MultiThreadedFlag.Load() {
 			for _, v := range d.Values() {
 				if dictViewElemEqual(ctx, v, item) {
 					return true
