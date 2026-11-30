@@ -2686,8 +2686,23 @@ func isSafeScalarKeyConst(v val.Value) bool {
 }
 
 func computeVarKWSafe(co *CodeObject) bool {
-	if co.VarKWIdx < 0 || co.VarKWIdx >= 256 || co.IsGenerator || co.IsCoroutine || co.IsAsyncGenerator || co.HasCells || len(co.Code) == 0 {
+	if co.VarKWIdx < 0 || co.VarKWIdx >= 256 || co.IsGenerator || co.IsCoroutine || co.IsAsyncGenerator || len(co.Code) == 0 {
 		return false
+	}
+	// A **kwargs parameter captured by a nested scope is moved into a cell and
+	// reached through OP_LOAD_DEREF, which the plain local-slot scan below does
+	// not model, so such functions stay unsafe. A function may otherwise freely
+	// use cells (closure captures of unrelated locals).
+	if co.HasCells && co.VarKWIdx < len(co.ParamNames) {
+		kwname := co.ParamNames[co.VarKWIdx].AsString()
+		if len(kwname) >= 2 && kwname[0] == '*' && kwname[1] == '*' {
+			kwname = kwname[2:]
+		}
+		for _, cv := range co.CellVars {
+			if cv.StringEquals(kwname) {
+				return false
+			}
+		}
 	}
 	n := len(co.Code)
 	isJumpTarget := make([]bool, n+1)
@@ -2721,7 +2736,17 @@ func computeVarKWSafe(co *CodeObject) bool {
 			if bx == kwIdx {
 				return false
 			}
-		case OP_LOAD_FAST_2, OP_STORE_LOAD_FAST:
+		case OP_LOAD_FAST_2:
+			// Fused two-local load: the top-loaded local (uint8(inst)) is the
+			// next value consumed. Validate kwargs only when it is that top one.
+			if uint16(uint8(inst)) == kwIdx {
+				if !kwUseSafe(co, i, n, isJumpTarget) {
+					return false
+				}
+			} else if uint16(uint8(inst>>8)) == kwIdx {
+				return false
+			}
+		case OP_STORE_LOAD_FAST:
 			if uint16(uint8(inst>>8)) == kwIdx || uint16(uint8(inst)) == kwIdx {
 				return false
 			}
@@ -2740,81 +2765,103 @@ func computeVarKWSafe(co *CodeObject) bool {
 			if bx != kwIdx {
 				continue
 			}
-			if i+1 >= n || isJumpTarget[i+1] {
-				return false
-			}
-			w1 := co.Code[i+1]
-			op1 := DecodeOpcode(w1)
-			switch op1 {
-			case OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE, OP_POP_TOP, OP_UNARY_NOT:
-				continue
-			case OP_LOAD_CONST:
-				cIdx := int(DecodeArgBx(w1))
-				if i+2 < n && !isJumpTarget[i+2] && DecodeOpcode(co.Code[i+2]) == OP_BINARY_SUBSCR &&
-					cIdx < len(co.Consts) && isSafeScalarKeyConst(co.Consts[cIdx]) {
-					continue
-				}
-			case OP_COMPARE_OP:
-				cmpOp := DecodeArgA(w1)
-				if (cmpOp == CMP_IN || cmpOp == CMP_NOT_IN) && i > 0 && !isJumpTarget[i] &&
-					DecodeOpcode(co.Code[i-1]) == OP_LOAD_CONST {
-					cIdx := int(DecodeArgBx(co.Code[i-1]))
-					if cIdx < len(co.Consts) && isSafeScalarKeyConst(co.Consts[cIdx]) {
-						continue
-					}
-				}
-			case OP_CALL_FUNCTION_EX:
-				if DecodeArgA(w1) == 1 {
-					continue
-				}
-				return false
-			case OP_BUILD_MAP_UNPACK:
-				if i+2 < n && !isJumpTarget[i+2] && DecodeOpcode(co.Code[i+2]) == OP_CALL_FUNCTION_EX && DecodeArgA(co.Code[i+2]) == 1 {
-					continue
-				}
-				return false
-			}
-			if i > 0 && !isJumpTarget[i] && DecodeOpcode(co.Code[i-1]) == OP_LOAD_GLOBAL {
-				gIdx := int(DecodeArgBx(co.Code[i-1]))
-				if gIdx < len(co.Consts) && co.Consts[gIdx].StringEquals("len") && op1 == OP_CALL && DecodeArgA(w1) == 1 {
-					continue
-				}
-			}
-			depth := 0
-			safe := false
-			limit := min(n, i+12)
-			for k := i + 1; k < limit; k++ {
-				if isJumpTarget[k] {
-					break
-				}
-				wk := co.Code[k]
-				opk := DecodeOpcode(wk)
-				if opk == OP_CALL_METHOD_PIC || opk == OP_CALL_METHOD_DESCR || opk == OP_CALL_METHOD_DESCR_FAST {
-					argc := int(DecodeArgA(wk))
-					if depth == argc {
-						mIdx := int(DecodeArgBx(wk))
-						if mIdx < len(co.Consts) {
-							mName := co.Consts[mIdx]
-							if mName.StringEquals("get") || mName.StringEquals("pop") || mName.StringEquals("__contains__") || mName.StringEquals("__len__") {
-								safe = true
-							}
-						}
-					}
-					break
-				}
-				switch opk {
-				case OP_LOAD_FAST, OP_LOAD_CONST, OP_LOAD_GLOBAL, OP_LOAD_DEREF:
-					depth++
-				default:
-					k = limit
-				}
-			}
-			if !safe {
+			if !kwUseSafe(co, i, n, isJumpTarget) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// kwUseSafe reports whether the kwargs local loaded at code index i is consumed
+// only by provably non-escaping operations (truthiness, safe-scalar subscript,
+// safe-scalar membership, len(), get()/pop(), or immediate **forwarding). A
+// leading OP_NOP (a fused-load placeholder) is skipped. The scan stops at any
+// jump target or exception edge so a value live across control flow is rejected.
+func kwUseSafe(co *CodeObject, i, n int, isJumpTarget []bool) bool {
+	j := i + 1
+	if j >= n || isJumpTarget[j] {
+		return false
+	}
+	if DecodeOpcode(co.Code[j]) == OP_NOP {
+		j++
+		if j >= n || isJumpTarget[j] {
+			return false
+		}
+	}
+	w1 := co.Code[j]
+	op1 := DecodeOpcode(w1)
+	switch op1 {
+	case OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE, OP_POP_TOP, OP_UNARY_NOT:
+		return true
+	case OP_LOAD_CONST:
+		cIdx := int(DecodeArgBx(w1))
+		if j+1 < n && !isJumpTarget[j+1] && DecodeOpcode(co.Code[j+1]) == OP_BINARY_SUBSCR &&
+			cIdx < len(co.Consts) && isSafeScalarKeyConst(co.Consts[cIdx]) {
+			return true
+		}
+	case OP_COMPARE_OP:
+		cmpOp := DecodeArgA(w1)
+		if (cmpOp == CMP_IN || cmpOp == CMP_NOT_IN) && i > 0 && !isJumpTarget[i] &&
+			DecodeOpcode(co.Code[i-1]) == OP_LOAD_CONST {
+			cIdx := int(DecodeArgBx(co.Code[i-1]))
+			if cIdx < len(co.Consts) && isSafeScalarKeyConst(co.Consts[cIdx]) {
+				return true
+			}
+		}
+	case OP_CALL_FUNCTION_EX:
+		return DecodeArgA(w1) == 1
+	case OP_BUILD_MAP_UNPACK:
+		if j+1 < n && !isJumpTarget[j+1] && DecodeOpcode(co.Code[j+1]) == OP_CALL_FUNCTION_EX && DecodeArgA(co.Code[j+1]) == 1 {
+			return true
+		}
+		return false
+	}
+	if i > 0 && !isJumpTarget[i] && DecodeOpcode(co.Code[i-1]) == OP_LOAD_GLOBAL {
+		gIdx := int(DecodeArgBx(co.Code[i-1]))
+		if gIdx < len(co.Consts) && co.Consts[gIdx].StringEquals("len") && op1 == OP_CALL && DecodeArgA(w1) == 1 {
+			return true
+		}
+	}
+	return kwMethodUseSafe(co, j, n, isJumpTarget)
+}
+
+// kwMethodUseSafe scans forward from start for a dict method call whose receiver
+// is the kwargs value already on the stack, accepting only the read-only
+// accessor set {get, pop, __contains__, __len__}. Loads pushed in between count
+// toward the call's argc; any other opcode aborts the scan.
+func kwMethodUseSafe(co *CodeObject, start, n int, isJumpTarget []bool) bool {
+	depth := 0
+	limit := min(n, start+12)
+	for k := start; k < limit; k++ {
+		if isJumpTarget[k] {
+			return false
+		}
+		wk := co.Code[k]
+		opk := DecodeOpcode(wk)
+		if opk == OP_NOP {
+			continue
+		}
+		if opk == OP_CALL_METHOD_PIC || opk == OP_CALL_METHOD_DESCR || opk == OP_CALL_METHOD_DESCR_FAST {
+			if depth == int(DecodeArgA(wk)) {
+				mIdx := int(DecodeArgBx(wk))
+				if mIdx < len(co.Consts) {
+					mName := co.Consts[mIdx]
+					if mName.StringEquals("get") || mName.StringEquals("pop") || mName.StringEquals("__contains__") || mName.StringEquals("__len__") {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		switch opk {
+		case OP_LOAD_FAST, OP_LOAD_CONST, OP_LOAD_GLOBAL, OP_LOAD_DEREF:
+			depth++
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // computeLocalDictSafe marks BUILD_MAP sites whose result flows through a
