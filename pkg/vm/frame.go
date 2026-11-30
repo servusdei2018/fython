@@ -424,6 +424,10 @@ func (co *CodeObject) publish(code []uint32) {
 //go:noinline
 func reloadCode(co *CodeObject, cache *VMCodeCache, gen int32) []uint32 {
 	newStream := co.Active()
+	// prevLen is the instruction length the paged kw-split tables were last
+	// sized against. The paged representation no longer tracks a flat length,
+	// so a changed stream length is detected against the previous code window.
+	prevLen := cache.codeLen
 	if cache.privateActive && len(cache.active) == len(newStream) {
 		priv := make([]uint32, len(newStream))
 		copy(priv, newStream)
@@ -503,11 +507,11 @@ func reloadCode(co *CodeObject, cache *VMCodeCache, gen int32) []uint32 {
 	cache.codeLen = len(newStream)
 	cache.privateActive = false
 	cache.regEntryInstalled = false
-	if len(cache.dictKwSplit) > 0 && len(cache.dictKwSplit) != len(newStream) {
-		cache.dictKwSplit = nil
-	}
-	if len(cache.callKwSplit) > 0 && len(cache.callKwSplit) != len(newStream) {
-		cache.callKwSplit = nil
+	// A changed stream length can shift the IP a cached split key belongs to,
+	// so drop both tables and let them repopulate lazily.
+	if prevLen != len(newStream) {
+		cache.dictKwSplit.reset()
+		cache.callKwSplit.reset()
 	}
 	if rc := co.regCode.Load(); rc != nil {
 		cache.installRegEntry(rc)
@@ -603,6 +607,101 @@ type inlineSite struct {
 	Fn        *val.PyFunction
 	IPMap     []uint16
 }
+
+// pagedTable backs a sparse per-IP side table with a fixed-chunk page
+// directory. Only the pages that are actually touched are allocated, so a code
+// object that populates a handful of instruction offsets never pays for a
+// table sized to its whole instruction stream.
+//
+// Each page is an independently allocated *[pagedPICSize]T, so growing the
+// outer directory never relocates an existing page: every *T handed out by
+// ensure/get stays pointer-stable for the lifetime of the VMCodeCache, which is
+// what the out-of-line PIC helpers rely on.
+//
+// pagedTable is deliberately exactly one slice header (24 bytes). Swapping it
+// in for a []T field therefore leaves unsafe.Sizeof(VMCodeCache) and every
+// field offset -- and hence the two byte-identical hot dispatch loops -- unchanged.
+type pagedTable[T any] struct {
+	pages []*[pagedPICSize]T
+}
+
+const (
+	pagedPICShift = 5
+	pagedPICSize  = 1 << pagedPICShift
+	pagedPICMask  = pagedPICSize - 1
+)
+
+// pagedTable must stay the same width as the []T it replaces, otherwise
+// VMCodeCache field offsets would shift and the two byte-identical hot dispatch
+// loops would change. This compile-time assertion pins that invariant.
+var (
+	_ [unsafe.Sizeof([]int(nil)) - unsafe.Sizeof(pagedTable[int]{})]byte
+	_ [unsafe.Sizeof(pagedTable[int]{}) - unsafe.Sizeof([]int(nil))]byte
+)
+
+// get returns the entry for ip without allocating. It reports nil when ip is
+// negative or its page has never been touched, so a cold miss never faults in
+// memory.
+func (p *pagedTable[T]) get(ip int) *T {
+	if ip < 0 {
+		return nil
+	}
+	idx := uint(ip) >> pagedPICShift
+	if idx >= uint(len(p.pages)) {
+		return nil
+	}
+	pg := p.pages[idx]
+	if pg == nil {
+		return nil
+	}
+	return &pg[uint(ip)&pagedPICMask]
+}
+
+// ensure returns the entry for ip, allocating its page on first touch. Growth
+// is out of line so the calling helpers stay small; existing pages are never
+// relocated, so previously returned pointers stay valid.
+func (p *pagedTable[T]) ensure(ip int) *T {
+	if ip < 0 {
+		return nil
+	}
+	idx := uint(ip) >> pagedPICShift
+	if idx < uint(len(p.pages)) && p.pages[idx] != nil {
+		return &p.pages[idx][uint(ip)&pagedPICMask]
+	}
+	return p.grow(ip, idx)
+}
+
+//go:noinline
+func (p *pagedTable[T]) grow(ip int, idx uint) *T {
+	if idx >= uint(len(p.pages)) {
+		newPages := make([]*[pagedPICSize]T, idx+1)
+		copy(newPages, p.pages)
+		p.pages = newPages
+	}
+	pg := p.pages[idx]
+	if pg == nil {
+		pg = &[pagedPICSize]T{}
+		p.pages[idx] = pg
+	}
+	return &pg[uint(ip)&pagedPICMask]
+}
+
+// reset drops every page, matching the old `table = nil` invalidation.
+func (p *pagedTable[T]) reset() { p.pages = nil }
+
+// clearEntries zeroes every allocated entry in place, matching `clear(slice)`
+// while keeping the pages available for reuse.
+func (p *pagedTable[T]) clearEntries() {
+	var zero T
+	for _, pg := range p.pages {
+		if pg != nil {
+			for i := range pg {
+				pg[i] = zero
+			}
+		}
+	}
+}
+
 type VMCodeCache struct {
 	// owner is the VM this cache belongs to. It lets a code object publish
 	// its cache without carrying a VM pointer of its own.
@@ -613,13 +712,18 @@ type VMCodeCache struct {
 	attrPIC      [][4]AttrPICEntry
 	attrQueryPIC [][4]AttrQueryPICEntry
 	transitionIC []TransitionICEntry
-	kwPIC        [][2]KwPICEntry
+	// The following eight sparse side tables are paged because every one of
+	// their accesses lives outside VM.runLoopWithGlobals / VM.runRegLoop. The
+	// PIC slices that the dispatch loops read directly (ic, methodPIC,
+	// attrPIC, attrQueryPIC, transitionIC, inlineExpect, regIC, regAttrPIC,
+	// regMethodPIC) stay flat so both hot loops remain byte-identical.
+	kwPIC        pagedTable[[2]KwPICEntry]
 	inlineExpect []InlineExpectEntry
 	inlineConsts []val.Value
 	inlineSites  []inlineSite
-	constKeyMaps []ConstKeyMapTemplate
-	dictKwSplit  []*val.SplitDictKeys
-	callKwSplit  []*val.SplitDictKeys
+	constKeyMaps pagedTable[ConstKeyMapTemplate]
+	dictKwSplit  pagedTable[*val.SplitDictKeys]
+	callKwSplit  pagedTable[*val.SplitDictKeys]
 	// hotness counts how often this VM executed the code object. It is
 	// VM-local, so it never shares a cache line with another VM.
 	hotness uint32
@@ -633,9 +737,9 @@ type VMCodeCache struct {
 	streamGen           int32
 	privateActive       bool
 	tier2Done           uint8
-	attrQueryPICExt     [][4]AttrQueryPICEntry
-	setAttrIC           []setAttrICEntry
-	typeMethodPIC       [][4]typeMethodPICEntry
+	attrQueryPICExt     pagedTable[[4]AttrQueryPICEntry]
+	setAttrIC           pagedTable[setAttrICEntry]
+	typeMethodPIC       pagedTable[[4]typeMethodPICEntry]
 	buildTupleEphemeral []uint8 // 0=unknown, 1=no, 2=yes (keyed by buildTupleGen == streamGen)
 	buildTupleGen       int32
 	forIterUnpack       []uint8 // 0=unknown, 1=ineligible, 2..4=unpack count+1 (keyed by forIterUnpackGen == streamGen)
@@ -647,7 +751,7 @@ type VMCodeCache struct {
 	regIC               []ICSlot
 	regAttrPIC          [][4]AttrPICEntry
 	regMethodPIC        [][4]val.MethodPICEntry
-	regTransitionIC     []TransitionICEntry
+	regTransitionIC     pagedTable[TransitionICEntry]
 }
 
 // typeMethodPICEntry caches polymorphic module/type method resolutions lazily
@@ -659,15 +763,6 @@ type typeMethodPICEntry struct {
 	ExpectedVer uint64
 	ObjPtr      uint64
 	Bind        bool
-}
-
-func (c *VMCodeCache) ensureTypeMethodPIC() [][4]typeMethodPICEntry {
-	if len(c.typeMethodPIC) < len(c.ic) {
-		n := make([][4]typeMethodPICEntry, len(c.ic))
-		copy(n, c.typeMethodPIC)
-		c.typeMethodPIC = n
-	}
-	return c.typeMethodPIC
 }
 
 const (
@@ -684,15 +779,6 @@ type setAttrICEntry struct {
 	slotIdx       int32
 	nextShape     *val.Shape
 	isMemberDescr bool
-}
-
-func (c *VMCodeCache) ensureSetAttrIC() []setAttrICEntry {
-	if len(c.setAttrIC) < len(c.ic) {
-		n := make([]setAttrICEntry, len(c.ic))
-		copy(n, c.setAttrIC)
-		c.setAttrIC = n
-	}
-	return c.setAttrIC
 }
 
 func (c *VMCodeCache) ensureMethodPIC() [][4]val.MethodPICEntry {
@@ -720,15 +806,6 @@ func (c *VMCodeCache) ensureAttrQueryPIC() [][4]AttrQueryPICEntry {
 		c.attrQueryPIC = n
 	}
 	return c.attrQueryPIC
-}
-
-func (c *VMCodeCache) ensureAttrQueryPICExt() [][4]AttrQueryPICEntry {
-	if len(c.attrQueryPICExt) < len(c.ic) {
-		n := make([][4]AttrQueryPICEntry, len(c.ic))
-		copy(n, c.attrQueryPICExt)
-		c.attrQueryPICExt = n
-	}
-	return c.attrQueryPICExt
 }
 
 func (c *VMCodeCache) ensureTransitionIC() []TransitionICEntry {
@@ -767,33 +844,6 @@ func (c *VMCodeCache) findInlineSite(ip int) *inlineSite {
 		}
 	}
 	return nil
-}
-
-func (c *VMCodeCache) ensureConstKeyMaps(n int) []ConstKeyMapTemplate {
-	if len(c.constKeyMaps) < n {
-		nw := make([]ConstKeyMapTemplate, n)
-		copy(nw, c.constKeyMaps)
-		c.constKeyMaps = nw
-	}
-	return c.constKeyMaps
-}
-
-func (c *VMCodeCache) ensureDictKwSplit(n int) []*val.SplitDictKeys {
-	if len(c.dictKwSplit) < n {
-		nw := make([]*val.SplitDictKeys, n)
-		copy(nw, c.dictKwSplit)
-		c.dictKwSplit = nw
-	}
-	return c.dictKwSplit
-}
-
-func (c *VMCodeCache) ensureCallKwSplit(n int) []*val.SplitDictKeys {
-	if len(c.callKwSplit) < n {
-		nw := make([]*val.SplitDictKeys, n)
-		copy(nw, c.callKwSplit)
-		c.callKwSplit = nw
-	}
-	return c.callKwSplit
 }
 
 // quickenAt writes a quickened instruction word into this VM's private copy of
@@ -864,25 +914,6 @@ func (c *VMCodeCache) ensureRegMethodPIC(n int) [][4]val.MethodPICEntry {
 		c.regMethodPIC = nw
 	}
 	return c.regMethodPIC
-}
-
-func (c *VMCodeCache) ensureRegTransitionIC(n int) []TransitionICEntry {
-	if len(c.regTransitionIC) < n {
-		nw := make([]TransitionICEntry, n)
-		copy(nw, c.regTransitionIC)
-		c.regTransitionIC = nw
-	}
-	return c.regTransitionIC
-}
-
-// ensureKwPIC lazily allocates the OP_CALL_KW PIC slab for this code object.
-//
-//go:noinline
-func (c *VMCodeCache) ensureKwPIC(codeLen int) [][2]KwPICEntry {
-	if len(c.kwPIC) < codeLen {
-		c.kwPIC = make([][2]KwPICEntry, codeLen)
-	}
-	return c.kwPIC
 }
 
 // codeStream publishes the instruction slice that VMs execute for a code

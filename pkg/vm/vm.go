@@ -54,12 +54,12 @@ func (vm *VM) Run(code []uint32, consts []val.Value, numLocals int) (res val.Val
 		vm.rootCache.regIC = nil
 		vm.rootCache.regAttrPIC = nil
 		vm.rootCache.regMethodPIC = nil
-		vm.rootCache.regTransitionIC = nil
+		vm.rootCache.regTransitionIC.reset()
 		if len(vm.rootCache.ic) > 0 {
 			clear(vm.rootCache.ic)
 			clear(vm.rootCache.methodPIC)
 			clear(vm.rootCache.attrPIC)
-			clear(vm.rootCache.kwPIC)
+			vm.rootCache.kwPIC.clearEntries()
 		}
 	}
 	vm.rootCO.initStream()
@@ -911,8 +911,8 @@ func (vm *VM) buildSplitOrCombinedKwDict(extraKeys, extraVals []val.Value, calle
 	n := len(extraKeys)
 	if callerCache != nil && callerIP >= 0 && callerIP < len(callerCache.active) {
 		var sk *val.SplitDictKeys
-		if callerIP < len(callerCache.callKwSplit) {
-			sk = callerCache.callKwSplit[callerIP]
+		if p := callerCache.callKwSplit.get(callerIP); p != nil {
+			sk = *p
 		}
 		if sk != nil {
 			matched := sk.Count == n
@@ -939,7 +939,7 @@ func (vm *VM) buildSplitOrCombinedKwDict(extraKeys, extraVals []val.Value, calle
 			// fall back to a combined dict without replacing the cached slot.
 		} else {
 			if sk = buildSplitDictKeys(extraKeys); sk != nil {
-				callerCache.ensureCallKwSplit(len(callerCache.active))[callerIP] = sk
+				*callerCache.callKwSplit.ensure(callerIP) = sk
 				for i := range n {
 					v := extraVals[i]
 					val.ClearEphemeral(v)

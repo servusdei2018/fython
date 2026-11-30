@@ -1019,7 +1019,9 @@ func spliceInlineBody(vm *VM, st *loopState, guardIP int, guardOp Opcode, origCa
 	}
 	// Keep the ic-parallel invariant ip < len(ic): tail body and stub
 	// reuse the same index space as active, so extend ic and copy the
-	// original call entry to the stub for a faithful deopt.
+	// original call entry to the stub for a faithful deopt. Splicing only
+	// appends, so the flat dispatch-loop PIC slices just need to grow while
+	// the paged side tables fault in their new tail pages on first touch.
 	needIC := len(newActive)
 	if len(cache.ic) < needIC {
 		nic := make([]ICSlot, needIC)
@@ -1044,36 +1046,15 @@ func spliceInlineBody(vm *VM, st *loopState, guardIP int, guardOp Opcode, origCa
 		copy(n, cache.attrQueryPIC)
 		cache.attrQueryPIC = n
 	}
-	if len(cache.attrQueryPICExt) != 0 && len(cache.attrQueryPICExt) < needIC {
-		n := make([][4]AttrQueryPICEntry, needIC)
-		copy(n, cache.attrQueryPICExt)
-		cache.attrQueryPICExt = n
-	}
 	if len(cache.transitionIC) != 0 && len(cache.transitionIC) < needIC {
 		n := make([]TransitionICEntry, needIC)
 		copy(n, cache.transitionIC)
 		cache.transitionIC = n
 	}
-	if len(cache.kwPIC) != 0 && len(cache.kwPIC) < needIC {
-		n := make([][2]KwPICEntry, needIC)
-		copy(n, cache.kwPIC)
-		cache.kwPIC = n
-	}
-	if len(cache.constKeyMaps) != 0 && len(cache.constKeyMaps) < needIC {
-		n := make([]ConstKeyMapTemplate, needIC)
-		copy(n, cache.constKeyMaps)
-		cache.constKeyMaps = n
-	}
-	if len(cache.dictKwSplit) != 0 && len(cache.dictKwSplit) < needIC {
-		n := make([]*val.SplitDictKeys, needIC)
-		copy(n, cache.dictKwSplit)
-		cache.dictKwSplit = n
-	}
-	if len(cache.callKwSplit) != 0 && len(cache.callKwSplit) < needIC {
-		n := make([]*val.SplitDictKeys, needIC)
-		copy(n, cache.callKwSplit)
-		cache.callKwSplit = n
-	}
+	// The paged side tables (attrQueryPICExt, kwPIC, constKeyMaps, dictKwSplit,
+	// callKwSplit) need no resize: splicing is append-only, so every
+	// pre-existing IP keeps its page and the new tail IPs fault in fresh pages
+	// on first touch.
 	cache.active = newActive
 	cache.codePtr = unsafe.Pointer(unsafe.SliceData(newActive))
 	cache.codeLen = len(newActive)

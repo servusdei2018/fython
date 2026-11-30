@@ -2381,8 +2381,7 @@ func (vm *VM) regStoreAttrSlow(st *loopState, rc *RegCode, obj, attrName, v val.
 		if (instType.Flags & val.FlagCustomSetAttr) == 0 {
 			typeVer := instType.Version()
 			// Fast transitionIC check out-of-line (kept out of runRegLoop).
-			if !val.MultiThreadedFlag.Load() && uint(icIdx) < uint(len(st.cache.regTransitionIC)) {
-				tc := &st.cache.regTransitionIC[icIdx]
+			if tc := st.cache.regTransitionIC.get(icIdx); !val.MultiThreadedFlag.Load() && tc != nil {
 				if tc.OldShape == instObj.Shape && tc.TypeVer == typeVer && tc.NewShape != nil {
 					if instObj.ExtendBootstrapSlot(int(tc.SlotIdx), v) {
 						instObj.Shape = tc.NewShape
@@ -2422,8 +2421,7 @@ func (vm *VM) regStoreAttrSlow(st *loopState, rc *RegCode, obj, attrName, v val.
 					newShape := instObj.Shape
 					insertAttrPIC(&attrPIC[icIdx], newShape, slotIdx, typeVer)
 					if oldShape != nil && newShape != nil && newShape != oldShape {
-						transIC := st.cache.ensureRegTransitionIC(rc.numIC)
-						transIC[icIdx] = TransitionICEntry{
+						*st.cache.regTransitionIC.ensure(icIdx) = TransitionICEntry{
 							OldShape: oldShape,
 							NewShape: newShape,
 							TypeVer:  typeVer,

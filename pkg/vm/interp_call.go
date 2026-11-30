@@ -850,8 +850,8 @@ func (vm *VM) opCallDictKwFast(st *loopState, stack []val.Value, ip, newBase, re
 	}
 	vals := stack[newBase : newBase+kwCount]
 	var sk *val.SplitDictKeys
-	if ip < len(cache.dictKwSplit) {
-		sk = cache.dictKwSplit[ip]
+	if p := cache.dictKwSplit.get(ip); p != nil {
+		sk = *p
 	}
 	if sk != nil {
 		matched := sk.Count == kwCount
@@ -883,7 +883,7 @@ func (vm *VM) opCallDictKwFast(st *loopState, stack []val.Value, ip, newBase, re
 	if sk == nil {
 		return vm.buildCombinedDictFromKw(stack, vals, kwnames, retSP)
 	}
-	cache.ensureDictKwSplit(st.codeLen)[ip] = sk
+	*cache.dictKwSplit.ensure(ip) = sk
 	for i := range kwCount {
 		val.ClearEphemeral(vals[i])
 		val.DetachStringBuf(vals[i])
@@ -1018,8 +1018,7 @@ unwrapKw:
 
 		// Fast path: OP_CALL_KW PIC hit writes kwargs directly into callee slots with 0 allocations.
 		// Monomorphic entry routes directly into pushFrameFast without pushCalleeFrame overhead.
-		if ip < len(st.cache.kwPIC) {
-			pic := &st.cache.kwPIC[ip]
+		if pic := st.cache.kwPIC.get(ip); pic != nil {
 			if e := &pic[0]; e.TargetCo == callee && e.TargetFn == fn && e.TargetType == nil &&
 				e.PosCount == posCount && e.TotalArgs == totalArgs && e.DefaultsLen == len(fn.Defaults) &&
 				e.CalleeCache != nil && e.CalleeCache.owner == vm &&
@@ -1114,8 +1113,7 @@ unwrapKw:
 		cc := vm.cacheFor(callee)
 		if kwCount > 0 && kwCount <= 8 {
 			if entry, okPIC := buildKwPICEntry(callee, fn, nil, cc, posCount, totalArgs, kwnames); okPIC {
-				kwSlab := st.cache.ensureKwPIC(st.codeLen)
-				insertKwPICEntry(&kwSlab[ip], entry)
+				insertKwPICEntry(st.cache.kwPIC.ensure(ip), entry)
 			}
 		}
 		return vm.pushCalleeFrame(st, callee, fn, cc, newBase, retSP, nextSP, retIP)
@@ -1205,8 +1203,7 @@ unwrapKw:
 						totalInitArgs := totalArgs + 1
 						initPosCount := posCount + 1
 						// Fast path: OP_CALL_KW PIC hit for class instantiation + __init__(self, ...).
-						if ip < len(st.cache.kwPIC) {
-							pic := &st.cache.kwPIC[ip]
+						if pic := st.cache.kwPIC.get(ip); pic != nil {
 							for k := range 2 {
 								e := &pic[k]
 								if e.TargetType == tp && e.TypeVersion == tp.Version() &&
@@ -1267,8 +1264,7 @@ unwrapKw:
 						cc := vm.cacheFor(callee)
 						if kwCount > 0 && kwCount <= 8 {
 							if entry, okPIC := buildKwPICEntry(callee, initFunc, tp, cc, initPosCount, totalInitArgs, kwnames); okPIC {
-								kwSlab := st.cache.ensureKwPIC(st.codeLen)
-								insertKwPICEntry(&kwSlab[ip], entry)
+								insertKwPICEntry(st.cache.kwPIC.ensure(ip), entry)
 							}
 						}
 						vm.frames[st.frameIdx].initInstance = instObj
@@ -1978,10 +1974,7 @@ func (vm *VM) lookupAttrQueryPIC(st *loopState, ip int, obj, rawName val.Value, 
 	}
 	typeVer := tp.Version()
 	pic := &st.cache.ensureAttrQueryPIC()[ip]
-	var picExt *[4]AttrQueryPICEntry
-	if uint(ip) < uint(len(st.cache.attrQueryPICExt)) {
-		picExt = &st.cache.attrQueryPICExt[ip]
-	}
+	picExt := st.cache.attrQueryPICExt.get(ip)
 	probeAttrQuery := func(entries *[4]AttrQueryPICEntry, name val.Value) (val.Value, bool, bool, val.Value) {
 		for k := range 4 {
 			e := &entries[k]
@@ -2140,7 +2133,7 @@ func (vm *VM) lookupAttrQueryPIC(st *loopState, ip int, obj, rawName val.Value, 
 		pic[insertIdx] = newEntry
 		return res, found, true, interned
 	}
-	ext := &st.cache.ensureAttrQueryPICExt()[ip]
+	ext := st.cache.attrQueryPICExt.ensure(ip)
 	for k := range 4 {
 		if ext[k].Kind == attrQueryNone {
 			ext[k] = newEntry
@@ -2660,8 +2653,7 @@ func (vm *VM) opCallBoundNative(st *loopState, inst uint32, ip, sp int) (int, in
 				selfVer := instObj.Header.Type.Version()
 				nameVal := stack[retSP+1]
 				valArg := stack[retSP+2]
-				sicSlice := st.cache.ensureSetAttrIC()
-				sic := &sicSlice[ip]
+				sic := st.cache.setAttrIC.ensure(ip)
 				if sic.typeVer == selfVer && sic.name == nameVal {
 					if sic.isMemberDescr {
 						slotIdx := int(sic.slotIdx)
@@ -4290,8 +4282,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 			cc = entry.CalleeCache
 			found = true
 		} else {
-			if uint(ip) < uint(len(st.cache.typeMethodPIC)) {
-				tpic := &st.cache.typeMethodPIC[ip]
+			if tpic := st.cache.typeMethodPIC.get(ip); tpic != nil {
 				for k := range 4 {
 					if tpic[k].ObjPtr == modPtr && tpic[k].ExpectedVer == modVer && !tpic[k].Bind {
 						callable = tpic[k].CachedVal
@@ -4313,7 +4304,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 						cc = vm.fastCalleeCache(AsCodeObject(v.AsFunction().Code))
 					}
 					if entry.Kind == ICKindModuleAttr && entry.ExpectedAuxVer != modPtr {
-						tpic := &st.cache.ensureTypeMethodPIC()[ip]
+						tpic := st.cache.typeMethodPIC.ensure(ip)
 						recordTypeMethodPICMRU(tpic, typeMethodPICEntry{
 							CachedVal:   entry.CachedVal,
 							CalleeCache: entry.CalleeCache,
@@ -4391,8 +4382,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 			bind = entry.SlotIndex == 1
 			found = true
 		} else {
-			if uint(ip) < uint(len(st.cache.typeMethodPIC)) {
-				tpic := &st.cache.typeMethodPIC[ip]
+			if tpic := st.cache.typeMethodPIC.get(ip); tpic != nil {
 				for k := range 4 {
 					if tpic[k].ObjPtr == tpPtr && tpic[k].ExpectedVer == typeVer {
 						callable = tpic[k].CachedVal
@@ -4453,7 +4443,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 							bindFlag = 1
 						}
 						if entry.Kind == ICKindTypeMethod && entry.ExpectedAuxVer != tpPtr {
-							tpic := &st.cache.ensureTypeMethodPIC()[ip]
+							tpic := st.cache.typeMethodPIC.ensure(ip)
 							recordTypeMethodPICMRU(tpic, typeMethodPICEntry{
 								CachedVal:   entry.CachedVal,
 								CalleeCache: entry.CalleeCache,
@@ -4872,8 +4862,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 				pairKey |= 1
 			}
 			pairVer := typeVer ^ (thisVer*0x9e3779b97f4a7c15 + 1)
-			if uint(ip) < uint(len(st.cache.typeMethodPIC)) {
-				tpic := &st.cache.typeMethodPIC[ip]
+			if tpic := st.cache.typeMethodPIC.get(ip); tpic != nil {
 				for k := range 4 {
 					e := &tpic[k]
 					if e.ObjPtr == pairKey && e.ExpectedVer == pairVer {
@@ -4943,7 +4932,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 						}
 						// Promote to polymorphic PIC when monomorphic slot already holds a different pair.
 						if entry.Kind == ICKindSuperMethod && (entry.ExpectedTypeVer != typeVer || entry.ExpectedAuxVer != thisVer) {
-							tpic := &st.cache.ensureTypeMethodPIC()[ip]
+							tpic := st.cache.typeMethodPIC.ensure(ip)
 							if bind == 0 || (isClassSuper && bind == 2) || (!isClassSuper && bind == 1) {
 								recordTypeMethodPICMRU(tpic, typeMethodPICEntry{
 									CachedVal:   callable,

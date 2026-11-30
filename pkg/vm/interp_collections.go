@@ -1148,13 +1148,6 @@ func constKeyIsTemplateable(k val.Value) bool {
 	return false
 }
 
-func constKeyMapsFor(cache *VMCodeCache, n int) []ConstKeyMapTemplate {
-	if cache == nil {
-		return nil
-	}
-	return cache.ensureConstKeyMaps(n)
-}
-
 //go:noinline
 func (vm *VM) opBuildConstKeyMap(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
@@ -1170,11 +1163,8 @@ func (vm *VM) opBuildConstKeyMap(st *loopState, inst uint32, ip, sp int) (int, i
 	base := sp - 1 - count
 	cache := st.cache
 	var tmpl *ConstKeyMapTemplate
-	if cache != nil && !val.MultiThreadedFlag.Load() {
-		maps := constKeyMapsFor(cache, st.codeLen)
-		if ip >= 0 && ip < len(maps) {
-			tmpl = &maps[ip]
-		}
+	if cache != nil && !val.MultiThreadedFlag.Load() && ip >= 0 && ip < st.codeLen {
+		tmpl = cache.constKeyMaps.ensure(ip)
 	}
 	// O(1) hot path: constant tuple identity guarantees keys are unchanged,
 	// templateable, and duplicate-free without re-scanning.
