@@ -471,6 +471,45 @@ func (m *asciiMatcher) run(pc, pos int) (int, bool) {
 				ok = false
 			}
 		case opSplit:
+			// First-byte dispatch for an eligible multi-branch alternation
+			// head. Only ASCII bytes below 0x80 on an in-range position are
+			// indexed; everything else (end of window, high bytes) falls
+			// through to the plain opSplit spine below so the rune path and
+			// non-ASCII subjects keep their existing behaviour. The branches
+			// are visited in source order, so leftmost-first priority,
+			// captures and lastindex match the unindexed spine exactly.
+			handled := false
+			if in.altIdx > 0 && pos < m.end {
+				if b := m.in[pos]; b < 0x80 {
+					table := &m.re.altTables[in.altIdx-1]
+					slot := table.slots[b]
+					// Tagless switch: the cases are predicates over the
+					// encoded slot (not constant tags), so this compiles to a
+					// short comparison chain with no jump table.
+					switch {
+					case slot == 0:
+						// Dead byte: no branch can match here. Fail so the
+						// normal backtrack tail runs and restores any outer
+						// choice frames, rather than returning from run.
+						ok = false
+					case slot&altMultiFlag != 0:
+						off := int(slot & (altMultiFlag - 1))
+						k := int(m.re.altPool[off])
+						first := int(table.targets[m.re.altPool[off+1]])
+						for i := k - 1; i >= 1; i-- {
+							ord := int(m.re.altPool[off+1+i])
+							m.stack = append(m.stack, entry{kind: ekChoice, pc: int(table.targets[ord]), pos: pos})
+						}
+						pc = first
+					default:
+						pc = int(table.targets[int(slot)-1])
+					}
+					handled = true
+				}
+			}
+			if handled {
+				break
+			}
 			if pos < m.end {
 				r := m.in[pos]
 				if in.xHasMask && (in.xMask[r>>6]>>(uint(r)&63))&1 == 0 {

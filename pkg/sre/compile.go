@@ -134,6 +134,12 @@ type inst struct {
 	yMask    [4]uint64
 	xHasMask bool
 	yHasMask bool
+	// altIdx, when > 0, marks this opSplit as the head of a multi-branch
+	// alternation whose first-byte dispatch table lives at
+	// Regexp.altTables[altIdx-1]. It is 0 for every other instruction. The
+	// field occupies the struct's trailing alignment padding, so inst does
+	// not grow.
+	altIdx int32
 }
 
 // Regexp is a compiled Python regular expression.
@@ -166,6 +172,15 @@ type Regexp struct {
 	dfaOnce     sync.Once
 	dfaSearch   atomic.Pointer[asciiDFA]
 	dfaFull     atomic.Pointer[asciiDFA]
+
+	// altTables holds immutable first-byte dispatch tables for eligible
+	// multi-branch alternations, indexed by inst.altIdx-1. altPool is the
+	// shared overflow pool backing the >=2-candidate byte slots (offsets are
+	// absolute indices into it). Both are written only during Compile and
+	// read-only afterwards, so a compiled Regexp may be shared across
+	// goroutines without synchronisation.
+	altTables []altDispatchTable
+	altPool   []uint32
 }
 
 // Compile parses and compiles a pattern. For bytes patterns every rune must
@@ -272,6 +287,7 @@ func Compile(pattern []rune, flags int, isBytes bool) (*Regexp, error) {
 			}
 		}
 	}
+	buildAltDispatchTables(re, c.altSites)
 	re.matcherPool.New = func() any {
 		return &matcher{
 			re:   re,
@@ -385,6 +401,7 @@ type compiler struct {
 	nregs       int
 	groupWidths []groupWidth
 	groupNodes  map[int]*node
+	altSites    []altSite
 }
 
 func (c *compiler) emit(in inst) int {
@@ -431,15 +448,22 @@ func (c *compiler) compile(n *node) error {
 		}
 	case nAlt:
 		var jumps []int
+		var targets []int
+		head := -1
 		for i, k := range n.kids {
 			if i == len(n.kids)-1 {
+				targets = append(targets, len(c.prog))
 				if err := c.compile(k); err != nil {
 					return err
 				}
 				break
 			}
 			sp := c.emit(inst{op: opSplit})
+			if head < 0 {
+				head = sp
+			}
 			c.prog[sp].x = len(c.prog)
+			targets = append(targets, c.prog[sp].x)
 			if err := c.compile(k); err != nil {
 				return err
 			}
@@ -448,6 +472,9 @@ func (c *compiler) compile(n *node) error {
 		}
 		for _, j := range jumps {
 			c.prog[j].x = len(c.prog)
+		}
+		if head >= 0 && len(n.kids) >= 3 {
+			c.altSites = append(c.altSites, altSite{head: head, targets: targets})
 		}
 	case nGroup:
 		c.emit(inst{op: opSave, x: 2 * n.idx})
