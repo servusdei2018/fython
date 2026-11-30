@@ -513,6 +513,42 @@ func decimalTpCall(exec *val.ExecContext, callable val.Value, args []val.Value, 
 	return newDecimalVal(d)
 }
 
+// decimalDunderNew backs Decimal.__new__. Exact Decimal is constructed through
+// Slots.TpCall == decimalTpCall; a heap subclass loses the inherited TpCall in
+// NewType, so its construction arrives here. We reuse decimalTpCall to parse and
+// context-round the value, then rewrap the exact result with the subclass type
+// so asDecimal can recover the coefficient from the same decimalNative layout.
+func decimalDunderNew(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	cls := decimalType
+	var ctorArgs []val.Value
+	if len(args) > 0 && args[0].IsType() {
+		cls = args[0].AsType()
+		ctorArgs = args[1:]
+	} else {
+		ctorArgs = args
+	}
+	res := decimalTpCall(exec, callable, ctorArgs, kwnames)
+	if exec.HasException() {
+		return val.NoneVal()
+	}
+	if cls == decimalType {
+		return res
+	}
+	n, ok := asDecimal(res)
+	if !ok {
+		return res
+	}
+	shape := cls.RootShape
+	if shape == nil {
+		shape = decimalType.RootShape
+	}
+	sn := &decimalNative{
+		inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: cls}, Shape: shape},
+		dec:  n.dec.Copy(),
+	}
+	return val.ObjectVal(&sn.inst.Header)
+}
+
 func decimalApplyChecked(exec *val.ExecContext, n *decimalCtxNative, res decimal.Decimal, sigs decimal.SignalSet) (val.Value, bool) {
 	return decimalApplyResult(exec, n, res, sigs)
 }

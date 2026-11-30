@@ -260,6 +260,12 @@ func decideIncrementU128(mode string, neg bool, rem, divisor u128, divisorFits b
 // without allocating. It mirrors applyContext exactly; callers must guarantee
 // exact.Big == nil and exact.Kind == Finite.
 func applyContextU128(exact Decimal, ctx *Context) (Decimal, SignalSet) {
+	if ctx == nil {
+		// Mirror applyContext: a nil context means exact arithmetic with no
+		// rounding or range checks. Callers such as Rem/Mul/Add pass nil to
+		// request unrounded intermediate results.
+		return exact, 0
+	}
 	var sigs SignalSet
 	prec := max(int(ctx.Prec), 1)
 	c := u128{exact.Hi, exact.Lo}

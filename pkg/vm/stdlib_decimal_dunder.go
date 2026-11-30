@@ -53,14 +53,10 @@ func decimalDunderRAdd(exec *val.ExecContext, callable val.Value, args []val.Val
 	if len(args) < 2 {
 		return val.NotImplementedVal()
 	}
-	// args[0] is self (right), args[1] is left? Actually __radd__(self, other): self is right operand.
-	// Our registration: __radd__ called as (self, other) where self is Decimal on right, other is left.
-	// So compute other + self.
-	return decimalBinop(exec, args[1], args[0], decimal.Add)
-	// Note: decimalBinop expects a is Decimal; here args[1] may not be Decimal. Handle swapped?
-	// Actually for reflected, left may be int, right is Decimal. So we need to handle left int.
-	// Our decimalBinop requires a is Decimal, so swap: a=args[0] (Decimal), b=args[1] (left). Addition commutes, so fine.
-	// But to be safe, implement directly:
+	// __radd__(self, other): self (args[0]) is the right-hand Decimal, other
+	// (args[1]) is the left operand. decimalBinop requires its first operand to
+	// be the Decimal, so pass self first; addition is commutative.
+	return decimalBinop(exec, args[0], args[1], decimal.Add)
 }
 
 func decimalDunderSub(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -191,6 +187,34 @@ func decimalDunderDivmod(exec *val.ExecContext, callable val.Value, args []val.V
 		return val.NotImplementedVal()
 	}
 	q, r, sigs := decimal.DivMod(an.dec, bd, ctx)
+	qv, ok := decimalApplyResult(exec, ctxN, q, sigs)
+	if !ok {
+		return val.NoneVal()
+	}
+	rv, ok := decimalApplyResult(exec, ctxN, r, decimal.SignalSet(0))
+	if !ok {
+		return val.NoneVal()
+	}
+	return val.NewTupleVal(qv, rv)
+}
+
+func decimalDunderRDivmod(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 2 {
+		return val.NotImplementedVal()
+	}
+	// __rdivmod__(self, other): self (args[0]) is the right-hand Decimal, other
+	// (args[1]) is the left operand. Compute divmod(other, self) with truncated
+	// divide-integer semantics.
+	an, ok := asDecimal(args[0])
+	if !ok {
+		return val.NotImplementedVal()
+	}
+	ctxN, ctx := decimalActiveCtx(exec)
+	bd, allowed, ok := decimalOperand(exec, args[1], ctxN)
+	if !ok || !allowed {
+		return val.NotImplementedVal()
+	}
+	q, r, sigs := decimal.DivMod(bd, an.dec, ctx)
 	qv, ok := decimalApplyResult(exec, ctxN, q, sigs)
 	if !ok {
 		return val.NoneVal()

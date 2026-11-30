@@ -330,34 +330,16 @@ func FloorDiv(a, b Decimal, ctx *Context) (Decimal, SignalSet) {
 		}
 		return newInf(a.Neg != b.Neg), newSignalSet(SigDivisionByZero)
 	}
-	q, r, _ := truncDivMod(a, b)
-	// Adjust trunc toward floor if remainder nonzero and signs differ.
-	if !r.isZero() && (a.Neg != b.Neg) {
-		// q = q - 1
-		qc := q.CoeffBig()
-		if q.Neg {
-			qc.Add(qc, big.NewInt(1))
-		} else {
-			// q positive, subtract 1 -> may go negative.
-			if qc.Cmp(big.NewInt(1)) >= 0 {
-				qc.Sub(qc, big.NewInt(1))
-			} else {
-				qc = new(big.Int).Sub(qc, big.NewInt(1))
-				q.Neg = true
-				qc.Abs(qc)
-			}
-		}
-		q = newFinite(q.Neg, qc, 0)
-	}
+	// Decimal // uses GDA divide-integer, which truncates toward zero (unlike
+	// int //, which floors). truncDivMod already truncates, so no sign
+	// adjustment is applied here.
+	q, _, _ := truncDivMod(a, b)
 	return applyContext(q, ctx)
 }
 
-// Rem computes a % b (sign follows divisor per Python? Actually GDA remainder
-// sign follows dividend? CPython Decimal % follows sign of dividend? Check:
-// Decimal('-5') % 2 = 1? No, Python decimal % follows... In CPython,
-// Decimal('-5') % Decimal('2') = Decimal('-1')? Let's recall: decimal remainder
-// sign follows dividend (like C)? Actually GDA remainder sign is dividend.
-// We'll follow dividend.
+// Rem computes a % b. Decimal % follows GDA's divide-integer/remainder pair:
+// the quotient truncates toward zero and the remainder takes the sign of the
+// dividend, so Decimal('-7') % Decimal('4') == Decimal('-3').
 func Rem(a, b Decimal, ctx *Context) (Decimal, SignalSet) {
 	if r, s, ok := nanPropagate(a, b, ctx); ok {
 		return r, s
@@ -377,9 +359,7 @@ func Rem(a, b Decimal, ctx *Context) (Decimal, SignalSet) {
 		}
 		return newQNaN(false, nil, false), newSignalSet(SigDivisionByZero)
 	}
-	// r = a - trunc(a/b)*b, then adjust for floordiv sign (divisor)?
-	// Python % uses floordiv: r = a - floor(a/b)*b, sign follows divisor.
-	// Compute floor quotient then r.
+	// r = a - trunc(a/b)*b, matching DivMod's truncated remainder.
 	fq, _ := FloorDiv(a, b, nil)
 	// fq is integral exact (no context). Multiply fq*b.
 	m, _ := Mul(fq, b, nil)

@@ -6,14 +6,19 @@ import (
 )
 
 func asDecimal(v val.Value) (*decimalNative, bool) {
-	if v.Type() != decimalType {
-		return nil, false
-	}
 	if !v.IsInstance() {
 		return nil, false
 	}
+	t := v.Type()
+	if t != decimalType && !val.IsSubclass(t, decimalType) {
+		return nil, false
+	}
+	// Both exact Decimal and its subclasses are laid out as decimalNative:
+	// decimalDunderNew allocates subclass instances with the same struct and a
+	// Header.Type of the concrete subclass, so the coefficient lives at the
+	// shared dec offset.
 	n := (*decimalNative)(val.AsPointer(v))
-	if n.inst.Header.Type != decimalType {
+	if n.inst.Header.Type != t {
 		return nil, false
 	}
 	return n, true

@@ -281,11 +281,12 @@ func decimalCopyFn(exec *val.ExecContext, callable val.Value, args []val.Value, 
 	if len(args) < 1 {
 		return val.NoneVal()
 	}
-	n, ok := asDecimal(args[0])
-	if !ok {
+	if _, ok := asDecimal(args[0]); !ok {
 		return val.NotImplementedVal()
 	}
-	return newDecimalVal(n.dec.Copy())
+	// Decimal is immutable: CPython's __copy__/__deepcopy__ return self, for
+	// both exact Decimal and subclasses.
+	return args[0]
 }
 
 func decimalDeepcopyFn(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -302,7 +303,13 @@ func decimalReduceFn(exec *val.ExecContext, callable val.Value, args []val.Value
 	}
 	_, ctx := decimalActiveCtx(exec)
 	s := n.dec.ToString(ctx.Capitals)
-	return val.NewTupleVal(val.TypeVal(decimalType), val.NewTupleVal(val.NewStringVal(s)))
+	// Preserve the concrete type so copy/pickle reconstruct a Decimal subclass
+	// instead of collapsing it to Decimal (matching CPython).
+	t := args[0].Type()
+	if t == nil || !val.IsSubclass(t, decimalType) {
+		t = decimalType
+	}
+	return val.NewTupleVal(val.TypeVal(t), val.NewTupleVal(val.NewStringVal(s)))
 }
 
 func decimalFormatFn(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

@@ -155,6 +155,12 @@ func initDecimalTypesBody() {
 
 func registerDecimalDict() {
 	d := decimalType.Dict
+	// __new__ lets Decimal subclasses (class Money(Decimal): pass) build a
+	// native-backed instance carrying the parsed value, the same way
+	// io.BytesIO.__new__ does. Exact Decimal still constructs through
+	// Slots.TpCall == decimalTpCall; this only takes over for heap subclasses,
+	// whose NewType nils the inherited TpCall.
+	d.Set(val.DunderNew, val.NewBuiltinFuncVal("__new__", decimalDunderNew))
 	d.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", decimalReprFn))
 	d.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", decimalStrFn))
 	d.Set(val.InternString("__hash__"), val.NewBuiltinFuncVal("__hash__", decimalHashFn))
@@ -189,6 +195,7 @@ func registerDecimalDict() {
 	d.Set(val.InternString("__mod__"), val.NewBuiltinFuncVal("__mod__", decimalDunderMod))
 	d.Set(val.InternString("__rmod__"), val.NewBuiltinFuncVal("__rmod__", decimalDunderRMod))
 	d.Set(val.InternString("__divmod__"), val.NewBuiltinFuncVal("__divmod__", decimalDunderDivmod))
+	d.Set(val.InternString("__rdivmod__"), val.NewBuiltinFuncVal("__rdivmod__", decimalDunderRDivmod))
 	d.Set(val.InternString("__pow__"), val.NewBuiltinFuncVal("__pow__", decimalDunderPow))
 	d.Set(val.InternString("__rpow__"), val.NewBuiltinFuncVal("__rpow__", decimalDunderRPow))
 	d.Set(val.InternString("__neg__"), val.NewBuiltinFuncVal("__neg__", decimalNegFn))

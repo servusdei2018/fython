@@ -1268,15 +1268,42 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		}
 		a := args[0]
 		b := args[1]
-		q := val.FloorDivCtx(ctx, a, b)
-		if ctx != nil && ctx.HasException() {
-			return val.NoneVal()
+		// Fast path: both operands are numeric primitives (int/bool/BigInt/float).
+		if isNumericPrim(a) && isNumericPrim(b) {
+			return divmodFloorMod(ctx, a, b)
 		}
-		r := val.ModCtx(ctx, a, b)
-		if ctx != nil && ctx.HasException() {
-			return val.NoneVal()
+		// Standard data-model dispatch, mirroring CPython's binary-op protocol:
+		// when b is a strict subclass of a and overloads __rdivmod__, b's
+		// reflected method runs first; then a.__divmod__(b); then b.__rdivmod__(a);
+		// and finally // + % as a fallback for native types that only implement
+		// those (e.g. timedelta).
+		if ctx != nil {
+			aType := a.Type()
+			bType := b.Type()
+			isStrictSub := aType != bType && val.IsSubclass(bType, aType)
+			bRev, _, bHas := bType.LookupMRO(val.DunderRDivMod)
+			triedReflected := false
+			if isStrictSub && bHas {
+				aRev, _, aHas := aType.LookupMRO(val.DunderRDivMod)
+				if !aHas || aRev != bRev {
+					triedReflected = true
+					if res := ctx.Invoke2(bRev, b, a); !res.IsNotImplemented() {
+						return res
+					}
+				}
+			}
+			if fn, _, ok := aType.LookupMRO(dunderDivmod); ok {
+				if res := ctx.Invoke2(fn, a, b); !res.IsNotImplemented() {
+					return res
+				}
+			}
+			if bHas && !triedReflected {
+				if res := ctx.Invoke2(bRev, b, a); !res.IsNotImplemented() {
+					return res
+				}
+			}
 		}
-		return val.NewTupleVal(q, r)
+		return divmodFloorMod(ctx, a, b)
 	}))
 
 	d.Set(val.InternString("pow"), val.NewBuiltinFuncVal("pow", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1949,4 +1976,29 @@ func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
 
 func isPrimitiveIterable(o val.Value) bool {
 	return o.IsList() || o.IsTuple() || o.IsDict() || o.IsSet() || o.IsRange() || o.IsAnyString()
+}
+
+// dunderDivmod is the forward data-model slot name for divmod(). pkg/val only
+// pre-interns the reflected spelling (val.DunderRDivMod), so intern the forward
+// one here; both are shared interned strings.
+var dunderDivmod = val.InternString("__divmod__")
+
+// isNumericPrim reports whether v is an int, bool, BigInt, or float primitive,
+// which use the direct // + % divmod path.
+func isNumericPrim(v val.Value) bool {
+	return v.IsBool() || v.IsInt64() || v.IsFloat64() || v.Type() == val.BigIntType
+}
+
+// divmodFloorMod computes (a // b, a % b) for primitive operands and as the
+// fallback for native types that only implement __floordiv__/__mod__.
+func divmodFloorMod(ctx *val.ExecContext, a, b val.Value) val.Value {
+	q := val.FloorDivCtx(ctx, a, b)
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal()
+	}
+	r := val.ModCtx(ctx, a, b)
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal()
+	}
+	return val.NewTupleVal(q, r)
 }
