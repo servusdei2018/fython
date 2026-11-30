@@ -3,7 +3,6 @@
 package vm
 
 import (
-	"os"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -17,7 +16,6 @@ var mmapType *val.PyType
 // pyMmap is the native payload of an mmap.mmap object.
 type pyMmap struct {
 	inst     val.PyInstance // must be first: Header lives at offset 0
-	file     *os.File
 	data     []byte
 	pos      int
 	readOnly bool
@@ -73,9 +71,11 @@ func initMmapType() {
 			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 			return val.NoneVal()
 		}
+		// No *os.File is created here: the descriptor belongs to the caller,
+		// and a wrapper would close it when this object is finalized,
+		// recycling a number other code may already be using.
 		m := &pyMmap{
 			inst:     val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mmapType}, Shape: mmapType.RootShape},
-			file:     os.NewFile(uintptr(fileno), "mmap"),
 			data:     data,
 			readOnly: access == val.ACCESS_READ,
 		}

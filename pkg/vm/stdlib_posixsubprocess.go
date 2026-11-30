@@ -62,40 +62,40 @@ func forkExecCloseFds(args []val.Value) bool {
 }
 
 //go:noinline
-func resolveChildStdFile(pyFD int, stdFile *os.File, stdName string, temps *[]*os.File) *os.File {
+func resolveChildStdFile(pyFD int, stdFile *os.File, stdName string, temps *[]*os.File) (*os.File, error) {
 	if pyFD < 0 {
 		if pyFD == -3 {
 			f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 			if err == nil && f != nil {
 				*temps = append(*temps, f)
-				return f
+				return f, nil
 			}
-			return stdFile
+			return stdFile, nil
 		}
-		return stdFile
+		return stdFile, nil
 	}
 	if f, ok := pyFileForFD(pyFD); ok && f != nil {
-		return f
+		return f, nil
 	}
-	return os.NewFile(uintptr(pyFD), stdName)
+	return wrapUnownedFD(pyFD, stdName)
 }
 
 //go:noinline
-func resolveChildKeepFile(pyFD int, temps *[]*os.File) *os.File {
+func resolveChildKeepFile(pyFD int, temps *[]*os.File) (*os.File, error) {
 	if pyFD < 0 {
 		if pyFD == -3 {
 			f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 			if err == nil && f != nil {
 				*temps = append(*temps, f)
-				return f
+				return f, nil
 			}
 		}
-		return nil
+		return nil, nil
 	}
 	if f, ok := pyFileForFD(pyFD); ok && f != nil {
-		return f
+		return f, nil
 	}
-	return os.NewFile(uintptr(pyFD), "passfd")
+	return wrapUnownedFD(pyFD, "passfd")
 }
 
 func (e *Engine) createPosixSubprocessModule() val.Value {
@@ -228,13 +228,33 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 				keepSet[k] = true
 			}
 		}
+		closeTemps := func() {
+			for _, tf := range temps {
+				_ = tf.Close()
+			}
+		}
 		files := make([]*os.File, maxFD+1)
-		files[0] = resolveChildStdFile(p2cread, os.Stdin, "stdin", &temps)
-		files[1] = resolveChildStdFile(c2pwrite, os.Stdout, "stdout", &temps)
+		childStdin, err := resolveChildStdFile(p2cread, os.Stdin, "stdin", &temps)
+		if err != nil {
+			closeTemps()
+			return raiseOSError(ctx, err, "")
+		}
+		files[0] = childStdin
+		childStdout, err := resolveChildStdFile(c2pwrite, os.Stdout, "stdout", &temps)
+		if err != nil {
+			closeTemps()
+			return raiseOSError(ctx, err, "")
+		}
+		files[1] = childStdout
 		if errwrite == c2pwrite && c2pwrite >= 0 {
 			files[2] = files[1]
 		} else {
-			files[2] = resolveChildStdFile(errwrite, os.Stderr, "stderr", &temps)
+			childStderr, err := resolveChildStdFile(errwrite, os.Stderr, "stderr", &temps)
+			if err != nil {
+				closeTemps()
+				return raiseOSError(ctx, err, "")
+			}
+			files[2] = childStderr
 		}
 		for fd := range keepSet {
 			if fd <= 2 {
@@ -243,7 +263,12 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 			if fd < len(files) && files[fd] != nil {
 				continue
 			}
-			files[fd] = resolveChildKeepFile(fd, &temps)
+			keepFile, err := resolveChildKeepFile(fd, &temps)
+			if err != nil {
+				closeTemps()
+				return raiseOSError(ctx, err, "")
+			}
+			files[fd] = keepFile
 		}
 
 		attr := &os.ProcAttr{

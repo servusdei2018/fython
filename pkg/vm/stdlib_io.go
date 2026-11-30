@@ -2441,7 +2441,10 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 		if ok {
 			f = existing
 		} else {
-			f = os.NewFile(uintptr(fd), fmt.Sprintf("<fdopen %d>", fd))
+			f, err = wrapUnownedFD(fd, fmt.Sprintf("<fdopen %d>", fd))
+			if err != nil {
+				return raiseOSError(ctx, err, "")
+			}
 		}
 	} else {
 		// The mode is parsed the way CPython parses it: the first letter

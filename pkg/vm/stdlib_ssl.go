@@ -1181,12 +1181,14 @@ func (e *Engine) createSSLModule() val.Value {
 
 	// socketConn implements net.Conn on top of our socket fd and state
 	createSocketConn := func(fd int) net.Conn {
-		f := os.NewFile(uintptr(fd), "sslsock")
 		var st *socketState
 		if val, ok := socketRegistry.Load(fd); ok {
 			st = val.(*socketState)
 		}
-		return &netSocketConn{fd: fd, file: f, st: st}
+		// No *os.File is created here: the descriptor belongs to the Python
+		// socket object, and a wrapper would close it when the connection is
+		// finalized, recycling a number other code may already be using.
+		return &netSocketConn{fd: fd, st: st}
 	}
 
 	// _wrap_socket(sock, server_side, server_hostname=None, owner=None, session=None)
@@ -1575,9 +1577,8 @@ func (e *Engine) createSSLModule() val.Value {
 
 // netSocketConn implements net.Conn using the underlying socket fd
 type netSocketConn struct {
-	fd   int
-	file *os.File
-	st   *socketState
+	fd int
+	st *socketState
 }
 
 func (c *netSocketConn) Read(b []byte) (n int, err error) {
