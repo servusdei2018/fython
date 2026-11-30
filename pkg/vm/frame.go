@@ -1251,6 +1251,12 @@ func (vm *VM) Engine() *Engine {
 
 var genStackSizes = [5]int{64, 256, 512, 1024, 2048}
 
+// genStackGlobalPool is a race-safe fallback for generator stacks closed on a
+// different thread than their creator. Only exact 64/256 tiers are shared;
+// larger tiers are dropped to bound memory. Slices are always cleared before
+// pooling so no dead PyObject pointers survive across GC cycles.
+var genStackGlobalPool sync.Pool
+
 func (vm *VM) acquireGeneratorStack(minSize int) ([]val.Value, uint8) {
 	if minSize <= 64 {
 		minSize = 64
@@ -1264,6 +1270,14 @@ func (vm *VM) acquireGeneratorStack(minSize int) ([]val.Value, uint8) {
 				recordGenStackPool(true)
 				return s, uint8(cls)
 			}
+			if cls <= 1 {
+				if v := genStackGlobalPool.Get(); v != nil {
+					if s, ok := v.([]val.Value); ok && len(s) == sz && cap(s) == sz {
+						recordGenStackPool(true)
+						return s, uint8(cls)
+					}
+				}
+			}
 			recordGenStackPool(false)
 			return make([]val.Value, sz), uint8(cls)
 		}
@@ -1276,11 +1290,25 @@ func (vm *VM) releaseStackSlice(s []val.Value) {
 	if s == nil {
 		return
 	}
+	// Only recycle exact-tier, full-cap slices. Sliced views (len != cap)
+	// are dropped to avoid aliasing live stack memory.
+	if len(s) != cap(s) {
+		return
+	}
 	for cls, sz := range genStackSizes {
 		if len(s) == sz {
+			// Mandatory pointer zeroing: retain no dead Python objects.
+			clear(s[:cap(s)])
+			if val.MultiThreadedFlag.Load() {
+				if cls <= 1 {
+					genStackGlobalPool.Put(s) //nolint:staticcheck // pooled tiers are exact-size slices by design
+				}
+				return
+			}
 			if len(vm.genStackPools[cls]) < 256 {
-				clear(s)
 				vm.genStackPools[cls] = append(vm.genStackPools[cls], s)
+			} else if cls <= 1 {
+				genStackGlobalPool.Put(s) //nolint:staticcheck // pooled tiers are exact-size slices by design
 			}
 			return
 		}

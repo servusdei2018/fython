@@ -535,11 +535,23 @@ func (vm *VM) callSimpleFuncFromHook(ctx *val.ExecContext, co *CodeObject, fnGlo
 	stack := ctx.Stack
 	wasVMStack := len(stack) > 0 && len(vm.stack) > 0 && &stack[0] == &vm.stack[0]
 	if minStack > len(stack) {
-		if wasVMStack {
+		switch {
+		case wasVMStack:
 			vm.stack = ensureStack(vm.stack, minStack)
 			stack = vm.stack
 			ctx.Stack = stack
-		} else {
+		case minStack <= 256:
+			// Pooled growth for generator/non-VM stacks: acquire an exact
+			// tier (64/256), copy, and recycle the old slice. Avoids
+			// ensureStack make() churn on the email hot path. Larger growth
+			// falls back to ensureStack and is dropped on release by design.
+			s, _ := vm.acquireGeneratorStack(minStack)
+			copy(s, stack)
+			old := stack
+			stack = s
+			ctx.Stack = stack
+			vm.releaseStackSlice(old)
+		default:
 			stack = ensureStack(stack, minStack)
 			ctx.Stack = stack
 		}
@@ -2167,6 +2179,9 @@ func (vm *VM) releaseFrameSmallDictVal(v val.Value) {
 }
 
 func (vm *VM) instantiateGenerator(co *CodeObject, callable val.Value, defaults []val.Value, kwDefaults *val.PyDict, callerStack []val.Value, argBase int, nargs int, kwnames []val.Value, globals *val.PyDict, ephemeral bool) val.Value {
+	// Size from frame requirements; nested callSimpleFuncFromHook growth for
+	// non-VM stacks uses pooled 64/256 tiers (see callSimpleFuncFromHook) to
+	// avoid ensureStack make() churn without over-allocating tiny generators.
 	need := max(64, co.NumLocals+co.MaxStackSize+16)
 	if hint := int(co.GenStackHint.Load()); hint > need {
 		need = hint
