@@ -1400,7 +1400,9 @@ func (vm *VM) releaseMatch(m *pyMatch) {
 	m.Pat = nil
 	m.StringVal = val.Value{}
 	m.extCaps = nil
-	m.inlineCaps = [12]int32{}
+	// inlineCaps is pointer-free and every reader (capBounds, allCaps,
+	// groupdict) bounds itself by numCaps, so stale trailing slots above
+	// numCaps are never observed and need not be zeroed on release.
 	m.Pos = 0
 	m.EndPos = 0
 	m.LastIndex = 0

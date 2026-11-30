@@ -195,6 +195,33 @@ var cases = []tcase{
 	{Pat: `[\8]`, Str: "8"},
 	{Pat: `[\x41-\x43]+`, Str: "ABCD"},
 	{Pat: `[\101]`, Str: "A"},
+	// First-byte / required-prefix acceleration: anchored reject and unanchored
+	// skip across pos/endpos, bytes, case folding and non-ASCII prefixes.
+	{Pat: `abc`, Str: "xxabcxx", Pos: 2, End: 5, Op: "match"},
+	{Pat: `abc`, Str: "xxabcxx", Pos: 3, End: 5, Op: "match"},
+	{Pat: `abc`, Str: "xxabcxx", Pos: 0, End: 2},
+	{Pat: `abc`, Str: "xxabcxx", Pos: 2, End: 5},
+	{Pat: `abc`, Str: "xxabcxx", Pos: 4, End: 7},
+	{Pat: `abd`, Str: "xxabcxx", Pos: 2, End: 5, Op: "match"},
+	{Pat: `foo`, Str: "xxfoofoo", Pos: 0, End: 8},
+	{Pat: `foo`, Str: "xxfoofoo", Pos: 5, End: 8},
+	{Pat: `[abc]x`, Str: "zzbxqax", Pos: 6, End: 8},
+	{Pat: `[abc]x`, Str: "zzbxqax", Pos: 6, End: 8, Op: "match"},
+	{Pat: `[abc]x`, Str: "éébxz", Pos: 0, End: 5},
+	{Pat: `(foo|bar)baz`, Str: "xfoobazx", Pos: 0, End: 8},
+	{Pat: `\d{3}`, Str: "ab123cd", Pos: 0, End: 7},
+	{Pat: `(?i)abc`, Str: "xxABCxx", Pos: 1, End: 7},
+	{Pat: `(?i)ABC`, Str: "xxabcxx", Pos: 1, End: 7},
+	{Pat: `(?i)foo`, Str: "xFOOy", Pos: 0, End: 5},
+	{Pat: `éé`, Str: "aééb", Pos: 1, End: 3},
+	{Pat: `éé`, Str: "aééb", Pos: 0, End: 3, Op: "match"},
+	{Pat: `éé`, Str: "aééb", Pos: 0, End: 3, Op: "fullmatch"},
+	{Pat: `abc`, Str: "xxabcxx", Pos: 2, End: 5, Bytes: true},
+	{Pat: `abc`, Str: "xxabcxx", Pos: 3, End: 5, Bytes: true, Op: "match"},
+	{Pat: `[abc]x`, Str: "zzbxqax", Pos: 6, End: 8, Bytes: true},
+	{Pat: `(?i)ABC`, Str: "xxabcxx", Pos: 1, End: 7, Bytes: true},
+	{Pat: `abc`, Str: "abc", Op: "fullmatch"},
+	{Pat: `abc`, Str: "abcd", Op: "fullmatch"},
 }
 
 const pyOracle = `
