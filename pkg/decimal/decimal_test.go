@@ -28,7 +28,7 @@ func TestAddQuantize(t *testing.T) {
 	}
 	tq, _ := Parse("0.01")
 	qq, sigs := Quantize(r, tq, &ctx)
-	if sigs[SigInvalidOperation] {
+	if sigs.Has(SigInvalidOperation) {
 		t.Fatalf("Quantize signaled invalid")
 	}
 	if qq.ToString(true) != "3.70" {
@@ -53,18 +53,18 @@ func TestSpecialPropagation(t *testing.T) {
 	ctx := DefaultContext()
 	inf, _ := Parse("Infinity")
 	zero, _ := Parse("0")
-	if _, sigs := Div(inf, inf, &ctx); !sigs[SigInvalidOperation] {
+	if _, sigs := Div(inf, inf, &ctx); !sigs.Has(SigInvalidOperation) {
 		t.Fatalf("Inf/Inf should signal invalid")
 	}
-	if _, sigs := Div(zero, zero, &ctx); !sigs[SigInvalidOperation] {
+	if _, sigs := Div(zero, zero, &ctx); !sigs.Has(SigInvalidOperation) {
 		t.Fatalf("0/0 should signal invalid")
 	}
 	qn, _ := Parse("NaN")
 	sn, _ := Parse("sNaN")
-	if _, sigs := Add(qn, zero, &ctx); len(sigs) != 0 {
+	if _, sigs := Add(qn, zero, &ctx); sigs != 0 {
 		t.Fatalf("qNaN should pass without signal")
 	}
-	if _, sigs := Add(sn, zero, &ctx); !sigs[SigInvalidOperation] {
+	if _, sigs := Add(sn, zero, &ctx); !sigs.Has(SigInvalidOperation) {
 		t.Fatalf("sNaN should signal invalid")
 	}
 	_ = inf
@@ -74,7 +74,7 @@ func TestSqrtExpLn(t *testing.T) {
 	ctx := DefaultContext()
 	two, _ := Parse("2")
 	s, sigs := Sqrt(two, &ctx)
-	if sigs[SigInvalidOperation] {
+	if sigs.Has(SigInvalidOperation) {
 		t.Fatalf("sqrt(2) invalid")
 	}
 	if s.ToString(true)[:5] != "1.414" {

@@ -109,7 +109,11 @@ func initDecimalTypesBody() {
 
 	decimalType = val.MustNewType("Decimal", []*val.PyType{val.ObjectType}, nil)
 	decimalType.Dict.Set(val.InternString("__module__"), val.InternString("decimal"))
-	decimalType.Flags |= val.FlagCustomGetAttribute | val.FlagCustomSetAttr
+	// Decimal instances are immutable and have no __dict__. Forbid dynamic
+	// attributes, and do not set FlagCustomGetAttribute/FlagCustomSetAttr so the
+	// attribute and method inline caches handle Decimal (real/imag are regular
+	// properties below; ordinary methods see a PIC hit).
+	decimalType.Flags |= val.FlagForbidDynamicAttrs
 	registerDecimalDict()
 	decimalType.SyncDunderSlots()
 	decimalType.Slots.TpCall = decimalTpCall
@@ -138,6 +142,15 @@ func initDecimalTypesBody() {
 	decimalType.InvalidateVersion()
 	decimalCtxType.InvalidateVersion()
 	decimalTupleType.InvalidateVersion()
+
+	// Direct native numeric slots: these bypass the Python-level dunder
+	// trampolines (dunderNb*Slot -> ExecContext.Invoke2) for +, -, * and abs.
+	// Assigned after the final InvalidateVersion(), which re-runs
+	// syncDunderSlots and would otherwise restore the trampolines.
+	decimalType.Slots.NbAdd = decimalNbAdd
+	decimalType.Slots.NbSub = decimalNbSub
+	decimalType.Slots.NbMul = decimalNbMul
+	decimalType.Slots.NbAbs = decimalNbAbs
 }
 
 func registerDecimalDict() {
@@ -181,6 +194,11 @@ func registerDecimalDict() {
 	d.Set(val.InternString("__neg__"), val.NewBuiltinFuncVal("__neg__", decimalNegFn))
 	d.Set(val.InternString("__pos__"), val.NewBuiltinFuncVal("__pos__", decimalPosFn))
 	d.Set(val.InternString("__abs__"), val.NewBuiltinFuncVal("__abs__", decimalAbsFn))
+	// real/imag as properties so plain attribute lookup (and the PIC) resolves
+	// them instead of routing every Decimal attribute through a custom
+	// __getattribute__. Matches _pydecimal: real returns self, imag is Decimal(0).
+	d.Set(val.InternString("real"), val.NewPropertyVal(val.NewBuiltinFuncVal("real", decimalRealGet), val.NoneVal(), val.NoneVal()))
+	d.Set(val.InternString("imag"), val.NewPropertyVal(val.NewBuiltinFuncVal("imag", decimalImagGet), val.NoneVal(), val.NoneVal()))
 	// Methods
 	d.Set(val.InternString("as_tuple"), val.NewBuiltinFuncVal("as_tuple", decimalAsTupleFn))
 	d.Set(val.InternString("as_integer_ratio"), val.NewBuiltinFuncVal("as_integer_ratio", decimalAsIntRatioFn))

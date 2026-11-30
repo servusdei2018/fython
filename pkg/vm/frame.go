@@ -1160,6 +1160,12 @@ type VM struct {
 	stepCount       uint64
 	eventLoop       *EventLoop
 	activeTask      *val.PyTask
+	// decimalCtxCache memoizes the active decimal Context for this VM so the
+	// per-op decimalActiveCtx lookup avoids a ContextVar map read. It is
+	// invalidated whenever the active *val.PyContext changes (task switch,
+	// setcontext, localcontext) and cleared on VM.Reset.
+	decimalCtxCache *decimalCtxNative
+	decimalCtxHost  *val.PyContext
 }
 
 // loadWindow returns the instruction window of co as a base pointer and a
@@ -1649,6 +1655,8 @@ func (vm *VM) Reset() {
 	if vm.context == nil || vm.context.Len() > 0 {
 		vm.context = val.NewPyContext()
 	}
+	vm.decimalCtxCache = nil
+	vm.decimalCtxHost = nil
 }
 
 // ActiveContext returns the context ContextVar reads and writes on this VM.

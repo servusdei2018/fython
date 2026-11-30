@@ -8,19 +8,64 @@ import (
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
+// decimalGetAttr is the TpGetAttr fallback for Decimal. real/imag are also
+// registered as properties (so the normal attribute PIC resolves them); this
+// keeps the slow path consistent with those descriptors.
 func decimalGetAttr(exec *val.ExecContext, obj, name val.Value) val.Value {
 	if name.IsAnyString() {
 		s := name.AsString()
 		if s == "real" {
-			if n, ok := asDecimal(obj); ok {
-				return newDecimalVal(n.dec.Copy())
+			if _, ok := asDecimal(obj); ok {
+				return obj
 			}
 		}
 		if s == "imag" {
-			return val.Int64Val(0)
+			if _, ok := asDecimal(obj); ok {
+				return newDecimalZeroVal()
+			}
 		}
 	}
 	return val.ObjectGetAttr(exec, obj, name)
+}
+
+// Direct native numeric slots. Each returns NotImplementedVal for unsupported
+// right operands (float, Fraction) and for non-Decimal receivers so the
+// polymorphic fallbacks in pkg/val keep their reflected dispatch.
+func decimalNbAdd(exec *val.ExecContext, a, b val.Value) val.Value {
+	return decimalBinop(exec, a, b, decimal.Add)
+}
+
+func decimalNbSub(exec *val.ExecContext, a, b val.Value) val.Value {
+	return decimalBinop(exec, a, b, decimal.Sub)
+}
+
+func decimalNbMul(exec *val.ExecContext, a, b val.Value) val.Value {
+	return decimalBinop(exec, a, b, decimal.Mul)
+}
+
+func decimalNbAbs(exec *val.ExecContext, a val.Value) val.Value {
+	n, ok := asDecimal(a)
+	if !ok {
+		return val.NotImplementedVal()
+	}
+	ctxN, ctx := decimalActiveCtx(exec)
+	rr, sigs := decimal.Apply(ctxAbs(n.dec), ctx)
+	return mustApply(exec, ctxN, rr, sigs)
+}
+
+func decimalRealGet(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	if len(args) < 1 {
+		return val.NoneVal()
+	}
+	return args[0]
+}
+
+func decimalImagGet(exec *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	return newDecimalZeroVal()
+}
+
+func newDecimalZeroVal() val.Value {
+	return newDecimalVal(decimal.Decimal{Kind: decimal.Finite})
 }
 
 func decimalBoolSlot(exec *val.ExecContext, v val.Value) val.Value {
