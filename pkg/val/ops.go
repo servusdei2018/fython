@@ -1013,13 +1013,56 @@ func sentinelCmp(aKind, bKind int8, op uint8) (bool, bool) {
 	return false, false
 }
 
+// isExactStrVal reports whether v is an inline or exact-str heap string, the
+// two representations whose UTF-8 bytes compare in code-point order.
+func isExactStrVal(v Value) bool {
+	p := v.ptr
+	return p == &tagInlineStr || (p != nil && p.Kind == KindString && p.Type == StrType)
+}
+
 func compareSliceRich(ctx *ExecContext, ia, ib []Value, op uint8) Value {
 	switch op {
 	case CmpEQ:
 		if len(ia) != len(ib) {
 			return BoolVal(false)
 		}
-		for i := range ia {
+		i := 0
+		// Dense primitive-run fast path: consume leading runs of equal
+		// non-float values, int/bool pairs, and exact-str pairs directly,
+		// falling back to the general loop on the first non-primitive or
+		// mismatched element.
+		for i < len(ia) {
+			ea, eb := ia[i], ib[i]
+			if ea == eb {
+				if ea.ptr != &tagFloat64 {
+					i++
+					continue
+				}
+				break
+			}
+			pa, pb := ea.ptr, eb.ptr
+			aInt := pa == &tagInt64 || pa == &tagBool
+			bInt := pb == &tagInt64 || pb == &tagBool
+			if aInt && bInt {
+				if int64(ea.num) != int64(eb.num) {
+					return BoolVal(false)
+				}
+				i++
+				continue
+			}
+			if aInt || bInt || pa == &tagFloat64 || pb == &tagFloat64 {
+				break
+			}
+			if isExactStrVal(ea) && isExactStrVal(eb) {
+				if !StringEquals(ea, eb) {
+					return BoolVal(false)
+				}
+				i++
+				continue
+			}
+			break
+		}
+		for ; i < len(ia); i++ {
 			ea, eb := ia[i], ib[i]
 			if ea == eb && ea.ptr != &tagFloat64 {
 				continue
@@ -1093,7 +1136,49 @@ func compareSliceRich(ctx *ExecContext, ia, ib []Value, op uint8) Value {
 		return BoolVal(!eq.IsTruthy())
 	case CmpLT, CmpLTE, CmpGT, CmpGTE:
 		minLen := min(len(ia), len(ib))
-		for i := range minLen {
+		i := 0
+		// Dense primitive-run fast path: compare leading runs of equal
+		// non-float values, int/bool pairs, and exact-str pairs directly,
+		// falling back to the general loop on the first non-primitive or
+		// mismatched element. UTF-8 byte order equals code-point order, so
+		// str-str pairs compare without rune decoding.
+		for i < minLen {
+			ea, eb := ia[i], ib[i]
+			if ea == eb {
+				if ea.ptr != &tagFloat64 {
+					i++
+					continue
+				}
+				break
+			}
+			pa, pb := ea.ptr, eb.ptr
+			aInt := pa == &tagInt64 || pa == &tagBool
+			bInt := pb == &tagInt64 || pb == &tagBool
+			if aInt && bInt {
+				ai, bi := int64(ea.num), int64(eb.num)
+				if ai != bi {
+					if ai < bi {
+						return BoolVal(cmpOrderedInt(-1, op))
+					}
+					return BoolVal(cmpOrderedInt(1, op))
+				}
+				i++
+				continue
+			}
+			if aInt || bInt || pa == &tagFloat64 || pb == &tagFloat64 {
+				break
+			}
+			if isExactStrVal(ea) && isExactStrVal(eb) {
+				c := StringCompare(ea, eb)
+				if c == 0 {
+					i++
+					continue
+				}
+				return BoolVal(cmpOrderedInt(c, op))
+			}
+			break
+		}
+		for ; i < minLen; i++ {
 			ea, eb := ia[i], ib[i]
 			if ea == eb && ea.ptr != &tagFloat64 {
 				continue
