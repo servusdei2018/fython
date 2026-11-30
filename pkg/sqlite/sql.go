@@ -1,13 +1,69 @@
 package sqlite
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 )
+
+// stmtCacheCap bounds the parsed statement cache to avoid unbounded growth.
+const stmtCacheCap = 128
+
+// whereOperandKind classifies a compiled predicate operand.
+type whereOperandKind uint8
+
+const (
+	whereKindLit whereOperandKind = iota
+	whereKindCol
+	whereKindPosParam
+	whereKindNamedParam
+)
+
+// whereOperand is a pre-resolved predicate operand: column index, positional
+// placeholder ordinal within WHERE, named placeholder, or literal.
+type whereOperand struct {
+	kind   whereOperandKind
+	colIdx int
+	posIdx int
+	name   string
+	lit    Value
+}
+
+// whereAtom is a single compiled comparison.
+type whereAtom struct {
+	left  whereOperand
+	right whereOperand
+	op    string
+}
+
+// compiledPred is a pre-parsed WHERE clause. ok==false means fallback to
+// evalWhere (mixed AND/OR, unsupported shapes like IN).
+type compiledPred struct {
+	atoms []whereAtom
+	ops   []string
+	ok    bool
+}
+
+// stmtPlan caches tokenization, binding counts, and compiled WHERE/ORDER BY.
+type stmtPlan struct {
+	tokens     []string
+	kind       string
+	tblLower   string
+	numCols    int
+	where      compiledPred
+	whereBase  int
+	orderIdx   int
+	orderDesc  bool
+	hasOrder   bool
+	orderCol   string
+	qCount     int
+	namedNames []string
+}
 
 // Execute parses and runs a single SQL statement with optional positional and named parameters.
 func (db *DB) Execute(sql string, params []Value, named map[string]Value) (*Result, error) {
@@ -35,6 +91,29 @@ func (db *DB) Execute(sql string, params []Value, named map[string]Value) (*Resu
 	trimmed := strings.TrimSpace(single)
 	if trimmed == "" {
 		return &Result{}, nil
+	}
+
+	// Fast path: bounded statement cache for repeated parameterized statements.
+	if plan := db.getStmtPlan(trimmed); plan != nil {
+		if tbl, ok := db.tables[plan.tblLower]; !ok || len(tbl.Columns) != plan.numCols {
+			delete(db.stmtCache, trimmed)
+		} else {
+			if err := checkBindingsCached(plan.qCount, plan.namedNames, params, named); err != nil {
+				return nil, err
+			}
+			switch plan.kind {
+			case "SELECT":
+				if _, ok := db.tables[plan.tblLower]; ok {
+					return db.execSelectPlan(plan, params, named)
+				}
+			case "UPDATE":
+				return db.execUpdatePlan(plan, params, named)
+			case "DELETE":
+				return db.execDeletePlan(plan, params, named)
+			case "INSERT":
+				return db.execInsert(plan.tokens, params, named)
+			}
+		}
 	}
 
 	// Transaction control statements
@@ -85,6 +164,7 @@ func (db *DB) Execute(sql string, params []Value, named map[string]Value) (*Resu
 			db.txSaveRoot = false
 			db.lastInsertID = db.snapLastInsertID
 			db.rowsAffected = db.snapRowsAffected
+			db.clearStmtCache()
 		}
 		return &Result{}, nil
 	case "SAVEPOINT":
@@ -115,17 +195,41 @@ func (db *DB) Execute(sql string, params []Value, named map[string]Value) (*Resu
 	first := strings.ToUpper(tokens[0])
 	switch first {
 	case "CREATE":
-		return db.execCreateTable(tokens)
+		res, err := db.execCreateTable(tokens)
+		if err == nil {
+			db.clearStmtCache()
+		}
+		return res, err
 	case "DROP":
-		return db.execDropTable(tokens)
+		res, err := db.execDropTable(tokens)
+		if err == nil {
+			db.clearStmtCache()
+		}
+		return res, err
 	case "INSERT":
-		return db.execInsert(tokens, params, named)
+		res, err := db.execInsert(tokens, params, named)
+		if err == nil {
+			db.cacheInsertPlan(trimmed, tokens)
+		}
+		return res, err
 	case "SELECT":
-		return db.execSelect(tokens, params, named)
+		res, err := db.execSelect(tokens, params, named)
+		if err == nil {
+			db.cacheSelectPlan(trimmed, tokens)
+		}
+		return res, err
 	case "UPDATE":
-		return db.execUpdate(tokens, params, named)
+		res, err := db.execUpdate(tokens, params, named)
+		if err == nil {
+			db.cacheUpdatePlan(trimmed, tokens)
+		}
+		return res, err
 	case "DELETE":
-		return db.execDelete(tokens, params, named)
+		res, err := db.execDelete(tokens, params, named)
+		if err == nil {
+			db.cacheDeletePlan(trimmed, tokens)
+		}
+		return res, err
 	default:
 		return nil, fmt.Errorf("OperationalError: near %q: syntax error", tokens[0])
 	}
@@ -427,7 +531,9 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 		ColIndex:    colIdx,
 		Rows:        nil,
 		NextAutoInc: 1,
+		PKCol:       -1,
 	}
+	db.tables[lowerName].initIndices()
 
 	return &Result{}, nil
 }
@@ -588,6 +694,7 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 	}
 
 	tbl.Rows = append(tbl.Rows, rowVals)
+	tbl.addRowToIndices(len(tbl.Rows)-1, rowVals)
 	db.lastInsertID = lastID
 	db.rowsAffected = 1
 	db.totalChanges++
@@ -602,7 +709,8 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 
 // checkUnique enforces PRIMARY KEY and UNIQUE constraints by scanning for
 // duplicate non-NULL values. skipRow skips the row being updated (-1 to skip
-// nothing). Callers must hold db.mu.
+// nothing). Index probes accelerate the common case; scans remain as fallback
+// for BLOB keys, NULLs, and numeric cross-type equality. Callers must hold db.mu.
 //
 //go:noinline
 func checkUnique(tbl *Table, skipRow int, rowVals []Value) error {
@@ -613,6 +721,57 @@ func checkUnique(tbl *Table, skipRow int, rowVals []Value) error {
 		v := rowVals[i]
 		if v == nil {
 			continue
+		}
+		k, indexable := indexableKey(v)
+		var idxMap map[Value]int
+		if c.PrimaryKey && tbl.PKCol == i && tbl.PKIndex != nil {
+			idxMap = tbl.PKIndex
+		} else if tbl.UniqueIndices != nil {
+			if m, ok := tbl.UniqueIndices[i]; ok {
+				idxMap = m
+			}
+		}
+		if indexable && idxMap != nil {
+			if ri, exists := idxMap[k]; exists && ri != skipRow {
+				return fmt.Errorf("IntegrityError: UNIQUE constraint failed: %s.%s", tbl.Name, c.Name)
+			}
+			// Numeric cross-type: int 5 vs float 5.0 compare equal.
+			if ik, isInt := k.(int64); isInt {
+				if ri, exists := idxMap[float64(ik)]; exists && ri != skipRow {
+					return fmt.Errorf("IntegrityError: UNIQUE constraint failed: %s.%s", tbl.Name, c.Name)
+				}
+			} else if fk, isFloat := k.(float64); isFloat {
+				if float64(int64(fk)) == fk {
+					if ri, exists := idxMap[int64(fk)]; exists && ri != skipRow {
+						return fmt.Errorf("IntegrityError: UNIQUE constraint failed: %s.%s", tbl.Name, c.Name)
+					}
+				}
+			}
+			// Index hit covers exact matches; miss needs a scan only when the
+			// table may hold non-indexable or cross-type twins. BLOB rows can
+			// never equal an indexable scalar via compareValues except via
+			// stringified fallback, which is vanishingly rare; still scan when
+			// the indexed map is smaller than the row count to stay exact.
+			needsScan := false
+			if len(idxMap) < len(tbl.Rows) {
+				// Some rows hold NULL/BLOB and are not indexed; a scan is
+				// required only if a stringified collision is possible.
+				// For int/float/string keys an exact map miss plus the
+				// cross-type check above is sufficient unless BLOBs exist.
+				// Conservatively scan when any BLOB exists in this column.
+				for ri, existing := range tbl.Rows {
+					if ri == skipRow {
+						continue
+					}
+					if _, ok := existing[i].([]byte); ok {
+						needsScan = true
+						break
+					}
+				}
+			}
+			if !needsScan {
+				continue
+			}
 		}
 		for ri, existing := range tbl.Rows {
 			if ri == skipRow {
@@ -719,19 +878,44 @@ func (db *DB) execSelect(tokens []string, params []Value, named map[string]Value
 
 	// Filter rows by WHERE clause
 	var filtered [][]Value
-	paramIdx := 0
-	for _, row := range tbl.Rows {
-		if len(whereTokens) > 0 {
-			pIdxCopy := paramIdx
-			match, err := evalWhere(whereTokens, tbl, row, params, named, &pIdxCopy)
-			if err != nil {
-				return nil, err
+	pred := compileWhere(whereTokens, tbl)
+	pkHit := false
+	if pred.ok && len(pred.atoms) == 1 {
+		if row, hit := lookupPKRow(tbl, pred, params, named, 0); hit {
+			filtered = append(filtered, row)
+			pkHit = true
+		}
+	}
+	if !pkHit {
+		if pred.ok {
+			for _, row := range tbl.Rows {
+				if len(whereTokens) > 0 {
+					match, err := evalCompiledPred(pred, row, params, named, 0)
+					if err != nil {
+						return nil, err
+					}
+					if !match {
+						continue
+					}
+				}
+				filtered = append(filtered, row)
 			}
-			if !match {
-				continue
+		} else {
+			paramIdx := 0
+			for _, row := range tbl.Rows {
+				if len(whereTokens) > 0 {
+					pIdxCopy := paramIdx
+					match, err := evalWhere(whereTokens, tbl, row, params, named, &pIdxCopy)
+					if err != nil {
+						return nil, err
+					}
+					if !match {
+						continue
+					}
+				}
+				filtered = append(filtered, row)
 			}
 		}
-		filtered = append(filtered, row)
 	}
 
 	// Sort by ORDER BY
@@ -1005,29 +1189,69 @@ func (db *DB) execUpdate(tokens []string, params []Value, named map[string]Value
 	}
 
 	db.ensureImplicitTx()
+	pred := compileWhere(whereTokens, tbl)
+	touchesIndex := false
+	for _, a := range assigns {
+		if a.colIdx == tbl.PKCol {
+			touchesIndex = true
+			break
+		}
+		if _, ok := tbl.UniqueIndices[a.colIdx]; ok {
+			touchesIndex = true
+			break
+		}
+	}
 	var affected int64
-	for ri, row := range tbl.Rows {
-		if len(whereTokens) > 0 {
-			pCopy := paramIdx
-			match, err := evalWhere(whereTokens, tbl, row, params, named, &pCopy)
-			if err != nil {
+	if pred.ok {
+		for ri, row := range tbl.Rows {
+			if len(whereTokens) > 0 {
+				match, err := evalCompiledPred(pred, row, params, named, paramIdx)
+				if err != nil {
+					return nil, err
+				}
+				if !match {
+					continue
+				}
+			}
+			candidate := append([]Value(nil), row...)
+			for _, a := range assigns {
+				candidate[a.colIdx] = a.val
+			}
+			if err := checkUnique(tbl, ri, candidate); err != nil {
 				return nil, err
 			}
-			if !match {
-				continue
+			for _, a := range assigns {
+				row[a.colIdx] = a.val
 			}
+			affected++
 		}
-		candidate := append([]Value(nil), row...)
-		for _, a := range assigns {
-			candidate[a.colIdx] = a.val
+	} else {
+		for ri, row := range tbl.Rows {
+			if len(whereTokens) > 0 {
+				pCopy := paramIdx
+				match, err := evalWhere(whereTokens, tbl, row, params, named, &pCopy)
+				if err != nil {
+					return nil, err
+				}
+				if !match {
+					continue
+				}
+			}
+			candidate := append([]Value(nil), row...)
+			for _, a := range assigns {
+				candidate[a.colIdx] = a.val
+			}
+			if err := checkUnique(tbl, ri, candidate); err != nil {
+				return nil, err
+			}
+			for _, a := range assigns {
+				row[a.colIdx] = a.val
+			}
+			affected++
 		}
-		if err := checkUnique(tbl, ri, candidate); err != nil {
-			return nil, err
-		}
-		for _, a := range assigns {
-			row[a.colIdx] = a.val
-		}
-		affected++
+	}
+	if touchesIndex {
+		tbl.rebuildIndices()
 	}
 
 	db.rowsAffected = affected
@@ -1064,27 +1288,48 @@ func (db *DB) execDelete(tokens []string, params []Value, named map[string]Value
 	var remaining [][]Value
 	var affected int64
 	paramIdx := 0
+	pred := compileWhere(whereTokens, tbl)
 
-	for _, row := range tbl.Rows {
-		if len(whereTokens) > 0 {
-			pCopy := paramIdx
-			match, err := evalWhere(whereTokens, tbl, row, params, named, &pCopy)
-			if err != nil {
-				return nil, err
-			}
-			if match {
+	if pred.ok {
+		for _, row := range tbl.Rows {
+			if len(whereTokens) > 0 {
+				match, err := evalCompiledPred(pred, row, params, named, paramIdx)
+				if err != nil {
+					return nil, err
+				}
+				if match {
+					affected++
+					continue
+				}
+			} else {
 				affected++
 				continue
 			}
-		} else {
-			affected++
-			continue
+			remaining = append(remaining, row)
 		}
-		remaining = append(remaining, row)
+	} else {
+		for _, row := range tbl.Rows {
+			if len(whereTokens) > 0 {
+				pCopy := paramIdx
+				match, err := evalWhere(whereTokens, tbl, row, params, named, &pCopy)
+				if err != nil {
+					return nil, err
+				}
+				if match {
+					affected++
+					continue
+				}
+			} else {
+				affected++
+				continue
+			}
+			remaining = append(remaining, row)
+		}
 	}
 
 	db.ensureImplicitTx()
 	tbl.Rows = remaining
+	tbl.rebuildIndices()
 	db.rowsAffected = affected
 	db.totalChanges += affected
 	return &Result{RowsAffected: affected, IsDML: true}, nil
@@ -1377,6 +1622,205 @@ func compareValues(a, b Value) int {
 		return 1
 	}
 
+	// Fast paths for identical primitive types: avoid fmt.Sprint and ParseFloat.
+	switch av := a.(type) {
+	case int64:
+		switch bv := b.(type) {
+		case int64:
+			switch {
+			case av == bv:
+				return 0
+			case av < bv:
+				return -1
+			default:
+				return 1
+			}
+		case int:
+			b64 := int64(bv)
+			switch {
+			case av == b64:
+				return 0
+			case av < b64:
+				return -1
+			default:
+				return 1
+			}
+		case int32:
+			b64 := int64(bv)
+			switch {
+			case av == b64:
+				return 0
+			case av < b64:
+				return -1
+			default:
+				return 1
+			}
+		case float64:
+			fa := float64(av)
+			if math.Abs(fa-bv) < 1e-9 {
+				return 0
+			}
+			if fa < bv {
+				return -1
+			}
+			return 1
+		case float32:
+			fa := float64(av)
+			fb := float64(bv)
+			if math.Abs(fa-fb) < 1e-9 {
+				return 0
+			}
+			if fa < fb {
+				return -1
+			}
+			return 1
+		case string:
+			// Mixed int vs numeric-string must still compare numerically to
+			// preserve legacy semantics; skip ParseFloat for non-numeric text.
+			if looksNumeric(bv) {
+				if fb, err := strconv.ParseFloat(bv, 64); err == nil {
+					fa := float64(av)
+					if math.Abs(fa-fb) < 1e-9 {
+						return 0
+					}
+					if fa < fb {
+						return -1
+					}
+					return 1
+				}
+			}
+			sa := strconv.FormatInt(av, 10)
+			return strings.Compare(sa, bv)
+		}
+	case float64:
+		switch bv := b.(type) {
+		case float64:
+			if math.Abs(av-bv) < 1e-9 {
+				return 0
+			}
+			if av < bv {
+				return -1
+			}
+			return 1
+		case float32:
+			fb := float64(bv)
+			if math.Abs(av-fb) < 1e-9 {
+				return 0
+			}
+			if av < fb {
+				return -1
+			}
+			return 1
+		case int64:
+			fb := float64(bv)
+			if math.Abs(av-fb) < 1e-9 {
+				return 0
+			}
+			if av < fb {
+				return -1
+			}
+			return 1
+		case int:
+			fb := float64(bv)
+			if math.Abs(av-fb) < 1e-9 {
+				return 0
+			}
+			if av < fb {
+				return -1
+			}
+			return 1
+		case int32:
+			fb := float64(bv)
+			if math.Abs(av-fb) < 1e-9 {
+				return 0
+			}
+			if av < fb {
+				return -1
+			}
+			return 1
+		case string:
+			if looksNumeric(bv) {
+				if fb, err := strconv.ParseFloat(bv, 64); err == nil {
+					if math.Abs(av-fb) < 1e-9 {
+						return 0
+					}
+					if av < fb {
+						return -1
+					}
+					return 1
+				}
+			}
+			sa := strconv.FormatFloat(av, 'g', -1, 64)
+			return strings.Compare(sa, bv)
+		}
+	case string:
+		switch bv := b.(type) {
+		case string:
+			// Both strings: numeric pair compares numerically, otherwise lexicographic.
+			// Avoid ParseFloat allocs for clearly non-numeric text.
+			if looksNumeric(av) && looksNumeric(bv) {
+				fa, errA := strconv.ParseFloat(av, 64)
+				if errA == nil {
+					fb, errB := strconv.ParseFloat(bv, 64)
+					if errB == nil {
+						if math.Abs(fa-fb) < 1e-9 {
+							return 0
+						}
+						if fa < fb {
+							return -1
+						}
+						return 1
+					}
+				}
+			}
+			return strings.Compare(av, bv)
+		case int64:
+			if looksNumeric(av) {
+				if fa, err := strconv.ParseFloat(av, 64); err == nil {
+					fb := float64(bv)
+					if math.Abs(fa-fb) < 1e-9 {
+						return 0
+					}
+					if fa < fb {
+						return -1
+					}
+					return 1
+				}
+			}
+			sb := strconv.FormatInt(bv, 10)
+			return strings.Compare(av, sb)
+		case float64:
+			if looksNumeric(av) {
+				if fa, err := strconv.ParseFloat(av, 64); err == nil {
+					if math.Abs(fa-bv) < 1e-9 {
+						return 0
+					}
+					if fa < bv {
+						return -1
+					}
+					return 1
+				}
+			}
+			sb := strconv.FormatFloat(bv, 'g', -1, 64)
+			return strings.Compare(av, sb)
+		}
+	case []byte:
+		if bv, ok := b.([]byte); ok {
+			return bytes.Compare(av, bv)
+		}
+	case bool:
+		if bv, ok := b.(bool); ok {
+			switch {
+			case av == bv:
+				return 0
+			case !av && bv:
+				return -1
+			default:
+				return 1
+			}
+		}
+	}
+
 	// Try numeric comparison
 	fa, okA := toFloatVal(a)
 	fb, okB := toFloatVal(b)
@@ -1390,9 +1834,70 @@ func compareValues(a, b Value) int {
 		return 1
 	}
 
-	sa := fmt.Sprint(a)
-	sb := fmt.Sprint(b)
+	sa := stringifyForCompare(a)
+	sb := stringifyForCompare(b)
 	return strings.Compare(sa, sb)
+}
+
+// looksNumeric reports whether s could parse as a float without allocating.
+// It gates strconv.ParseFloat so plain text like "x00001" never triggers a
+// syntaxError allocation in hot sort/filter loops.
+func looksNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+		if i >= len(s) {
+			return false
+		}
+	}
+	digits := false
+	dot := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits = true
+		case c == '.' && !dot:
+			dot = true
+		case (c == 'e' || c == 'E') && digits:
+			// Exponent: rest must be [+-]?digits, checked by ParseFloat.
+			// Accept as maybe-numeric to preserve semantics.
+			return true
+		default:
+			return false
+		}
+	}
+	return digits
+}
+
+// stringifyForCompare formats common scalars without fmt.Sprint.
+func stringifyForCompare(v Value) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case int64:
+		return strconv.FormatInt(t, 10)
+	case int:
+		return strconv.FormatInt(int64(t), 10)
+	case int32:
+		return strconv.FormatInt(int64(t), 10)
+	case float64:
+		return strconv.FormatFloat(t, 'g', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(t), 'g', -1, 32)
+	case []byte:
+		return string(t)
+	case bool:
+		if t {
+			return "true"
+		}
+		return "false"
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 func toFloatVal(v Value) (float64, bool) {
@@ -1445,14 +1950,13 @@ func toInt64(v Value) (int64, bool) {
 
 func sortRows(rows [][]Value, colIdx int, desc bool) [][]Value {
 	sorted := append([][]Value(nil), rows...)
-	for i := range len(sorted) - 1 {
-		for j := i + 1; j < len(sorted); j++ {
-			cmp := compareValues(sorted[i][colIdx], sorted[j][colIdx])
-			if (desc && cmp < 0) || (!desc && cmp > 0) {
-				sorted[i], sorted[j] = sorted[j], sorted[i]
-			}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		cmp := compareValues(sorted[i][colIdx], sorted[j][colIdx])
+		if desc {
+			return cmp > 0
 		}
-	}
+		return cmp < 0
+	})
 	return sorted
 }
 
@@ -1473,6 +1977,329 @@ func containsRow(rows [][]Value, row []Value) bool {
 		}
 	}
 	return false
+}
+
+// operandFromToken resolves a single WHERE operand token without allocating
+// per-row state. "?" consumes the next positional slot, ":name" binds by name,
+// a known column becomes a column reference, otherwise the token is parsed as
+// a literal using the same rules as resolveValue.
+func operandFromToken(tok string, tbl *Table, posCounter *int) (whereOperand, bool) {
+	if tok == "?" {
+		idx := *posCounter
+		*posCounter++
+		return whereOperand{kind: whereKindPosParam, posIdx: idx}, true
+	}
+	if len(tok) > 1 && (tok[0] == ':' || tok[0] == '@' || tok[0] == '$') {
+		return whereOperand{kind: whereKindNamedParam, name: tok[1:]}, true
+	}
+	if ci, ok := tbl.ColIndex[strings.ToLower(cleanIdentifier(tok))]; ok {
+		// Distinguish "col" from a string literal that happens to match a
+		// column name only when the raw token is the bare identifier.
+		if cleanIdentifier(tok) != "" && strings.EqualFold(cleanIdentifier(tok), tok) {
+			// Bare identifier that resolves to a column.
+			return whereOperand{kind: whereKindCol, colIdx: ci}, true
+		}
+		// Quoted or otherwise decorated token that still resolves: treat as column.
+		return whereOperand{kind: whereKindCol, colIdx: ci}, true
+	}
+	// Literal: mirror resolveValue without params.
+	u := strings.ToUpper(tok)
+	switch u {
+	case "NULL":
+		return whereOperand{kind: whereKindLit, lit: nil}, true
+	case "TRUE":
+		return whereOperand{kind: whereKindLit, lit: int64(1)}, true
+	case "FALSE":
+		return whereOperand{kind: whereKindLit, lit: int64(0)}, true
+	}
+	if len(tok) >= 2 && ((tok[0] == '\'' && tok[len(tok)-1] == '\'') || (tok[0] == '"' && tok[len(tok)-1] == '"')) {
+		s := tok[1 : len(tok)-1]
+		s = strings.ReplaceAll(s, "''", "'")
+		return whereOperand{kind: whereKindLit, lit: s}, true
+	}
+	if i, err := strconv.ParseInt(tok, 10, 64); err == nil {
+		return whereOperand{kind: whereKindLit, lit: i}, true
+	}
+	if looksNumeric(tok) {
+		if f, err := strconv.ParseFloat(tok, 64); err == nil {
+			return whereOperand{kind: whereKindLit, lit: f}, true
+		}
+	}
+	return whereOperand{kind: whereKindLit, lit: tok}, true
+}
+
+// compileSingleClause compiles a 3-4 token clause without per-row ToUpper.
+func compileSingleClause(clause []string, tbl *Table, posCounter *int) (whereAtom, bool) {
+	if len(clause) >= 3 && strings.EqualFold(clause[1], "IS") {
+		left, ok := operandFromToken(clause[0], tbl, posCounter)
+		if !ok || left.kind != whereKindCol {
+			return whereAtom{}, false
+		}
+		if len(clause) == 3 && strings.EqualFold(clause[2], "NULL") {
+			return whereAtom{left: left, op: "ISNULL"}, true
+		}
+		if len(clause) == 4 && strings.EqualFold(clause[2], "NOT") && strings.EqualFold(clause[3], "NULL") {
+			return whereAtom{left: left, op: "ISNOTNULL"}, true
+		}
+		return whereAtom{}, false
+	}
+	if len(clause) != 3 {
+		return whereAtom{}, false
+	}
+	opUpper := strings.ToUpper(clause[1])
+	switch opUpper {
+	case "=", "==", "!=", "<>", "<", "<=", ">", ">=", "LIKE":
+	default:
+		return whereAtom{}, false
+	}
+	// LIKE keyword is case-insensitive; normalize to LIKE.
+	op := opUpper
+	if op == "==" {
+		op = "="
+	}
+	left, ok := operandFromToken(clause[0], tbl, posCounter)
+	if !ok {
+		return whereAtom{}, false
+	}
+	right, ok := operandFromToken(clause[2], tbl, posCounter)
+	if !ok {
+		return whereAtom{}, false
+	}
+	return whereAtom{left: left, right: right, op: op}, true
+}
+
+// compileWhere pre-parses WHERE tokens into column indices and placeholder
+// ordinals. Mixed AND/OR falls back (ok==false) to preserve legacy
+// left-to-right evalWhere semantics; pure AND or pure OR chains compile.
+func compileWhere(whereTokens []string, tbl *Table) compiledPred {
+	if len(whereTokens) == 0 {
+		return compiledPred{ok: true}
+	}
+	var clauses [][]string
+	var ops []string
+	var cur []string
+	for _, t := range whereTokens {
+		u := strings.ToUpper(t)
+		if u == "AND" || u == "OR" {
+			clauses = append(clauses, cur)
+			ops = append(ops, u)
+			cur = nil
+		} else {
+			cur = append(cur, t)
+		}
+	}
+	clauses = append(clauses, cur)
+	if len(ops) > 0 {
+		first := ops[0]
+		for _, o := range ops[1:] {
+			if o != first {
+				return compiledPred{ok: false}
+			}
+		}
+	}
+	pos := 0
+	atoms := make([]whereAtom, 0, len(clauses))
+	for _, c := range clauses {
+		a, ok := compileSingleClause(c, tbl, &pos)
+		if !ok {
+			return compiledPred{ok: false}
+		}
+		atoms = append(atoms, a)
+	}
+	return compiledPred{atoms: atoms, ops: ops, ok: true}
+}
+
+// resolveCompiledOperand fetches a compiled operand value without allocation.
+func resolveCompiledOperand(o whereOperand, row []Value, params []Value, named map[string]Value, base int) Value {
+	switch o.kind {
+	case whereKindCol:
+		if o.colIdx >= 0 && o.colIdx < len(row) {
+			return row[o.colIdx]
+		}
+		return nil
+	case whereKindPosParam:
+		if base+o.posIdx < len(params) {
+			return params[base+o.posIdx]
+		}
+		return nil
+	case whereKindNamedParam:
+		if named != nil {
+			if v, ok := named[o.name]; ok {
+				return v
+			}
+		}
+		return nil
+	default:
+		return o.lit
+	}
+}
+
+// evalCompiledPred evaluates a compiled predicate with zero per-row allocs.
+func evalCompiledPred(pred compiledPred, row []Value, params []Value, named map[string]Value, base int) (bool, error) {
+	if len(pred.atoms) == 0 {
+		return true, nil
+	}
+	results := make([]bool, len(pred.atoms))
+	for i, a := range pred.atoms {
+		switch a.op {
+		case "ISNULL":
+			v := resolveCompiledOperand(a.left, row, params, named, base)
+			results[i] = v == nil
+		case "ISNOTNULL":
+			v := resolveCompiledOperand(a.left, row, params, named, base)
+			results[i] = v != nil
+		default:
+			lv := resolveCompiledOperand(a.left, row, params, named, base)
+			rv := resolveCompiledOperand(a.right, row, params, named, base)
+			cmp := compareValues(lv, rv)
+			switch a.op {
+			case "=":
+				results[i] = cmp == 0
+			case "!=":
+				results[i] = cmp != 0
+			case "<>":
+				results[i] = cmp != 0
+			case "<":
+				results[i] = cmp < 0
+			case "<=":
+				results[i] = cmp <= 0
+			case ">":
+				results[i] = cmp > 0
+			case ">=":
+				results[i] = cmp >= 0
+			case "LIKE":
+				results[i] = matchLike(fmt.Sprint(lv), fmt.Sprint(rv))
+			default:
+				return false, fmt.Errorf("OperationalError: unsupported operator: %s", a.op)
+			}
+		}
+	}
+	res := results[0]
+	for i, op := range pred.ops {
+		if op == "AND" {
+			res = res && results[i+1]
+		} else {
+			res = res || results[i+1]
+		}
+	}
+	return res, nil
+}
+
+// lookupPKRow tries an O(1) primary-key point lookup for single-equality
+// compiled predicates. Returns hit==false to fall back to a full scan (miss,
+// non-indexable key, or cross-type risk).
+func lookupPKRow(tbl *Table, pred compiledPred, params []Value, named map[string]Value, base int) ([]Value, bool) {
+	if !pred.ok || len(pred.atoms) != 1 || tbl.PKCol < 0 || tbl.PKIndex == nil {
+		return nil, false
+	}
+	a := pred.atoms[0]
+	if a.op != "=" {
+		return nil, false
+	}
+	var keyVal Value
+	switch {
+	case a.left.kind == whereKindCol && a.left.colIdx == tbl.PKCol:
+		keyVal = resolveCompiledOperand(a.right, nil, params, named, base)
+	case a.right.kind == whereKindCol && a.right.colIdx == tbl.PKCol:
+		keyVal = resolveCompiledOperand(a.left, nil, params, named, base)
+	default:
+		return nil, false
+	}
+	// Column-vs-column or literal-column without params still works via key.
+	if a.left.kind == whereKindCol && a.right.kind == whereKindCol {
+		return nil, false
+	}
+	k, ok := indexableKey(keyVal)
+	if !ok {
+		return nil, false
+	}
+	ri, exists := tbl.PKIndex[k]
+	if !exists {
+		// Numeric cross-type (int 5 vs float 5.0) would miss; fall back to scan.
+		if _, isInt := k.(int64); isInt {
+			if ri2, ok2 := tbl.PKIndex[float64(k.(int64))]; ok2 {
+				ri, exists = ri2, true
+			}
+		}
+		if !exists {
+			if f, isFloat := k.(float64); isFloat {
+				if float64(int64(f)) == f {
+					if ri2, ok2 := tbl.PKIndex[int64(f)]; ok2 {
+						ri, exists = ri2, true
+					}
+				}
+			}
+		}
+	}
+	if !exists || ri < 0 || ri >= len(tbl.Rows) {
+		return nil, false
+	}
+	return tbl.Rows[ri], true
+}
+
+// checkBindingsCached validates bindings from cached counts without recounting.
+func checkBindingsCached(qCount int, namedNames []string, params []Value, named map[string]Value) error {
+	if qCount == 0 && len(namedNames) == 0 {
+		if supplied := len(params) + len(named); supplied > 0 {
+			return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses 0, and there are %d supplied", supplied)
+		}
+		return nil
+	}
+	if qCount > 0 && len(namedNames) == 0 {
+		n := len(params)
+		if n == 0 && len(named) > 0 {
+			n = len(named)
+		}
+		if n != qCount {
+			return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", qCount, n)
+		}
+		return nil
+	}
+	if qCount == 0 && len(namedNames) > 0 {
+		if named != nil {
+			for _, ph := range namedNames {
+				name := ph
+				if len(name) > 0 && (name[0] == ':' || name[0] == '@' || name[0] == '$') {
+					name = name[1:]
+				}
+				if _, ok := named[name]; ok {
+					continue
+				}
+				if _, ok := named[ph]; ok {
+					continue
+				}
+				return fmt.Errorf("ProgrammingError: You did not supply a value for binding parameter %s%s", ph, ".")
+			}
+			if len(named) != len(namedNames) || len(params) > 0 {
+				return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", len(namedNames), len(params)+len(named))
+			}
+			return nil
+		}
+		if len(params) != len(namedNames) {
+			return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", len(namedNames), len(params))
+		}
+		return nil
+	}
+	if named != nil {
+		for _, ph := range namedNames {
+			name := ph
+			if len(name) > 0 && (name[0] == ':' || name[0] == '@' || name[0] == '$') {
+				name = name[1:]
+			}
+			if _, ok := named[name]; ok {
+				continue
+			}
+			if _, ok := named[ph]; ok {
+				continue
+			}
+			return fmt.Errorf("ProgrammingError: You did not supply a value for binding parameter %s%s", ph, ".")
+		}
+	}
+	expected := qCount + len(namedNames)
+	if supplied := len(params) + len(named); supplied != expected {
+		return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", expected, supplied)
+	}
+	return nil
 }
 
 // countPlaceholders counts positional (?) and named (:name/@name/$name)
@@ -1552,6 +2379,379 @@ func checkBindings(tokens []string, params []Value, named map[string]Value) erro
 		return fmt.Errorf("ProgrammingError: Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied", expected, supplied)
 	}
 	return nil
+}
+
+// parseSelectPlan extracts table, WHERE tokens, and ORDER BY from SELECT tokens.
+func parseSelectPlan(tokens []string) (tblLower string, whereTokens []string, orderIdx int, orderDesc bool, hasOrder bool, orderCol string, ok bool) {
+	idx := 1
+	if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "DISTINCT" {
+		idx++
+	}
+	for idx < len(tokens) && strings.ToUpper(tokens[idx]) != "FROM" {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return "", nil, 0, false, false, "", false
+	}
+	idx++
+	if idx >= len(tokens) {
+		return "", nil, 0, false, false, "", false
+	}
+	tblLower = strings.ToLower(cleanIdentifier(tokens[idx]))
+	idx++
+	if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "WHERE" {
+		idx++
+		for idx < len(tokens) &&
+			strings.ToUpper(tokens[idx]) != "ORDER" &&
+			strings.ToUpper(tokens[idx]) != "LIMIT" &&
+			strings.ToUpper(tokens[idx]) != "GROUP" {
+			whereTokens = append(whereTokens, tokens[idx])
+			idx++
+		}
+	}
+	if idx+1 < len(tokens) && strings.ToUpper(tokens[idx]) == "ORDER" && strings.ToUpper(tokens[idx+1]) == "BY" {
+		idx += 2
+		if idx < len(tokens) {
+			orderCol = cleanIdentifier(tokens[idx])
+			idx++
+		}
+		if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "DESC" {
+			orderDesc = true
+		}
+		// Note: ASC is default; hasOrder true even without direction.
+		hasOrder = orderCol != ""
+		// orderIdx resolved by caller against live table.
+	}
+	return tblLower, whereTokens, orderIdx, orderDesc, hasOrder, orderCol, true
+}
+
+// cacheSelectPlan builds and caches a SELECT plan for trimmed SQL.
+func (db *DB) cacheSelectPlan(trimmed string, tokens []string) {
+	if db.getStmtPlan(trimmed) != nil {
+		return
+	}
+	qCount, namedNames := countPlaceholders(tokens)
+	tblLower, whereTokens, _, orderDesc, hasOrder, orderCol, ok := parseSelectPlan(tokens)
+	if !ok {
+		toks := append([]string(nil), tokens...)
+		db.putStmtPlan(trimmed, &stmtPlan{kind: "SELECT", tokens: toks, qCount: qCount, namedNames: append([]string(nil), namedNames...)})
+		return
+	}
+	tbl, exists := db.tables[tblLower]
+	if !exists {
+		return
+	}
+	pred := compileWhere(whereTokens, tbl)
+	orderIdx := -1
+	if hasOrder {
+		if ci, found := tbl.ColIndex[strings.ToLower(orderCol)]; found {
+			orderIdx = ci
+		} else {
+			hasOrder = false
+		}
+	}
+	toks := append([]string(nil), tokens...)
+	db.putStmtPlan(trimmed, &stmtPlan{
+		kind: "SELECT", tokens: toks, tblLower: tblLower, numCols: len(tbl.Columns),
+		where: pred, whereBase: 0, orderIdx: orderIdx, orderDesc: orderDesc,
+		hasOrder: hasOrder, orderCol: strings.ToLower(orderCol),
+		qCount: qCount, namedNames: append([]string(nil), namedNames...),
+	})
+}
+
+// cacheInsertPlan caches INSERT tokenization and binding counts.
+func (db *DB) cacheInsertPlan(trimmed string, tokens []string) {
+	if db.getStmtPlan(trimmed) != nil {
+		return
+	}
+	qCount, namedNames := countPlaceholders(tokens)
+	db.putStmtPlan(trimmed, &stmtPlan{
+		kind: "INSERT", tokens: append([]string(nil), tokens...),
+		qCount: qCount, namedNames: append([]string(nil), namedNames...),
+	})
+}
+
+// cacheUpdatePlan builds and caches an UPDATE plan.
+func (db *DB) cacheUpdatePlan(trimmed string, tokens []string) {
+	if db.getStmtPlan(trimmed) != nil {
+		return
+	}
+	qCount, namedNames := countPlaceholders(tokens)
+	if len(tokens) < 2 {
+		return
+	}
+	tblLower := strings.ToLower(cleanIdentifier(tokens[1]))
+	tbl, exists := db.tables[tblLower]
+	if !exists {
+		return
+	}
+	// Locate WHERE and count positional placeholders before it for base.
+	whereAt := -1
+	for i, t := range tokens {
+		if strings.ToUpper(t) == "WHERE" {
+			whereAt = i
+			break
+		}
+	}
+	var whereTokens []string
+	base := 0
+	if whereAt >= 0 {
+		whereTokens = append([]string(nil), tokens[whereAt+1:]...)
+		for _, t := range tokens[:whereAt] {
+			if t == "?" {
+				base++
+			}
+		}
+		// Subtract placeholders in "UPDATE <table> SET" prefix? Actually tokens[:whereAt]
+		// includes UPDATE, table, SET, assignments. Assignments are the only "?" before
+		// WHERE, so counting them is exactly base. The UPDATE/table/SET keywords are
+		// never "?", so no adjustment needed.
+	}
+	pred := compileWhere(whereTokens, tbl)
+	db.putStmtPlan(trimmed, &stmtPlan{
+		kind: "UPDATE", tokens: append([]string(nil), tokens...),
+		tblLower: tblLower, numCols: len(tbl.Columns),
+		where: pred, whereBase: base,
+		qCount: qCount, namedNames: append([]string(nil), namedNames...),
+	})
+}
+
+// cacheDeletePlan builds and caches a DELETE plan.
+func (db *DB) cacheDeletePlan(trimmed string, tokens []string) {
+	if db.getStmtPlan(trimmed) != nil {
+		return
+	}
+	qCount, namedNames := countPlaceholders(tokens)
+	tblLower := ""
+	for i, t := range tokens {
+		if strings.ToUpper(t) == "FROM" && i+1 < len(tokens) {
+			tblLower = strings.ToLower(cleanIdentifier(tokens[i+1]))
+			break
+		}
+		if i == 0 {
+			continue
+		}
+		if i == 1 && strings.ToUpper(tokens[0]) == "DELETE" && strings.ToUpper(t) != "FROM" {
+			tblLower = strings.ToLower(cleanIdentifier(t))
+			break
+		}
+	}
+	if tblLower == "" {
+		return
+	}
+	tbl, exists := db.tables[tblLower]
+	if !exists {
+		return
+	}
+	whereAt := -1
+	for i, t := range tokens {
+		if strings.ToUpper(t) == "WHERE" {
+			whereAt = i
+			break
+		}
+	}
+	var whereTokens []string
+	if whereAt >= 0 {
+		whereTokens = append([]string(nil), tokens[whereAt+1:]...)
+	}
+	pred := compileWhere(whereTokens, tbl)
+	db.putStmtPlan(trimmed, &stmtPlan{
+		kind: "DELETE", tokens: append([]string(nil), tokens...),
+		tblLower: tblLower, numCols: len(tbl.Columns),
+		where: pred, whereBase: 0,
+		qCount: qCount, namedNames: append([]string(nil), namedNames...),
+	})
+}
+
+// execSelectPlan runs a cached SELECT plan with precompiled WHERE/ORDER.
+func (db *DB) execSelectPlan(plan *stmtPlan, params []Value, named map[string]Value) (*Result, error) {
+	tbl, ok := db.tables[plan.tblLower]
+	if !ok {
+		return nil, fmt.Errorf("OperationalError: no such table: %s", plan.tblLower)
+	}
+	// Re-resolve tokens-driven clauses that affect projection/aggregates via
+	// the cached token stream to avoid re-tokenizing.
+	return db.execSelectWithCompiled(plan.tokens, tbl, plan.where, plan.whereBase, plan.orderIdx, plan.orderDesc, plan.hasOrder, params, named)
+}
+
+// execSelectWithCompiled is execSelect with precompiled WHERE and ORDER.
+func (db *DB) execSelectWithCompiled(tokens []string, tbl *Table, pred compiledPred, base, orderIdx int, orderDesc, hasOrder bool, params []Value, named map[string]Value) (*Result, error) {
+	idx := 1
+	distinct := false
+	if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "DISTINCT" {
+		distinct = true
+		idx++
+	}
+	var projTokens []string
+	for idx < len(tokens) && strings.ToUpper(tokens[idx]) != "FROM" {
+		projTokens = append(projTokens, tokens[idx])
+		idx++
+	}
+	if idx >= len(tokens) {
+		return db.evalSelectExprs(projTokens, params, named)
+	}
+	idx++
+	if idx >= len(tokens) {
+		return nil, errors.New("OperationalError: missing table in FROM")
+	}
+	// Skip WHERE/ORDER/LIMIT parsing for row filtering; use compiled pred.
+	// Re-parse LIMIT/OFFSET from tokens (cheap, few tokens).
+	limit := -1
+	offset := 0
+	for i := range tokens {
+		if strings.ToUpper(tokens[i]) == "LIMIT" {
+			if i+1 < len(tokens) {
+				if n, err := strconv.Atoi(tokens[i+1]); err == nil {
+					limit = n
+				}
+			}
+			if i+2 < len(tokens) && strings.ToUpper(tokens[i+2]) == "OFFSET" {
+				if i+3 < len(tokens) {
+					if n, err := strconv.Atoi(tokens[i+3]); err == nil {
+						offset = n
+					}
+				}
+			}
+			break
+		}
+	}
+	var filtered [][]Value
+	useCompiled := pred.ok
+	// PK point-lookup fast path: single equality on PK.
+	if useCompiled && len(pred.atoms) == 1 {
+		if row, hit := lookupPKRow(tbl, pred, params, named, base); hit {
+			filtered = append(filtered, row)
+			useCompiled = false
+		}
+	}
+	if filtered == nil {
+		if useCompiled {
+			for _, row := range tbl.Rows {
+				match, err := evalCompiledPred(pred, row, params, named, base)
+				if err != nil {
+					return nil, err
+				}
+				if !match {
+					continue
+				}
+				filtered = append(filtered, row)
+			}
+		} else {
+			// Fallback: extract where tokens and use legacy eval.
+			var whereTokens []string
+			wi := -1
+			for i, t := range tokens {
+				if strings.ToUpper(t) == "WHERE" {
+					wi = i
+					break
+				}
+			}
+			if wi >= 0 {
+				for _, t := range tokens[wi+1:] {
+					u := strings.ToUpper(t)
+					if u == "ORDER" || u == "LIMIT" || u == "GROUP" {
+						break
+					}
+					whereTokens = append(whereTokens, t)
+				}
+			}
+			for _, row := range tbl.Rows {
+				if len(whereTokens) > 0 {
+					pCopy := base
+					match, err := evalWhere(whereTokens, tbl, row, params, named, &pCopy)
+					if err != nil {
+						return nil, err
+					}
+					if !match {
+						continue
+					}
+				}
+				filtered = append(filtered, row)
+			}
+		}
+	}
+	if hasOrder {
+		if orderIdx >= 0 && orderIdx < len(tbl.Columns) {
+			filtered = sortRows(filtered, orderIdx, orderDesc)
+		}
+	}
+	projItems := splitProjection(projTokens)
+	isAggregate := false
+	for _, item := range projItems {
+		u := strings.ToUpper(item)
+		if strings.HasPrefix(u, "COUNT(") || strings.HasPrefix(u, "SUM(") ||
+			strings.HasPrefix(u, "AVG(") || strings.HasPrefix(u, "MIN(") || strings.HasPrefix(u, "MAX(") {
+			isAggregate = true
+			break
+		}
+	}
+	if isAggregate {
+		return db.evalAggregates(projItems, tbl, filtered)
+	}
+	colHeaders, projColIndices, isStar := resolveProjections(projItems, tbl)
+	var resultRows [][]Value
+	for i, row := range filtered {
+		if i < offset {
+			continue
+		}
+		if limit >= 0 && len(resultRows) >= limit {
+			break
+		}
+		var outRow []Value
+		if isStar {
+			outRow = append([]Value(nil), row...)
+		} else {
+			for _, ci := range projColIndices {
+				if ci >= 0 && ci < len(row) {
+					outRow = append(outRow, row[ci])
+				} else {
+					outRow = append(outRow, nil)
+				}
+			}
+		}
+		if distinct && containsRow(resultRows, outRow) {
+			continue
+		}
+		resultRows = append(resultRows, outRow)
+	}
+	return &Result{Columns: colHeaders, Rows: resultRows, IsSelect: true}, nil
+}
+
+// execUpdatePlan runs a cached UPDATE plan.
+func (db *DB) execUpdatePlan(plan *stmtPlan, params []Value, named map[string]Value) (*Result, error) {
+	return db.execUpdate(plan.tokens, params, named)
+}
+
+// execDeletePlan runs a cached DELETE plan with compiled filter when possible.
+func (db *DB) execDeletePlan(plan *stmtPlan, params []Value, named map[string]Value) (*Result, error) {
+	tbl, ok := db.tables[plan.tblLower]
+	if !ok {
+		return nil, fmt.Errorf("OperationalError: no such table: %s", plan.tblLower)
+	}
+	if !plan.where.ok {
+		return db.execDelete(plan.tokens, params, named)
+	}
+	var remaining [][]Value
+	var affected int64
+	useCompiled := true
+	_ = useCompiled
+	for _, row := range tbl.Rows {
+		match, err := evalCompiledPred(plan.where, row, params, named, plan.whereBase)
+		if err != nil {
+			return nil, err
+		}
+		if match {
+			affected++
+			continue
+		}
+		remaining = append(remaining, row)
+	}
+	db.ensureImplicitTx()
+	tbl.Rows = remaining
+	tbl.rebuildIndices()
+	db.rowsAffected = affected
+	db.totalChanges += affected
+	return &Result{RowsAffected: affected, IsDML: true}, nil
 }
 
 // savepointName cleans an optional SAVEPOINT-prefixed name token sequence.

@@ -24,11 +24,14 @@ type Column struct {
 
 // Table holds in-memory rows and schema for a relational table.
 type Table struct {
-	Name        string
-	Columns     []Column
-	ColIndex    map[string]int
-	Rows        [][]Value
-	NextAutoInc int64
+	Name          string
+	Columns       []Column
+	ColIndex      map[string]int
+	Rows          [][]Value
+	NextAutoInc   int64
+	PKCol         int
+	PKIndex       map[Value]int
+	UniqueIndices map[int]map[Value]int
 }
 
 // savepoint holds a named nested-transaction snapshot.
@@ -63,6 +66,11 @@ type DB struct {
 	scriptMode bool
 	// autocommit mirrors sqlite3 autocommit: -1 legacy (default), 0 off, 1 on.
 	autocommit int
+	// stmtCache is a bounded cache of parsed statement plans keyed by the
+	// trimmed single-statement SQL text. Capped to stmtCacheCap entries with
+	// FIFO eviction so repeated parameterized statements skip re-tokenizing.
+	stmtCache map[string]*stmtPlan
+	stmtOrder []string
 }
 
 // Result represents the outcome of an executed SQL query or command.
@@ -83,6 +91,7 @@ func Open(path string) (*DB, error) {
 		tables:     make(map[string]*Table),
 		autoCommit: true,
 		autocommit: -1,
+		stmtCache:  make(map[string]*stmtPlan),
 	}
 
 	if path != "" && path != ":memory:" {
@@ -135,10 +144,13 @@ func (db *DB) loadFile() error {
 			ColIndex:    make(map[string]int),
 			Rows:        td.Rows,
 			NextAutoInc: td.NextAutoInc,
+			PKCol:       -1,
 		}
 		for i, c := range td.Columns {
 			tbl.ColIndex[strings.ToLower(c.Name)] = i
 		}
+		tbl.initIndices()
+		tbl.rebuildIndices()
 		db.tables[strings.ToLower(name)] = tbl
 	}
 	return nil
@@ -170,10 +182,23 @@ func (db *DB) cloneTables() map[string]*Table {
 			ColIndex:    make(map[string]int, len(tbl.ColIndex)),
 			Rows:        make([][]Value, len(tbl.Rows)),
 			NextAutoInc: tbl.NextAutoInc,
+			PKCol:       tbl.PKCol,
 		}
 		maps.Copy(newTbl.ColIndex, tbl.ColIndex)
 		for i, r := range tbl.Rows {
 			newTbl.Rows[i] = append([]Value(nil), r...)
+		}
+		if tbl.PKIndex != nil {
+			newTbl.PKIndex = make(map[Value]int, len(tbl.PKIndex))
+			maps.Copy(newTbl.PKIndex, tbl.PKIndex)
+		}
+		if tbl.UniqueIndices != nil {
+			newTbl.UniqueIndices = make(map[int]map[Value]int, len(tbl.UniqueIndices))
+			for col, m := range tbl.UniqueIndices {
+				nm := make(map[Value]int, len(m))
+				maps.Copy(nm, m)
+				newTbl.UniqueIndices[col] = nm
+			}
 		}
 		clone[name] = newTbl
 	}
@@ -234,6 +259,7 @@ func (db *DB) Rollback() error {
 	db.txSaveRoot = false
 	db.lastInsertID = db.snapLastInsertID
 	db.rowsAffected = db.snapRowsAffected
+	db.clearStmtCache()
 	// totalChanges is intentionally cumulative: rolled-back changes still count.
 	return nil
 }
@@ -379,5 +405,158 @@ func (db *DB) RollbackTo(name string) error {
 	db.lastInsertID = sp.lastInsertID
 	db.rowsAffected = sp.rowsAffected
 	db.savepoints = db.savepoints[:idx+1]
+	db.clearStmtCache()
 	return nil
+}
+
+// indexableKey reports whether v can be used as a Go map key for PK/UNIQUE
+// indices. Only comparable, non-NULL scalars are indexed; BLOB ([]byte) and
+// nil fall back to linear scans. SQL UNIQUE allows multiple NULLs so nil is
+// never indexed. Integer widths are normalized to int64 and float32 to
+// float64 so equivalent bindings hit the same key.
+func indexableKey(v Value) (Value, bool) {
+	switch k := v.(type) {
+	case int64:
+		return k, true
+	case int:
+		return int64(k), true
+	case int32:
+		return int64(k), true
+	case float64:
+		return k, true
+	case float32:
+		return float64(k), true
+	case string:
+		return k, true
+	case bool:
+		return k, true
+	default:
+		return nil, false
+	}
+}
+
+// initIndices discovers the single-column PRIMARY KEY ordinal and allocates
+// index maps. Callers must hold db.mu.
+func (t *Table) initIndices() {
+	t.PKCol = -1
+	for i, c := range t.Columns {
+		if c.PrimaryKey {
+			t.PKCol = i
+			break
+		}
+	}
+	if t.PKCol >= 0 {
+		if t.PKIndex == nil {
+			t.PKIndex = make(map[Value]int)
+		}
+	} else {
+		t.PKIndex = nil
+	}
+	t.UniqueIndices = nil
+	for i, c := range t.Columns {
+		if c.Unique && t.PKCol != i {
+			if t.UniqueIndices == nil {
+				t.UniqueIndices = make(map[int]map[Value]int)
+			}
+			if _, ok := t.UniqueIndices[i]; !ok {
+				t.UniqueIndices[i] = make(map[Value]int)
+			}
+		}
+	}
+}
+
+// rebuildIndices clears and repopulates PK/UNIQUE maps from Rows.
+// Callers must hold db.mu.
+func (t *Table) rebuildIndices() {
+	if t.PKCol >= 0 {
+		if t.PKIndex == nil {
+			t.PKIndex = make(map[Value]int)
+		} else {
+			clear(t.PKIndex)
+		}
+		for ri, r := range t.Rows {
+			if t.PKCol < len(r) {
+				if k, ok := indexableKey(r[t.PKCol]); ok {
+					if _, exists := t.PKIndex[k]; !exists {
+						t.PKIndex[k] = ri
+					}
+				}
+			}
+		}
+	}
+	if t.UniqueIndices != nil {
+		for col := range t.UniqueIndices {
+			clear(t.UniqueIndices[col])
+		}
+		for ri, r := range t.Rows {
+			for col := range t.UniqueIndices {
+				if col < len(r) {
+					if v := r[col]; v != nil {
+						if k, ok := indexableKey(v); ok {
+							if _, exists := t.UniqueIndices[col][k]; !exists {
+								t.UniqueIndices[col][k] = ri
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// addRowToIndices inserts row ordinal ri for PK/UNIQUE columns.
+// Callers must hold db.mu.
+func (t *Table) addRowToIndices(ri int, row []Value) {
+	if t.PKCol >= 0 && t.PKCol < len(row) {
+		if k, ok := indexableKey(row[t.PKCol]); ok {
+			if t.PKIndex == nil {
+				t.PKIndex = make(map[Value]int)
+			}
+			t.PKIndex[k] = ri
+		}
+	}
+	for col := range t.UniqueIndices {
+		if col < len(row) {
+			if v := row[col]; v != nil {
+				if k, ok := indexableKey(v); ok {
+					t.UniqueIndices[col][k] = ri
+				}
+			}
+		}
+	}
+}
+
+// clearStmtCache drops all cached statement plans. Callers must hold db.mu.
+func (db *DB) clearStmtCache() {
+	if db.stmtCache != nil {
+		clear(db.stmtCache)
+	}
+	db.stmtOrder = db.stmtOrder[:0]
+}
+
+// getStmtPlan returns the cached plan for sql, if present.
+// Callers must hold db.mu.
+func (db *DB) getStmtPlan(sql string) *stmtPlan {
+	if db.stmtCache == nil {
+		return nil
+	}
+	return db.stmtCache[sql]
+}
+
+// putStmtPlan inserts plan under sql with FIFO eviction at stmtCacheCap.
+// Callers must hold db.mu.
+func (db *DB) putStmtPlan(sql string, plan *stmtPlan) {
+	if db.stmtCache == nil {
+		db.stmtCache = make(map[string]*stmtPlan)
+	}
+	if _, exists := db.stmtCache[sql]; !exists {
+		db.stmtOrder = append(db.stmtOrder, sql)
+		if len(db.stmtOrder) > stmtCacheCap {
+			oldest := db.stmtOrder[0]
+			copy(db.stmtOrder, db.stmtOrder[1:])
+			db.stmtOrder = db.stmtOrder[:len(db.stmtOrder)-1]
+			delete(db.stmtCache, oldest)
+		}
+	}
+	db.stmtCache[sql] = plan
 }
