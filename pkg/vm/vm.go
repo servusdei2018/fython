@@ -2596,6 +2596,23 @@ func (vm *VM) bindFunctionArgsToSliceSafe(co *CodeObject, defaults []val.Value, 
 	return nextSP, !vm.execCtx.HasException()
 }
 
+// resumeGeneratorUnpack2 resumes gen while advertising that the caller is a
+// Tier-2 REG_FOR_ITER_UNPACK2 consumer that will copy both yielded elements out
+// and drop the tuple immediately. The VM-scoped hint lets opBuildTuple reuse the
+// generator's yield tuple in place; it is save/restored (panic-safely) so nested
+// resumes cannot assert it on an unrelated consumer.
+func (vm *VM) resumeGeneratorUnpack2(ctx *val.ExecContext, gen *val.PyGenerator, sentVal val.Value) (res val.Value, status val.IterStatus) {
+	savedHint := vm.regGenUnpackHint
+	savedTarget := vm.regGenUnpackTarget
+	vm.regGenUnpackHint = 2
+	vm.regGenUnpackTarget = gen
+	defer func() {
+		vm.regGenUnpackHint = savedHint
+		vm.regGenUnpackTarget = savedTarget
+	}()
+	return vm.resumeGenerator(ctx, gen, sentVal)
+}
+
 func (vm *VM) resumeGenerator(ctx *val.ExecContext, gen *val.PyGenerator, sentVal val.Value) (val.Value, val.IterStatus) {
 	if gen.State == val.GenClosed {
 		return val.NoneVal(), val.IterExhausted

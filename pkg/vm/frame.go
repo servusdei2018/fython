@@ -1203,6 +1203,16 @@ type VM struct {
 	// setcontext, localcontext) and cleared on VM.Reset.
 	decimalCtxCache *decimalCtxNative
 	decimalCtxHost  *val.PyContext
+	// regGenUnpackHint / regGenUnpackTarget are set while a Tier-2
+	// REG_FOR_ITER_UNPACK2 consumer is draining a specific generator
+	// synchronously, enabling in-place reuse of that generator's yield tuple in
+	// opBuildTuple. Keying on the generator pointer (not just the arity) keeps
+	// nested generator resumes reached from inside the drained generator from
+	// asserting the hint on an unrelated consumer. Save/restored around nested
+	// resumes and cleared on VM.Reset. Placed last so the hot field layout is
+	// unchanged.
+	regGenUnpackHint   uint8
+	regGenUnpackTarget *val.PyGenerator
 }
 
 // loadWindow returns the instruction window of co as a base pointer and a
@@ -1706,6 +1716,8 @@ func (vm *VM) Reset() {
 	}
 	vm.decimalCtxCache = nil
 	vm.decimalCtxHost = nil
+	vm.regGenUnpackHint = 0
+	vm.regGenUnpackTarget = nil
 }
 
 // ActiveContext returns the context ContextVar reads and writes on this VM.

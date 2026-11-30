@@ -1588,27 +1588,41 @@ func (vm *VM) opBuildTuple(st *loopState, inst uint32, ip, sp int) (int, int, lo
 		markViewEscaped(stack[i])
 	}
 	if count <= 3 && ip+1 < st.codeLen && !val.MultiThreadedFlag.Load() &&
-		st.activeGen != nil && st.frameIdx == st.genFrameIdx && st.frameIdx > st.startFrameIdx &&
+		st.activeGen != nil && st.frameIdx == st.genFrameIdx &&
 		DecodeOpcode(*(*uint32)(unsafe.Add(st.codePtr, uintptr(ip+1)*4))) == OP_YIELD_VALUE {
-		callerIdx := st.frameIdx - 1
-		if callerIdx < len(vm.frameAux) && vm.frameAux[callerIdx].genMode == genModeForIter {
-			caller := &vm.frames[callerIdx]
-			if (caller.flags&frameFlagReg) == 0 && callerForIterUnpackCount(caller.cache, caller.ip) == count {
-				gen := st.activeGen
-				t := gen.YieldTuple
-				if t == nil {
-					t = &val.PyTuple{
-						Header: val.ObjectHeader{Kind: val.KindTuple, Type: val.TupleType},
-					}
-					gen.YieldTuple = t
-				} else {
-					t.Header.Hash = 0
-					t.Header.Flags = 0
+		reuse := false
+		if st.frameIdx > st.startFrameIdx {
+			// Inlined generator consumed directly by a Tier-1 FOR_ITER* whose
+			// following instruction unpacks exactly `count` items.
+			callerIdx := st.frameIdx - 1
+			if callerIdx < len(vm.frameAux) && vm.frameAux[callerIdx].genMode == genModeForIter {
+				caller := &vm.frames[callerIdx]
+				if (caller.flags&frameFlagReg) == 0 && callerForIterUnpackCount(caller.cache, caller.ip) == count {
+					reuse = true
 				}
-				t.SetInline(stack[base:sp])
-				stack[base] = val.ObjectVal(&t.Header)
-				return ip + 1, base + 1, ctlNext
 			}
+		}
+		if !reuse && vm.regGenUnpackHint == uint8(count) && vm.regGenUnpackTarget == st.activeGen {
+			// Resumed on behalf of a Tier-2 REG_FOR_ITER_UNPACK2 consumer that
+			// copies both elements out and drops the tuple immediately. Binding
+			// to the generator pointer keeps nested resumes safe.
+			reuse = true
+		}
+		if reuse {
+			gen := st.activeGen
+			t := gen.YieldTuple
+			if t == nil {
+				t = &val.PyTuple{
+					Header: val.ObjectHeader{Kind: val.KindTuple, Type: val.TupleType},
+				}
+				gen.YieldTuple = t
+			} else {
+				t.Header.Hash = 0
+				t.Header.Flags = 0
+			}
+			t.SetInline(stack[base:sp])
+			stack[base] = val.ObjectVal(&t.Header)
+			return ip + 1, base + 1, ctlNext
 		}
 	}
 	if count <= 8 && ip+1 < st.codeLen && !val.MultiThreadedFlag.Load() && isCachedEphemeralTupleSite(st, ip) {

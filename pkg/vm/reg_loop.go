@@ -2223,7 +2223,7 @@ func (vm *VM) regForIterUnpack2Slow(st *loopState, rc *RegCode, rd, ra, rb uint8
 	var item val.Value
 	var status val.IterStatus
 	if it.IsGenerator() {
-		item, status = vm.resumeGenerator(&vm.execCtx, it.AsGenerator(), val.NoneVal())
+		item, status = vm.resumeGeneratorUnpack2(&vm.execCtx, it.AsGenerator(), val.NoneVal())
 	} else if tpIterNext := it.Type().Slots.TpIterNext; tpIterNext != nil {
 		item, status = vm.iterNextSafe(tpIterNext, it)
 	} else {
