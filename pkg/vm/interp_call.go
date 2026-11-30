@@ -918,6 +918,11 @@ func (vm *VM) buildCombinedDictFromKw(stack, vals, kwnames []val.Value, retSP in
 
 func (vm *VM) opCallKw(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
+	// Capture the entry backing pointer before the unwrap loop below can grow
+	// the stack. The interpreter loop only refreshes its cached stackPtr/locals
+	// registers on ctlReload, so any helper that changes the backing must report
+	// ctlReload or the loop keeps reading a stale (and possibly cleared) buffer.
+	entryData := unsafe.SliceData(stack)
 	totalArgs := int(uint8(inst >> 16))
 	bx := int(uint16(inst))
 	kwnames := st.consts[bx].AsTuple().Items
@@ -1161,11 +1166,10 @@ unwrapKw:
 
 	case val.KindBuiltinFunc:
 		builtin := target.AsBuiltinFunc()
-		origData := unsafe.SliceData(stack)
 		st.ip = ip
 		vm.execCtx.SP = newBase + totalArgs
 		res := vm.invokeBuiltinSafe(builtin.Fn, target, stack[newBase:newBase+totalArgs], kwnames)
-		if unsafe.SliceData(vm.execCtx.Stack) != origData || (st.stackIsVM && unsafe.SliceData(vm.stack) != origData) {
+		if unsafe.SliceData(vm.execCtx.Stack) != entryData || (st.stackIsVM && unsafe.SliceData(vm.stack) != entryData) {
 			stack = st.syncStackFromVM(vm, stack)
 		}
 		if vm.execCtx.HasException() {
@@ -1175,7 +1179,7 @@ unwrapKw:
 			return ip, sp, ctlRaise
 		}
 		stack[retSP] = res
-		if unsafe.SliceData(stack) == origData {
+		if unsafe.SliceData(stack) == entryData {
 			return ip + 1, retSP + 1, ctlNext
 		}
 		return ip + 1, retSP + 1, ctlReload
@@ -5243,6 +5247,9 @@ func (vm *VM) callNativeSlow(st *loopState, target val.Value, ip, sp, newBase, r
 		return vm.callLRUCacheSlow(st, target, ip, sp, newBase, retSP, argc, kwnames)
 	}
 	stack := st.stack
+	// Capture the entry backing pointer before the unwrap loop below can grow
+	// the stack (same stale-stackPtr hazard as opCallKw).
+	entryData := unsafe.SliceData(stack)
 	if len(kwnames) == 0 && PartialType != nil && target.Type() == PartialType {
 		unwrapped := false
 		for {
@@ -5295,7 +5302,6 @@ func (vm *VM) callNativeSlow(st *loopState, target val.Value, ip, sp, newBase, r
 				}
 			case val.KindBuiltinFunc:
 				bf := target.AsBuiltinFunc()
-				origData := unsafe.SliceData(stack)
 				st.stack = stack
 				st.ip = ip
 				vm.frames[st.frameIdx].ip = ip
@@ -5309,7 +5315,7 @@ func (vm *VM) callNativeSlow(st *loopState, target val.Value, ip, sp, newBase, r
 					return ip, sp, ctlRaise
 				}
 				stack[retSP] = res
-				if unsafe.SliceData(stack) == origData {
+				if unsafe.SliceData(stack) == entryData {
 					return ip + 1, retSP + 1, ctlNext
 				}
 				return ip + 1, retSP + 1, ctlReload
