@@ -3244,7 +3244,7 @@ func (vm *VM) dispatchRegColdSub(st *loopState, rc *RegCode, rd, ra, rb uint8, m
 		case count <= 5:
 			dictVal = val.DictVal(val.NewSmallDictDirect(0))
 		default:
-			dictVal = val.NewDictVal(count)
+			dictVal = val.NewDictValExact(count)
 		}
 		d := dictVal.AsDict()
 		for i := range count {

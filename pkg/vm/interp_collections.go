@@ -878,7 +878,22 @@ func (vm *VM) opBuildMapUnpack(st *loopState, inst uint32, ip, sp int) (int, int
 			return ip + 1, sp + 1, ctlNext
 		}
 	}
-	resVal := vm.acquireSmallDict(4, isCallEx)
+	// Pre-size the merged dict from the summed source lengths so a multi-source
+	// **-unpack avoids repeated growTable rehashes; the sum is exact for
+	// disjoint sources and a safe upper bound when keys repeat.
+	presize := 4
+	if count > 0 {
+		total := 0
+		for i := range count {
+			if d := stack[sp+i]; d.IsDict() {
+				total += d.AsDict().Len()
+			}
+		}
+		if total > presize {
+			presize = total
+		}
+	}
+	resVal := vm.acquireSmallDict(presize, isCallEx)
 	resDict := resVal.AsDict()
 	st.stack = stack
 	st.ip = ip
@@ -1102,7 +1117,7 @@ func (vm *VM) opBuildMap(st *loopState, inst uint32, ip, sp int) (int, int, loop
 	case count <= 16 && st.curCO != nil && ip < len(st.curCO.MapTempSafe) && st.curCO.MapTempSafe[ip]:
 		dictVal = vm.acquireSmallDict(count, true)
 	default:
-		dictVal = val.NewDictVal(count)
+		dictVal = val.NewDictValExact(count)
 	}
 	d := dictVal.AsDict()
 	for i := sp - count*2; i < sp; i += 2 {
@@ -1250,7 +1265,7 @@ func (vm *VM) opBuildConstKeyMapGeneric(st *loopState, inst uint32, ip, sp int) 
 	case count <= 16 && st.curCO != nil && ip < len(st.curCO.MapTempSafe) && st.curCO.MapTempSafe[ip]:
 		dictVal = vm.acquireSmallDict(count, true)
 	default:
-		dictVal = val.NewDictVal(count)
+		dictVal = val.NewDictValExact(count)
 	}
 	d := dictVal.AsDict()
 	if len(keys) == count {

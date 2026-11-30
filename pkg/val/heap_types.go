@@ -835,6 +835,22 @@ type smallDictBacking struct {
 	indices [8]byte
 }
 
+// dictBundle16 / dictBundle32 fuse a PyDict with its exact-size index table and
+// dense entry array into one heap allocation (PyDict.Header at byte offset 0)
+// for known 6..10 / 11..20 entry dicts, so constructing a pre-sized dict costs
+// a single allocation instead of a PyDict plus a separate backing slab.
+type dictBundle16 struct {
+	dict    PyDict
+	entries [Dict16EntryCap]DictEntry
+	indices [16]byte
+}
+
+type dictBundle32 struct {
+	dict    PyDict
+	entries [Dict32EntryCap]DictEntry
+	indices [32]byte
+}
+
 // NewSplitDict allocates a PEP 412 split-table PyDict referencing immutable
 // shared keys and copying only values[:keys.Count] into a single fused heap
 // allocation (zero DictEntry key/hash copying and zero indices allocation).
@@ -1095,6 +1111,38 @@ func NewSmallDictDirect(flags uint8) *PyDict {
 	return &b.dict
 }
 
+// newFusedSmallDict allocates an empty combined PyDict for a known 6..20 entry
+// count as a single fused allocation (PyDict + index table + dense entries),
+// selecting the 16-slot / 10-entry or 32-slot / 20-entry layout. It is an
+// out-of-line cold helper so NewDictVal and the small-dict hot paths keep their
+// inline budgets.
+//
+//go:noinline
+func newFusedSmallDict(capacity int) Value {
+	if capacity <= Dict16EntryCap {
+		b := &dictBundle16{
+			dict: PyDict{
+				Header:     ObjectHeader{Kind: KindDict, Type: DictType},
+				mask:       15,
+				VersionTag: 1,
+			},
+		}
+		b.dict.indices = b.indices[:]
+		b.dict.Entries = b.entries[:0]
+		return Value{num: 0, ptr: &b.dict.Header}
+	}
+	b := &dictBundle32{
+		dict: PyDict{
+			Header:     ObjectHeader{Kind: KindDict, Type: DictType},
+			mask:       31,
+			VersionTag: 1,
+		},
+	}
+	b.dict.indices = b.indices[:]
+	b.dict.Entries = b.entries[:0]
+	return Value{num: 0, ptr: &b.dict.Header}
+}
+
 // NewDictVal constructs an empty heap-allocated KindDict Value with initial capacity.
 func NewDictVal(capacity int) Value {
 	if capacity <= 0 {
@@ -1107,11 +1155,36 @@ func NewDictVal(capacity int) Value {
 		d := NewSmallDictDirect(0)
 		return Value{num: 0, ptr: &d.Header}
 	}
+	if capacity <= Dict32EntryCap {
+		return newFusedSmallDict(capacity)
+	}
 	obj := &PyDict{
 		Header: ObjectHeader{Kind: KindDict, Type: DictType},
 	}
 	obj.initTable(capacity)
 	return Value{num: 0, ptr: &obj.Header}
+}
+
+// NewDictValExact constructs an empty combined PyDict pre-sized for a known
+// entry count n in a single allocation for n<=20 (fused small / 16-slot /
+// 32-slot bundles), falling back to initTable pre-sizing above 20. Callers that
+// already know the exact final count (dict literals, dict(k=v), dict
+// comprehensions, **-unpack) use it to avoid a second backing allocation.
+//
+//go:noinline
+func NewDictValExact(n int) Value {
+	switch {
+	case n <= 0:
+		obj := &PyDict{Header: ObjectHeader{Kind: KindDict, Type: DictType}}
+		return Value{num: 0, ptr: &obj.Header}
+	case n <= 5:
+		d := NewSmallDictDirect(0)
+		return Value{num: 0, ptr: &d.Header}
+	case n <= Dict32EntryCap:
+		return newFusedSmallDict(n)
+	default:
+		return NewDictVal(n)
+	}
 }
 
 // AsBigInt performs a zero-cost offset-0 downcast from Value to *PyBigInt.

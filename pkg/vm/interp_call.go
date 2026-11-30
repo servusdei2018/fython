@@ -901,7 +901,7 @@ func (vm *VM) buildCombinedDictFromKw(stack, vals, kwnames []val.Value, retSP in
 	if len(kwnames) <= 5 {
 		d = val.NewSmallDictDirect(0)
 	} else {
-		d = val.NewDictVal(len(kwnames)).AsDict()
+		d = val.NewDictValExact(len(kwnames)).AsDict()
 	}
 	for i, kn := range kwnames {
 		v := vals[i]
