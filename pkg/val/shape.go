@@ -265,6 +265,52 @@ var (
 	_ [0 - unsafe.Offsetof(pyInstanceBundle12{}.inst)]byte
 )
 
+// instCtorMeta is the resolved per-PyType instance-construction record. It is
+// rebuilt whenever cls.Version() changes (MRO / __dict__ / __slots__ / __new__
+// mutation) or when likelySlotCap has grown past the cached slotCap, keeping
+// first-instance adaptive sizing intact without per-construction re-resolution.
+type instCtorMeta struct {
+	shape   *Shape
+	rootN   int32  // len(shape.Attrs)
+	slotCap int32  // max(primLen, likelySlotCap at build time)
+	flags   uint32 // snapshot of FlagForbidDynamicAttrs | prim-sub kind bits
+	version uint64 // cls.Version() at build time
+}
+
+// buildInstCtorMeta resolves the construction record directly from cls. Callers
+// must not hold type locks across Python code; this only reads immutable type
+// state plus the atomic likelySlotCap.
+//
+//go:noinline
+func buildInstCtorMeta(cls *PyType) *instCtorMeta {
+	shape := cls.RootShape
+	if shape == nil {
+		shape = defaultRootShape
+	}
+	rootN := len(shape.Attrs)
+	slotCap := rootN
+	if (cls.Flags & FlagForbidDynamicAttrs) == 0 {
+		if pred := int(cls.likelySlotCap.Load()); pred > slotCap {
+			slotCap = pred
+		}
+	}
+	return &instCtorMeta{
+		shape:   shape,
+		rootN:   int32(rootN),
+		slotCap: int32(slotCap),
+		flags:   cls.Flags,
+		version: cls.Version(),
+	}
+}
+
+// instCtorFresh reports whether a cached construction record is still usable
+// for cls: the type version is unchanged and the cached slotCap still covers
+// likelySlotCap. Tiny, so it inlines into the construction hot paths.
+func instCtorFresh(cls *PyType, m *instCtorMeta) bool {
+	return m != nil && m.version == cls.Version() &&
+		((m.flags&FlagForbidDynamicAttrs) != 0 || int(m.slotCap) >= int(cls.likelySlotCap.Load()))
+}
+
 // allocInstanceBundle allocates a PyInstance with len(Slots) == initLen and
 // cap(Slots) >= max(initLen, capHint), using a single fused bundle for 0..12
 // slots and a decoupled backing slice above 12 slots.
@@ -367,18 +413,12 @@ func NewInstanceOfType(cls *PyType) Value {
 		}
 		return Value{num: 0, ptr: &mod.Header}
 	}
-	shape := cls.RootShape
-	if shape == nil {
-		shape = defaultRootShape
+	m := cls.ctor.Load()
+	if !instCtorFresh(cls, m) {
+		m = buildInstCtorMeta(cls)
+		cls.ctor.Store(m)
 	}
-	n := len(shape.Attrs)
-	capHint := n
-	if (cls.Flags & FlagForbidDynamicAttrs) == 0 {
-		if pred := int(cls.likelySlotCap.Load()); pred > capHint {
-			capHint = pred
-		}
-	}
-	obj := allocInstanceBundle(cls, shape, n, capHint)
+	obj := allocInstanceBundle(cls, m.shape, int(m.rootN), int(m.slotCap))
 	return Value{num: 0, ptr: &obj.Header}
 }
 

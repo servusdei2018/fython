@@ -515,6 +515,13 @@ type PyType struct {
 	Itemsize  int
 	// CImports tracks raw C slot function pointers for bridging.
 	Native *NativeTypeInfo
+
+	// ctor caches the resolved instance-construction record for this type so
+	// NewInstanceOfType / newPrimSubInstance avoid re-resolving RootShape,
+	// slot count, and slot-cap on every construction. Appended last so hot
+	// type-header offsets are untouched. Validated against Version() and
+	// likelySlotCap (see resolveInstCtor).
+	ctor atomic.Pointer[instCtorMeta]
 }
 
 // NativeTypeInfo holds raw C function pointers for a C-defined type.

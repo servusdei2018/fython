@@ -12182,21 +12182,19 @@ func hasOnlyPrimRootSlot(cls *PyType) bool {
 }
 
 func newPrimSubInstance(subcls *PyType, prim Value) Value {
-	shape := subcls.RootShape
-	if shape == nil {
-		shape = defaultRootShape
+	m := subcls.ctor.Load()
+	if !instCtorFresh(subcls, m) {
+		m = buildInstCtorMeta(subcls)
+		subcls.ctor.Store(m)
 	}
-	n := max(1, len(shape.Attrs))
-	capHint := n
-	if (subcls.Flags & FlagForbidDynamicAttrs) == 0 {
-		if pred := int(subcls.likelySlotCap.Load()); pred > capHint {
-			capHint = pred
-		}
-	}
-	obj := allocInstanceBundle(subcls, shape, n, capHint)
+	n := max(int(m.rootN), 1)
+	capHint := max(int(m.slotCap), n)
+	obj := allocInstanceBundle(subcls, m.shape, n, capHint)
 	obj.Slots[0] = prim
-	for i := 1; i < n; i++ {
-		obj.Slots[i] = UnboundVal()
+	if n > 1 {
+		for i := 1; i < n; i++ {
+			obj.Slots[i] = UnboundVal()
+		}
 	}
 	return Value{num: 0, ptr: &obj.Header}
 }
