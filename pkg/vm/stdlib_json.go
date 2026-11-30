@@ -1132,7 +1132,7 @@ func appendJSONValueDefault(ctx *val.ExecContext, dst []byte, v val.Value) ([]by
 		return append(dst, ']'), nil
 	case val.KindDict:
 		d := v.AsDict()
-		if d.Live == nil && !d.Shared && !val.MultiThreadedFlag.Load() {
+		if d.Live == nil && !d.IsShared() && !val.MultiThreadedFlag.Load() {
 			if d.Len() == 0 {
 				return append(dst, "{}"...), nil
 			}

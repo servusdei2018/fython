@@ -853,7 +853,7 @@ func (vm *VM) opBuildMapUnpack(st *loopState, inst uint32, ip, sp int) (int, int
 			dVal := stack[sp]
 			if dVal.IsDict() {
 				d := dVal.AsDict()
-				if d.Live == nil && !d.Shared && !val.MultiThreadedFlag.Load() {
+				if d.Live == nil && !d.IsShared() && !val.MultiThreadedFlag.Load() {
 					if d.Len() == 0 {
 						vm.releaseSmallDictVal(dVal)
 						stack[sp] = val.NoneVal()

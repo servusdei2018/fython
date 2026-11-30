@@ -618,7 +618,7 @@ func (e *Engine) createWeakrefCModule() val.Value {
 		}
 		weakReferentMu.Unlock()
 		if callback.IsFunction() && callback.AsFunction().Globals != nil {
-			callback.AsFunction().Globals.Shared = true
+			callback.AsFunction().Globals.MarkShared()
 		}
 		return rv
 	})
@@ -661,7 +661,7 @@ func (e *Engine) createWeakrefCModule() val.Value {
 		en.proxies = append(en.proxies, weak.Make(pyProxy))
 		weakReferentMu.Unlock()
 		if !callback.IsNone() && callback.IsFunction() && callback.AsFunction().Globals != nil {
-			callback.AsFunction().Globals.Shared = true
+			callback.AsFunction().Globals.MarkShared()
 		}
 		return proxyVal
 	})
@@ -778,7 +778,7 @@ func initWeakrefTypes(e *Engine) {
 			}
 			self := args[0]
 			dataDict := val.NewDictVal(16)
-			dataDict.AsDict().Shared = true
+			dataDict.AsDict().MarkShared()
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
 			if len(args) > 1 && args[1].IsDict() {
 				srcDict := args[1].AsDict()
@@ -957,7 +957,7 @@ func initWeakrefTypes(e *Engine) {
 			}
 			self := args[0]
 			dataDict := val.NewDictVal(16)
-			dataDict.AsDict().Shared = true
+			dataDict.AsDict().MarkShared()
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
 			if len(args) > 1 && args[1].IsDict() {
 				srcDict := args[1].AsDict()
@@ -1141,7 +1141,7 @@ func initWeakrefTypes(e *Engine) {
 			}
 			self := args[0]
 			dataDict := val.NewDictVal(16)
-			dataDict.AsDict().Shared = true
+			dataDict.AsDict().MarkShared()
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
 			if len(args) > 1 {
 				addFn, _, _ := self.Type().LookupMRO(val.InternString("add"))

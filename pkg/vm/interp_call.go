@@ -1415,7 +1415,7 @@ func (vm *VM) opCallFunctionEx(st *loopState, inst uint32, ip, sp int) (int, int
 				}
 				if kd.IsDict() {
 					d := kd.AsDict()
-					if d.Live == nil && !d.Shared && !val.MultiThreadedFlag.Load() {
+					if d.Live == nil && !d.IsShared() && !val.MultiThreadedFlag.Load() {
 						kwLen = d.Len()
 						if kwLen <= len(vm.kwNamesScratch) {
 							kwDict = d
@@ -1572,7 +1572,7 @@ func (vm *VM) opCallFunctionEx(st *loopState, inst uint32, ip, sp int) (int, int
 								kwArg = vm.acquireSmallDictFlags(0, val.FlagEphemeralDict|val.FlagEphemeralFrameDict)
 							case kwDict.Header.Type == val.DictType &&
 								(kwDict.Header.Flags&val.FlagEphemeralDict) != 0 &&
-								kwDict.Live == nil && !kwDict.Shared:
+								kwDict.Live == nil && !kwDict.IsShared():
 								// Take VM ownership: clear the pooled-dict bit and mark
 								// frame ownership so a VarKWSafe callee recycles it at
 								// teardown. Non-VarKWSafe callees simply drop it.

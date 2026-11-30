@@ -173,7 +173,7 @@ func (vm *VM) materializeBuiltinModuleLocked(name string, loader builtinModuleLo
 	}
 	if vm.engine.sharedModules != nil && vm.modules == vm.engine.sharedModules {
 		// The module is reachable from every VM of the engine.
-		modVal.AsModule().Dict.Shared = true
+		modVal.AsModule().Dict.MarkShared()
 	}
 	vm.modules.Set(val.InternString(name), modVal)
 	finalizeBuiltinModule(modVal)

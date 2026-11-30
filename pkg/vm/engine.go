@@ -177,7 +177,7 @@ func NewEngine() *Engine {
 	builtinsDict := e.builtins
 	// Every VM of the engine shares the builtins dictionary, so it always
 	// takes its lock.
-	builtinsDict.Shared = true
+	builtinsDict.MarkShared()
 	val.FunctionBuiltinsHook = func() val.Value { return val.DictVal(builtinsDict) }
 
 	// The builtins module carries the loader and the spec of the builtins
@@ -929,7 +929,7 @@ func (e *Engine) SetSharedModules(enabled bool) {
 		e.sharedModules = e.newSysModules()
 		// Every VM of the engine reaches this namespace, so it always takes
 		// its lock.
-		e.sharedModules.Shared = true
+		e.sharedModules.MarkShared()
 	}
 }
 
