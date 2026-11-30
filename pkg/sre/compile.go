@@ -2,6 +2,7 @@ package sre
 
 import (
 	"sync"
+	"sync/atomic"
 	"unicode"
 )
 
@@ -157,6 +158,14 @@ type Regexp struct {
 	bosOnly          bool
 	matcherPool      sync.Pool
 	asciiMatcherPool sync.Pool
+
+	// ASCII DFA lifecycle. dfaEligible is set once at the end of Compile; the
+	// DFA itself is built lazily on first ExecASCIIIntoWithState and only for
+	// patterns that are actually executed.
+	dfaEligible bool
+	dfaOnce     sync.Once
+	dfaSearch   atomic.Pointer[asciiDFA]
+	dfaFull     atomic.Pointer[asciiDFA]
 }
 
 // Compile parses and compiles a pattern. For bytes patterns every rune must
@@ -271,6 +280,7 @@ func Compile(pattern []rune, flags int, isBytes bool) (*Regexp, error) {
 			regs: make([]int, re.nregs),
 		}
 	}
+	re.dfaEligible = canBuildASCII_DFA(re)
 	return re, nil
 }
 

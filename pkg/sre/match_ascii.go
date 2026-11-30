@@ -77,6 +77,14 @@ func (re *Regexp) ExecASCIIIntoWithState(st *ExecState, input []byte, pos, endpo
 		}
 	}
 
+	// Optional ASCII DFA, used when mustAdvance is false. The driver refuses
+	// any window with a byte >= 0x80 or a non-ASCII left-context byte, so it
+	// falls back to the backtracker there (see runFrom/fullFrom).
+	var dfa *asciiDFA
+	if !mustAdvance {
+		dfa = re.dfaForMode(mode)
+	}
+
 	var m *asciiMatcher
 	fromPool := false
 	if st != nil {
@@ -143,6 +151,29 @@ func (re *Regexp) ExecASCIIIntoWithState(st *ExecState, input []byte, pos, endpo
 	}
 
 	try := func(start int) bool {
+		if dfa != nil {
+			if mode == ModeFullMatch {
+				ok, asciiOK := dfa.fullFrom(input, start, endpos)
+				if asciiOK {
+					if !ok {
+						return false
+					}
+					m.caps[0] = start
+					m.caps[1] = endpos
+					return true
+				}
+			} else {
+				e, ok, asciiOK := dfa.runFrom(input, start, endpos)
+				if asciiOK {
+					if !ok {
+						return false
+					}
+					m.caps[0] = start
+					m.caps[1] = e
+					return true
+				}
+			}
+		}
 		m.stack = m.stack[:0]
 		m.last = -1
 		m.caps[0] = start
