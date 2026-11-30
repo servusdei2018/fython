@@ -43,7 +43,7 @@ func materializeLazyFrame(ctx *val.ExecContext, tb *val.PyTraceback) val.Value {
 		return tb.Frame
 	}
 	if f := tb.CachedFrame.Load(); f != nil {
-		return val.NewFrameVal(f)
+		return val.FrameValOf(f)
 	}
 	var vm *VM
 	if ctx != nil && ctx.VM != nil {
