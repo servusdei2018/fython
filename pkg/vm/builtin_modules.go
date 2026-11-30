@@ -78,6 +78,7 @@ func init() {
 		"_hashlib":          func(vm *VM) val.Value { return vm.engine.createHashlibModule() },
 		"_struct":           func(vm *VM) val.Value { return vm.engine.createStructModule() },
 		"_csv":              func(vm *VM) val.Value { return vm.engine.createCsvModule() },
+		"_decimal":          func(vm *VM) val.Value { return vm.engine.createDecimalModule() },
 		"zlib":              func(vm *VM) val.Value { return vm.engine.createZlibModule() },
 		"pyexpat":           func(vm *VM) val.Value { return vm.engine.createPyExpatModule() },
 		"errno":             func(vm *VM) val.Value { return vm.engine.createErrnoModule() },

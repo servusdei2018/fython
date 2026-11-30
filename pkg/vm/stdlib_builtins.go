@@ -13,6 +13,10 @@ import (
 )
 
 // populateAllBuiltins registers all 71 standard Python 3.14 builtins and exceptions into dict.
+func isPowIntLike(v val.Value) bool {
+	return v.IsInt64() || v.IsBool() || v.Type() == val.BigIntType
+}
+
 func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	// Constants
 	d.Set(val.InternString("True"), val.BoolVal(true))
@@ -1280,17 +1284,28 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 			return val.RaiseTypeError(ctx, "pow expected at least 2 arguments")
 		}
 		if len(args) > 2 && !args[2].IsNone() {
-			base := val.ToBigInt(args[0])
-			exp := val.ToBigInt(args[1])
-			mod := val.ToBigInt(args[2])
-			if mod.Sign() == 0 {
-				return val.RaiseValueError(ctx, "pow() 3rd argument cannot be 0")
+			// Three-argument pow: fast path for ints, otherwise delegate to __pow__ with mod.
+			if isPowIntLike(args[0]) && isPowIntLike(args[1]) && isPowIntLike(args[2]) {
+				base := val.ToBigInt(args[0])
+				exp := val.ToBigInt(args[1])
+				mod := val.ToBigInt(args[2])
+				if mod.Sign() == 0 {
+					return val.RaiseValueError(ctx, "pow() 3rd argument cannot be 0")
+				}
+
+				res := new(big.Int).Exp(base, exp, mod)
+				if res.IsInt64() {
+					return val.Int64Val(res.Int64())
+				}
+				return val.NewBigIntVal(res)
 			}
-			res := new(big.Int).Exp(base, exp, mod)
-			if res.IsInt64() {
-				return val.Int64Val(res.Int64())
+			if fn, _, ok := args[0].Type().LookupMRO(val.InternString("__pow__")); ok {
+				res := ctx.Invoke3(fn, args[0], args[1], args[2])
+				if !res.IsNotImplemented() {
+					return res
+				}
 			}
-			return val.NewBigIntVal(res)
+			return val.RaiseTypeError(ctx, "pow() 3rd argument not allowed unless all arguments are integers")
 		}
 		return val.PowCtx(ctx, args[0], args[1])
 	}))
@@ -1298,6 +1313,26 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	d.Set(val.InternString("round"), val.NewBuiltinFuncVal("round", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "round() takes at least 1 argument")
+		}
+		// Generic __round__ delegation (covers Decimal and other numeric types).
+		if fn, _, ok := args[0].Type().LookupMRO(val.InternString("__round__")); ok {
+			// Avoid infinite recursion for int/float which also have __round__? Prefer native fast path below for those?
+			// Only delegate when type is not int/bool/float/BigInt.
+			t := args[0].Type()
+			if t != val.IntType && t != val.BigIntType && t != val.FloatType && t != val.BoolType {
+				var res val.Value
+				if len(args) == 1 {
+					res = ctx.Invoke1(fn, args[0])
+				} else {
+					res = ctx.Invoke2(fn, args[0], args[1])
+				}
+				if !res.IsNotImplemented() && !ctx.HasException() {
+					return res
+				}
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+			}
 		}
 		num := args[0]
 		digits := int64(0)

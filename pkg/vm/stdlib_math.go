@@ -91,6 +91,12 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "floor() takes exactly one argument"))
 			return val.NoneVal()
 		}
+		if fn, _, ok := args[0].Type().LookupMRO(val.InternString("__floor__")); ok {
+			res := ctx.Invoke1(fn, args[0])
+			if !res.IsNotImplemented() {
+				return res
+			}
+		}
 		x, ok := toFloat(ctx, args[0])
 		if !ok {
 			return val.NoneVal()
@@ -102,6 +108,12 @@ func (e *Engine) createMathModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "ceil() takes exactly one argument"))
 			return val.NoneVal()
 		}
+		if fn, _, ok := args[0].Type().LookupMRO(val.InternString("__ceil__")); ok {
+			res := ctx.Invoke1(fn, args[0])
+			if !res.IsNotImplemented() {
+				return res
+			}
+		}
 		x, ok := toFloat(ctx, args[0])
 		if !ok {
 			return val.NoneVal()
@@ -112,6 +124,12 @@ func (e *Engine) createMathModule() val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "trunc() takes exactly one argument"))
 			return val.NoneVal()
+		}
+		if fn, _, ok := args[0].Type().LookupMRO(val.InternString("__trunc__")); ok {
+			res := ctx.Invoke1(fn, args[0])
+			if !res.IsNotImplemented() {
+				return res
+			}
 		}
 		x, ok := toFloat(ctx, args[0])
 		if !ok {
