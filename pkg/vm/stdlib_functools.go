@@ -1,8 +1,6 @@
 package vm
 
 import (
-	"slices"
-	"strings"
 	"sync"
 	"unsafe"
 
@@ -43,6 +41,12 @@ type lruNode2 struct {
 	next int32
 }
 
+// isLruKey2Value reports whether v can participate in the (a, b) two-argument
+// fast-path map keyed by lruKey2. That map compares raw val.Value structs, which
+// is strictly finer than Python equality (for example True and 1 share a Python
+// key but are distinct Go structs). The fast path therefore only ever splits a
+// key that CPython would share, which can cost an extra call but can never
+// return a value cached under a different key.
 func isLruKey2Value(v val.Value) bool {
 	if v.IsInt64() || v.IsBool() || v.IsNone() || v.IsInlineStr() || v.IsInterned() {
 		return true
@@ -72,24 +76,50 @@ type pyLRUCache struct {
 	free2        []int32
 }
 
-func isFastHashableValue(v val.Value) bool {
-	return v.IsInt64() || v.IsAnyString() || v.IsBool() || v.IsFloat64() || v.IsNone()
-}
-
+// makeLRUCacheKey builds the cache key for functools.lru_cache with the exact
+// semantics of CPython 3.15's functools._make_key:
+//
+//   - Positional-only, typed=False calls of arity 0..4 avoid the keyParts slice
+//     entirely: arity 0 keys to (), arity 1 unwraps only when the value's exact
+//     type is int or str (functools fasttypes), arity 2..4 build a fused tuple.
+//   - Keyword arguments are appended in insertion order (3.15 no longer sorts
+//     them), each interleaved with its value after lruKwdMark.
+//   - typed=True appends type(v) for every positional argument followed by
+//     type(v) for every keyword value, in the same order.
 func makeLRUCacheKey(ctx *val.ExecContext, args []val.Value, kwnames []val.Value, typed bool) (val.Value, bool) {
 	if len(kwnames) == 0 && !typed {
-		if len(args) == 1 {
-			k := args[0]
-			if !isFastHashableValue(k) {
-				if _, exc, ok := val.TryHashValue(ctx, k); !ok {
-					ctx.Raise(exc)
-					return val.Value{}, false
-				}
-			}
-			return k, true
-		}
-		if len(args) == 0 {
+		switch len(args) {
+		case 0:
 			return val.EmptyTupleVal(), true
+		case 1:
+			// Match functools._make_key: a single argument is returned only when
+			// its exact type is int or str. Any other single argument (tuple,
+			// float, bool, None, ...) is wrapped so f(()) != f(), f(1) != f(1.0),
+			// and f(True) != f(1) while f(True) == f(1.0) via tuple equality.
+			k := args[0]
+			if k.IsInt64() || k.IsBigInt() || k.Type() == val.StrType {
+				return k, true
+			}
+			key := val.NewTupleFromSlice(args)
+			if _, exc, ok := val.TryHashValue(ctx, key); !ok {
+				ctx.Raise(exc)
+				return val.Value{}, false
+			}
+			return key, true
+		case 2:
+			key := val.NewTuple2(args[0], args[1])
+			if _, exc, ok := val.TryHashValue(ctx, key); !ok {
+				ctx.Raise(exc)
+				return val.Value{}, false
+			}
+			return key, true
+		case 3, 4:
+			key := val.NewTupleFromSlice(args)
+			if _, exc, ok := val.TryHashValue(ctx, key); !ok {
+				ctx.Raise(exc)
+				return val.Value{}, false
+			}
+			return key, true
 		}
 	}
 	posCount := len(args) - len(kwnames)
@@ -111,23 +141,8 @@ func makeLRUCacheKey(ctx *val.ExecContext, args []val.Value, kwnames []val.Value
 	keyParts = append(keyParts, args[:posCount]...)
 	if len(kwnames) > 0 {
 		keyParts = append(keyParts, lruKwdMark)
-		if len(kwnames) == 1 {
-			keyParts = append(keyParts, kwnames[0], args[posCount])
-		} else {
-			type kwPair struct {
-				k val.Value
-				v val.Value
-			}
-			pairs := make([]kwPair, len(kwnames))
-			for i, kn := range kwnames {
-				pairs[i] = kwPair{k: kn, v: args[posCount+i]}
-			}
-			slices.SortFunc(pairs, func(a, b kwPair) int {
-				return strings.Compare(a.k.AsString(), b.k.AsString())
-			})
-			for _, p := range pairs {
-				keyParts = append(keyParts, p.k, p.v)
-			}
+		for i, kn := range kwnames {
+			keyParts = append(keyParts, kn, args[posCount+i])
 		}
 	}
 	if typed {
