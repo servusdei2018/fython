@@ -27,6 +27,11 @@ func maybeCompileRegCode(vm *VM, co *CodeObject, cache *VMCodeCache) {
 		}
 		return
 	}
+	if cache != nil && cache.regEntryBlocked {
+		// The entry guard already rejected this cache, so there is no point in
+		// compiling a fresh RegCode just to have OP_ENTER_REG blocked again.
+		return
+	}
 	if co.regState.Load() != 0 {
 		return
 	}

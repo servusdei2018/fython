@@ -34,6 +34,13 @@ func (vm *VM) enterRegFromTier1(st *loopState, ip, sp int) (int, int, loopCtl) {
 		if ip >= 0 && ip < len(origStream) {
 			st.codePtr = cc.quickenAt(ip, origStream[ip])
 			cc.regEntryInstalled = false
+			if rc != nil {
+				// A promoted code object that cannot enter at function entry
+				// (extra stack state, an active generator/coroutine, or
+				// borrowed views) must not be reconsidered: record the failed guard so
+				// installRegEntry never re-patches OP_ENTER_REG for this cache.
+				cc.regEntryBlocked = true
+			}
 		}
 		return ip, sp, ctlReload
 	}
