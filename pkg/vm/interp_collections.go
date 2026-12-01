@@ -1612,9 +1612,8 @@ func (vm *VM) opBuildTuple(st *loopState, inst uint32, ip, sp int) (int, int, lo
 			gen := st.activeGen
 			t := gen.YieldTuple
 			if t == nil {
-				t = &val.PyTuple{
-					Header: val.ObjectHeader{Kind: val.KindTuple, Type: val.TupleType},
-				}
+				t = val.NewSmallTupleStorage()
+				t.Header = val.ObjectHeader{Kind: val.KindTuple, Type: val.TupleType}
 				gen.YieldTuple = t
 			} else {
 				t.Header.Hash = 0

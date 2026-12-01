@@ -1488,7 +1488,7 @@ func (vm *VM) acquireEphemeralTuple(src []val.Value) val.Value {
 			vm.tupleFreeList[fl-1] = nil
 			vm.tupleFreeList = vm.tupleFreeList[:fl-1]
 		} else {
-			t = &val.PyTuple{}
+			t = val.NewSmallTupleStorage()
 		}
 		t.Header = val.ObjectHeader{Kind: val.KindTuple, Flags: val.FlagEphemeralTuple, Type: val.TupleType}
 		t.Attrs = nil
@@ -2348,8 +2348,8 @@ func init() {
 	val.AcquireEphemeralTupleHook = acquireEphemeralTuplePooled
 }
 
-// tuple4Pool caches cleared *val.PyTuple objects with inline [3]Value storage
-// for small tuple concatenations. Single-threaded use only.
+// tuple4Pool caches cleared *val.PyTuple objects with a fused 3-slot bundle
+// tail for small tuple concatenations. Single-threaded use only.
 var tuple4Pool struct {
 	mu   sync.Mutex
 	free []*val.PyTuple
