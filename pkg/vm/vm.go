@@ -3928,6 +3928,18 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 			sp += 2
 			ip += 2
 			continue
+		case OP_LOAD_CONST_2:
+			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = *(*val.Value)(unsafe.Add(constsPtr, uintptr(uint8(inst>>8))*16))
+			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp+1)*16)) = *(*val.Value)(unsafe.Add(constsPtr, uintptr(uint8(inst))*16))
+			sp += 2
+			ip += 2
+			continue
+		case OP_LOAD_CONST_FAST:
+			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = *(*val.Value)(unsafe.Add(constsPtr, uintptr(uint16(inst))*16))
+			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp+1)*16)) = *(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst>>16))*16))
+			sp += 2
+			ip += 2
+			continue
 		case OP_LOAD_FAST_2:
 			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = *(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst>>8))*16))
 			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp+1)*16)) = *(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst))*16))
@@ -3951,7 +3963,28 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 				continue
 			}
 			ip, sp, ctl = vm.opPopLoadFastSlow(st, inst, ip, sp)
-		case OP_LOAD_GLOBAL, OP_LOAD_GLOBAL_FAST:
+		case OP_LOAD_GLOBAL, OP_LOAD_GLOBAL_FAST, OP_STORE_FAST_LOAD_GLOBAL, OP_LOAD_FAST_LOAD_GLOBAL:
+			// Fused tails share the OP_LOAD_GLOBAL body below: both arms perform
+			// their infallible stack half first, reconstruct the native
+			// OP_LOAD_GLOBAL word, force op and pre-advance ip onto the trailer
+			// word, which is exactly the original global load's IC slot.
+			if op == OP_STORE_FAST_LOAD_GLOBAL {
+				sp--
+				*(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst))*16)) = *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16))
+				inst = Encode(OP_LOAD_GLOBAL, 0, uint16(uint8(inst>>8)))
+				op = OP_LOAD_GLOBAL
+				ip++
+				goto opLoadGlobalBody
+			}
+			if op == OP_LOAD_FAST_LOAD_GLOBAL {
+				*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = *(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst))*16))
+				sp++
+				inst = Encode(OP_LOAD_GLOBAL, 0, uint16(uint8(inst>>8)))
+				op = OP_LOAD_GLOBAL
+				ip++
+				goto opLoadGlobalBody
+			}
+		opLoadGlobalBody:
 			if st.globals.Header.Type == val.DictType || st.globals.Header.Type == nil {
 				globVer := atomic.LoadUint64(&st.globals.VersionTag)
 				entry := &st.cache.ic[ip]
@@ -4025,7 +4058,17 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 				}
 			}
 			ip, sp, ctl = vm.opBinarySlow(st, OP_BINARY_SUB, ip, sp)
-		case OP_BINARY_SUBSCR:
+		case OP_BINARY_SUBSCR, OP_LOAD_CONST_SUBSCR:
+			if op == OP_LOAD_CONST_SUBSCR {
+				// Infallible first half; ip++ lands on the OP_NOP trailer that
+				// now occupies the subscript's original IP, so the shared body
+				// below sees the exact ip the native OP_BINARY_SUBSCR would.
+				*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = *(*val.Value)(unsafe.Add(constsPtr, uintptr(uint16(inst))*16))
+				sp++
+				ip++
+				goto opBinarySubscrBody
+			}
+		opBinarySubscrBody:
 			key := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
 			obj := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-2)*16))
 			switch {
@@ -4111,7 +4154,22 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 			}
 			continue
 
-		case OP_JUMP:
+		case OP_JUMP, OP_POP_JUMP:
+			if op == OP_POP_JUMP {
+				// Exact OP_POP_TOP semantics for the discarded statement
+				// value; the fused word already carries the jump target in Bx,
+				// and ip++ lands on the trailer so the shared OP_JUMP body
+				// below runs its backward-jump tick/safepoint checks with the
+				// original ip.
+				sp--
+				if vm.hasTrackedViews {
+					vm.opReclaimPopTop(*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)))
+				}
+				op = OP_JUMP
+				ip++
+				goto opJumpBody
+			}
+		opJumpBody:
 			target := int(uint16(inst))
 			if target <= ip {
 				st.periodicTick++

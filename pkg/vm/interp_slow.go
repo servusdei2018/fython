@@ -133,6 +133,43 @@ func (vm *VM) deoptInst(st *loopState, ip int, inst uint32) unsafe.Pointer {
 			c[ip] = Encode(OP_LOAD_FAST, 0, reg)
 			c[ip+1] = Encode(OP_RETURN, 0, 0)
 		})
+	case OP_LOAD_CONST_2:
+		c0, c1 := uint16(uint8(inst>>8)), uint16(uint8(inst))
+		ptr, length = deoptimizeAt(st.curCO, ip, func(c []uint32) {
+			c[ip] = Encode(OP_LOAD_CONST, 0, c0)
+			c[ip+1] = Encode(OP_LOAD_CONST, 0, c1)
+		})
+	case OP_LOAD_CONST_FAST:
+		reg := uint16(uint8(inst >> 16))
+		constIdx := uint16(inst)
+		ptr, length = deoptimizeAt(st.curCO, ip, func(c []uint32) {
+			c[ip] = Encode(OP_LOAD_CONST, 0, constIdx)
+			c[ip+1] = Encode(OP_LOAD_FAST, 0, reg)
+		})
+	case OP_LOAD_CONST_SUBSCR:
+		constIdx := uint16(inst)
+		ptr, length = deoptimizeAt(st.curCO, ip, func(c []uint32) {
+			c[ip] = Encode(OP_LOAD_CONST, 0, constIdx)
+			c[ip+1] = Encode(OP_BINARY_SUBSCR, 0, 0)
+		})
+	case OP_STORE_FAST_LOAD_GLOBAL:
+		gIdx, dst := uint16(uint8(inst>>8)), uint16(uint8(inst))
+		ptr, length = deoptimizeAt(st.curCO, ip, func(c []uint32) {
+			c[ip] = Encode(OP_STORE_FAST, 0, dst)
+			c[ip+1] = Encode(OP_LOAD_GLOBAL, 0, gIdx)
+		})
+	case OP_LOAD_FAST_LOAD_GLOBAL:
+		gIdx, reg := uint16(uint8(inst>>8)), uint16(uint8(inst))
+		ptr, length = deoptimizeAt(st.curCO, ip, func(c []uint32) {
+			c[ip] = Encode(OP_LOAD_FAST, 0, reg)
+			c[ip+1] = Encode(OP_LOAD_GLOBAL, 0, gIdx)
+		})
+	case OP_POP_JUMP:
+		target := uint16(inst)
+		ptr, length = deoptimizeAt(st.curCO, ip, func(c []uint32) {
+			c[ip] = Encode(OP_POP_TOP, 0, 0)
+			c[ip+1] = Encode(OP_JUMP, 0, target)
+		})
 	case OP_LOAD_FAST_CONST:
 		reg := uint16(uint8(inst >> 16))
 		constIdx := uint16(inst)

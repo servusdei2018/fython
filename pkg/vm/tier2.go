@@ -135,8 +135,17 @@ func OptimizeCodeObject(co *CodeObject) {
 	// published unchanged and costs no allocation at all.
 	var code []uint32
 
-	// Step 1: Build jump target and exception boundary map
+	// Step 1: Build jump target and exception boundary map. A position is
+	// marked whenever the second word of a pair must remain intact: a jump
+	// landing on a fused OP_NOP trailer would silently drop the first half of
+	// the pair, exception-range edges must keep their original instruction,
+	// frame entry (co.EntryIP) is re-executed by callers of every kind, and
+	// yield/await resume points are re-entered through saved IPs that the
+	// unwind path probes by decoding the surrounding words.
 	isJumpTarget := make([]bool, len(co.Code)+1)
+	if co.EntryIP >= 0 && co.EntryIP < len(isJumpTarget) {
+		isJumpTarget[co.EntryIP] = true
+	}
 	for i := range co.Code {
 		inst := co.Code[i]
 		op := DecodeOpcode(inst)
@@ -146,6 +155,11 @@ func OptimizeCodeObject(co *CodeObject) {
 			target := int(DecodeArgBx(inst))
 			if target >= 0 && target < len(isJumpTarget) {
 				isJumpTarget[target] = true
+			}
+		case OP_YIELD_VALUE, OP_YIELD_FROM, OP_GET_AWAITABLE, OP_AWAIT, OP_GET_AITER, OP_GET_ANEXT:
+			// The instruction after a suspension point is its resume IP.
+			if i+1 < len(isJumpTarget) {
+				isJumpTarget[i+1] = true
 			}
 		}
 	}
@@ -564,6 +578,84 @@ func OptimizeCodeObject(co *CodeObject) {
 			if op0 == OP_POP_TOP && op1 == OP_LOAD_FAST {
 				code = fusionCopy(co, code)
 				code[i] = Encode(OP_POP_LOAD_FAST, 0, DecodeArgBx(w1))
+				code[i+1] = Encode(OP_NOP, 0, 0)
+				i += 2
+				continue
+			}
+
+			// Pattern 31: OP_LOAD_CONST + OP_LOAD_CONST -> OP_LOAD_CONST_2.
+			// Both const indices are packed into the 8-bit ArgB/ArgC fields.
+			if op0 == OP_LOAD_CONST && op1 == OP_LOAD_CONST {
+				c0, c1 := DecodeArgBx(w0), DecodeArgBx(w1)
+				if c0 < 256 && c1 < 256 {
+					code = fusionCopy(co, code)
+					code[i] = EncodeABC(OP_LOAD_CONST_2, 0, uint8(c0), uint8(c1))
+					code[i+1] = Encode(OP_NOP, 0, 0)
+					i += 2
+					continue
+				}
+			}
+
+			// Pattern 32: OP_LOAD_CONST + OP_LOAD_FAST -> OP_LOAD_CONST_FAST
+			// (the constant pool index occupies the full Bx field, mirroring
+			// OP_LOAD_FAST_CONST with the operand order swapped).
+			if op0 == OP_LOAD_CONST && op1 == OP_LOAD_FAST {
+				reg := DecodeArgBx(w1)
+				if reg < 256 {
+					code = fusionCopy(co, code)
+					code[i] = Encode(OP_LOAD_CONST_FAST, uint8(reg), DecodeArgBx(w0))
+					code[i+1] = Encode(OP_NOP, 0, 0)
+					i += 2
+					continue
+				}
+			}
+
+			// Pattern 33: OP_LOAD_CONST + OP_BINARY_SUBSCR -> OP_LOAD_CONST_SUBSCR.
+			// The subscript keeps its IC slot: the trailer word sits exactly at
+			// the original OP_BINARY_SUBSCR IP and the handler pre-advances ip
+			// onto it before sharing the subscript body, so fault IP, tb_lineno
+			// and the per-IP getitem cache all observe the original position.
+			if op0 == OP_LOAD_CONST && op1 == OP_BINARY_SUBSCR {
+				code = fusionCopy(co, code)
+				code[i] = Encode(OP_LOAD_CONST_SUBSCR, 0, DecodeArgBx(w0))
+				code[i+1] = Encode(OP_NOP, 0, 0)
+				i += 2
+				continue
+			}
+
+			// Pattern 34: OP_STORE_FAST + OP_LOAD_GLOBAL -> OP_STORE_FAST_LOAD_GLOBAL
+			// (ArgB carries the name index and ArgC the local slot, matching
+			// OP_LOAD_GLOBAL_FAST's layout so one deopt/inline field map covers
+			// both).
+			if op0 == OP_STORE_FAST && op1 == OP_LOAD_GLOBAL {
+				dst, gIdx := DecodeArgBx(w0), DecodeArgBx(w1)
+				if dst < 256 && gIdx < 256 {
+					code = fusionCopy(co, code)
+					code[i] = EncodeABC(OP_STORE_FAST_LOAD_GLOBAL, 0, uint8(gIdx), uint8(dst))
+					code[i+1] = Encode(OP_NOP, 0, 0)
+					i += 2
+					continue
+				}
+			}
+
+			// Pattern 35: OP_LOAD_FAST + OP_LOAD_GLOBAL -> OP_LOAD_FAST_LOAD_GLOBAL
+			if op0 == OP_LOAD_FAST && op1 == OP_LOAD_GLOBAL {
+				reg, gIdx := DecodeArgBx(w0), DecodeArgBx(w1)
+				if reg < 256 && gIdx < 256 {
+					code = fusionCopy(co, code)
+					code[i] = EncodeABC(OP_LOAD_FAST_LOAD_GLOBAL, 0, uint8(gIdx), uint8(reg))
+					code[i+1] = Encode(OP_NOP, 0, 0)
+					i += 2
+					continue
+				}
+			}
+
+			// Pattern 36: OP_POP_TOP + OP_JUMP -> OP_POP_JUMP (the fused word
+			// carries the absolute Bx target, so the shared OP_JUMP body needs
+			// no reconstruction).
+			if op0 == OP_POP_TOP && op1 == OP_JUMP {
+				code = fusionCopy(co, code)
+				code[i] = Encode(OP_POP_JUMP, 0, DecodeArgBx(w1))
 				code[i+1] = Encode(OP_NOP, 0, 0)
 				i += 2
 				continue

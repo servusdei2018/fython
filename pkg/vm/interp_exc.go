@@ -77,7 +77,7 @@ func (vm *VM) opPushExcInfo(st *loopState, ip, sp int) (int, int, loopCtl) {
 	vm.lastException = exc
 	if exc == vm.deferredTBExc && ip+1 < st.codeLen {
 		nextOp := DecodeOpcode(*(*uint32)(unsafe.Add(st.codePtr, uintptr(ip+1)*4)))
-		if nextOp != OP_POP_TOP && nextOp != OP_POP_LOAD_FAST {
+		if nextOp != OP_POP_TOP && nextOp != OP_POP_LOAD_FAST && nextOp != OP_POP_JUMP {
 			vm.deferredTBBound = true
 		}
 	}

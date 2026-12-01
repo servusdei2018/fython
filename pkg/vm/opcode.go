@@ -238,6 +238,24 @@ const (
 	OP_ENTER_REG
 	OP_GET_AITER
 	OP_GET_ANEXT
+
+	// Runtime Tier-1 pair superinstructions. These are never emitted by the
+	// compiler (FycVersion is unchanged): OptimizeCodeObject rewrites two
+	// consecutive words of the published stream into one fused word plus an
+	// OP_NOP trailer, and the pair executes in a single dispatch.
+	//
+	// OP_LOAD_CONST_2 fuses OP_LOAD_CONST + OP_LOAD_CONST,
+	// OP_LOAD_CONST_FAST fuses OP_LOAD_CONST + OP_LOAD_FAST,
+	// OP_LOAD_CONST_SUBSCR fuses OP_LOAD_CONST + OP_BINARY_SUBSCR,
+	// OP_STORE_FAST_LOAD_GLOBAL fuses OP_STORE_FAST + OP_LOAD_GLOBAL,
+	// OP_LOAD_FAST_LOAD_GLOBAL fuses OP_LOAD_FAST + OP_LOAD_GLOBAL and
+	// OP_POP_JUMP fuses OP_POP_TOP + OP_JUMP.
+	OP_LOAD_CONST_2
+	OP_LOAD_CONST_FAST
+	OP_LOAD_CONST_SUBSCR
+	OP_STORE_FAST_LOAD_GLOBAL
+	OP_LOAD_FAST_LOAD_GLOBAL
+	OP_POP_JUMP
 )
 
 // Comparison operation codes for OP_COMPARE_OP (passed in ArgA field).
@@ -604,6 +622,18 @@ func (op Opcode) String() string {
 		return "OP_GET_AITER"
 	case OP_GET_ANEXT:
 		return "OP_GET_ANEXT"
+	case OP_LOAD_CONST_2:
+		return "OP_LOAD_CONST_2"
+	case OP_LOAD_CONST_FAST:
+		return "OP_LOAD_CONST_FAST"
+	case OP_LOAD_CONST_SUBSCR:
+		return "OP_LOAD_CONST_SUBSCR"
+	case OP_STORE_FAST_LOAD_GLOBAL:
+		return "OP_STORE_FAST_LOAD_GLOBAL"
+	case OP_LOAD_FAST_LOAD_GLOBAL:
+		return "OP_LOAD_FAST_LOAD_GLOBAL"
+	case OP_POP_JUMP:
+		return "OP_POP_JUMP"
 	default:
 		return "OP_UNKNOWN"
 	}

@@ -136,7 +136,7 @@ func analyzeInlineCallee(callee *CodeObject) uint64 {
 			returns++
 		case OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE,
 			OP_JUMP_IF_FALSE_OR_POP, OP_JUMP_IF_TRUE_OR_POP,
-			OP_COMPARE_JUMP_IF_FALSE, OP_COMPARE_JUMP_IF_TRUE:
+			OP_COMPARE_JUMP_IF_FALSE, OP_COMPARE_JUMP_IF_TRUE, OP_POP_JUMP:
 			target := int(DecodeArgBx(inst))
 			if target <= i || target > end {
 				res := inlineEligRejected | flags | genBits
@@ -152,7 +152,8 @@ func analyzeInlineCallee(callee *CodeObject) uint64 {
 				return res
 			}
 		case OP_LOAD_GLOBAL, OP_LOAD_GLOBAL_FAST, OP_LOAD_FROM_DICT_OR_GLOBALS,
-			OP_STORE_GLOBAL, OP_DELETE_GLOBAL,
+			OP_STORE_GLOBAL, OP_DELETE_GLOBAL, OP_STORE_FAST_LOAD_GLOBAL,
+			OP_LOAD_FAST_LOAD_GLOBAL,
 			OP_LOAD_NAME, OP_STORE_NAME, OP_DELETE_NAME:
 			flags |= inlineMetaHasGlobals
 		case OP_YIELD_VALUE, OP_YIELD_FROM, OP_GET_AWAITABLE, OP_AWAIT, OP_GET_AITER, OP_GET_ANEXT,
@@ -379,7 +380,7 @@ func inlineLocalsDefinitelyAssigned(body []uint32, start, numParams, numLocals i
 				return false
 			}
 		case OP_LOAD_FAST_CONST, OP_LOAD_FAST_ATTR, OP_LOAD_FAST_ATTR_MUL_SELF,
-			OP_STORE_FAST_ATTR, OP_SUBSCR_FAST_CONST:
+			OP_STORE_FAST_ATTR, OP_SUBSCR_FAST_CONST, OP_LOAD_CONST_FAST:
 			if !isSet(assigned, int(DecodeArgA(inst))) {
 				return false
 			}
@@ -387,7 +388,7 @@ func inlineLocalsDefinitelyAssigned(body []uint32, start, numParams, numLocals i
 			if !isSet(assigned, int(DecodeArgB(inst))) || !isSet(assigned, int(DecodeArgC(inst))) {
 				return false
 			}
-		case OP_LOAD_GLOBAL_FAST:
+		case OP_LOAD_GLOBAL_FAST, OP_LOAD_FAST_LOAD_GLOBAL:
 			if !isSet(assigned, int(DecodeArgC(inst))) {
 				return false
 			}
@@ -402,6 +403,10 @@ func inlineLocalsDefinitelyAssigned(body []uint32, start, numParams, numLocals i
 			setBit(&assigned, int(DecodeArgA(inst)))
 		case OP_STORE_FAST, OP_STORE_FAST_VIEW:
 			setBit(&assigned, int(DecodeArgBx(inst)))
+		case OP_STORE_FAST_LOAD_GLOBAL:
+			// Stores the top-of-stack value (no local read) into the local
+			// slot carried in ArgC; ArgB is a name index, not a local.
+			setBit(&assigned, int(DecodeArgC(inst)))
 		case OP_STORE_LOAD_FAST:
 			setBit(&assigned, int(DecodeArgB(inst)))
 			if !isSet(assigned, int(DecodeArgC(inst))) {
@@ -421,7 +426,7 @@ func inlineLocalsDefinitelyAssigned(body []uint32, start, numParams, numLocals i
 			reachable = false
 		case OP_RETURN, OP_RETURN_CONST:
 			reachable = false
-		case OP_JUMP:
+		case OP_JUMP, OP_POP_JUMP:
 			mergeTo(int(DecodeArgBx(inst))-start, assigned)
 			reachable = false
 		case OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE,
@@ -432,7 +437,7 @@ func inlineLocalsDefinitelyAssigned(body []uint32, start, numParams, numLocals i
 			mergeTo(i+int(DecodeArgC(inst)), assigned)
 		case OP_NOP, OP_LOAD_CONST, OP_LOAD_GLOBAL, OP_STORE_GLOBAL, OP_DELETE_GLOBAL,
 			OP_LOAD_NAME, OP_STORE_NAME, OP_DELETE_NAME, OP_LOAD_FROM_DICT_OR_GLOBALS, OP_LOAD_DEREF,
-			OP_POP_TOP, OP_DUP_TOP,
+			OP_POP_TOP, OP_DUP_TOP, OP_LOAD_CONST_2, OP_LOAD_CONST_SUBSCR,
 			OP_BINARY_ADD, OP_BINARY_SUB, OP_BINARY_MUL, OP_BINARY_TRUE_DIV, OP_BINARY_FLOOR_DIV,
 			OP_BINARY_MOD, OP_BINARY_POW, OP_BINARY_LSHIFT, OP_BINARY_RSHIFT,
 			OP_BINARY_AND, OP_BINARY_OR, OP_BINARY_XOR, OP_BINARY_MATMUL,
@@ -464,7 +469,12 @@ func inlineConstUsesConst(op Opcode) bool {
 		OP_LOAD_FAST_ATTR_MUL_SELF,
 		OP_LOAD_METHOD,
 		OP_LOAD_GLOBAL_FAST,
+		OP_STORE_FAST_LOAD_GLOBAL,
+		OP_LOAD_FAST_LOAD_GLOBAL,
 		OP_LOAD_FAST_CONST,
+		OP_LOAD_CONST_FAST,
+		OP_LOAD_CONST_2,
+		OP_LOAD_CONST_SUBSCR,
 		OP_SUBSCR_FAST_CONST,
 		OP_CMP_CONST_JUMP_IF_FALSE,
 		OP_CMP_CONST_JUMP_IF_TRUE,
@@ -488,30 +498,26 @@ func inlineRemapConsts(body []uint32, calleeConsts []val.Value, callerConsts []v
 		}
 		return 0, false
 	}
-	for i, inst := range body {
-		op := DecodeOpcode(inst)
-		if !inlineConstUsesConst(op) {
-			continue
-		}
+	// remapField rewrites the single const index held in constField
+	// (0=Bx, 1=B, 2=C) of inst against the caller's pool and returns the new
+	// word, appending the constant if it is missing.
+	remapField := func(op Opcode, inst uint32, constField int) (uint32, bool) {
 		var idx int
-		constField := 0 // 0=Bx, 1=B, 2=C
-		switch op {
-		case OP_LOAD_GLOBAL_FAST, OP_CMP_CONST_JUMP_IF_FALSE, OP_CMP_CONST_JUMP_IF_TRUE:
+		switch constField {
+		case 1:
 			idx = int(DecodeArgB(inst))
-			constField = 1
-		case OP_SUBSCR_FAST_CONST:
+		case 2:
 			idx = int(DecodeArgC(inst))
-			constField = 2
 		default:
 			idx = int(DecodeArgBx(inst))
 		}
 		if idx < 0 || idx >= len(calleeConsts) {
-			return nil, false
+			return 0, false
 		}
 		ni, ok := indexOf(calleeConsts[idx])
 		if !ok {
 			if len(newConsts) >= 0xFFFF {
-				return nil, false
+				return 0, false
 			}
 			newConsts = append(newConsts, calleeConsts[idx])
 			ni = len(newConsts) - 1
@@ -519,17 +525,51 @@ func inlineRemapConsts(body []uint32, calleeConsts []val.Value, callerConsts []v
 		switch constField {
 		case 1:
 			if ni > 0xFF {
-				return nil, false
+				return 0, false
 			}
-			body[i] = EncodeABC(op, DecodeArgA(inst), uint8(ni), DecodeArgC(inst))
+			return EncodeABC(op, DecodeArgA(inst), uint8(ni), DecodeArgC(inst)), true
 		case 2:
 			if ni > 0xFF {
+				return 0, false
+			}
+			return EncodeABC(op, DecodeArgA(inst), DecodeArgB(inst), uint8(ni)), true
+		default:
+			return Encode(op, DecodeArgA(inst), uint16(ni)), true
+		}
+	}
+	for i, inst := range body {
+		op := DecodeOpcode(inst)
+		if !inlineConstUsesConst(op) {
+			continue
+		}
+		// OP_LOAD_CONST_2 carries two pool indices (B and C); both must move
+		// to the caller's pool in one pass.
+		if op == OP_LOAD_CONST_2 {
+			w, ok := remapField(op, inst, 1)
+			if !ok {
 				return nil, false
 			}
-			body[i] = EncodeABC(op, DecodeArgA(inst), DecodeArgB(inst), uint8(ni))
-		default:
-			body[i] = Encode(op, DecodeArgA(inst), uint16(ni))
+			inst = w
+			w, ok = remapField(op, inst, 2)
+			if !ok {
+				return nil, false
+			}
+			body[i] = w
+			continue
 		}
+		constField := 0 // 0=Bx, 1=B, 2=C
+		switch op {
+		case OP_LOAD_GLOBAL_FAST, OP_STORE_FAST_LOAD_GLOBAL, OP_LOAD_FAST_LOAD_GLOBAL,
+			OP_CMP_CONST_JUMP_IF_FALSE, OP_CMP_CONST_JUMP_IF_TRUE:
+			constField = 1
+		case OP_SUBSCR_FAST_CONST:
+			constField = 2
+		}
+		w, ok := remapField(op, inst, constField)
+		if !ok {
+			return nil, false
+		}
+		body[i] = w
 	}
 	return newConsts, true
 }
@@ -979,7 +1019,7 @@ func spliceInlineBody(vm *VM, st *loopState, guardIP int, guardOp Opcode, origCa
 		switch op {
 		case OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE,
 			OP_JUMP_IF_FALSE_OR_POP, OP_JUMP_IF_TRUE_OR_POP,
-			OP_COMPARE_JUMP_IF_FALSE, OP_COMPARE_JUMP_IF_TRUE:
+			OP_COMPARE_JUMP_IF_FALSE, OP_COMPARE_JUMP_IF_TRUE, OP_POP_JUMP:
 			origTarget := int(DecodeArgBx(inst))
 			relOrig := origTarget - start
 			if relOrig <= i || relOrig > bodyLen {
