@@ -7,6 +7,129 @@ import (
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
+// Outlined cold arms of runLoopWithGlobals' dispatch switch. Each helper
+// keeps the exact semantics of its former inlined case body; the cases that
+// could move the frame base (OP_INLINE_RETURN, OP_GUARD_INLINE_METHOD/FUNC)
+// return ctlReload so the loop refreshes its frame-local pointers before the
+// next dispatch, while the rest return ctlNext. Outlining keeps the hot
+// path shallow so the per-dispatch prologue fits in fewer instructions.
+
+// coldNopArm is the former OP_NOP case (ip++); it is the payload of fused
+// instruction trailers and is never on the hot trace.
+//go:noinline
+func (vm *VM) coldNopArm(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
+	return ip + 1, sp, ctlNext
+}
+
+// coldInlineReturnArm is the former OP_INLINE_RETURN case: restoring the
+// inlined caller's frame in one pass, including the frame-local pointers.
+//go:noinline
+func (vm *VM) coldInlineReturnArm(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
+	stackPtr := unsafe.Pointer(unsafe.SliceData(st.stack))
+	a := uint8(inst >> 16)
+	rv := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
+	locals := unsafe.Add(stackPtr, uintptr(st.base)*16)
+	ob := int((*val.Value)(unsafe.Add(locals, uintptr(a&0x7F)*16)).AsInt64())
+	rsp := st.base - int(a>>7)
+	*(*val.Value)(unsafe.Add(stackPtr, uintptr(rsp)*16)) = rv
+	st.base = ob
+	vm.activeBaseOffset = ob
+	sp = rsp + 1
+	return int(uint16(inst)), sp, ctlReload
+}
+
+// coldGuardInlineArm is the former OP_GUARD_INLINE_METHOD/OP_GUARD_INLINE_FUNC
+// case. On a hit it folds the argument frame into the inlined callee's frame
+// and reloads the loop pointers; on a miss it restores the native instruction
+// and falls through to the shared slow path.
+//go:noinline
+func (vm *VM) coldGuardInlineArm(st *loopState, op Opcode, inst uint32, ip, sp int) (int, int, loopCtl) {
+	stackPtr := unsafe.Pointer(unsafe.SliceData(st.stack))
+	if uint(ip) < uint(len(st.cache.inlineExpect)) {
+		exp := &st.cache.inlineExpect[ip]
+		nb := sp - int(exp.TotalArgs)
+		hit := false
+		if op == OP_GUARD_INLINE_FUNC {
+			hit = *(*val.Value)(unsafe.Add(stackPtr, uintptr(nb-1)*16)) == exp.Fn
+		} else if oh := *(**val.ObjectHeader)(unsafe.Add(stackPtr, uintptr(nb)*16+8)); !exp.Dunder && oh != nil && oh.Kind == val.KindInstance {
+			in := (*val.PyInstance)(unsafe.Pointer(oh))
+			hit = in.Shape != nil && in.Shape.ID == exp.ShapeID && oh.Type != nil && oh.Type.Version() == exp.TypeVer
+		}
+		nsp := nb + int(exp.SavedSlot) + 1
+		if hit && nsp+256 <= len(st.stack) && (!st.stackIsVM || nsp+256 <= vm.maxSP) &&
+			unsafe.SliceData(st.consts) == unsafe.SliceData(st.cache.inlineConsts) {
+			for i := nb + int(exp.ZeroFrom); i < nsp-1; i++ {
+				*(*val.Value)(unsafe.Add(stackPtr, uintptr(i)*16)) = val.NoneVal()
+			}
+			*(*val.Value)(unsafe.Add(stackPtr, uintptr(nsp-1)*16)) = val.Int64Val(int64(st.base))
+			st.base = nb
+			vm.activeBaseOffset = nb
+			sp = nsp
+			ip = int(uint16(inst))
+			return ip, sp, ctlReload
+		}
+	}
+	return vm.opGuardInline(st, op, inst, ip, sp)
+}
+
+// coldForIterRangeArm is the former OP_FOR_ITER_RANGE case for range
+// iterators with a non-zero start. On the fast path it lifts the iterator
+// start once and advances by one; otherwise it dispatches cold or folds the
+// iterator exhaustion into a backward jump.
+//go:noinline
+func (vm *VM) coldForIterRangeArm(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
+	targetReg := uint8(inst >> 16)
+	jumpTarget := int(uint16(inst))
+	stackPtr := unsafe.Pointer(unsafe.SliceData(st.stack))
+	locals := unsafe.Add(stackPtr, uintptr(st.base)*16)
+	it := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
+	if it.IsRange() {
+		cur := it.RangeStart()
+		stop := it.RangeStop()
+		if cur < stop {
+			if cur == 0 {
+				return vm.dispatchColdOpcode(st, OP_FOR_ITER_RANGE, inst, ip, sp)
+			}
+			*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16)) = val.RangeVal(cur+1, stop)
+			*(*val.Value)(unsafe.Add(locals, uintptr(targetReg)*16)) = val.Int64Val(int64(cur))
+			return ip + 1, sp, ctlNext
+		}
+	}
+	return jumpTarget, sp - 1, ctlNext
+}
+
+// coldUnpack2FastArm is the former OP_UNPACK_2_FAST case for a length-2
+// tuple/list. On the fast path it stores the two elements into their local
+// slots in one pass; otherwise it falls through to the shared slow path.
+//go:noinline
+func (vm *VM) coldUnpack2FastArm(st *loopState, op Opcode, inst uint32, ip, sp int) (int, int, loopCtl) {
+	if vm.hasTrackedViews {
+		return vm.opUnpackStoreFastSlow(st, op, inst, ip, sp)
+	}
+	stackPtr := unsafe.Pointer(unsafe.SliceData(st.stack))
+	locals := unsafe.Add(stackPtr, uintptr(st.base)*16)
+	seq := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
+	var itemsPtr unsafe.Pointer
+	var itemsLen int
+	if seq.IsTuple() {
+		t := seq.AsTuple()
+		if (t.Header.Flags & val.FlagEphemeralTuple) == 0 {
+			itemsPtr = unsafe.Pointer(unsafe.SliceData(t.Items))
+			itemsLen = len(t.Items)
+		}
+	} else if seq.IsList() {
+		l := seq.AsList()
+		itemsPtr = unsafe.Pointer(unsafe.SliceData(l.Items))
+		itemsLen = len(l.Items)
+	}
+	if itemsLen == 2 {
+		*(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst>>16))*16)) = *(*val.Value)(itemsPtr)
+		*(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst>>8))*16)) = *(*val.Value)(unsafe.Add(itemsPtr, 16))
+		return ip + 3, sp - 1, ctlNext
+	}
+	return vm.opUnpackStoreFastSlow(st, op, inst, ip, sp)
+}
+
 // dispatchColdOpcode executes non-hot opcodes out of line so runLoopWithGlobals
 // stays compact in instruction cache and register pressure.
 //

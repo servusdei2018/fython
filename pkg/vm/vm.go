@@ -4770,26 +4770,7 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 			}
 			ip, sp, ctl = vm.opForIterSlow(st, inst, ip, sp)
 		case OP_FOR_ITER_RANGE:
-			targetReg := uint8(inst >> 16)
-			jumpTarget := int(uint16(inst))
-			it := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
-			if it.IsRange() {
-				cur := it.RangeStart()
-				stop := it.RangeStop()
-				if cur < stop {
-					if cur == 0 {
-						ip, sp, ctl = vm.dispatchColdOpcode(st, OP_FOR_ITER_RANGE, inst, ip, sp)
-						break
-					}
-					*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16)) = val.RangeVal(cur+1, stop)
-					*(*val.Value)(unsafe.Add(locals, uintptr(targetReg)*16)) = val.Int64Val(int64(cur))
-					ip++
-					continue
-				}
-			}
-			sp--
-			ip = jumpTarget
-			continue
+			ip, sp, ctl = vm.coldForIterRangeArm(st, inst, ip, sp)
 		case OP_UNPACK_SEQUENCE:
 			count := int(uint16(inst))
 			if (count == 2 || count == 3) && sp+18 <= len(st.stack) {
@@ -4824,30 +4805,7 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 			}
 			ip, sp, ctl = vm.opUnpackSequence(st, inst, ip, sp)
 		case OP_UNPACK_2_FAST:
-			if !vm.hasTrackedViews {
-				seq := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
-				var itemsPtr unsafe.Pointer
-				var itemsLen int
-				if seq.IsTuple() {
-					t := seq.AsTuple()
-					if (t.Header.Flags & val.FlagEphemeralTuple) == 0 {
-						itemsPtr = unsafe.Pointer(unsafe.SliceData(t.Items))
-						itemsLen = len(t.Items)
-					}
-				} else if seq.IsList() {
-					l := seq.AsList()
-					itemsPtr = unsafe.Pointer(unsafe.SliceData(l.Items))
-					itemsLen = len(l.Items)
-				}
-				if itemsLen == 2 {
-					*(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst>>16))*16)) = *(*val.Value)(itemsPtr)
-					*(*val.Value)(unsafe.Add(locals, uintptr(uint8(inst>>8))*16)) = *(*val.Value)(unsafe.Add(itemsPtr, 16))
-					ip += 3
-					sp--
-					continue
-				}
-			}
-			ip, sp, ctl = vm.opUnpackStoreFastSlow(st, op, inst, ip, sp)
+			ip, sp, ctl = vm.coldUnpack2FastArm(st, op, inst, ip, sp)
 		case OP_COMPARE_LT, OP_COMPARE_OP:
 			cmpOp := uint8(inst >> 16)
 			if op == OP_COMPARE_LT {
@@ -4982,48 +4940,12 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 		doneCmpConstJump:
 			break
 		case OP_NOP:
-			ip++
-			continue
+			ip, sp, ctl = vm.coldNopArm(st, inst, ip, sp)
 
 		case OP_GUARD_INLINE_METHOD, OP_GUARD_INLINE_FUNC:
-			if uint(ip) < uint(len(st.cache.inlineExpect)) {
-				exp := &st.cache.inlineExpect[ip]
-				nb := sp - int(exp.TotalArgs)
-				hit := false
-				if op == OP_GUARD_INLINE_FUNC {
-					hit = *(*val.Value)(unsafe.Add(stackPtr, uintptr(nb-1)*16)) == exp.Fn
-				} else if oh := *(**val.ObjectHeader)(unsafe.Add(stackPtr, uintptr(nb)*16+8)); !exp.Dunder && oh != nil && oh.Kind == val.KindInstance {
-					in := (*val.PyInstance)(unsafe.Pointer(oh))
-					hit = in.Shape != nil && in.Shape.ID == exp.ShapeID && oh.Type != nil && oh.Type.Version() == exp.TypeVer
-				}
-				nsp := nb + int(exp.SavedSlot) + 1
-				if hit && nsp+256 <= len(st.stack) && (!st.stackIsVM || nsp+256 <= vm.maxSP) &&
-					unsafe.SliceData(st.consts) == unsafe.SliceData(st.cache.inlineConsts) {
-					for i := nb + int(exp.ZeroFrom); i < nsp-1; i++ {
-						*(*val.Value)(unsafe.Add(stackPtr, uintptr(i)*16)) = val.NoneVal()
-					}
-					*(*val.Value)(unsafe.Add(stackPtr, uintptr(nsp-1)*16)) = val.Int64Val(int64(st.base))
-					st.base = nb
-					vm.activeBaseOffset = nb
-					locals = unsafe.Add(stackPtr, uintptr(nb)*16)
-					sp = nsp
-					ip = int(uint16(inst))
-					continue
-				}
-			}
-			ip, sp, ctl = vm.opGuardInline(st, op, inst, ip, sp)
+			ip, sp, ctl = vm.coldGuardInlineArm(st, op, inst, ip, sp)
 		case OP_INLINE_RETURN:
-			a := uint8(inst >> 16)
-			rv := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
-			ob := int((*val.Value)(unsafe.Add(locals, uintptr(a&0x7F)*16)).AsInt64())
-			rsp := st.base - int(a>>7)
-			*(*val.Value)(unsafe.Add(stackPtr, uintptr(rsp)*16)) = rv
-			st.base = ob
-			vm.activeBaseOffset = ob
-			locals = unsafe.Add(stackPtr, uintptr(ob)*16)
-			sp = rsp + 1
-			ip = int(uint16(inst))
-			continue
+			ip, sp, ctl = vm.coldInlineReturnArm(st, inst, ip, sp)
 
 		default:
 			ip, sp, ctl = vm.dispatchColdOpcode(st, op, inst, ip, sp)
