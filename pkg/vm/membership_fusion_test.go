@@ -97,7 +97,7 @@ for _ in range(40):
 			t.Fatalf("%s: no LOAD_CONST + COMPARE_OP(in/not in) window in compiled code", name)
 		}
 		c := co.Consts[cIdx]
-		if !(c.IsTuple() || c.IsSet() || c.IsFrozenSet() || c.IsAnyString()) {
+		if !c.IsTuple() && !c.IsSet() && !c.IsFrozenSet() && !c.IsAnyString() {
 			t.Fatalf("%s: window constant is %v, want a container", name, c)
 		}
 		if atomic.LoadInt32(&co.IsTier2Optimized) == 0 {

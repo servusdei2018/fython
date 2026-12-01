@@ -4165,7 +4165,6 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 				if vm.hasTrackedViews {
 					vm.opReclaimPopTop(*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)))
 				}
-				op = OP_JUMP
 				ip++
 				goto opJumpBody
 			}
