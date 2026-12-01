@@ -406,12 +406,12 @@ func OptimizeCodeObject(co *CodeObject) {
 				constIdx := DecodeArgBx(w0)
 				target := int(DecodeArgBx(w2))
 				rel := target - i
+				cmpOp := CMP_LT
+				if op1 == OP_COMPARE_OP {
+					cmpOp = DecodeArgA(w1)
+				}
 				if constIdx < 256 && int(constIdx) < len(co.Consts) && rel > 0 && rel < 256 &&
-					isPrimitiveCompareConst(co.Consts[constIdx]) {
-					cmpOp := CMP_LT
-					if op1 == OP_COMPARE_OP {
-						cmpOp = DecodeArgA(w1)
-					}
+					isFusableCompareConst(cmpOp, co.Consts[constIdx]) {
 					fusedOp := OP_CMP_CONST_JUMP_IF_FALSE
 					if op2 == OP_JUMP_IF_TRUE {
 						fusedOp = OP_CMP_CONST_JUMP_IF_TRUE
@@ -536,10 +536,14 @@ func OptimizeCodeObject(co *CodeObject) {
 				}
 			}
 
-			// Pattern 25: OP_LOAD_FAST + OP_LOAD_CONST -> OP_LOAD_FAST_CONST
+			// Pattern 25: OP_LOAD_FAST + OP_LOAD_CONST -> OP_LOAD_FAST_CONST.
+			// Decline when the constant opens a foldable membership window, so
+			// pattern 17 can fold LOAD_CONST + COMPARE_OP(in/not in) +
+			// JUMP_IF_* instead: that leaves the local load plus one fused word
+			// (2 executed) versus this pair plus COMPARE_OP plus JUMP_IF_* (3).
 			if op0 == OP_LOAD_FAST && op1 == OP_LOAD_CONST {
 				reg := DecodeArgBx(w0)
-				if reg < 256 {
+				if reg < 256 && !membershipCompareFusableAt(co, src, isJumpTarget, i+1) {
 					code = fusionCopy(co, code)
 					code[i] = Encode(OP_LOAD_FAST_CONST, uint8(reg), DecodeArgBx(w1))
 					code[i+1] = Encode(OP_NOP, 0, 0)
@@ -689,6 +693,72 @@ func OptimizeCodeObject(co *CodeObject) {
 func isPrimitiveCompareConst(v val.Value) bool {
 	return v.IsNone() || v.IsBool() || v.IsInt64() || v.IsFloat64() ||
 		v.IsInlineStr() || (v.IsString() && v.AsStringObj().Header.Type == val.StrType)
+}
+
+// isFusableCompareConst reports whether the constant operand of a
+// LOAD_CONST + COMPARE_OP/LT + JUMP_IF_* window may be folded into
+// OP_CMP_CONST_JUMP_IF_FALSE/TRUE.
+//
+// Arithmetic, identity and equality compares fold only primitive constants,
+// which the fused dispatch arm evaluates inline. Membership (in / not in) folds
+// any constant container instead: the fused arm has no inline membership fast
+// path, so it routes straight through opCmpConstJumpSlow -> opCompareSlow, the
+// same generic compare the unfused sequence reaches, raising at the original
+// compare IP (ip+1). Eliding the container's OP_LOAD_CONST is therefore a pure
+// dispatch saving that cannot change semantics or fault attribution.
+func isFusableCompareConst(cmpOp uint8, v val.Value) bool {
+	if cmpOp == CMP_IN || cmpOp == CMP_NOT_IN {
+		return isMembershipConst(v)
+	}
+	return isPrimitiveCompareConst(v)
+}
+
+// membershipCompareFusableAt reports whether the LOAD_CONST at j opens the
+// exact window pattern 17 folds for a membership test: LOAD_CONST +
+// COMPARE_OP(in/not in) + JUMP_IF_* where the container constant is embeddable
+// and the relative jump fits. Pattern 25 consults this so a membership constant
+// is left loose for pattern 17 instead of being consumed by OP_LOAD_FAST_CONST,
+// which would spend one more dispatch on the compare and the jump.
+func membershipCompareFusableAt(co *CodeObject, src []uint32, isJumpTarget []bool, j int) bool {
+	if j+2 >= len(src) || isJumpTarget[j+1] || isJumpTarget[j+2] {
+		return false
+	}
+	if DecodeOpcode(src[j]) != OP_LOAD_CONST {
+		return false
+	}
+	w1 := src[j+1]
+	if DecodeOpcode(w1) != OP_COMPARE_OP {
+		return false
+	}
+	cmpOp := DecodeArgA(w1)
+	if cmpOp != CMP_IN && cmpOp != CMP_NOT_IN {
+		return false
+	}
+	switch DecodeOpcode(src[j+2]) {
+	case OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE:
+	default:
+		return false
+	}
+	constIdx := DecodeArgBx(src[j])
+	if constIdx >= 256 || int(constIdx) >= len(co.Consts) {
+		return false
+	}
+	rel := int(DecodeArgBx(src[j+2])) - j
+	if rel <= 0 || rel >= 256 {
+		return false
+	}
+	return isFusableCompareConst(cmpOp, co.Consts[constIdx])
+}
+
+// isMembershipConst reports whether v is a constant container that can be
+// embedded as the right operand of a folded `a in v` / `a not in v`: a tuple,
+// list, set or frozenset built from a literal, a dict tested for keys, or a
+// string/bytes tested for a substring. The predicate only admits the shapes the
+// compiler hoists as constants; correctness does not depend on the element
+// types because membership runs through the generic compare path.
+func isMembershipConst(v val.Value) bool {
+	return v.IsTuple() || v.IsList() || v.IsSet() || v.IsFrozenSet() || v.IsDict() ||
+		v.IsBytes() || v.IsAnyString()
 }
 
 func isSimpleLoadOp(op Opcode) bool {
