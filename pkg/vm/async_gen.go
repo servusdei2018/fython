@@ -3,6 +3,7 @@ package vm
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
@@ -361,6 +362,16 @@ func (vm *VM) runAsyncGenFrame(co *CodeObject, ag *val.PyAsyncGenerator, startFr
 
 	st.cache = vm.cacheFor(co)
 	st.codePtr, st.codeLen = vm.loadWindow(co, st.cache)
+	// Async generators used to be excluded from Tier-1 fusion outright, so this
+	// frame entry now mirrors the generator resume path: claim the code object
+	// once its hotness crosses the threshold, then re-read the (possibly fused)
+	// window before the loop starts. The OP_YIELD_VALUE word probed on the
+	// unwind path below is never rewritten by fusion, so an already-suspended
+	// instance resumed here keeps an exact resume IP.
+	if st.cache.tier2Done == 0 && atomic.LoadInt32(&co.IsTier2Optimized) == 0 {
+		maybeOptimizeCodeObject(vm, co, st.cache)
+		st.codePtr, st.codeLen = vm.loadWindow(co, st.cache)
+	}
 	st.consts = st.cache.frameConsts(co)
 	vm.activeState = st
 

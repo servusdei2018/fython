@@ -16,6 +16,7 @@ import (
 
 // coldNopArm is the former OP_NOP case (ip++); it is the payload of fused
 // instruction trailers and is never on the hot trace.
+//
 //go:noinline
 func (vm *VM) coldNopArm(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	return ip + 1, sp, ctlNext
@@ -23,6 +24,7 @@ func (vm *VM) coldNopArm(st *loopState, inst uint32, ip, sp int) (int, int, loop
 
 // coldInlineReturnArm is the former OP_INLINE_RETURN case: restoring the
 // inlined caller's frame in one pass, including the frame-local pointers.
+//
 //go:noinline
 func (vm *VM) coldInlineReturnArm(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stackPtr := unsafe.Pointer(unsafe.SliceData(st.stack))
@@ -42,6 +44,7 @@ func (vm *VM) coldInlineReturnArm(st *loopState, inst uint32, ip, sp int) (int, 
 // case. On a hit it folds the argument frame into the inlined callee's frame
 // and reloads the loop pointers; on a miss it restores the native instruction
 // and falls through to the shared slow path.
+//
 //go:noinline
 func (vm *VM) coldGuardInlineArm(st *loopState, op Opcode, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stackPtr := unsafe.Pointer(unsafe.SliceData(st.stack))
@@ -76,6 +79,7 @@ func (vm *VM) coldGuardInlineArm(st *loopState, op Opcode, inst uint32, ip, sp i
 // iterators with a non-zero start. On the fast path it lifts the iterator
 // start once and advances by one; otherwise it dispatches cold or folds the
 // iterator exhaustion into a backward jump.
+//
 //go:noinline
 func (vm *VM) coldForIterRangeArm(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	targetReg := uint8(inst >> 16)
@@ -101,6 +105,7 @@ func (vm *VM) coldForIterRangeArm(st *loopState, inst uint32, ip, sp int) (int, 
 // coldUnpack2FastArm is the former OP_UNPACK_2_FAST case for a length-2
 // tuple/list. On the fast path it stores the two elements into their local
 // slots in one pass; otherwise it falls through to the shared slow path.
+//
 //go:noinline
 func (vm *VM) coldUnpack2FastArm(st *loopState, op Opcode, inst uint32, ip, sp int) (int, int, loopCtl) {
 	if vm.hasTrackedViews {

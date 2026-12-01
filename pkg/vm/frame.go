@@ -999,7 +999,7 @@ func (co *CodeObject) Init() *CodeObject {
 	co.computeParamShape()
 	co.computeEntryIP()
 	co.initStream()
-	if len(co.Code) < 4 || co.IsGenerator || co.IsCoroutine || co.IsAsyncGenerator {
+	if len(co.Code) < 4 {
 		co.IsTier2Optimized = 1
 	}
 	return co

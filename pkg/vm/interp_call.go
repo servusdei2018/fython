@@ -33,22 +33,35 @@ func (vm *VM) checkPeriodicSafepoint(frameIdx int) {
 //go:noinline
 func (vm *VM) syncCalleeCode(st *loopState, callee *CodeObject, cc *VMCodeCache) {
 	st.codePtr, st.codeLen = vm.loadWindow(callee, cc)
-	if !callee.IsGenerator && !callee.IsCoroutine && !callee.IsAsyncGenerator {
-		if rc := callee.regCode.Load(); rc != nil {
-			cc.installRegEntry(rc)
-			cc.tier2Done = 1
-			st.codePtr = cc.codePtr
-			st.codeLen = cc.codeLen
-			return
-		}
+	if callee.IsGenerator || callee.IsCoroutine || callee.IsAsyncGenerator {
+		// A suspendable callee still accumulates Tier-1 fusion here, so its
+		// generator, coroutine and async-generator bodies get optimized exactly
+		// like every other code object. Fusion only rewrites the cached window
+		// (index-identity) and the register window install below must stay
+		// skipped, because suspendable callees never keep an in-line window; the
+		// resume path refreshes both from the same StreamGen-guarded cache.
 		if cc.tier2Done == 0 {
 			maybeOptimizeCodeObject(vm, callee, cc)
 			if atomic.LoadInt32(&callee.StreamGen) != cc.streamGen {
 				st.codePtr, st.codeLen = vm.loadWindow(callee, cc)
 			}
-			st.codePtr = cc.codePtr
-			st.codeLen = cc.codeLen
 		}
+		return
+	}
+	if rc := callee.regCode.Load(); rc != nil {
+		cc.installRegEntry(rc)
+		cc.tier2Done = 1
+		st.codePtr = cc.codePtr
+		st.codeLen = cc.codeLen
+		return
+	}
+	if cc.tier2Done == 0 {
+		maybeOptimizeCodeObject(vm, callee, cc)
+		if atomic.LoadInt32(&callee.StreamGen) != cc.streamGen {
+			st.codePtr, st.codeLen = vm.loadWindow(callee, cc)
+		}
+		st.codePtr = cc.codePtr
+		st.codeLen = cc.codeLen
 	}
 }
 
