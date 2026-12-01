@@ -79,7 +79,7 @@ func maybeOptimizeCodeObject(vm *VM, co *CodeObject, cache *VMCodeCache) {
 	}
 	if val.IsMultiThreaded() {
 		h := atomic.AddInt32(&co.Hotness, 1)
-		if h >= tier2HotnessThreshold && atomic.LoadInt32(&co.IsTier2Optimized) == 0 && len(co.ExceptionTable) == 0 {
+		if h >= tier2HotnessThreshold && atomic.LoadInt32(&co.IsTier2Optimized) == 0 {
 			OptimizeCodeObject(co)
 		}
 		if h >= regCompileHotnessThreshold {
@@ -94,7 +94,7 @@ func maybeOptimizeCodeObject(vm *VM, co *CodeObject, cache *VMCodeCache) {
 		cache = vm.cacheFor(co)
 	}
 	cache.hotness++
-	if cache.hotness >= tier2HotnessThreshold && atomic.LoadInt32(&co.IsTier2Optimized) == 0 && len(co.ExceptionTable) == 0 {
+	if cache.hotness >= tier2HotnessThreshold && atomic.LoadInt32(&co.IsTier2Optimized) == 0 {
 		OptimizeCodeObject(co)
 	}
 	if cache.hotness >= regCompileHotnessThreshold {

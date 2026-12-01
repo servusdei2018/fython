@@ -3329,7 +3329,7 @@ unwrapCall:
 			!callee.HasCellVars && (!callee.HasCells || fn.Closure != nil) {
 			if !callee.IsCoroutine {
 				if exactArgs {
-					if len(callee.ExceptionTable) == 0 && atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
+					if atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
 						maybeOptimizeCodeObject(vm, callee, cc)
 					}
 					_, _ = vm.loadWindow(callee, cc)
@@ -3337,7 +3337,7 @@ unwrapCall:
 					st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_PY_EXACT_ARGS))
 					vm.tryInlineFunc(st, ip, argc, fn)
 				} else if defaultsArgs && callee.NumLocals >= callee.PositionalParamCount {
-					if len(callee.ExceptionTable) == 0 && atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
+					if atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
 						maybeOptimizeCodeObject(vm, callee, cc)
 					}
 					_, _ = vm.loadWindow(callee, cc)
@@ -3345,7 +3345,7 @@ unwrapCall:
 					st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_PY_DEFAULTS))
 				}
 			} else if isDirectAwait && !callee.CanSuspend && exactArgs {
-				if len(callee.ExceptionTable) == 0 && atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
+				if atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
 					maybeOptimizeCodeObject(vm, callee, cc)
 				}
 				_, _ = vm.loadWindow(callee, cc)
@@ -3439,7 +3439,7 @@ unwrapCall:
 					}
 					cc := vm.fastCalleeCache(callee)
 					if canQuicken && simplePos && !callee.HasCellVars && (!callee.HasCells || initFunc.Closure != nil) {
-						if len(callee.ExceptionTable) == 0 && atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
+						if atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
 							maybeOptimizeCodeObject(vm, callee, cc)
 						}
 						_, _ = vm.loadWindow(callee, cc)
@@ -3501,7 +3501,7 @@ unwrapCall:
 						}
 						cc := vm.fastCalleeCache(callee)
 						if canQuicken && simplePos && !callee.HasCellVars && (!callee.HasCells || newFunc.Closure != nil) {
-							if len(callee.ExceptionTable) == 0 && atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
+							if atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
 								maybeOptimizeCodeObject(vm, callee, cc)
 							}
 							_, _ = vm.loadWindow(callee, cc)

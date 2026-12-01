@@ -953,7 +953,7 @@ func (vm *VM) quickenCompareDunder(st *loopState, inst uint32, ip int, dunder va
 		return
 	}
 	cc := vm.cacheFor(dcallee)
-	if len(dcallee.ExceptionTable) == 0 && atomic.LoadInt32(&dcallee.IsTier2Optimized) == 0 {
+	if atomic.LoadInt32(&dcallee.IsTier2Optimized) == 0 {
 		maybeOptimizeCodeObject(vm, dcallee, cc)
 	}
 	_, _ = vm.loadWindow(dcallee, cc)

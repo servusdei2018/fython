@@ -93,7 +93,7 @@ func (vm *VM) cacheForPropertyFGet(fget val.Value) *VMCodeCache {
 		return nil
 	}
 	cc := vm.cacheFor(callee)
-	if len(callee.ExceptionTable) == 0 && atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
+	if atomic.LoadInt32(&callee.IsTier2Optimized) == 0 {
 		maybeOptimizeCodeObject(vm, callee, cc)
 	}
 	_, _ = vm.loadWindow(callee, cc)
