@@ -158,8 +158,8 @@ print(f"STANDALONE_SUCCESS:{res}:{sys.argv[1]}:{packaging.__name__}")
 
 	duration := runBundled()
 
-	t.Logf("Standalone binary executed successfully in %v (< 25 ms)", duration)
-	if duration > 25*time.Millisecond {
-		t.Errorf("expected execution time < 25 ms, got %v", duration)
+	t.Logf("Standalone binary executed successfully in %v (< %v)", duration, bundledExecBudget)
+	if duration > bundledExecBudget {
+		t.Errorf("expected execution time < %v, got %v", bundledExecBudget, duration)
 	}
 }
