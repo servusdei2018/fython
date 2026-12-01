@@ -39,14 +39,28 @@ func TestCoreStructLayouts(t *testing.T) {
 		{"pyInstanceBundle6", unsafe.Sizeof(pyInstanceBundle6{}), 160},
 		{"pyInstanceBundle8", unsafe.Sizeof(pyInstanceBundle8{}), 192},
 		{"pyInstanceBundle12", unsafe.Sizeof(pyInstanceBundle12{}), 256},
+		{"tupleBundle1", unsafe.Sizeof(tupleBundle1{}), 64},
+		{"tupleBundle2", unsafe.Sizeof(tupleBundle2{}), 80},
+		{"tupleBundle3", unsafe.Sizeof(tupleBundle3{}), 96},
+		{"tupleBundle4", unsafe.Sizeof(tupleBundle4{}), 112},
+		{"tupleBundle6", unsafe.Sizeof(tupleBundle6{}), 144},
+		{"tupleBundle8", unsafe.Sizeof(tupleBundle8{}), 176},
+		{"tupleBundle12", unsafe.Sizeof(tupleBundle12{}), 240},
+		{"tupleBundle16", unsafe.Sizeof(tupleBundle16{}), 320},
 	}
 	for _, bc := range bundleChecks {
 		if bc.size > bc.maxClass {
 			t.Fatalf("unsafe.Sizeof(%s{}) = %d, want <= %d", bc.name, bc.size, bc.maxClass)
 		}
 	}
-	if got := unsafe.Sizeof(PyTuple{}); got != 96 {
-		t.Fatalf("unsafe.Sizeof(PyTuple{}) = %d, want 96", got)
+	if got := unsafe.Sizeof(PyTuple{}); got != 48 {
+		t.Fatalf("unsafe.Sizeof(PyTuple{}) = %d, want 48", got)
+	}
+	if off := unsafe.Offsetof(PyTuple{}.Items); off != 16 {
+		t.Fatalf("unsafe.Offsetof(PyTuple{}.Items) = %d, want 16", off)
+	}
+	if off := unsafe.Offsetof(PyTuple{}.Attrs); off != 40 {
+		t.Fatalf("unsafe.Offsetof(PyTuple{}.Attrs) = %d, want 40", off)
 	}
 	if got := unsafe.Sizeof(PyDict{}); got > 144 {
 		t.Fatalf("unsafe.Sizeof(PyDict{}) = %d, want <= 144", got)

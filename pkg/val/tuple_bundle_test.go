@@ -68,14 +68,58 @@ func TestTupleBundle12And16(t *testing.T) {
 // TestTupleBundleHeaderOffset pins the offset-0 Header invariant for the new
 // fused bundle types.
 func TestTupleBundleHeaderOffset(t *testing.T) {
+	if off := unsafe.Offsetof(tupleBundle1{}.t.Header); off != 0 {
+		t.Fatalf("tupleBundle1 Header offset = %d, want 0", off)
+	}
+	if off := unsafe.Offsetof(tupleBundle2{}.t.Header); off != 0 {
+		t.Fatalf("tupleBundle2 Header offset = %d, want 0", off)
+	}
+	if off := unsafe.Offsetof(tupleBundle3{}.t.Header); off != 0 {
+		t.Fatalf("tupleBundle3 Header offset = %d, want 0", off)
+	}
 	if off := unsafe.Offsetof(tupleBundle12{}.t.Header); off != 0 {
 		t.Fatalf("tupleBundle12 Header offset = %d, want 0", off)
 	}
 	if off := unsafe.Offsetof(tupleBundle16{}.t.Header); off != 0 {
 		t.Fatalf("tupleBundle16 Header offset = %d, want 0", off)
 	}
-	if got := unsafe.Sizeof(PyTuple{}); got != 96 {
-		t.Fatalf("PyTuple size = %d, want 96", got)
+	if got := unsafe.Sizeof(PyTuple{}); got != 48 {
+		t.Fatalf("PyTuple size = %d, want 48", got)
+	}
+	if got := unsafe.Sizeof(tupleBundle1{}); got != 64 {
+		t.Fatalf("tupleBundle1 size = %d, want 64", got)
+	}
+	if got := unsafe.Sizeof(tupleBundle2{}); got != 80 {
+		t.Fatalf("tupleBundle2 size = %d, want 80", got)
+	}
+	if got := unsafe.Sizeof(tupleBundle3{}); got != 96 {
+		t.Fatalf("tupleBundle3 size = %d, want 96", got)
+	}
+}
+
+// TestSmallTupleBundlesFuseStorage verifies that 1..3 element tuples bind a
+// non-nil Items slice backed by the same allocation as the PyTuple itself.
+func TestSmallTupleBundlesFuseStorage(t *testing.T) {
+	for _, n := range []int{1, 2, 3} {
+		src := make([]Value, n)
+		for i := range src {
+			src[i] = Int64Val(int64(i))
+		}
+		tup := NewTupleFromSlice(src)
+		pt := tup.AsTuple()
+		if len(pt.Items) != n {
+			t.Fatalf("n=%d: len(Items) = %d", n, len(pt.Items))
+		}
+		base := unsafe.Pointer(pt)
+		itemsPtr := unsafe.Pointer(unsafe.SliceData(pt.Items))
+		if uintptr(itemsPtr) <= uintptr(base) {
+			t.Fatalf("n=%d: Items backing pointer %p not inside tuple %p", n, itemsPtr, base)
+		}
+		for i := range src {
+			if pt.Items[i] != src[i] {
+				t.Fatalf("n=%d: Items[%d] = %v, want %v", n, i, pt.Items[i], src[i])
+			}
+		}
 	}
 }
 

@@ -58,47 +58,45 @@ var ClearDeferredTracebackHook func(ctx *ExecContext, exc Value)
 var CallerModuleHook func(ctx *ExecContext) Value
 
 // PyTuple represents an immutable sequence of Values on the heap (used for kwnames and tuple constants).
-// Tuples with up to 3 elements store their backing array inline inside the same allocation (96 B size class).
-// Header MUST be at byte offset 0.
+// Tuples with up to 3 elements bind t.Items into a fused tupleBundle1/2/3
+// tail (64/80/96-byte size classes); larger tuples use a decoupled backing slice.
+// Header MUST be at byte offset 0 and Items MUST be at byte offset 16.
 type PyTuple struct {
 	Header ObjectHeader
 	Items  []Value
 	Attrs  *PyDict
-	inline [3]Value
 }
 
-// SetInline copies up to 3 elements into t's inline storage, zeroes any
-// trailing unused slots to prevent stale GC retention, and binds t.Items.
+// tupleInlineSlots is the element count covered by the fused small-tuple
+// bundles tupleBundle1/2/3.
+const tupleInlineSlots = 3
+
+// SetInline binds t.Items to n = len(src) elements backed by t's fused bundle
+// tail when one is present, falling back to a fresh allocation when the
+// existing capacity is too small. Trailing capacity is zeroed so the GC never
+// keeps stale element references alive past the logical length.
 func (t *PyTuple) SetInline(src []Value) {
 	n := len(src)
-	switch n {
-	case 1:
-		t.inline[0] = src[0]
-		t.inline[1] = Value{}
-		t.inline[2] = Value{}
-	case 2:
-		t.inline[0] = src[0]
-		t.inline[1] = src[1]
-		t.inline[2] = Value{}
-	case 3:
-		t.inline[0] = src[0]
-		t.inline[1] = src[1]
-		t.inline[2] = src[2]
-	default:
-		copy(t.inline[:n], src)
-		clear(t.inline[n:])
+	if cap(t.Items) < n {
+		t.Items = make([]Value, n)
 	}
-	t.Items = t.inline[:n]
+	t.Items = t.Items[:n]
+	copy(t.Items, src)
+	if c := cap(t.Items); c > n {
+		clear(t.Items[n:c])
+	}
 }
 
-// ClearInline zeroes all 3 slots of t's inline storage and clears t.Items for freelist reuse.
+// ClearInline zeroes the backing capacity of t.Items and reslices it to zero
+// length while preserving capacity, so a bundle-backed tuple can be rebound
+// in place for freelist reuse.
 func (t *PyTuple) ClearInline() {
-	t.inline = [3]Value{}
-	t.Items = nil
+	clear(t.Items[:cap(t.Items)])
+	t.Items = t.Items[:0]
 }
 
-// AcquireEphemeralTupleHook, when set, returns a cleared *PyTuple with inline
-// [3]Value storage for short-lived small concatenations. Providers guard with
+// AcquireEphemeralTupleHook, when set, returns a cleared *PyTuple with a fused
+// 3-slot bundle tail for short-lived small concatenations. Providers guard with
 // !MultiThreadedFlag.Load().
 var AcquireEphemeralTupleHook func() (*PyTuple, bool)
 
@@ -221,9 +219,64 @@ func NewTupleVal(items ...Value) Value {
 	return NewTupleFromSlice(items)
 }
 
+// tupleBundle1/2/3 fuse a PyTuple with its 0..3 element backing array into a
+// single heap allocation (64/80/96-byte size classes) while keeping
+// PyTuple.Header at byte offset 0.
+type tupleBundle1 struct {
+	t   PyTuple
+	buf [1]Value
+}
+
+type tupleBundle2 struct {
+	t   PyTuple
+	buf [2]Value
+}
+
+type tupleBundle3 struct {
+	t   PyTuple
+	buf [3]Value
+}
+
+// newSmallTuple allocates a PyTuple for n in 0..tupleInlineSlots elements whose
+// Items slice is backed by a fused tupleBundle1/2/3 tail. The returned tuple's
+// Header.Kind is KindTuple and Header.Type is cls.
+func newSmallTuple(cls *PyType, n int) *PyTuple {
+	t := PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: cls}}
+	switch n {
+	case 1:
+		b := &tupleBundle1{t: t}
+		b.t.Items = b.buf[:1]
+		return &b.t
+	case 2:
+		b := &tupleBundle2{t: t}
+		b.t.Items = b.buf[:2]
+		return &b.t
+	default:
+		b := &tupleBundle3{t: t}
+		b.t.Items = b.buf[:n]
+		return &b.t
+	}
+}
+
+// newSmallTupleVal allocates a fused small tuple and copies src into its tail.
+func newSmallTupleVal(cls *PyType, src []Value) Value {
+	obj := newSmallTuple(cls, len(src))
+	copy(obj.Items, src)
+	return Value{num: 0, ptr: &obj.Header}
+}
+
+// NewSmallTupleStorage returns a zero-valued *PyTuple whose Items slice is
+// backed by a fused 3-element tupleBundle3 tail (capacity 3). The VM uses it
+// to pool short-lived small tuples that are rebound in place via SetInline, so
+// reuse across arities 1..3 never overflows the tail.
+func NewSmallTupleStorage() *PyTuple {
+	b := &tupleBundle3{}
+	b.t.Items = b.buf[:0]
+	return &b.t
+}
+
 // tupleBundle4/6/8 fuse a PyTuple with its 4..8 element backing array into a
-// single heap allocation while keeping PyTuple.Header at byte offset 0 and
-// unsafe.Sizeof(PyTuple{}) at 96 bytes.
+// single heap allocation while keeping PyTuple.Header at byte offset 0.
 //
 // tupleBundle12/16 extend the same pattern to 9..12 and 13..16 elements so
 // common mid-arity call shapes avoid a separate slice backing array.
@@ -253,6 +306,9 @@ type tupleBundle16 struct {
 }
 
 var (
+	_ [0 - unsafe.Offsetof(tupleBundle1{}.t.Header)]byte
+	_ [0 - unsafe.Offsetof(tupleBundle2{}.t.Header)]byte
+	_ [0 - unsafe.Offsetof(tupleBundle3{}.t.Header)]byte
 	_ [0 - unsafe.Offsetof(tupleBundle12{}.t.Header)]byte
 	_ [0 - unsafe.Offsetof(tupleBundle16{}.t.Header)]byte
 )
@@ -264,26 +320,8 @@ func NewTupleFromSlice(src []Value) Value {
 	if n == 0 && TupleType != nil {
 		return EmptyTupleVal()
 	}
-	if n <= len(PyTuple{}.inline) {
-		obj := &PyTuple{
-			Header: ObjectHeader{
-				Kind: KindTuple,
-				Type: TupleType,
-			},
-		}
-		switch n {
-		case 1:
-			obj.inline[0] = src[0]
-		case 2:
-			obj.inline[0] = src[0]
-			obj.inline[1] = src[1]
-		case 3:
-			obj.inline[0] = src[0]
-			obj.inline[1] = src[1]
-			obj.inline[2] = src[2]
-		}
-		obj.Items = obj.inline[:n]
-		return Value{num: 0, ptr: &obj.Header}
+	if n <= tupleInlineSlots {
+		return newSmallTupleVal(TupleType, src)
 	}
 	switch {
 	case n == 4:
@@ -346,26 +384,8 @@ func NewTupleFromOwnedSlice(src []Value) Value {
 	if n == 0 && TupleType != nil {
 		return EmptyTupleVal()
 	}
-	if n <= len(PyTuple{}.inline) {
-		obj := &PyTuple{
-			Header: ObjectHeader{
-				Kind: KindTuple,
-				Type: TupleType,
-			},
-		}
-		switch n {
-		case 1:
-			obj.inline[0] = src[0]
-		case 2:
-			obj.inline[0] = src[0]
-			obj.inline[1] = src[1]
-		case 3:
-			obj.inline[0] = src[0]
-			obj.inline[1] = src[1]
-			obj.inline[2] = src[2]
-		}
-		obj.Items = obj.inline[:n]
-		return Value{num: 0, ptr: &obj.Header}
+	if n <= tupleInlineSlots {
+		return newSmallTupleVal(TupleType, src)
 	}
 	switch {
 	case n == 4:
@@ -436,19 +456,13 @@ func rangeLen(start, stop, step int64) (n int, ok bool) {
 // newStridedTuple builds a tuple of n elements items[start + i*step]
 // with a single allocation and no intermediate slice.
 func newStridedTuple(items []Value, start, step, n int) Value {
-	if n <= len(PyTuple{}.inline) {
-		obj := &PyTuple{
-			Header: ObjectHeader{
-				Kind: KindTuple,
-				Type: TupleType,
-			},
-		}
+	if n <= tupleInlineSlots {
+		obj := newSmallTuple(TupleType, n)
 		cur := start
 		for i := range n {
-			obj.inline[i] = items[cur]
+			obj.Items[i] = items[cur]
 			cur += step
 		}
-		obj.Items = obj.inline[:n]
 		return Value{num: 0, ptr: &obj.Header}
 	}
 	switch {
@@ -508,23 +522,18 @@ func newTupleOfTypeFromSlice(cls *PyType, src []Value) Value {
 		return NewTupleFromSlice(src)
 	}
 	n := len(src)
+	if n <= tupleInlineSlots {
+		return newSmallTupleVal(cls, src)
+	}
+	items := make([]Value, n)
+	copy(items, src)
 	obj := &PyTuple{
 		Header: ObjectHeader{
 			Kind: KindTuple,
 			Type: cls,
 		},
+		Items: items,
 	}
-	if n == 0 {
-		return Value{num: 0, ptr: &obj.Header}
-	}
-	if n <= len(obj.inline) {
-		copy(obj.inline[:n], src)
-		obj.Items = obj.inline[:n]
-		return Value{num: 0, ptr: &obj.Header}
-	}
-	items := make([]Value, n)
-	copy(items, src)
-	obj.Items = items
 	return Value{num: 0, ptr: &obj.Header}
 }
 
@@ -535,16 +544,13 @@ func newRangeTupleOfType(cls *PyType, start, step int64, n int) Value {
 		if n == 0 {
 			return EmptyTupleVal()
 		}
-		if n <= len(PyTuple{}.inline) {
-			obj := &PyTuple{
-				Header: ObjectHeader{Kind: KindTuple, Type: TupleType},
-			}
+		if n <= tupleInlineSlots {
+			obj := newSmallTuple(TupleType, n)
 			cur := start
 			for i := range n {
-				obj.inline[i] = Int64Val(cur)
+				obj.Items[i] = Int64Val(cur)
 				cur += step
 			}
-			obj.Items = obj.inline[:n]
 			return Value{num: 0, ptr: &obj.Header}
 		}
 		switch {
@@ -585,19 +591,13 @@ func newRangeTupleOfType(cls *PyType, start, step int64, n int) Value {
 		obj := &PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}, Items: backing}
 		return Value{num: 0, ptr: &obj.Header}
 	}
-	obj := &PyTuple{
-		Header: ObjectHeader{Kind: KindTuple, Type: cls},
-	}
-	if n == 0 {
-		return Value{num: 0, ptr: &obj.Header}
-	}
-	if n <= len(obj.inline) {
+	if n <= tupleInlineSlots {
+		obj := newSmallTuple(cls, n)
 		cur := start
 		for i := range n {
-			obj.inline[i] = Int64Val(cur)
+			obj.Items[i] = Int64Val(cur)
 			cur += step
 		}
-		obj.Items = obj.inline[:n]
 		return Value{num: 0, ptr: &obj.Header}
 	}
 	backing := make([]Value, n)
@@ -606,21 +606,22 @@ func newRangeTupleOfType(cls *PyType, start, step int64, n int) Value {
 		backing[i] = Int64Val(cur)
 		cur += step
 	}
-	obj.Items = backing
+	obj := &PyTuple{
+		Header: ObjectHeader{Kind: KindTuple, Type: cls},
+		Items:  backing,
+	}
 	return Value{num: 0, ptr: &obj.Header}
 }
 
 // NewTuple2 constructs a 2-element tuple in a single allocation without variadic slice overhead.
 func NewTuple2(a, b Value) Value {
-	obj := &PyTuple{
-		Header: ObjectHeader{
-			Kind: KindTuple,
-			Type: TupleType,
-		},
-		inline: [3]Value{a, b},
+	bdl := &tupleBundle2{
+		t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 	}
-	obj.Items = obj.inline[:2]
-	return Value{num: 0, ptr: &obj.Header}
+	bdl.buf[0] = a
+	bdl.buf[1] = b
+	bdl.t.Items = bdl.buf[:2]
+	return Value{num: 0, ptr: &bdl.t.Header}
 }
 
 // AsTuple performs a zero-cost offset-0 downcast from Value to *PyTuple.
@@ -4523,26 +4524,23 @@ func tupleNbAdd(ctx *ExecContext, a, b Value) Value {
 	if a.IsTuple() && b.IsTuple() {
 		ta := a.AsTuple().Items
 		tb := b.AsTuple().Items
-		if total := len(ta) + len(tb); total <= len(PyTuple{}.inline) && !MultiThreadedFlag.Load() {
+		if total := len(ta) + len(tb); total <= tupleInlineSlots && !MultiThreadedFlag.Load() {
 			if AcquireEphemeralTupleHook != nil {
 				if t, ok := AcquireEphemeralTupleHook(); ok && t != nil {
 					t.Header = ObjectHeader{Kind: KindTuple, Flags: FlagEphemeralTuple, Type: TupleType}
 					t.Attrs = nil
-					copy(t.inline[:len(ta)], ta)
-					copy(t.inline[len(ta):total], tb)
-					t.Items = t.inline[:total]
+					if cap(t.Items) < total {
+						t.Items = make([]Value, total)
+					}
+					t.Items = t.Items[:total]
+					copy(t.Items, ta)
+					copy(t.Items[len(ta):], tb)
 					return Value{num: 0, ptr: &t.Header}
 				}
 			}
-			obj := &PyTuple{
-				Header: ObjectHeader{
-					Kind: KindTuple,
-					Type: TupleType,
-				},
-			}
-			copy(obj.inline[:len(ta)], ta)
-			copy(obj.inline[len(ta):total], tb)
-			obj.Items = obj.inline[:total]
+			obj := newSmallTuple(TupleType, total)
+			copy(obj.Items, ta)
+			copy(obj.Items[len(ta):], tb)
 			return Value{num: 0, ptr: &obj.Header}
 		}
 		merged := make([]Value, len(ta)+len(tb))
@@ -7766,18 +7764,15 @@ func initTypes() {
 				return NewTupleFromSlice(arg.AsTuple().Items)
 			}
 			src := arg.AsTuple().Items
+			if len(src) <= tupleInlineSlots {
+				return newSmallTupleVal(cls, src)
+			}
 			obj := &PyTuple{
 				Header: ObjectHeader{
 					Kind: KindTuple,
 					Type: cls,
 				},
-			}
-			n := len(src)
-			if n <= len(obj.inline) {
-				copy(obj.inline[:n], src)
-				obj.Items = obj.inline[:n]
-			} else {
-				obj.Items = src
+				Items: src,
 			}
 			return Value{num: 0, ptr: &obj.Header}
 		}
@@ -12207,15 +12202,13 @@ func tryFastPrimitiveDunderNew2(fnPtr *ObjectHeader, subcls *PyType, arg Value) 
 			return Value{}, false
 		}
 		items := arg.AsTuple().Items
+		if len(items) <= tupleInlineSlots {
+			return newSmallTupleVal(subcls, items), true
+		}
+		ClearEphemeral(arg)
 		obj := &PyTuple{
 			Header: ObjectHeader{Kind: KindTuple, Type: subcls},
-		}
-		if n := len(items); n <= len(obj.inline) {
-			copy(obj.inline[:n], items)
-			obj.Items = obj.inline[:n]
-		} else {
-			ClearEphemeral(arg)
-			obj.Items = items
+			Items:  items,
 		}
 		return Value{num: 0, ptr: &obj.Header}, true
 	}
