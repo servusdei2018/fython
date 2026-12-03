@@ -130,7 +130,7 @@ func (e *Engine) createSocketModule() val.Value {
 	mod.Dict.Set(val.InternString("SOL_SOCKET"), val.Int64Val(syscall.SOL_SOCKET))
 	mod.Dict.Set(val.InternString("SOL_TCP"), val.Int64Val(unix.IPPROTO_TCP))
 	mod.Dict.Set(val.InternString("SO_REUSEADDR"), val.Int64Val(syscall.SO_REUSEADDR))
-	mod.Dict.Set(val.InternString("SO_REUSEPORT"), val.Int64Val(syscall.SO_REUSEPORT))
+	mod.Dict.Set(val.InternString("SO_REUSEPORT"), val.Int64Val(unix.SO_REUSEPORT))
 	mod.Dict.Set(val.InternString("SO_TYPE"), val.Int64Val(unix.SO_TYPE))
 	mod.Dict.Set(val.InternString("SO_ERROR"), val.Int64Val(unix.SO_ERROR))
 	mod.Dict.Set(val.InternString("SO_KEEPALIVE"), val.Int64Val(syscall.SO_KEEPALIVE))
