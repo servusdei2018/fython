@@ -12,6 +12,7 @@ import _ssl
 import os
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 from enum import IntEnum
@@ -108,9 +109,14 @@ assert set(ctx.get_ciphers()[0].keys()) == {"id", "name", "protocol", "descripti
 assert socket.SO_REUSEPORT != 0
 assert _ssl.OP_ALL == 0x80000040
 assert socket.MSG_PEEK == 2
-assert socket.SOMAXCONN == 128
-assert socket.NI_NUMERICHOST == 2 and socket.NI_NUMERICSERV == 8
-assert socket.NI_NOFQDN == 1 and socket.NI_NAMEREQD == 4
+if sys.platform == "darwin":
+    assert socket.SOMAXCONN == 128
+    assert socket.NI_NUMERICHOST == 2 and socket.NI_NUMERICSERV == 8
+    assert socket.NI_NOFQDN == 1 and socket.NI_NAMEREQD == 4
+else:
+    assert socket.SOMAXCONN == 4096
+    assert socket.NI_NUMERICHOST == 1 and socket.NI_NUMERICSERV == 2
+    assert socket.NI_NOFQDN == 4 and socket.NI_NAMEREQD == 8
 
 # --- B1/B5/B6/B10: IntEnum + int coercion, TypeError/OverflowError ---
 class AF(IntEnum):

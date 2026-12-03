@@ -294,8 +294,14 @@ func (e *Engine) createPosixSubprocessModule() val.Value {
 			}
 			return raiseOSError(ctx, startErr, filename)
 		}
+		// fython reaps children with raw waitpid, so the Go *os.Process handle
+		// (a pidfd on Linux) is never waited on. Release it here instead of
+		// leaving the descriptor to the finalizer. Release clears Pid on Unix,
+		// so capture it first.
+		pid := proc.Pid
+		_ = proc.Release()
 
-		return val.Int64Val(int64(proc.Pid))
+		return val.Int64Val(int64(pid))
 	}))
 
 	return modVal

@@ -23,9 +23,23 @@ var benchmarkFiles = []string{
 	"bench_oop.py",
 }
 
+// dependencyBenchmarks need the third-party packages from benchmarks/pyproject.toml,
+// provisioned by `uv sync` into benchmarks/.venv. They are optional for `go test ./...`.
+var dependencyBenchmarks = map[string]bool{
+	"bench_jinja.py":             true,
+	"bench_etl_validation.py":    true,
+	"bench_rich_lex.py":          true,
+	"bench_packaging_resolve.py": true,
+}
+
 func TestBenchmarkScriptsInEngine(t *testing.T) {
 	for _, bf := range benchmarkFiles {
 		t.Run(bf, func(t *testing.T) {
+			if dependencyBenchmarks[bf] {
+				if _, err := os.Stat(filepath.Join(".", ".venv")); os.IsNotExist(err) {
+					t.Skip("third-party benchmark dependencies not provisioned; run 'uv sync' in benchmarks/")
+				}
+			}
 			path := filepath.Join(".", bf)
 			src, err := os.ReadFile(path)
 			if err != nil {
