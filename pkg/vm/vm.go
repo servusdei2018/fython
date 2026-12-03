@@ -55,6 +55,7 @@ func (vm *VM) Run(code []uint32, consts []val.Value, numLocals int) (res val.Val
 		vm.rootCache.regAttrPIC = nil
 		vm.rootCache.regMethodPIC = nil
 		vm.rootCache.regTransitionIC.reset()
+		vm.rootCache.attrErrHandlers.reset()
 		if len(vm.rootCache.ic) > 0 {
 			clear(vm.rootCache.ic)
 			clear(vm.rootCache.methodPIC)
@@ -5600,6 +5601,20 @@ func (vm *VM) loadAttrInstanceSlow(instObj *val.PyInstance, obj, attrName val.Va
 		vm.execCtx.SP = sp
 		vm.activeFrameIdx = frameIdx
 		return descrType.Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
+	}
+
+	if !instType.HasCustomGetAttrOrGetAttribute() &&
+		instType.UsesDefaultObjectGetAttr() &&
+		attrName != nameDunderDict && attrName != nameAnnotations &&
+		attrName != nameDunderDoc && attrName != nameClass {
+		curIC[ip] = ICSlot{
+			Kind:            ICKindAttrMiss,
+			ExpectedTypeVer: typeVer,
+			ExpectedShapeID: instObj.Shape.ID,
+			CachedVal:       attrName,
+		}
+		vm.execCtx.Raise(val.NewLazyAttributeErrorCtx(&vm.execCtx, instType, attrName))
+		return val.NoneVal()
 	}
 
 	vm.execCtx.SP = sp

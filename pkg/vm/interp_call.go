@@ -1972,7 +1972,7 @@ func (vm *VM) lookupAttrQueryPIC(st *loopState, ip int, obj, rawName val.Value, 
 	switch {
 	case obj.IsInstance():
 		instObj = obj.AsInstance()
-		if instObj.Shape == nil {
+		if instObj.Shape == nil || !tp.UsesDefaultObjectGetAttr() {
 			return val.Value{}, false, false, val.Value{}
 		}
 		shapeID = instObj.Shape.ID
@@ -2227,8 +2227,7 @@ func (vm *VM) opCallGetattr(st *loopState, inst uint32, ip, sp int) (int, int, l
 			stack[retSP] = stack[newBase+2]
 			return ip + 1, retSP + 1, ctlNext
 		}
-		st.raiseExc = val.NewLazyAttributeErrorCtx(&vm.execCtx, obj.Type(), interned)
-		return ip, sp, ctlRaise
+		return vm.handleAttrMissFast(st, ip, sp, obj.Type(), interned)
 	}
 	if vm.hasTrackedViews {
 		markViewsEscaped(stack[newBase : newBase+argc])
@@ -2254,8 +2253,7 @@ func (vm *VM) opCallGetattr(st *loopState, inst uint32, ip, sp int) (int, int, l
 		stack[retSP] = stack[newBase+2]
 		return ip + 1, retSP + 1, ctlReload
 	}
-	st.raiseExc = val.NewLazyAttributeErrorCtx(&vm.execCtx, obj.Type(), interned)
-	return ip, sp, ctlRaise
+	return vm.handleAttrMissFast(st, ip, sp, obj.Type(), interned)
 }
 
 //go:noinline

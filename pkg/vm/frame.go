@@ -52,6 +52,7 @@ const (
 	ICKindIsinstanceTuple           // isinstance(x, (T1, ...)) (CachedVal=tuple Value, ExpectedTypeVer=lhs ver, ExpectedShapeID=shape ID or 0, SlotIndex=bool result)
 	ICKindConstKeyMap               // Pre-hashed const-key dict template (template lives in constKeyMaps[ip])
 	ICKindCoroClosure               // Quickened coroutine closure site (CalleeCache=CC, SlotIndex: 1=direct non-suspending, 2=direct suspending, 3=non-direct)
+	ICKindAttrMiss                  // Confirmed-absent attribute on PyInstance (ExpectedShapeID>0) or exact builtin (ExpectedShapeID==0); CachedVal holds interned name
 )
 
 const (
@@ -752,6 +753,31 @@ type VMCodeCache struct {
 	regAttrPIC          [][4]AttrPICEntry
 	regMethodPIC        [][4]val.MethodPICEntry
 	regTransitionIC     pagedTable[TransitionICEntry]
+	attrErrHandlers     pagedTable[attrErrHandlerCache]
+}
+
+type attrErrHandlerKind uint8
+
+const (
+	attrErrUnknown attrErrHandlerKind = iota
+	attrErrUnsupported
+	attrErrEmptyBody
+	attrErrNonEmpty
+)
+
+// attrErrHandlerCache memoizes a same-frame AttributeError exception handler
+// target at a specific faulting IP so confirmed attribute misses can transfer
+// control directly without full exception unwinding.
+type attrErrHandlerCache struct {
+	globals          *val.PyDict
+	globalsVer       uint64
+	builtinsVer      uint64
+	resumeIP         int
+	targetStackDepth int
+	streamGen        int32
+	kind             attrErrHandlerKind
+	pushExcOnStack   bool
+	bindExc          bool
 }
 
 // typeMethodPICEntry caches polymorphic module/type method resolutions lazily

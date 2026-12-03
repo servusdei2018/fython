@@ -17,6 +17,220 @@ func isNativeAttrCacheableType(tp *val.PyType) bool {
 		(MatchType != nil && tp == MatchType)
 }
 
+func isSyntheticAttrName(name val.Value) bool {
+	return name == nameDunderDict || name == nameAnnotations || name == nameDunderDoc || name == nameClass
+}
+
+// isValidActiveInstructionStart reports whether ip in cache.active begins an
+// executable instruction rather than a fused-instruction trailer word.
+func isValidActiveInstructionStart(active []uint32, ip int) bool {
+	if ip < 0 || ip >= len(active) {
+		return false
+	}
+	if DecodeOpcode(active[ip]) == OP_NOP {
+		return false
+	}
+	if ip > 0 {
+		switch DecodeOpcode(active[ip-1]) {
+		case OP_FAST_LOOP_CMP_LT_CONST_JUMP,
+			OP_FAST_SUB_LOCAL_ADD_DEREF_TO_LOCAL,
+			OP_FAST_CMP_EQ_LOCAL_DEREF_JUMP_IF_FALSE,
+			OP_FAST_JUMP_IF_DEREF_LIST_SUBSCR_TRUE,
+			OP_FAST_STORE_DEREF_LIST_LOCAL_CONST:
+			return false
+		}
+	}
+	return true
+}
+
+// resolveAttrErrHandler checks whether faultIP is covered by a same-frame
+// AttributeError handler in st.curCO that can be entered without full unwind.
+func (vm *VM) resolveAttrErrHandler(st *loopState, faultIP int) *attrErrHandlerCache {
+	co := st.curCO
+	if co == nil || len(co.ExceptionTable) == 0 || st.cache == nil ||
+		vm.hasTrackedViews || val.MultiThreadedFlag.Load() {
+		return nil
+	}
+	var globalsVer uint64
+	if st.globals != nil {
+		globalsVer = atomic.LoadUint64(&st.globals.VersionTag)
+	}
+	var builtinsVer uint64
+	if vm.builtins != nil {
+		builtinsVer = atomic.LoadUint64(&vm.builtins.VersionTag)
+	}
+	entry := st.cache.attrErrHandlers.get(faultIP)
+	if entry != nil && entry.kind != attrErrUnknown &&
+		entry.streamGen == st.cache.streamGen &&
+		entry.globals == st.globals &&
+		entry.globalsVer == globalsVer &&
+		entry.builtinsVer == builtinsVer {
+		if entry.kind == attrErrUnsupported {
+			return nil
+		}
+		return entry
+	}
+	entry = st.cache.attrErrHandlers.ensure(faultIP)
+	if entry == nil {
+		return nil
+	}
+	*entry = attrErrHandlerCache{
+		globals:     st.globals,
+		globalsVer:  globalsVer,
+		builtinsVer: builtinsVer,
+		streamGen:   st.cache.streamGen,
+		kind:        attrErrUnsupported,
+	}
+	if st.cache.findInlineSite(faultIP) != nil {
+		return nil
+	}
+	var matched *ExceptionEntry
+	minSpan := int(^uint(0) >> 1)
+	for i := range len(co.ExceptionTable) {
+		e := &co.ExceptionTable[i]
+		if faultIP >= e.StartIP && faultIP < e.EndIP {
+			span := e.EndIP - e.StartIP
+			if span < minSpan {
+				minSpan = span
+				matched = e
+			}
+		}
+	}
+	if matched == nil || matched.PushLasti {
+		return nil
+	}
+	code := co.Code
+	active := st.cache.active
+	if len(active) == 0 {
+		active = code
+	}
+	tip := matched.TargetIP
+	if tip < 0 || tip >= len(code) {
+		return nil
+	}
+	var afterPushIP int
+	op0 := DecodeOpcode(code[tip])
+	switch {
+	case op0 == OP_PUSH_EXC_INFO:
+		afterPushIP = tip + 1
+	case op0 == OP_DUP_TOP && tip+4 < len(code) &&
+		DecodeOpcode(code[tip+1]) == OP_LOAD_GLOBAL &&
+		DecodeOpcode(code[tip+2]) == OP_CHECK_EXC_MATCH &&
+		DecodeOpcode(code[tip+3]) == OP_JUMP_IF_FALSE &&
+		DecodeOpcode(code[tip+4]) == OP_PUSH_EXC_INFO:
+		nameIdx := int(DecodeArgBx(code[tip+1]))
+		if nameIdx < 0 || nameIdx >= len(co.Consts) {
+			return nil
+		}
+		excName := co.Consts[nameIdx]
+		if !excName.IsAnyString() {
+			return nil
+		}
+		var excVal val.Value
+		var found bool
+		if st.globals != nil {
+			excVal, found = st.globals.Get(excName)
+		}
+		if !found && vm.builtins != nil {
+			excVal, found = vm.builtins.Get(excName)
+		}
+		if !found || !excVal.IsType() {
+			return nil
+		}
+		excType := excVal.AsType()
+		if excType != val.AttributeErrorType && excType != val.ExceptionType && excType != val.BaseExceptionType {
+			return nil
+		}
+		afterPushIP = tip + 5
+	default:
+		return nil
+	}
+	if afterPushIP >= len(code) || afterPushIP >= len(active) {
+		return nil
+	}
+	afterPushOp := DecodeOpcode(code[afterPushIP])
+	if afterPushOp == OP_POP_TOP {
+		bodyIP := afterPushIP + 1
+		if bodyIP < len(code) && DecodeOpcode(code[bodyIP]) == OP_POP_EXCEPT {
+			resumeIP := bodyIP + 1
+			if resumeIP < len(code) && DecodeOpcode(code[resumeIP]) == OP_JUMP {
+				resumeIP = int(DecodeArgBx(code[resumeIP]))
+			}
+			if !isValidActiveInstructionStart(active, resumeIP) {
+				return nil
+			}
+			entry.kind = attrErrEmptyBody
+			entry.resumeIP = resumeIP
+			entry.targetStackDepth = matched.TargetStackDepth
+			return entry
+		}
+		if DecodeOpcode(active[afterPushIP]) == OP_POP_TOP && isValidActiveInstructionStart(active, bodyIP) {
+			entry.kind = attrErrNonEmpty
+			entry.resumeIP = bodyIP
+			entry.targetStackDepth = matched.TargetStackDepth
+			entry.pushExcOnStack = false
+			entry.bindExc = false
+			return entry
+		}
+		if isValidActiveInstructionStart(active, afterPushIP) {
+			entry.kind = attrErrNonEmpty
+			entry.resumeIP = afterPushIP
+			entry.targetStackDepth = matched.TargetStackDepth
+			entry.pushExcOnStack = true
+			entry.bindExc = false
+			return entry
+		}
+		return nil
+	}
+	if afterPushOp == OP_DUP_TOP && isValidActiveInstructionStart(active, afterPushIP) {
+		entry.kind = attrErrNonEmpty
+		entry.resumeIP = afterPushIP
+		entry.targetStackDepth = matched.TargetStackDepth
+		entry.pushExcOnStack = true
+		entry.bindExc = true
+		return entry
+	}
+	return nil
+}
+
+// handleAttrMissFast transfers directly to a cached same-frame AttributeError
+// handler when eligible, avoiding full unwind (and exception allocation for
+// empty `except AttributeError: pass` handlers).
+func (vm *VM) handleAttrMissFast(st *loopState, faultIP, sp int, tp *val.PyType, attrName val.Value) (int, int, loopCtl) {
+	if h := vm.resolveAttrErrHandler(st, faultIP); h != nil {
+		targetSP := st.base + st.curCO.NumLocals + h.targetStackDepth
+		if sp > targetSP {
+			clear(st.stack[targetSP:sp])
+		}
+		if h.kind == attrErrEmptyBody {
+			return h.resumeIP, targetSP, ctlNext
+		}
+		if vm.deferredTBExc.HeaderPtr() != nil {
+			vm.materializeDeferredTB(vm.deferredTBExc)
+		}
+		exc := val.NewLazyAttributeErrorCtx(&vm.execCtx, tp, attrName)
+		vm.excNeedsCallerTB = false
+		vm.deferredTBExc = exc
+		vm.deferredTBBound = h.bindExc
+		clear(vm.deferredTBs)
+		vm.deferredTBs = append(vm.deferredTBs[:0], deferredTBEntry{
+			co:      st.curCO,
+			ip:      faultIP,
+			globals: st.globals,
+			cells:   st.cells,
+		})
+		vm.excStack = append(vm.excStack, vm.lastException)
+		vm.lastException = exc
+		if h.pushExcOnStack {
+			st.stack[targetSP] = exc
+			return h.resumeIP, targetSP + 1, ctlNext
+		}
+		return h.resumeIP, targetSP, ctlNext
+	}
+	st.raiseExc = val.NewLazyAttributeErrorCtx(&vm.execCtx, tp, attrName)
+	return faultIP, sp, ctlRaise
+}
+
 // dispatchPropertyGet executes a cached @property getter directly in the VM loop
 // for simple Python functions, or via a zero-alloc stack-slice call for builtins.
 func (vm *VM) dispatchPropertyGet(st *loopState, fget val.Value, cc *VMCodeCache, stack []val.Value, ip, sp int) (int, int, loopCtl) {
@@ -242,6 +456,11 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						stack[sp-1] = val.NewBoundMethodVal(obj, entry.CachedVal)
 						return ip + 1, sp, ctlNext
 					}
+				case ICKindAttrMiss:
+					if instShape.ID == entry.ExpectedShapeID {
+						recordICSlowHit(ICKindAttrMiss)
+						return vm.handleAttrMissFast(st, ip, sp, instType, entry.CachedVal)
+					}
 				}
 			}
 			recordLoadAttrSlowCold(icRecvInstance, obj, consts[uint16(inst)])
@@ -286,6 +505,11 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						recordICSlowHit(ICKindClassFunc)
 						stack[sp-1] = val.NewBoundMethodVal(obj, entry.CachedVal)
 						return ip + 1, sp, ctlNext
+					}
+				case ICKindAttrMiss:
+					if entry.ExpectedShapeID == 0 && obj.AsTuple().Attrs == nil {
+						recordICSlowHit(ICKindAttrMiss)
+						return vm.handleAttrMissFast(st, ip, sp, tp, entry.CachedVal)
 					}
 				}
 			}
@@ -346,6 +570,15 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						return ip + 1, sp, ctlNext
 					}
 				}
+			} else if tp == val.TupleType && obj.AsTuple().Attrs == nil &&
+				!tp.HasCustomGetAttrOrGetAttribute() && !isSyntheticAttrName(attrName) {
+				*entry = ICSlot{
+					Kind:            ICKindAttrMiss,
+					ExpectedTypeVer: typeVer,
+					ExpectedShapeID: 0,
+					CachedVal:       attrName,
+				}
+				return vm.handleAttrMissFast(st, ip, sp, tp, attrName)
 			}
 		}
 		recordLoadAttrSlowCold(icRecvTuple, obj, consts[uint16(inst)])
@@ -597,6 +830,11 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						stack[sp-1] = attrRes
 						return ip + 1, sp, ctlNext
 					}
+				case ICKindAttrMiss:
+					if entry.ExpectedShapeID == 0 {
+						recordICSlowHit(ICKindAttrMiss)
+						return vm.handleAttrMissFast(st, ip, sp, tp, entry.CachedVal)
+					}
 				}
 			}
 			attrName := val.InternValue(consts[uint16(inst)])
@@ -640,6 +878,14 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 					stack[sp-1] = descr
 					return ip + 1, sp, ctlNext
 				}
+			} else if !tp.HasCustomGetAttrOrGetAttribute() && tp.UsesDefaultObjectGetAttr() && !isSyntheticAttrName(attrName) {
+				*entry = ICSlot{
+					Kind:            ICKindAttrMiss,
+					ExpectedTypeVer: typeVer,
+					ExpectedShapeID: 0,
+					CachedVal:       attrName,
+				}
+				return vm.handleAttrMissFast(st, ip, sp, tp, attrName)
 			}
 		}
 		recordLoadAttrSlowCold(icRecvOther, obj, consts[uint16(inst)])

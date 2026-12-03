@@ -2,6 +2,7 @@ package val
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -769,6 +770,14 @@ var (
 // HasCustomGetAttrOrGetAttribute reports whether t overrides __getattribute__ or __getattr__.
 func (t *PyType) HasCustomGetAttrOrGetAttribute() bool {
 	return (t.Flags&FlagCustomGetAttribute) != 0 || t.dunderGetAttribute.ptr != nil || t.dunderGetAttr.ptr != nil
+}
+
+var objectGetAttrPC = reflect.ValueOf(objectGetAttr).Pointer()
+
+// UsesDefaultObjectGetAttr reports whether t uses the default object.__getattribute__
+// TpGetAttr slot (nil or objectGetAttr) without a custom Go-level TpGetAttr hook.
+func (t *PyType) UsesDefaultObjectGetAttr() bool {
+	return t.Slots.TpGetAttr == nil || reflect.ValueOf(t.Slots.TpGetAttr).Pointer() == objectGetAttrPC
 }
 
 // TypeVal wraps a *PyType as a Value of KindType.

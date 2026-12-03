@@ -2293,6 +2293,13 @@ func (vm *VM) regLoadAttrSlow(st *loopState, rc *RegCode, obj, attrName val.Valu
 		instType := instObj.Header.Type
 		if (instType.Flags & val.FlagCustomGetAttribute) == 0 {
 			ic := st.cache.ensureRegIC(rc.numIC)
+			if uint(icIdx) < uint(len(ic)) {
+				entry := &ic[icIdx]
+				if entry.Kind == ICKindAttrMiss && entry.ExpectedTypeVer == instType.Version() && entry.ExpectedShapeID == instObj.Shape.ID {
+					st.raiseExc = val.NewLazyAttributeErrorCtx(&vm.execCtx, instType, entry.CachedVal)
+					return ip, rc, ctlRaise
+				}
+			}
 			attrPIC := st.cache.ensureRegAttrPIC(rc.numIC)
 			vm.execCtx.SP = scratchBase
 			res := vm.loadAttrInstanceSlowSafe(instObj, obj, attrName, icIdx, scratchBase, st.frameIdx, ic, attrPIC)
