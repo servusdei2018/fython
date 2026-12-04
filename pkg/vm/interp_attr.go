@@ -1042,6 +1042,11 @@ storeAttrCheckExc:
 func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	recordLoadMethodSlow()
 	stack := st.stack
+	ctl := ctlNext
+	if sp+1 >= len(stack) {
+		stack = vm.growStack(st, stack, sp+256)
+		ctl = ctlReload
+	}
 	consts := st.consts
 	obj := stack[sp-1]
 	entry := &st.cache.ic[ip]
@@ -1051,13 +1056,14 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 		instObj := obj.AsInstance()
 		instShape := instObj.Shape
 		instType := instObj.Header.Type
-		if instShape != nil && instType != nil && entry.Kind == ICKindInstanceSlot &&
+		if instShape != nil && instType != nil && instType.UsesDefaultObjectGetAttr() &&
+			entry.Kind == ICKindInstanceSlot &&
 			instShape.ID == entry.ExpectedShapeID && instType.Version() == entry.ExpectedTypeVer {
 			if v, ok := instObj.GetSlot(int(entry.SlotIndex)); ok && !v.IsUnbound() {
 				recordICSlowHit(ICKindInstanceSlot)
 				stack[sp-1] = val.UnboundVal()
 				stack[sp] = v
-				return ip + 1, sp + 1, ctlNext
+				return ip + 1, sp + 1, ctl
 			}
 		}
 
@@ -1083,7 +1089,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 				stack[sp-1] = val.UnboundVal()
 			}
 			stack[sp] = entry.CachedVal
-			return ip + 1, sp + 1, ctlNext
+			return ip + 1, sp + 1, ctl
 		}
 		attrName := val.InternValue(consts[uint16(inst)])
 		if descr, _, ok := selfType.LookupMROAfter(sup.ThisClass, attrName); ok {
@@ -1105,7 +1111,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 				vm.releaseSuper(sup)
 				stack[sp-1] = rec
 				stack[sp] = descr
-				return ip + 1, sp + 1, ctlNext
+				return ip + 1, sp + 1, ctl
 			case descr.Kind() == val.KindStaticMethod:
 				smVal := descr.AsStaticMethod().Callable
 				*entry = ICSlot{
@@ -1118,7 +1124,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 				vm.releaseSuper(sup)
 				stack[sp-1] = val.UnboundVal()
 				stack[sp] = smVal
-				return ip + 1, sp + 1, ctlNext
+				return ip + 1, sp + 1, ctl
 			}
 		}
 
@@ -1138,7 +1144,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 				stack[sp-1] = val.UnboundVal()
 			}
 			stack[sp] = entry.CachedVal
-			return ip + 1, sp + 1, ctlNext
+			return ip + 1, sp + 1, ctl
 		}
 		attrName := val.InternValue(consts[uint16(inst)])
 		if meta.Flags&val.FlagCustomGetAttribute == 0 && attrName != nameDunderDoc {
@@ -1162,7 +1168,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 						}
 						stack[sp-1] = val.UnboundVal()
 						stack[sp] = descr
-						return ip + 1, sp + 1, ctlNext
+						return ip + 1, sp + 1, ctl
 					case descr.Kind() == val.KindStaticMethod:
 						smVal := descr.AsStaticMethod().Callable
 						*entry = ICSlot{
@@ -1174,7 +1180,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 						}
 						stack[sp-1] = val.UnboundVal()
 						stack[sp] = smVal
-						return ip + 1, sp + 1, ctlNext
+						return ip + 1, sp + 1, ctl
 					case descr.Kind() == val.KindClassMethod:
 						cmVal := descr.AsClassMethod().Callable
 						*entry = ICSlot{
@@ -1186,7 +1192,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 						}
 						stack[sp-1] = obj
 						stack[sp] = cmVal
-						return ip + 1, sp + 1, ctlNext
+						return ip + 1, sp + 1, ctl
 					}
 				}
 			}
@@ -1205,7 +1211,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 			}
 			stack[sp-1] = val.UnboundVal()
 			stack[sp] = v
-			return ip + 1, sp + 1, ctlNext
+			return ip + 1, sp + 1, ctl
 		}
 
 	case !obj.IsSuper() && !obj.IsModule() && !obj.IsType():
@@ -1218,7 +1224,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 					stack[sp-1] = val.UnboundVal()
 				}
 				stack[sp] = entry.CachedVal
-				return ip + 1, sp + 1, ctlNext
+				return ip + 1, sp + 1, ctl
 			}
 			attrName := val.InternValue(consts[uint16(inst)])
 			if descr, _, ok := tp.LookupMRO(attrName); ok {
@@ -1233,7 +1239,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 					}
 					stack[sp-1] = val.UnboundVal()
 					stack[sp] = descr
-					return ip + 1, sp + 1, ctlNext
+					return ip + 1, sp + 1, ctl
 				case descr.IsFunction() || descr.IsBuiltinFunc() || descr.Kind() == val.KindCode:
 					var nativeFn val.VectorcallFunc
 					if descr.IsBuiltinFunc() {
@@ -1247,7 +1253,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 						SlotIndex:       1,
 					}
 					stack[sp] = descr
-					return ip + 1, sp + 1, ctlNext
+					return ip + 1, sp + 1, ctl
 				case descr.Kind() == val.KindStaticMethod:
 					smVal := descr.AsStaticMethod().Callable
 					*entry = ICSlot{
@@ -1258,7 +1264,7 @@ func (vm *VM) opLoadMethodSlow(st *loopState, inst uint32, ip, sp int) (int, int
 					}
 					stack[sp-1] = val.UnboundVal()
 					stack[sp] = smVal
-					return ip + 1, sp + 1, ctlNext
+					return ip + 1, sp + 1, ctl
 				}
 			}
 		}

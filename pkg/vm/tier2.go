@@ -235,6 +235,76 @@ func OptimizeCodeObject(co *CodeObject) {
 		}
 	}
 
+	// Step 2b: Unbox method calls with keyword or *args/**kwargs arguments.
+	// Rewrites pure (LOAD_ATTR | LOAD_FAST_ATTR+NOP) + args + (CALL_KW | CALL_FUNCTION_EX)
+	// spans into LOAD_METHOD + args + (CALL_METHOD_KW | CALL_METHOD_EX) so method
+	// calls with kwargs or unpacking avoid PyBoundMethod allocations.
+	for i := co.EntryIP; i < len(view); i++ {
+		w0 := view[i]
+		op0 := DecodeOpcode(w0)
+		var loadIP int
+		var attrIdx uint16
+		var fastReg uint8
+		var isFastAttr bool
+		switch op0 {
+		case OP_LOAD_ATTR:
+			loadIP = i
+			attrIdx = DecodeArgBx(w0)
+		case OP_LOAD_FAST_ATTR:
+			if i+1 >= len(view) || DecodeOpcode(view[i+1]) != OP_NOP || isJumpTarget[i+1] {
+				continue
+			}
+			loadIP = i + 1
+			fastReg = DecodeArgA(w0)
+			attrIdx = DecodeArgBx(w0)
+			isFastAttr = true
+		default:
+			continue
+		}
+		stackDelta := 0
+		for k := loadIP + 1; k < len(view); k++ {
+			if isJumpTarget[k] {
+				break
+			}
+			wk := view[k]
+			opk := DecodeOpcode(wk)
+			if opk == OP_CALL_KW {
+				if stackDelta == int(DecodeArgA(wk)) {
+					code = fusionCopy(co, code)
+					if isFastAttr {
+						code[i] = Encode(OP_LOAD_FAST, 0, uint16(fastReg))
+						code[i+1] = Encode(OP_LOAD_METHOD, 0, attrIdx)
+					} else {
+						code[i] = Encode(OP_LOAD_METHOD, 0, attrIdx)
+					}
+					code[k] = ReplaceOpcode(wk, OP_CALL_METHOD_KW)
+					view = code
+				}
+				break
+			}
+			if opk == OP_CALL_FUNCTION_EX {
+				hasKW := int(DecodeArgA(wk) & 0x01)
+				if stackDelta == 1+hasKW {
+					code = fusionCopy(co, code)
+					if isFastAttr {
+						code[i] = Encode(OP_LOAD_FAST, 0, uint16(fastReg))
+						code[i+1] = Encode(OP_LOAD_METHOD, 0, attrIdx)
+					} else {
+						code[i] = Encode(OP_LOAD_METHOD, 0, attrIdx)
+					}
+					code[k] = ReplaceOpcode(wk, OP_CALL_METHOD_EX)
+					view = code
+				}
+				break
+			}
+			nextDelta, ok := pureMethodArgStackDelta(co, view, k, loadIP, stackDelta)
+			if !ok {
+				break
+			}
+			stackDelta = nextDelta
+		}
+	}
+
 	// Step 3: Linear scan and pattern fusion. Only emit superinstructions whose
 	// handlers live directly in VM.runLoopWithGlobals, plus DEREF-list/cell
 	// fusions whose constituent ops (OP_STORE_SUBSCR / OP_STORE_DEREF) are
@@ -763,6 +833,66 @@ func isMembershipConst(v val.Value) bool {
 
 func isSimpleLoadOp(op Opcode) bool {
 	return op == OP_LOAD_FAST || op == OP_LOAD_CONST || op == OP_LOAD_DEREF || op == OP_LOAD_GLOBAL
+}
+
+func isSafeConstMapKey(v val.Value) bool {
+	return v.IsInlineStr() ||
+		(v.IsString() && v.AsStringObj().Header.Type == val.StrType) ||
+		v.IsInt64() || v.IsBool() || v.IsNone() ||
+		(v.IsBytes() && v.HeaderPtr().Type == val.BytesType)
+}
+
+func isPureConstKeyMapAt(co *CodeObject, view []uint32, k, loadIP int) bool {
+	if k <= loadIP+1 {
+		return false
+	}
+	prev := view[k-1]
+	if DecodeOpcode(prev) != OP_LOAD_CONST {
+		return false
+	}
+	constIdx := int(DecodeArgBx(prev))
+	if constIdx < 0 || constIdx >= len(co.Consts) {
+		return false
+	}
+	keysVal := co.Consts[constIdx]
+	if !keysVal.IsTuple() {
+		return false
+	}
+	for _, item := range keysVal.AsTuple().Items {
+		if !isSafeConstMapKey(item) {
+			return false
+		}
+	}
+	return true
+}
+
+// pureMethodArgStackDelta validates that view[k] is a strictly pure,
+// non-reentrant argument-preparation opcode inside a LOAD_ATTR..CALL_KW/EX
+// span and returns the updated stack depth relative to the method slot.
+func pureMethodArgStackDelta(co *CodeObject, view []uint32, k, loadIP, stackDelta int) (int, bool) {
+	wk := view[k]
+	switch DecodeOpcode(wk) {
+	case OP_NOP:
+		return stackDelta, true
+	case OP_LOAD_FAST, OP_LOAD_CONST, OP_LOAD_GLOBAL, OP_LOAD_DEREF, OP_LOAD_CLOSURE:
+		return stackDelta + 1, true
+	case OP_LOAD_FAST_2, OP_LOAD_GLOBAL_FAST, OP_LOAD_FAST_CONST, OP_LOAD_CONST_2, OP_LOAD_CONST_FAST, OP_LOAD_FAST_LOAD_GLOBAL:
+		return stackDelta + 2, true
+	case OP_BUILD_TUPLE, OP_BUILD_LIST:
+		count := int(DecodeArgBx(wk))
+		if stackDelta < count {
+			return 0, false
+		}
+		return stackDelta - count + 1, true
+	case OP_BUILD_CONST_KEY_MAP:
+		count := int(DecodeArgBx(wk))
+		if stackDelta < count+1 || !isPureConstKeyMapAt(co, view, k, loadIP) {
+			return 0, false
+		}
+		return stackDelta - count, true
+	default:
+		return 0, false
+	}
 }
 
 // isFastAttrDescrEligibleAt checks isFastAttrDescrEligible and also keeps

@@ -808,13 +808,16 @@ func isEphemeralMapSite(st *loopState, ip int) bool {
 	for k := ip + 1; k < limit; k++ {
 		wk := *(*uint32)(unsafe.Add(st.codePtr, uintptr(k)*4))
 		opk := DecodeOpcode(wk)
-		if depth == 1 && opk == OP_CALL_FUNCTION_EX && DecodeArgA(wk) == 1 {
+		if depth == 1 && (opk == OP_CALL_FUNCTION_EX || opk == OP_CALL_METHOD_EX) && DecodeArgA(wk) == 1 {
 			return true
 		}
 		if opk == OP_BUILD_MAP_UNPACK && depth <= int(DecodeArgBx(wk)) {
-			return k+1 < st.codeLen &&
-				DecodeOpcode(*(*uint32)(unsafe.Add(st.codePtr, uintptr(k+1)*4))) == OP_CALL_FUNCTION_EX &&
-				DecodeArgA(*(*uint32)(unsafe.Add(st.codePtr, uintptr(k+1)*4))) == 1
+			if k+1 < st.codeLen {
+				nextW := *(*uint32)(unsafe.Add(st.codePtr, uintptr(k+1)*4))
+				nextOp := DecodeOpcode(nextW)
+				return (nextOp == OP_CALL_FUNCTION_EX || nextOp == OP_CALL_METHOD_EX) && DecodeArgA(nextW) == 1
+			}
+			return false
 		}
 		switch opk {
 		case OP_LOAD_FAST, OP_LOAD_CONST, OP_LOAD_GLOBAL, OP_LOAD_DEREF:
@@ -845,9 +848,12 @@ func (vm *VM) opBuildMapUnpack(st *loopState, inst uint32, ip, sp int) (int, int
 	stack := st.stack
 	count := int(uint16(inst))
 	sp -= count
-	isCallEx := ip+1 < st.codeLen &&
-		DecodeOpcode(*(*uint32)(unsafe.Add(st.codePtr, uintptr(ip+1)*4))) == OP_CALL_FUNCTION_EX &&
-		DecodeArgA(*(*uint32)(unsafe.Add(st.codePtr, uintptr(ip+1)*4))) == 1
+	isCallEx := false
+	if ip+1 < st.codeLen {
+		nextW := *(*uint32)(unsafe.Add(st.codePtr, uintptr(ip+1)*4))
+		nextOp := DecodeOpcode(nextW)
+		isCallEx = (nextOp == OP_CALL_FUNCTION_EX || nextOp == OP_CALL_METHOD_EX) && DecodeArgA(nextW) == 1
+	}
 	if isCallEx {
 		if count == 1 {
 			dVal := stack[sp]
@@ -1452,7 +1458,7 @@ func (vm *VM) fillConstKeyDict(d *val.PyDict, tmpl *ConstKeyMapTemplate, values 
 
 func isEphemeralTupleNextInst(nextWord uint32) bool {
 	switch DecodeOpcode(nextWord) {
-	case OP_CALL_FUNCTION_EX, OP_UNPACK_SEQUENCE, OP_UNPACK_2_FAST, OP_UNPACK_3_FAST, OP_COMPARE_LT:
+	case OP_CALL_FUNCTION_EX, OP_CALL_METHOD_EX, OP_UNPACK_SEQUENCE, OP_UNPACK_2_FAST, OP_UNPACK_3_FAST, OP_COMPARE_LT:
 		return true
 	case OP_COMPARE_OP, OP_COMPARE_JUMP_IF_FALSE, OP_COMPARE_JUMP_IF_TRUE,
 		OP_CMP_CONST_JUMP_IF_FALSE, OP_CMP_CONST_JUMP_IF_TRUE:

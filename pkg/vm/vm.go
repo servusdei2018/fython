@@ -5218,7 +5218,7 @@ func (vm *VM) loadMethodSlow(obj, attrName val.Value, ip, sp, frameIdx int, curI
 		instObj := obj.AsInstance()
 		instType := instObj.Header.Type
 
-		if instType.Flags&val.FlagCustomGetAttribute != 0 {
+		if instType.Flags&val.FlagCustomGetAttribute != 0 || !instType.UsesDefaultObjectGetAttr() {
 			vm.execCtx.SP = sp
 			vm.activeFrameIdx = frameIdx
 			return val.LoadMethodNoBind(&vm.execCtx, obj, attrName)

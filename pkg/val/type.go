@@ -2735,7 +2735,7 @@ func LoadMethodNoBind(ctx *ExecContext, obj, name Value) (Value, Value) {
 	}
 
 	tp := obj.Type()
-	if (tp.Flags&FlagCustomGetAttribute) == 0 && tp.dunderGetAttribute.ptr == nil {
+	if (tp.Flags&FlagCustomGetAttribute) == 0 && tp.dunderGetAttribute.ptr == nil && tp.UsesDefaultObjectGetAttr() {
 		switch obj.Kind() {
 		case KindInstance, KindInt64, KindBigInt, KindFloat64, KindComplex, KindBool, KindNone,
 			KindString, KindInlineStr, KindBytes, KindByteArray, KindList, KindTuple,

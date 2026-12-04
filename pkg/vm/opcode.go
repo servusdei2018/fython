@@ -256,6 +256,13 @@ const (
 	OP_STORE_FAST_LOAD_GLOBAL
 	OP_LOAD_FAST_LOAD_GLOBAL
 	OP_POP_JUMP
+
+	// Runtime unboxed method call opcodes. Never emitted by the compiler
+	// (FycVersion is unchanged): OptimizeCodeObject rewrites pure
+	// LOAD_ATTR + args + CALL_KW/CALL_FUNCTION_EX spans into
+	// LOAD_METHOD + args + CALL_METHOD_KW/CALL_METHOD_EX.
+	OP_CALL_METHOD_KW
+	OP_CALL_METHOD_EX
 )
 
 // Comparison operation codes for OP_COMPARE_OP (passed in ArgA field).
@@ -634,6 +641,10 @@ func (op Opcode) String() string {
 		return "OP_LOAD_FAST_LOAD_GLOBAL"
 	case OP_POP_JUMP:
 		return "OP_POP_JUMP"
+	case OP_CALL_METHOD_KW:
+		return "OP_CALL_METHOD_KW"
+	case OP_CALL_METHOD_EX:
+		return "OP_CALL_METHOD_EX"
 	default:
 		return "OP_UNKNOWN"
 	}

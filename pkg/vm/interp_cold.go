@@ -239,50 +239,52 @@ func (vm *VM) dispatchColdOpcode(st *loopState, op Opcode, inst uint32, ip, sp i
 		}
 		return vm.opCompareLtSlow(st, ip, sp)
 	case OP_LOAD_METHOD:
-		obj := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
-		switch {
-		case obj.IsInstance():
-			instObj := obj.AsInstance()
-			instShape := instObj.Shape
-			instType := instObj.Header.Type
-			if uint(ip) < uint(len(st.cache.methodPIC)) {
-				pic := &st.cache.methodPIC[ip]
-				for k := range 4 {
-					if pic[k].Shape == instShape && instType.Version() == pic[k].TypeVersion {
-						*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = pic[k].TargetVal
-						sp++
-						ip++
-						return ip, sp, ctlNext
+		if sp+1 < len(st.stack) {
+			obj := *(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16))
+			switch {
+			case obj.IsInstance():
+				instObj := obj.AsInstance()
+				instShape := instObj.Shape
+				instType := instObj.Header.Type
+				if uint(ip) < uint(len(st.cache.methodPIC)) {
+					pic := &st.cache.methodPIC[ip]
+					for k := range 4 {
+						if pic[k].Shape == instShape && instType.Version() == pic[k].TypeVersion {
+							*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = pic[k].TargetVal
+							sp++
+							ip++
+							return ip, sp, ctlNext
+						}
 					}
 				}
-			}
-			entry := st.cache.ic[ip]
-			if instShape.ID == entry.ExpectedShapeID && instType.Version() == entry.ExpectedTypeVer && entry.Kind == ICKindClassMethod {
-				*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = entry.CachedVal
-				sp++
-				ip++
-				return ip, sp, ctlNext
-			}
-		case obj.IsModule() && obj.AsModule().Header.Type == val.ModuleType:
-			mod := obj.AsModule()
-			entry := &st.cache.ic[ip]
-			if entry.Kind == ICKindModuleAttr && entry.ExpectedTypeVer == atomic.LoadUint64(&mod.Dict.VersionTag) {
-				*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16)) = val.UnboundVal()
-				*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = entry.CachedVal
-				sp++
-				ip++
-				return ip, sp, ctlNext
-			}
-		case !obj.IsSuper() && !obj.IsModule() && !obj.IsType():
-			entry := &st.cache.ic[ip]
-			if entry.Kind == ICKindMethodDescr && entry.ExpectedShapeID == 0 && obj.Type().Version() == entry.ExpectedTypeVer {
-				if entry.SlotIndex == 0 {
-					*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16)) = val.UnboundVal()
+				entry := st.cache.ic[ip]
+				if instShape.ID == entry.ExpectedShapeID && instType.Version() == entry.ExpectedTypeVer && entry.Kind == ICKindClassMethod {
+					*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = entry.CachedVal
+					sp++
+					ip++
+					return ip, sp, ctlNext
 				}
-				*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = entry.CachedVal
-				sp++
-				ip++
-				return ip, sp, ctlNext
+			case obj.IsModule() && obj.AsModule().Header.Type == val.ModuleType:
+				mod := obj.AsModule()
+				entry := &st.cache.ic[ip]
+				if entry.Kind == ICKindModuleAttr && entry.ExpectedTypeVer == atomic.LoadUint64(&mod.Dict.VersionTag) {
+					*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16)) = val.UnboundVal()
+					*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = entry.CachedVal
+					sp++
+					ip++
+					return ip, sp, ctlNext
+				}
+			case !obj.IsSuper() && !obj.IsModule() && !obj.IsType():
+				entry := &st.cache.ic[ip]
+				if entry.Kind == ICKindMethodDescr && entry.ExpectedShapeID == 0 && obj.Type().Version() == entry.ExpectedTypeVer {
+					if entry.SlotIndex == 0 {
+						*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp-1)*16)) = val.UnboundVal()
+					}
+					*(*val.Value)(unsafe.Add(stackPtr, uintptr(sp)*16)) = entry.CachedVal
+					sp++
+					ip++
+					return ip, sp, ctlNext
+				}
 			}
 		}
 		return vm.opLoadMethodSlow(st, inst, ip, sp)
@@ -1314,8 +1316,12 @@ func (vm *VM) dispatchColdOpcode(st *loopState, op Opcode, inst uint32, ip, sp i
 		return vm.opBinarySlice(st, ip, sp)
 	case OP_CALL_KW:
 		return vm.opCallKw(st, inst, ip, sp)
+	case OP_CALL_METHOD_KW:
+		return vm.opCallMethodKw(st, inst, ip, sp)
 	case OP_CALL_FUNCTION_EX:
 		return vm.opCallFunctionEx(st, inst, ip, sp)
+	case OP_CALL_METHOD_EX:
+		return vm.opCallMethodEx(st, inst, ip, sp)
 	case OP_CALL_LEN:
 		return vm.opCallLenSlow(st, inst, ip, sp)
 	case OP_STORE_FAST_VIEW:

@@ -929,6 +929,7 @@ func (vm *VM) buildCombinedDictFromKw(stack, vals, kwnames []val.Value, retSP in
 	return true
 }
 
+//go:noinline
 func (vm *VM) opCallKw(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
 	// Capture the entry backing pointer before the unwrap loop below can grow
@@ -943,6 +944,49 @@ func (vm *VM) opCallKw(st *loopState, inst uint32, ip, sp int) (int, int, loopCt
 	target := stack[sp-totalArgs-1]
 	newBase := sp - totalArgs
 	retSP := sp - totalArgs - 1
+	return vm.opCallKwCore(st, stack, entryData, target, kwnames, ip, sp, newBase, retSP, totalArgs, false)
+}
+
+//go:noinline
+func (vm *VM) opCallMethodKw(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
+	stack := st.stack
+	entryData := unsafe.SliceData(stack)
+	origTotalArgs := int(uint8(inst >> 16))
+	bx := int(uint16(inst))
+	kwnames := st.consts[bx].AsTuple().Items
+
+	retSP := sp - origTotalArgs - 2
+	receiver := stack[retSP]
+	target := stack[retSP+1]
+
+	var newBase int
+	var totalArgs int
+	if !receiver.IsUnbound() {
+		newBase = retSP
+		totalArgs = origTotalArgs + 1
+		if origTotalArgs == 1 {
+			stack[retSP+1] = stack[retSP+2]
+		} else if origTotalArgs > 1 {
+			copy(stack[retSP+1:retSP+1+origTotalArgs], stack[retSP+2:retSP+2+origTotalArgs])
+		}
+		stack[sp-1] = val.Value{}
+	} else {
+		newBase = retSP + 2
+		totalArgs = origTotalArgs
+	}
+	return vm.opCallKwCore(st, stack, entryData, target, kwnames, ip, sp, newBase, retSP, totalArgs, true)
+}
+
+func (vm *VM) opCallKwCore(st *loopState, stack []val.Value, entryData *val.Value, target val.Value, kwnames []val.Value, ip, sp, newBase, retSP, totalArgs int, clearTail bool) (int, int, loopCtl) {
+	clearTailSlots := func(s []val.Value) {
+		if !clearTail {
+			return
+		}
+		hi := min(max(sp, newBase+totalArgs), len(s))
+		if hi > retSP+1 {
+			clear(s[retSP+1 : hi])
+		}
+	}
 
 	if vm.hasTrackedViews && totalArgs > 0 {
 		markViewsEscaped(stack[newBase : newBase+totalArgs])
@@ -1015,6 +1059,7 @@ unwrapKw:
 				return ip, sp, ctlRaise
 			}
 			stack[retSP] = agVal
+			clearTailSlots(stack)
 			return ip + 1, retSP + 1, ctlReload
 		}
 		if callee.IsGenerator {
@@ -1026,6 +1071,7 @@ unwrapKw:
 				return ip, sp, ctlRaise
 			}
 			stack[retSP] = genVal
+			clearTailSlots(stack)
 			return ip + 1, retSP + 1, ctlReload
 		}
 
@@ -1071,8 +1117,15 @@ unwrapKw:
 				if st.frameIdx+2 > len(vm.frames) {
 					vm.ensureFrameCapacity(st.frameIdx + 2)
 				}
-				nextIP, nextSP := vm.pushFrameFast(st, fn, e.CalleeCache, newBase+totalArgs, ^totalArgs, ip)
-				return nextIP, nextSP, ctlReload
+				if newBase == retSP || newBase == retSP+1 {
+					encoded := totalArgs
+					if newBase == retSP+1 {
+						encoded = ^totalArgs
+					}
+					nextIP, nextSP := vm.pushFrameFast(st, fn, e.CalleeCache, newBase+totalArgs, encoded, ip)
+					return nextIP, nextSP, ctlReload
+				}
+				return vm.pushCalleeFrame(st, callee, fn, e.CalleeCache, newBase, retSP, newBase+e.NumLocals, retIP)
 			}
 			for k := range 2 {
 				e := &pic[k]
@@ -1149,6 +1202,7 @@ unwrapKw:
 				return ip, sp, ctlRaise
 			}
 			stack[retSP] = agVal
+			clearTailSlots(stack)
 			return ip + 1, retSP + 1, ctlReload
 		}
 		if callee.IsGenerator {
@@ -1160,6 +1214,7 @@ unwrapKw:
 				return ip, sp, ctlRaise
 			}
 			stack[retSP] = genVal
+			clearTailSlots(stack)
 			return ip + 1, retSP + 1, ctlReload
 		}
 		minCap := max(newBase+256, newBase+callee.NumLocals+64)
@@ -1190,6 +1245,7 @@ unwrapKw:
 			return ip, sp, ctlRaise
 		}
 		stack[retSP] = res
+		clearTailSlots(stack)
 		if unsafe.SliceData(stack) == entryData {
 			return ip + 1, retSP + 1, ctlNext
 		}
@@ -1199,13 +1255,21 @@ unwrapKw:
 		tp := target.AsType()
 		if tp == val.DictType && posCount == 0 && kwCount >= 1 && kwCount <= 16 && !val.MultiThreadedFlag.Load() {
 			if vm.opCallDictKwFast(st, stack, ip, newBase, retSP, kwCount, kwnames) {
-				return ip + 1, retSP + 1, ctlNext
+				clearTailSlots(stack)
+				if unsafe.SliceData(stack) == entryData {
+					return ip + 1, retSP + 1, ctlNext
+				}
+				return ip + 1, retSP + 1, ctlReload
 			}
 		}
 		if canFastInstantiate(tp) {
 			if !tp.HasInit() && len(kwnames) == 0 {
 				stack[retSP] = val.NewInstanceOfType(tp)
-				return ip + 1, retSP + 1, ctlNext
+				clearTailSlots(stack)
+				if unsafe.SliceData(stack) == entryData {
+					return ip + 1, retSP + 1, ctlNext
+				}
+				return ip + 1, retSP + 1, ctlReload
 			}
 			if tp.HasInit() {
 				initFn := tp.DunderInitVal()
@@ -1302,6 +1366,7 @@ unwrapKw:
 			return ip, sp, ctlRaise
 		}
 		stack[retSP] = res
+		clearTailSlots(stack)
 		return ip + 1, retSP + 1, ctlReload
 	default:
 		if target.Kind() == val.KindNative {
@@ -1344,6 +1409,7 @@ unwrapKw:
 			return ip, sp, ctlRaise
 		}
 		stack[retSP] = res
+		clearTailSlots(stack)
 		return ip + 1, retSP + 1, ctlReload
 	}
 }
@@ -1351,6 +1417,7 @@ unwrapKw:
 //go:noinline
 func (vm *VM) opCallFunctionEx(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
+	oldSP := sp
 	hasKW := (inst>>16)&0x01 != 0
 	var kwDictVal val.Value
 	var argsVal val.Value
@@ -1365,35 +1432,67 @@ func (vm *VM) opCallFunctionEx(st *loopState, inst uint32, ip, sp int) (int, int
 		callable = stack[sp-2]
 		sp -= 2
 	}
+	return vm.opCallExCore(st, stack, val.UnboundVal(), callable, argsVal, kwDictVal, hasKW, ip, sp, oldSP, false)
+}
 
+//go:noinline
+func (vm *VM) opCallMethodEx(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
+	stack := st.stack
+	oldSP := sp
+	hasKW := (inst>>16)&0x01 != 0
+	var kwDictVal val.Value
+	var argsVal val.Value
+	var callable val.Value
+	var receiver val.Value
+	if hasKW {
+		kwDictVal = stack[sp-1]
+		argsVal = stack[sp-2]
+		callable = stack[sp-3]
+		receiver = stack[sp-4]
+		sp -= 4
+	} else {
+		argsVal = stack[sp-1]
+		callable = stack[sp-2]
+		receiver = stack[sp-3]
+		sp -= 3
+	}
+	return vm.opCallExCore(st, stack, receiver, callable, argsVal, kwDictVal, hasKW, ip, sp, oldSP, true)
+}
+
+func (vm *VM) opCallExCore(st *loopState, stack []val.Value, receiver, callable, argsVal, kwDictVal val.Value, hasKW bool, ip, sp, oldSP int, clearTail bool) (int, int, loopCtl) {
 	// Fast in-loop frame push for Python functions, bound methods, and class
 	// instantiations when positional args are a tuple/list and kwargs are absent
 	// or a small local dict.
 	target := callable
-	hasSelf := false
-	var selfVal val.Value
+	hasSelf := !receiver.IsUnbound()
+	selfVal := receiver
 	var initType *val.PyType
-	if target.IsBoundMethod() {
-		bm := target.AsBoundMethod()
-		if bm.Func.IsFunction() {
-			hasSelf = true
-			selfVal = bm.Self
-			target = bm.Func
-		}
-	} else if target.IsType() {
-		tp := target.AsType()
-		if canFastInstantiate(tp) {
-			if !tp.HasInit() && (!hasKW || kwDictVal.IsNone() || kwDictVal.HeaderPtr() == nil) {
-				if (argsVal.IsTuple() && len(argsVal.AsTuple().Items) == 0) ||
-					(argsVal.IsList() && len(argsVal.AsList().Items) == 0) {
-					stack[sp] = val.NewInstanceOfType(tp)
-					return ip + 1, sp + 1, ctlNext
-				}
-			} else if tp.HasInit() {
-				if initFn := tp.DunderInitVal(); initFn.IsFunction() {
-					initType = tp
-					hasSelf = true
-					target = initFn
+	if !hasSelf {
+		if target.IsBoundMethod() {
+			bm := target.AsBoundMethod()
+			if bm.Func.IsFunction() {
+				hasSelf = true
+				selfVal = bm.Self
+				target = bm.Func
+			}
+		} else if target.IsType() {
+			tp := target.AsType()
+			if canFastInstantiate(tp) {
+				if !tp.HasInit() && (!hasKW || kwDictVal.IsNone() || kwDictVal.HeaderPtr() == nil) {
+					if (argsVal.IsTuple() && len(argsVal.AsTuple().Items) == 0) ||
+						(argsVal.IsList() && len(argsVal.AsList().Items) == 0) {
+						stack[sp] = val.NewInstanceOfType(tp)
+						if clearTail && oldSP > sp+1 && oldSP <= len(stack) {
+							clear(stack[sp+1 : oldSP])
+						}
+						return ip + 1, sp + 1, ctlNext
+					}
+				} else if tp.HasInit() {
+					if initFn := tp.DunderInitVal(); initFn.IsFunction() {
+						initType = tp
+						hasSelf = true
+						target = initFn
+					}
 				}
 			}
 		}
@@ -1742,13 +1841,114 @@ func (vm *VM) opCallFunctionEx(st *loopState, inst uint32, ip, sp int) (int, int
 				return rIP, rSP, rCtl
 			}
 		}
+	} else if hasSelf && target.IsBuiltinFunc() {
+		var posArgs []val.Value
+		argsOK := false
+		switch {
+		case argsVal.IsTuple():
+			posArgs = argsVal.AsTuple().Items
+			argsOK = true
+		case argsVal.IsList():
+			posArgs = argsVal.AsList().Items
+			argsOK = true
+		}
+		var kwDict *val.PyDict
+		kwOK := false
+		kwLen := 0
+		if !hasKW || kwDictVal.IsNone() || kwDictVal.HeaderPtr() == nil {
+			kwOK = true
+		} else {
+			kd := kwDictVal
+			if kd.IsMappingProxy() {
+				kd = kd.AsMappingProxy().Mapping
+			}
+			if kd.IsDict() {
+				d := kd.AsDict()
+				if d.Live == nil && !d.IsShared() && !val.MultiThreadedFlag.Load() {
+					kwLen = d.Len()
+					if kwLen <= len(vm.kwNamesScratch) {
+						kwDict = d
+						kwOK = true
+					}
+				}
+			}
+		}
+		if argsOK && kwOK {
+			newBase := sp
+			totalArgs := 1 + len(posArgs) + kwLen
+			minCap := newBase + totalArgs + 64
+			if minCap > len(stack) {
+				stack = vm.growStack(st, stack, max(minCap, newBase+256))
+				st.stack = stack
+			}
+			stack[newBase] = selfVal
+			dst := newBase + 1
+			if len(posArgs) > 0 {
+				copy(stack[dst:dst+len(posArgs)], posArgs)
+				dst += len(posArgs)
+			}
+			vm.releaseEphemeralTupleVal(argsVal)
+			var kwnames []val.Value
+			if kwLen > 0 {
+				kwDict.EnsureCombined()
+				kwCount := 0
+				for i := range kwDict.Entries {
+					e := &kwDict.Entries[i]
+					if !e.Active {
+						continue
+					}
+					if !e.Key.IsAnyString() {
+						clear(vm.kwNamesScratch[:kwCount])
+						vm.releaseSmallDict(kwDict)
+						st.raiseExc = val.NewTypeError("keywords must be strings")
+						return ip, sp, ctlRaise
+					}
+					vm.kwNamesScratch[kwCount] = val.InternValue(e.Key)
+					stack[dst] = e.Value
+					kwCount++
+					dst++
+				}
+				kwnames = vm.kwNamesScratch[:kwCount]
+				totalArgs = dst - newBase
+			}
+			if kwDict != nil {
+				vm.releaseSmallDict(kwDict)
+			}
+			if vm.hasTrackedViews && totalArgs > 0 {
+				markViewsEscaped(stack[newBase : newBase+totalArgs])
+			}
+			st.stack = stack
+			st.ip = ip
+			vm.execCtx.SP = newBase + totalArgs
+			res := vm.invokeBuiltinSafe(target.AsBuiltinFunc().Fn, target, stack[newBase:newBase+totalArgs], kwnames)
+			if len(kwnames) > 0 {
+				clear(vm.kwNamesScratch[:len(kwnames)])
+			}
+			stack = st.syncStackFromExecCtx(vm, stack)
+			if vm.execCtx.HasException() {
+				exc := vm.execCtx.ActiveException
+				vm.execCtx.ClearException()
+				st.raiseExc = exc
+				return ip, sp, ctlRaise
+			}
+			stack[sp] = res
+			hi := min(max(oldSP, newBase+totalArgs), len(stack))
+			if hi > sp+1 {
+				clear(stack[sp+1 : hi])
+			}
+			return ip + 1, sp + 1, ctlReload
+		}
 	}
 
 	st.stack = stack
 	st.ip = ip
 	vm.execCtx.SP = sp
 	val.ClearEphemeral(argsVal)
-	res := vm.callFunctionExSafe(callable, argsVal, kwDictVal, hasKW)
+	callTarget := callable
+	if !receiver.IsUnbound() {
+		callTarget = val.NewBoundMethodVal(receiver, callable)
+	}
+	res := vm.callFunctionExSafe(callTarget, argsVal, kwDictVal, hasKW)
 	if hasKW {
 		vm.releaseSmallDictVal(kwDictVal)
 	}
@@ -1760,6 +1960,9 @@ func (vm *VM) opCallFunctionEx(st *loopState, inst uint32, ip, sp int) (int, int
 		return ip, sp, ctlRaise
 	}
 	stack[sp] = res
+	if clearTail && oldSP > sp+1 && oldSP <= len(stack) {
+		clear(stack[sp+1 : oldSP])
+	}
 	sp++
 	ip++
 	return ip, sp, ctlReload
