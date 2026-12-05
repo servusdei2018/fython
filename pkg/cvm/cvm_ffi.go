@@ -75,17 +75,27 @@ static inline CvmValue cvm_list_item(CvmValue v, uint32_t idx) {
 }
 
 static inline uint32_t cvm_dict_cap(CvmValue v) {
-    return ((const CvmDict *)cvm_as_obj(v))->cap;
+    return cvm_dict_nentries((const CvmDict *)cvm_as_obj(v));
 }
 
 static inline int cvm_dict_entry_at(CvmValue v, uint32_t idx, CvmValue *out_k, CvmValue *out_v) {
-    const CvmDict *d = (const CvmDict *)cvm_as_obj(v);
-    if (idx >= d->cap || d->entries[idx].state != 1) {
-        return 0;
-    }
-    *out_k = d->entries[idx].key;
-    *out_v = d->entries[idx].val;
-    return 1;
+    return cvm_dict_entry_at_idx((const CvmDict *)cvm_as_obj(v), idx, out_k, out_v) ? 1 : 0;
+}
+
+static inline int cvm_bigint_extract_i64(CvmValue v, int64_t *out) {
+    return cvm_bigint_to_i64((const CvmBigInt *)cvm_as_obj(v), out) ? 1 : 0;
+}
+
+static inline uint32_t cvm_bigint_limbs_len(CvmValue v) {
+    return ((const CvmBigInt *)cvm_as_obj(v))->len;
+}
+
+static inline uint32_t cvm_bigint_limb_at(CvmValue v, uint32_t idx) {
+    return ((const CvmBigInt *)cvm_as_obj(v))->limbs[idx];
+}
+
+static inline int cvm_bigint_is_neg(CvmValue v) {
+    return ((const CvmBigInt *)cvm_as_obj(v))->hdr.aux != 0 ? 1 : 0;
 }
 
 static inline CvmValue cvm_arg_at(const CvmValue *args, uint32_t idx) {
@@ -120,6 +130,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"runtime"
 	"strings"
 	"sync"
@@ -165,9 +176,10 @@ type VM struct {
 	freeHead  int32
 	liveGoCnt int
 
-	pendingMu     sync.Mutex
-	pendingDecref []C.CvmValue
-	closed        bool
+	pendingMu       sync.Mutex
+	pendingDecref   []C.CvmValue
+	closed          bool
+	lastLiveObjects uint64
 }
 
 var (
@@ -219,6 +231,7 @@ func (v *VM) Close() {
 	vmRegMu.Unlock()
 
 	C.cvm_vm_destroy(v.cvm)
+	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
 	v.drainDeadGoHandles()
 
 	C.free(unsafe.Pointer(v.cvm))
@@ -413,6 +426,12 @@ func (v *VM) GCCollect() uint64 {
 
 // LiveObjects returns the exact live heap object count tracked by the C slab allocator.
 func (v *VM) LiveObjects() uint64 {
+	if v == nil {
+		return 0
+	}
+	if v.cvm == nil {
+		return v.lastLiveObjects
+	}
 	v.drainPendingDecrefs()
 	return uint64(C.cvm_live_objects(v.cvm))
 }
@@ -541,6 +560,23 @@ func cvmValToGo(cv C.CvmValue) any {
 		var out C.int64_t
 		C.cvm_val_as_i64(cv, &out)
 		return int64(out)
+	case int(C.CVM_OBJ_BIGINT):
+		var out C.int64_t
+		if C.cvm_bigint_extract_i64(cv, &out) != 0 {
+			return int64(out)
+		}
+		n := uint32(C.cvm_bigint_limbs_len(cv))
+		res := new(big.Int)
+		tmp := new(big.Int)
+		for i := int(n) - 1; i >= 0; i-- {
+			res.Lsh(res, 32)
+			tmp.SetUint64(uint64(C.cvm_bigint_limb_at(cv, C.uint32_t(i))))
+			res.Or(res, tmp)
+		}
+		if C.cvm_bigint_is_neg(cv) != 0 {
+			res.Neg(res)
+		}
+		return res
 	case int(C.CVM_OBJ_FLOAT):
 		return float64(C.cvm_float_val(cv))
 	case int(C.CVM_OBJ_STRING):

@@ -95,19 +95,164 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
     }
     case CVM_OBJ_DICT: {
         CvmDict *d = (CvmDict *)h;
-        for (uint32_t i = 0; i < d->cap; i++) {
-            if (d->entries[i].state == 1) {
-                visit(d->entries[i].key, ctx);
-                visit(d->entries[i].val, ctx);
+        if (d->keys != NULL) {
+            uint32_t n = d->keys->dk_nentries;
+            if (d->values != NULL) {
+                bool sole_keys = (d->keys->refcnt == 1);
+                for (uint32_t i = 0; i < n; i++) {
+                    if (d->values[i] != CVM_UNBOUND) {
+                        if (sole_keys && d->keys->dk_entries[i].key != CVM_UNBOUND) {
+                            visit(d->keys->dk_entries[i].key, ctx);
+                        }
+                        visit(d->values[i], ctx);
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < n; i++) {
+                    CvmDictKeyEntry *ep = &d->keys->dk_entries[i];
+                    if (ep->key != CVM_UNBOUND) {
+                        visit(ep->key, ctx);
+                        if (ep->val != CVM_UNBOUND) {
+                            visit(ep->val, ctx);
+                        }
+                    }
+                }
             }
         }
         break;
     }
+    case CVM_OBJ_DICT_VIEW: {
+        CvmDictView *dv = (CvmDictView *)h;
+        if (dv->dict != NULL) {
+            visit(cvm_from_obj(dv->dict), ctx);
+        }
+        break;
+    }
+    case CVM_OBJ_SET:
+    case CVM_OBJ_FROZENSET: {
+        CvmSet *s = (CvmSet *)h;
+        for (uint32_t i = 0; i < s->cap; i++) {
+            if (s->entries[i].state == 1) {
+                visit(s->entries[i].key, ctx);
+            }
+        }
+        break;
+    }
+    case CVM_OBJ_SLICE: {
+        CvmSlice *sl = (CvmSlice *)h;
+        visit(sl->start, ctx);
+        visit(sl->stop, ctx);
+        visit(sl->step, ctx);
+        break;
+    }
+    case CVM_OBJ_ITER: {
+        CvmIter *it = (CvmIter *)h;
+        visit(it->target, ctx);
+        visit(it->extra, ctx);
+        break;
+    }
     case CVM_OBJ_FUNC: {
         CvmFunc *fn = (CvmFunc *)h;
-        if (fn->globals != NULL) {
-            visit(cvm_from_obj(fn->globals), ctx);
+        if (fn->globals != NULL)         visit(cvm_from_obj(fn->globals), ctx);
+        if (fn->defaults != NULL)        visit(cvm_from_obj(fn->defaults), ctx);
+        if (fn->kwdefaults != NULL)      visit(cvm_from_obj(fn->kwdefaults), ctx);
+        if (fn->closure != NULL)         visit(cvm_from_obj(fn->closure), ctx);
+        if (fn->direct_captures != NULL) visit(cvm_from_obj(fn->direct_captures), ctx);
+        break;
+    }
+    case CVM_OBJ_CELL: {
+        CvmCell *cell = (CvmCell *)h;
+        if (cell->val != CVM_UNBOUND) {
+            visit(cell->val, ctx);
         }
+        break;
+    }
+    case CVM_OBJ_GEN: {
+        CvmGenerator *gen = (CvmGenerator *)h;
+        if (gen->globals != NULL) visit(cvm_from_obj(gen->globals), ctx);
+        if (gen->closure != NULL) visit(cvm_from_obj(gen->closure), ctx);
+        if (gen->cells != NULL) {
+            for (uint16_t i = 0; i < gen->num_cells; i++) {
+                if (gen->cells[i] != CVM_UNBOUND) visit(gen->cells[i], ctx);
+            }
+        }
+        if (gen->frame_buf != NULL) {
+            for (uint32_t i = 0; i < gen->saved_sp_len; i++) {
+                if (gen->frame_buf[i] != CVM_UNBOUND) visit(gen->frame_buf[i], ctx);
+            }
+        }
+        visit(gen->yield_from_sub, ctx);
+        visit(gen->exc_stack_saved, ctx);
+        break;
+    }
+    case CVM_OBJ_EXC: {
+        CvmException *exc = (CvmException *)h;
+        if (exc->exc_type != NULL) visit(cvm_from_obj(exc->exc_type), ctx);
+        if (exc->args != NULL)     visit(cvm_from_obj(exc->args), ctx);
+        visit(exc->tb, ctx);
+        visit(exc->cause, ctx);
+        visit(exc->context, ctx);
+        visit(exc->stop_val, ctx);
+        break;
+    }
+    case CVM_OBJ_TRACEBACK: {
+        CvmTraceback *tb = (CvmTraceback *)h;
+        visit(tb->tb_next, ctx);
+        break;
+    }
+    case CVM_OBJ_TYPE: {
+        /* GUARDRAIL 2: subclasses is a weak array and is NOT visited. */
+        CvmType *t = (CvmType *)h;
+        if (t->metaclass != NULL) visit(cvm_from_obj(t->metaclass), ctx);
+        if (t->base != NULL)      visit(cvm_from_obj(t->base), ctx);
+        if (t->bases != NULL)     visit(cvm_from_obj(t->bases), ctx);
+        if (t->mro != NULL)       visit(cvm_from_obj(t->mro), ctx);
+        if (t->dict != NULL)      visit(cvm_from_obj(t->dict), ctx);
+        break;
+    }
+    case CVM_OBJ_INSTANCE: {
+        CvmInstance *inst = (CvmInstance *)h;
+        if (inst->type != NULL) visit(cvm_from_obj(inst->type), ctx);
+        if (inst->dict != NULL) visit(cvm_from_obj(inst->dict), ctx);
+        if (inst->slots != NULL) {
+            for (uint16_t i = 0; i < inst->slot_cap; i++) {
+                if (inst->slots[i] != CVM_UNBOUND) {
+                    visit(inst->slots[i], ctx);
+                }
+            }
+        }
+        break;
+    }
+    case CVM_OBJ_BOUND_METHOD: {
+        CvmBoundMethod *bm = (CvmBoundMethod *)h;
+        visit(bm->func, ctx);
+        visit(bm->self, ctx);
+        break;
+    }
+    case CVM_OBJ_PROPERTY: {
+        CvmProperty *p = (CvmProperty *)h;
+        visit(p->fget, ctx);
+        visit(p->fset, ctx);
+        visit(p->fdel, ctx);
+        visit(p->doc, ctx);
+        break;
+    }
+    case CVM_OBJ_STATICMETHOD:
+        visit(((CvmStaticMethod *)h)->callable, ctx);
+        break;
+    case CVM_OBJ_CLASSMETHOD:
+        visit(((CvmClassMethod *)h)->callable, ctx);
+        break;
+    case CVM_OBJ_SUPER: {
+        CvmSuper *sup = (CvmSuper *)h;
+        if (sup->this_class != NULL) visit(cvm_from_obj(sup->this_class), ctx);
+        if (sup->obj != CVM_UNBOUND) visit(sup->obj, ctx);
+        if (sup->obj_type != NULL)   visit(cvm_from_obj(sup->obj_type), ctx);
+        break;
+    }
+    case CVM_OBJ_MODULE: {
+        CvmModule *m = (CvmModule *)h;
+        if (m->dict != NULL) visit(cvm_from_obj(m->dict), ctx);
         break;
     }
     default:
@@ -141,29 +286,170 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         break;
     }
     case CVM_OBJ_DICT: {
-        CvmDict *d = (CvmDict *)h;
-        CvmDictEntry *entries = d->entries;
-        uint32_t cap = d->cap;
-        d->entries = NULL;
-        d->cap = 0;
-        d->count = 0;
-        d->used = 0;
-        for (uint32_t i = 0; i < cap; i++) {
-            if (entries[i].state == 1) {
-                cvm_decref(vm, entries[i].key);
-                cvm_decref(vm, entries[i].val);
-            }
+        cvm_dict_dealloc(vm, (CvmDict *)h);
+        break;
+    }
+    case CVM_OBJ_DICT_VIEW: {
+        CvmDictView *dv = (CvmDictView *)h;
+        CvmDict *d = dv->dict;
+        dv->dict = NULL;
+        if (d != NULL) {
+            cvm_decref(vm, cvm_from_obj(d));
         }
-        free(entries);
+        break;
+    }
+    case CVM_OBJ_SET:
+    case CVM_OBJ_FROZENSET: {
+        cvm_set_dealloc(vm, (CvmSet *)h);
+        break;
+    }
+    case CVM_OBJ_SLICE: {
+        CvmSlice *sl = (CvmSlice *)h;
+        CvmValue a = sl->start; sl->start = CVM_NONE;
+        CvmValue b = sl->stop;  sl->stop  = CVM_NONE;
+        CvmValue c = sl->step;  sl->step  = CVM_NONE;
+        cvm_decref(vm, a);
+        cvm_decref(vm, b);
+        cvm_decref(vm, c);
+        break;
+    }
+    case CVM_OBJ_ITER: {
+        CvmIter *it = (CvmIter *)h;
+        CvmValue t = it->target; it->target = CVM_NONE;
+        CvmValue e = it->extra;  it->extra  = CVM_NONE;
+        cvm_decref(vm, t);
+        cvm_decref(vm, e);
         break;
     }
     case CVM_OBJ_FUNC: {
         CvmFunc *fn = (CvmFunc *)h;
-        CvmDict *g = fn->globals;
-        fn->globals = NULL;
-        if (g != NULL) {
-            cvm_decref(vm, cvm_from_obj(g));
+        CvmDict  *g  = fn->globals;         fn->globals = NULL;
+        CvmTuple *df = fn->defaults;        fn->defaults = NULL;
+        CvmDict  *kd = fn->kwdefaults;      fn->kwdefaults = NULL;
+        CvmTuple *cl = fn->closure;         fn->closure = NULL;
+        CvmTuple *dc = fn->direct_captures; fn->direct_captures = NULL;
+        if (g != NULL)  cvm_decref(vm, cvm_from_obj(g));
+        if (df != NULL) cvm_decref(vm, cvm_from_obj(df));
+        if (kd != NULL) cvm_decref(vm, cvm_from_obj(kd));
+        if (cl != NULL) cvm_decref(vm, cvm_from_obj(cl));
+        if (dc != NULL) cvm_decref(vm, cvm_from_obj(dc));
+        break;
+    }
+    case CVM_OBJ_CELL: {
+        CvmCell *cell = (CvmCell *)h;
+        CvmValue v = cell->val;
+        cell->val = CVM_UNBOUND;
+        if (v != CVM_UNBOUND) {
+            cvm_decref(vm, v);
         }
+        break;
+    }
+    case CVM_OBJ_GEN: {
+        cvm_gen_clear(vm, (CvmGenerator *)h);
+        break;
+    }
+    case CVM_OBJ_EXC: {
+        CvmException *exc = (CvmException *)h;
+        CvmType  *tp = exc->exc_type; exc->exc_type = NULL;
+        CvmTuple *ar = exc->args;     exc->args = NULL;
+        CvmValue  tb = exc->tb;       exc->tb = CVM_NONE;
+        CvmValue  ca = exc->cause;    exc->cause = CVM_NONE;
+        CvmValue  cx = exc->context;  exc->context = CVM_NONE;
+        CvmValue  sv = exc->stop_val; exc->stop_val = CVM_NONE;
+        if (tp != NULL) cvm_decref(vm, cvm_from_obj(tp));
+        if (ar != NULL) cvm_decref(vm, cvm_from_obj(ar));
+        cvm_decref(vm, tb);
+        cvm_decref(vm, ca);
+        cvm_decref(vm, cx);
+        cvm_decref(vm, sv);
+        break;
+    }
+    case CVM_OBJ_TRACEBACK: {
+        CvmTraceback *tb = (CvmTraceback *)h;
+        CvmValue nxt = tb->tb_next;
+        tb->tb_next = CVM_NONE;
+        cvm_decref(vm, nxt);
+        break;
+    }
+    case CVM_OBJ_TYPE: {
+        CvmType *t = (CvmType *)h;
+        /* GUARDRAIL 2: Unregister from all bases BEFORE clearing bases. */
+        cvm_type_unregister_from_bases(t);
+        CvmTuple *bases = t->bases;     t->bases = NULL;
+        CvmType  *base  = t->base;      t->base = NULL;
+        CvmTuple *mro   = t->mro;       t->mro = NULL;
+        CvmType  *meta  = t->metaclass; t->metaclass = NULL;
+        CvmDict  *dict  = t->dict;      t->dict = NULL;
+        if (bases != NULL) cvm_decref(vm, cvm_from_obj(bases));
+        if (base != NULL)  cvm_decref(vm, cvm_from_obj(base));
+        if (mro != NULL)   cvm_decref(vm, cvm_from_obj(mro));
+        if (meta != NULL)  cvm_decref(vm, cvm_from_obj(meta));
+        if (dict != NULL)  cvm_decref(vm, cvm_from_obj(dict));
+        break;
+    }
+    case CVM_OBJ_INSTANCE: {
+        CvmInstance *inst = (CvmInstance *)h;
+        if (inst->slots != NULL) {
+            for (uint16_t i = 0; i < inst->slot_cap; i++) {
+                CvmValue v = inst->slots[i];
+                inst->slots[i] = CVM_UNBOUND;
+                if (v != CVM_UNBOUND) {
+                    cvm_decref(vm, v);
+                }
+            }
+        }
+        CvmDict *d = inst->dict; inst->dict = NULL;
+        CvmType *t = inst->type; inst->type = NULL;
+        if (d != NULL) cvm_decref(vm, cvm_from_obj(d));
+        if (t != NULL) cvm_decref(vm, cvm_from_obj(t));
+        break;
+    }
+    case CVM_OBJ_BOUND_METHOD: {
+        CvmBoundMethod *bm = (CvmBoundMethod *)h;
+        CvmValue fn = bm->func;   bm->func = CVM_NONE;
+        CvmValue sl = bm->self;   bm->self = CVM_NONE;
+        cvm_decref(vm, fn);
+        cvm_decref(vm, sl);
+        break;
+    }
+    case CVM_OBJ_PROPERTY: {
+        CvmProperty *p = (CvmProperty *)h;
+        CvmValue fg = p->fget; p->fget = CVM_NONE;
+        CvmValue fs = p->fset; p->fset = CVM_NONE;
+        CvmValue fd = p->fdel; p->fdel = CVM_NONE;
+        CvmValue dc = p->doc;  p->doc  = CVM_NONE;
+        cvm_decref(vm, fg);
+        cvm_decref(vm, fs);
+        cvm_decref(vm, fd);
+        cvm_decref(vm, dc);
+        break;
+    }
+    case CVM_OBJ_STATICMETHOD: {
+        CvmStaticMethod *sm = (CvmStaticMethod *)h;
+        CvmValue c = sm->callable; sm->callable = CVM_NONE;
+        cvm_decref(vm, c);
+        break;
+    }
+    case CVM_OBJ_CLASSMETHOD: {
+        CvmClassMethod *cm = (CvmClassMethod *)h;
+        CvmValue c = cm->callable; cm->callable = CVM_NONE;
+        cvm_decref(vm, c);
+        break;
+    }
+    case CVM_OBJ_SUPER: {
+        CvmSuper *sup = (CvmSuper *)h;
+        CvmType *tc = sup->this_class; sup->this_class = NULL;
+        CvmValue ob = sup->obj;        sup->obj = CVM_UNBOUND;
+        CvmType *ot = sup->obj_type;   sup->obj_type = NULL;
+        if (tc != NULL) cvm_decref(vm, cvm_from_obj(tc));
+        if (ob != CVM_UNBOUND) cvm_decref(vm, ob);
+        if (ot != NULL) cvm_decref(vm, cvm_from_obj(ot));
+        break;
+    }
+    case CVM_OBJ_MODULE: {
+        CvmModule *m = (CvmModule *)h;
+        CvmDict *d = m->dict; m->dict = NULL;
+        if (d != NULL) cvm_decref(vm, cvm_from_obj(d));
         break;
     }
     default:
@@ -348,6 +634,12 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
                 cvm_gc_untrack(vm, h);
                 h->refcnt++; /* pin */
                 unreach[u++] = h;
+            }
+        }
+        /* Pre-pass: unregister unreachable CvmType subclasses before any bases tuple is cleared. */
+        for (uint32_t i = 0; i < unreach_cnt; i++) {
+            if (unreach[i]->kind == CVM_OBJ_TYPE) {
+                cvm_type_unregister_from_bases((CvmType *)unreach[i]);
             }
         }
         for (uint32_t i = 0; i < unreach_cnt; i++) {

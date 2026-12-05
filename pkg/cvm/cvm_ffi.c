@@ -48,34 +48,10 @@ uint32_t cvm_drain_dead_go_handles(CvmVM *vm, uint64_t *out, uint32_t cap) {
     return n;
 }
 
-static void copy_cstr(char *dst, size_t dst_cap, const char *src) {
-    if (dst_cap == 0) return;
-    if (src == NULL) {
-        dst[0] = '\0';
-        return;
-    }
-    size_t n = strlen(src);
-    if (n >= dst_cap) {
-        n = dst_cap - 1;
-    }
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
-void cvm_set_exception(CvmVM *vm, const char *exc_type, const char *msg) {
-    vm->exc_pending = true;
-    copy_cstr(vm->exc_type, sizeof(vm->exc_type), exc_type);
-    copy_cstr(vm->exc_msg, sizeof(vm->exc_msg), msg);
-}
-
-void cvm_clear_exception(CvmVM *vm) {
-    vm->exc_pending = false;
-    vm->exc_type[0] = '\0';
-    vm->exc_msg[0] = '\0';
-}
-
 void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     memset(vm, 0, sizeof(*vm));
+    vm->exc_val = CVM_UNBOUND;
+    vm->active_exc = CVM_UNBOUND;
     cvm_slab_init(&vm->alloc);
     cvm_gc_init(vm);
     vm->vm_id = vm_id;
@@ -91,10 +67,13 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     vm->dead_go_len = 0;
 
     vm->globals = cvm_dict_new(vm, 16);
-    vm->builtins = cvm_dict_new(vm, 16);
+    vm->builtins = cvm_dict_new(vm, 64);
+    cvm_types_init(vm);
+    cvm_builtins_init(vm);
 }
 
 void cvm_vm_destroy(CvmVM *vm) {
+    cvm_exc_destroy(vm);
     if (vm->globals != NULL) {
         cvm_decref(vm, cvm_from_obj(vm->globals));
         vm->globals = NULL;
@@ -103,7 +82,10 @@ void cvm_vm_destroy(CvmVM *vm) {
         cvm_decref(vm, cvm_from_obj(vm->builtins));
         vm->builtins = NULL;
     }
+    cvm_builtins_destroy(vm);
+    cvm_types_destroy(vm);
     cvm_gc_collect(vm);
+    cvm_gen_pool_destroy(vm);
     free(vm->dead_go_handles);
     vm->dead_go_handles = NULL;
     vm->dead_go_len = 0;

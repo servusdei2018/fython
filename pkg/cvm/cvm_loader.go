@@ -3,6 +3,7 @@
 package cvm
 
 /*
+#include <stdlib.h>
 #include "cvm_vm.h"
 
 static void cvm_tuple_set_item(CvmTuple *t, uint16_t idx, CvmValue v) {
@@ -98,6 +99,164 @@ var (
 	_ [vm.OP_POP_LOAD_FAST - C.CVM_OP_POP_LOAD_FAST]byte
 	_ [C.CVM_OP_BUILD_CONST_KEY_MAP - vm.OP_BUILD_CONST_KEY_MAP]byte
 	_ [vm.OP_BUILD_CONST_KEY_MAP - C.CVM_OP_BUILD_CONST_KEY_MAP]byte
+	_ [C.CVM_OP_BUILD_CLASS - vm.OP_BUILD_CLASS]byte
+	_ [vm.OP_BUILD_CLASS - C.CVM_OP_BUILD_CLASS]byte
+	_ [C.CVM_OP_LOAD_ATTR - vm.OP_LOAD_ATTR]byte
+	_ [vm.OP_LOAD_ATTR - C.CVM_OP_LOAD_ATTR]byte
+	_ [C.CVM_OP_LOAD_FAST_ATTR - vm.OP_LOAD_FAST_ATTR]byte
+	_ [vm.OP_LOAD_FAST_ATTR - C.CVM_OP_LOAD_FAST_ATTR]byte
+	_ [C.CVM_OP_STORE_ATTR - vm.OP_STORE_ATTR]byte
+	_ [vm.OP_STORE_ATTR - C.CVM_OP_STORE_ATTR]byte
+	_ [C.CVM_OP_STORE_FAST_ATTR - vm.OP_STORE_FAST_ATTR]byte
+	_ [vm.OP_STORE_FAST_ATTR - C.CVM_OP_STORE_FAST_ATTR]byte
+	_ [C.CVM_OP_STORE_FAST_VIEW - vm.OP_STORE_FAST_VIEW]byte
+	_ [vm.OP_STORE_FAST_VIEW - C.CVM_OP_STORE_FAST_VIEW]byte
+	_ [C.CVM_OP_DELETE_ATTR - vm.OP_DELETE_ATTR]byte
+	_ [vm.OP_DELETE_ATTR - C.CVM_OP_DELETE_ATTR]byte
+	_ [C.CVM_OP_LOAD_METHOD - vm.OP_LOAD_METHOD]byte
+	_ [vm.OP_LOAD_METHOD - C.CVM_OP_LOAD_METHOD]byte
+	_ [C.CVM_OP_CALL_METHOD - vm.OP_CALL_METHOD]byte
+	_ [vm.OP_CALL_METHOD - C.CVM_OP_CALL_METHOD]byte
+	_ [C.CVM_OP_CALL_METHOD_PIC - vm.OP_CALL_METHOD_PIC]byte
+	_ [vm.OP_CALL_METHOD_PIC - C.CVM_OP_CALL_METHOD_PIC]byte
+	_ [C.CVM_OP_CALL_METHOD_KW - vm.OP_CALL_METHOD_KW]byte
+	_ [vm.OP_CALL_METHOD_KW - C.CVM_OP_CALL_METHOD_KW]byte
+	_ [C.CVM_OP_CALL_METHOD_EX - vm.OP_CALL_METHOD_EX]byte
+	_ [vm.OP_CALL_METHOD_EX - C.CVM_OP_CALL_METHOD_EX]byte
+	_ [C.CVM_OP_CALL_HASATTR - vm.OP_CALL_HASATTR]byte
+	_ [vm.OP_CALL_HASATTR - C.CVM_OP_CALL_HASATTR]byte
+	_ [C.CVM_OP_CALL_GETATTR - vm.OP_CALL_GETATTR]byte
+	_ [vm.OP_CALL_GETATTR - C.CVM_OP_CALL_GETATTR]byte
+	_ [C.CVM_OP_LOAD_LOCALS - vm.OP_LOAD_LOCALS]byte
+	_ [vm.OP_LOAD_LOCALS - C.CVM_OP_LOAD_LOCALS]byte
+	_ [C.CVM_OP_CALL_KW - vm.OP_CALL_KW]byte
+	_ [vm.OP_CALL_KW - C.CVM_OP_CALL_KW]byte
+	_ [C.CVM_OP_GET_ITER - vm.OP_GET_ITER]byte
+	_ [vm.OP_GET_ITER - C.CVM_OP_GET_ITER]byte
+	_ [C.CVM_OP_FOR_ITER - vm.OP_FOR_ITER]byte
+	_ [vm.OP_FOR_ITER - C.CVM_OP_FOR_ITER]byte
+	_ [C.CVM_OP_LIST_APPEND - vm.OP_LIST_APPEND]byte
+	_ [vm.OP_LIST_APPEND - C.CVM_OP_LIST_APPEND]byte
+	_ [C.CVM_OP_MAP_ADD - vm.OP_MAP_ADD]byte
+	_ [vm.OP_MAP_ADD - C.CVM_OP_MAP_ADD]byte
+	_ [C.CVM_OP_BUILD_SLICE - vm.OP_BUILD_SLICE]byte
+	_ [vm.OP_BUILD_SLICE - C.CVM_OP_BUILD_SLICE]byte
+	_ [C.CVM_OP_UNPACK_SEQUENCE - vm.OP_UNPACK_SEQUENCE]byte
+	_ [vm.OP_UNPACK_SEQUENCE - C.CVM_OP_UNPACK_SEQUENCE]byte
+	_ [C.CVM_OP_BINARY_TRUE_DIV - vm.OP_BINARY_TRUE_DIV]byte
+	_ [vm.OP_BINARY_TRUE_DIV - C.CVM_OP_BINARY_TRUE_DIV]byte
+	_ [C.CVM_OP_BINARY_FLOOR_DIV - vm.OP_BINARY_FLOOR_DIV]byte
+	_ [vm.OP_BINARY_FLOOR_DIV - C.CVM_OP_BINARY_FLOOR_DIV]byte
+	_ [C.CVM_OP_BINARY_MOD - vm.OP_BINARY_MOD]byte
+	_ [vm.OP_BINARY_MOD - C.CVM_OP_BINARY_MOD]byte
+	_ [C.CVM_OP_BINARY_POW - vm.OP_BINARY_POW]byte
+	_ [vm.OP_BINARY_POW - C.CVM_OP_BINARY_POW]byte
+	_ [C.CVM_OP_JUMP_IF_FALSE_OR_POP - vm.OP_JUMP_IF_FALSE_OR_POP]byte
+	_ [vm.OP_JUMP_IF_FALSE_OR_POP - C.CVM_OP_JUMP_IF_FALSE_OR_POP]byte
+	_ [C.CVM_OP_JUMP_IF_TRUE_OR_POP - vm.OP_JUMP_IF_TRUE_OR_POP]byte
+	_ [vm.OP_JUMP_IF_TRUE_OR_POP - C.CVM_OP_JUMP_IF_TRUE_OR_POP]byte
+	_ [C.CVM_OP_IMPORT_NAME - vm.OP_IMPORT_NAME]byte
+	_ [vm.OP_IMPORT_NAME - C.CVM_OP_IMPORT_NAME]byte
+	_ [C.CVM_OP_IMPORT_FROM - vm.OP_IMPORT_FROM]byte
+	_ [vm.OP_IMPORT_FROM - C.CVM_OP_IMPORT_FROM]byte
+	_ [C.CVM_OP_FORMAT_VALUE - vm.OP_FORMAT_VALUE]byte
+	_ [vm.OP_FORMAT_VALUE - C.CVM_OP_FORMAT_VALUE]byte
+	_ [C.CVM_OP_BUILD_STRING - vm.OP_BUILD_STRING]byte
+	_ [vm.OP_BUILD_STRING - C.CVM_OP_BUILD_STRING]byte
+	_ [C.CVM_OP_UNPACK_EX - vm.OP_UNPACK_EX]byte
+	_ [vm.OP_UNPACK_EX - C.CVM_OP_UNPACK_EX]byte
+	_ [C.CVM_OP_BINARY_AND - vm.OP_BINARY_AND]byte
+	_ [vm.OP_BINARY_AND - C.CVM_OP_BINARY_AND]byte
+	_ [C.CVM_OP_BINARY_OR - vm.OP_BINARY_OR]byte
+	_ [vm.OP_BINARY_OR - C.CVM_OP_BINARY_OR]byte
+	_ [C.CVM_OP_BINARY_XOR - vm.OP_BINARY_XOR]byte
+	_ [vm.OP_BINARY_XOR - C.CVM_OP_BINARY_XOR]byte
+	_ [C.CVM_OP_BINARY_RSHIFT - vm.OP_BINARY_RSHIFT]byte
+	_ [vm.OP_BINARY_RSHIFT - C.CVM_OP_BINARY_RSHIFT]byte
+	_ [C.CVM_OP_UNARY_INVERT - vm.OP_UNARY_INVERT]byte
+	_ [vm.OP_UNARY_INVERT - C.CVM_OP_UNARY_INVERT]byte
+	_ [C.CVM_OP_BUILD_SET - vm.OP_BUILD_SET]byte
+	_ [vm.OP_BUILD_SET - C.CVM_OP_BUILD_SET]byte
+	_ [C.CVM_OP_SET_ADD - vm.OP_SET_ADD]byte
+	_ [vm.OP_SET_ADD - C.CVM_OP_SET_ADD]byte
+	_ [C.CVM_OP_BUILD_MAP_UNPACK - vm.OP_BUILD_MAP_UNPACK]byte
+	_ [vm.OP_BUILD_MAP_UNPACK - C.CVM_OP_BUILD_MAP_UNPACK]byte
+	_ [C.CVM_OP_LIST_EXTEND - vm.OP_LIST_EXTEND]byte
+	_ [vm.OP_LIST_EXTEND - C.CVM_OP_LIST_EXTEND]byte
+	_ [C.CVM_OP_DELETE_SUBSCR - vm.OP_DELETE_SUBSCR]byte
+	_ [vm.OP_DELETE_SUBSCR - C.CVM_OP_DELETE_SUBSCR]byte
+	_ [C.CVM_OP_LIST_TO_TUPLE - vm.OP_LIST_TO_TUPLE]byte
+	_ [vm.OP_LIST_TO_TUPLE - C.CVM_OP_LIST_TO_TUPLE]byte
+	_ [C.CVM_OP_LIST_TO_SET - vm.OP_LIST_TO_SET]byte
+	_ [vm.OP_LIST_TO_SET - C.CVM_OP_LIST_TO_SET]byte
+	_ [C.CVM_OP_UNARY_POSITIVE - vm.OP_UNARY_POSITIVE]byte
+	_ [vm.OP_UNARY_POSITIVE - C.CVM_OP_UNARY_POSITIVE]byte
+	_ [C.CVM_OP_BINARY_SLICE - vm.OP_BINARY_SLICE]byte
+	_ [vm.OP_BINARY_SLICE - C.CVM_OP_BINARY_SLICE]byte
+	_ [C.CVM_OP_SETUP_RANGE - vm.OP_SETUP_RANGE]byte
+	_ [vm.OP_SETUP_RANGE - C.CVM_OP_SETUP_RANGE]byte
+	_ [C.CVM_OP_FOR_ITER_RANGE - vm.OP_FOR_ITER_RANGE]byte
+	_ [vm.OP_FOR_ITER_RANGE - C.CVM_OP_FOR_ITER_RANGE]byte
+	_ [C.CVM_OP_CALL_LEN - vm.OP_CALL_LEN]byte
+	_ [vm.OP_CALL_LEN - C.CVM_OP_CALL_LEN]byte
+	_ [C.CVM_OP_CALL_ISINSTANCE - vm.OP_CALL_ISINSTANCE]byte
+	_ [vm.OP_CALL_ISINSTANCE - C.CVM_OP_CALL_ISINSTANCE]byte
+	_ [C.CVM_OP_COMPARE_JUMP_IF_TRUE - vm.OP_COMPARE_JUMP_IF_TRUE]byte
+	_ [vm.OP_COMPARE_JUMP_IF_TRUE - C.CVM_OP_COMPARE_JUMP_IF_TRUE]byte
+	_ [C.CVM_OP_CMP_CONST_JUMP_IF_FALSE - vm.OP_CMP_CONST_JUMP_IF_FALSE]byte
+	_ [vm.OP_CMP_CONST_JUMP_IF_FALSE - C.CVM_OP_CMP_CONST_JUMP_IF_FALSE]byte
+	_ [C.CVM_OP_CMP_CONST_JUMP_IF_TRUE - vm.OP_CMP_CONST_JUMP_IF_TRUE]byte
+	_ [vm.OP_CMP_CONST_JUMP_IF_TRUE - C.CVM_OP_CMP_CONST_JUMP_IF_TRUE]byte
+	_ [C.CVM_OP_LOAD_GLOBAL_FAST - vm.OP_LOAD_GLOBAL_FAST]byte
+	_ [vm.OP_LOAD_GLOBAL_FAST - C.CVM_OP_LOAD_GLOBAL_FAST]byte
+	_ [C.CVM_OP_SUBSCR_FAST_FAST - vm.OP_SUBSCR_FAST_FAST]byte
+	_ [vm.OP_SUBSCR_FAST_FAST - C.CVM_OP_SUBSCR_FAST_FAST]byte
+	_ [C.CVM_OP_SUBSCR_FAST_CONST - vm.OP_SUBSCR_FAST_CONST]byte
+	_ [vm.OP_SUBSCR_FAST_CONST - C.CVM_OP_SUBSCR_FAST_CONST]byte
+	_ [C.CVM_OP_UNPACK_2_FAST - vm.OP_UNPACK_2_FAST]byte
+	_ [vm.OP_UNPACK_2_FAST - C.CVM_OP_UNPACK_2_FAST]byte
+	_ [C.CVM_OP_UNPACK_3_FAST - vm.OP_UNPACK_3_FAST]byte
+	_ [vm.OP_UNPACK_3_FAST - C.CVM_OP_UNPACK_3_FAST]byte
+	_ [C.CVM_OP_COMPARE_FAST_FAST - vm.OP_COMPARE_FAST_FAST]byte
+	_ [vm.OP_COMPARE_FAST_FAST - C.CVM_OP_COMPARE_FAST_FAST]byte
+	_ [C.CVM_OP_LOAD_DEREF - vm.OP_LOAD_DEREF]byte
+	_ [vm.OP_LOAD_DEREF - C.CVM_OP_LOAD_DEREF]byte
+	_ [C.CVM_OP_STORE_DEREF - vm.OP_STORE_DEREF]byte
+	_ [vm.OP_STORE_DEREF - C.CVM_OP_STORE_DEREF]byte
+	_ [C.CVM_OP_LOAD_CLOSURE - vm.OP_LOAD_CLOSURE]byte
+	_ [vm.OP_LOAD_CLOSURE - C.CVM_OP_LOAD_CLOSURE]byte
+	_ [C.CVM_OP_LOAD_FROM_DICT_OR_GLOBALS - vm.OP_LOAD_FROM_DICT_OR_GLOBALS]byte
+	_ [vm.OP_LOAD_FROM_DICT_OR_GLOBALS - C.CVM_OP_LOAD_FROM_DICT_OR_GLOBALS]byte
+	_ [C.CVM_OP_LOAD_FROM_DICT_OR_DEREF - vm.OP_LOAD_FROM_DICT_OR_DEREF]byte
+	_ [vm.OP_LOAD_FROM_DICT_OR_DEREF - C.CVM_OP_LOAD_FROM_DICT_OR_DEREF]byte
+	_ [C.CVM_OP_DELETE_FAST - vm.OP_DELETE_FAST]byte
+	_ [vm.OP_DELETE_FAST - C.CVM_OP_DELETE_FAST]byte
+	_ [C.CVM_OP_DELETE_GLOBAL - vm.OP_DELETE_GLOBAL]byte
+	_ [vm.OP_DELETE_GLOBAL - C.CVM_OP_DELETE_GLOBAL]byte
+	_ [C.CVM_OP_DELETE_NAME - vm.OP_DELETE_NAME]byte
+	_ [vm.OP_DELETE_NAME - C.CVM_OP_DELETE_NAME]byte
+	_ [C.CVM_OP_CHECK_EXC_MATCH - vm.OP_CHECK_EXC_MATCH]byte
+	_ [vm.OP_CHECK_EXC_MATCH - C.CVM_OP_CHECK_EXC_MATCH]byte
+	_ [C.CVM_OP_CLEANUP_EXC - vm.OP_CLEANUP_EXC]byte
+	_ [vm.OP_CLEANUP_EXC - C.CVM_OP_CLEANUP_EXC]byte
+	_ [C.CVM_OP_PUSH_EXC_INFO - vm.OP_PUSH_EXC_INFO]byte
+	_ [vm.OP_PUSH_EXC_INFO - C.CVM_OP_PUSH_EXC_INFO]byte
+	_ [C.CVM_OP_POP_EXCEPT - vm.OP_POP_EXCEPT]byte
+	_ [vm.OP_POP_EXCEPT - C.CVM_OP_POP_EXCEPT]byte
+	_ [C.CVM_OP_RAISE - vm.OP_RAISE]byte
+	_ [vm.OP_RAISE - C.CVM_OP_RAISE]byte
+	_ [C.CVM_OP_YIELD_VALUE - vm.OP_YIELD_VALUE]byte
+	_ [vm.OP_YIELD_VALUE - C.CVM_OP_YIELD_VALUE]byte
+	_ [C.CVM_OP_YIELD_FROM - vm.OP_YIELD_FROM]byte
+	_ [vm.OP_YIELD_FROM - C.CVM_OP_YIELD_FROM]byte
+	_ [C.CVM_OP_FOR_ITER_GEN - vm.OP_FOR_ITER_GEN]byte
+	_ [vm.OP_FOR_ITER_GEN - C.CVM_OP_FOR_ITER_GEN]byte
+	_ [C.CVM_OP_CALL_PY_DEFAULTS - vm.OP_CALL_PY_DEFAULTS]byte
+	_ [vm.OP_CALL_PY_DEFAULTS - C.CVM_OP_CALL_PY_DEFAULTS]byte
+	_ [C.CVM_OP_CALL_TYPE_INIT - vm.OP_CALL_TYPE_INIT]byte
+	_ [vm.OP_CALL_TYPE_INIT - C.CVM_OP_CALL_TYPE_INIT]byte
+	_ [C.CVM_OP_CALL_FUNCTION_EX - vm.OP_CALL_FUNCTION_EX]byte
+	_ [vm.OP_CALL_FUNCTION_EX - C.CVM_OP_CALL_FUNCTION_EX]byte
 
 	_ [C.CVM_CMP_LT - vm.CMP_LT]byte
 	_ [vm.CMP_LT - C.CVM_CMP_LT]byte
@@ -118,10 +277,48 @@ func (v *VM) lowerCodeObject(co *vm.CodeObject) (*C.CvmCodeObject, error) {
 		return nil, fmt.Errorf("nil CodeObject")
 	}
 
+	co.InitCellParamIndices()
 	code := co.Active()
 	var codePtr *C.uint32_t
 	if len(code) > 0 {
 		codePtr = (*C.uint32_t)(unsafe.Pointer(&code[0]))
+	}
+
+	flags := co.Flags
+	if co.IsGenerator {
+		flags |= vm.CO_GENERATOR
+	}
+
+	varArgsIdx := -1
+	varKWIdx := -1
+	posParamCount := 0
+	if co.ParamShapeComputed {
+		varArgsIdx = co.VarArgsIdx
+		varKWIdx = co.VarKWIdx
+		posParamCount = co.PosParamCount
+	} else {
+		for p, pn := range co.ParamNames {
+			if !pn.IsAnyString() {
+				continue
+			}
+			s := pn.AsString()
+			if len(s) >= 2 && s[0] == '*' && s[1] == '*' {
+				varKWIdx = p
+			} else if len(s) >= 1 && s[0] == '*' {
+				if s != "*" {
+					varArgsIdx = p
+				}
+			} else {
+				posParamCount++
+			}
+		}
+		if len(co.ParamNames) == 0 && co.NumParams > 0 {
+			posParamCount = co.NumParams
+		}
+		posParamCount -= co.KWOnlyArgCount
+		if posParamCount < 0 {
+			posParamCount = 0
+		}
 	}
 
 	nameVal := v.newCvmString(co.Name)
@@ -142,10 +339,66 @@ func (v *VM) lowerCodeObject(co *vm.CodeObject) (*C.CvmCodeObject, error) {
 		C.uint16_t(co.NumParams),
 		C.uint16_t(maxStack),
 		C.uint16_t(co.FirstLineNo),
-		C.uint32_t(co.Flags),
+		C.uint32_t(flags),
 		nameVal,
 	)
 	C.cvm_decref(v.cvm, nameVal)
+
+	fileVal := v.newCvmString(co.FileName)
+	qualVal := v.newCvmString(co.QualName)
+	C.cvm_code_set_metadata(
+		v.cvm,
+		cCode,
+		fileVal,
+		qualVal,
+		C.uint16_t(co.PosOnlyArgCount),
+		C.uint16_t(co.KWOnlyArgCount),
+		C.uint16_t(posParamCount),
+		C.uint16_t(co.DirectCaptureBase),
+		C.uint16_t(co.DirectCaptureCount),
+		C.int16_t(varArgsIdx),
+		C.int16_t(varKWIdx),
+		C.uint32_t(len(co.ParamNames)),
+		C.uint32_t(len(co.CellVars)),
+		C.uint32_t(len(co.FreeVars)),
+		C.uint32_t(len(co.CellParamIndices)),
+	)
+	C.cvm_decref(v.cvm, fileVal)
+	C.cvm_decref(v.cvm, qualVal)
+
+	for i, pn := range co.ParamNames {
+		cv, err := v.lowerConstVal(pn)
+		if err != nil {
+			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
+			return nil, fmt.Errorf("paramname[%d]: %w", i, err)
+		}
+		C.cvm_code_set_param_name(v.cvm, cCode, C.uint32_t(i), cv)
+		C.cvm_decref(v.cvm, cv)
+	}
+
+	for i, cvName := range co.CellVars {
+		cv, err := v.lowerConstVal(cvName)
+		if err != nil {
+			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
+			return nil, fmt.Errorf("cellvar[%d]: %w", i, err)
+		}
+		C.cvm_code_set_cellvar(v.cvm, cCode, C.uint32_t(i), cv)
+		C.cvm_decref(v.cvm, cv)
+	}
+
+	for i, fvName := range co.FreeVars {
+		cv, err := v.lowerConstVal(fvName)
+		if err != nil {
+			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
+			return nil, fmt.Errorf("freevar[%d]: %w", i, err)
+		}
+		C.cvm_code_set_freevar(v.cvm, cCode, C.uint32_t(i), cv)
+		C.cvm_decref(v.cvm, cv)
+	}
+
+	for i, idx := range co.CellParamIndices {
+		C.cvm_code_set_cell_param_index(cCode, C.uint32_t(i), C.int32_t(idx))
+	}
 
 	for i, c := range co.Consts {
 		cv, err := v.lowerConstVal(c)
@@ -211,9 +464,16 @@ func (v *VM) lowerConstVal(c val.Value) (C.CvmValue, error) {
 	case val.KindBigInt:
 		bi := c.AsBigInt()
 		if bi.Val.IsInt64() {
-			return C.cvm_int_from_i64(v.cvm, C.int64_t(bi.Val.Int64())), nil
+			return C.cvm_bigint_from_i64(v.cvm, C.int64_t(bi.Val.Int64())), nil
 		}
-		return 0, fmt.Errorf("BigInt outside int64 range not yet supported")
+		s := bi.Val.String()
+		cs := C.CString(s)
+		cv := C.cvm_bigint_from_str(v.cvm, cs, C.uint32_t(len(s)), 10)
+		C.free(unsafe.Pointer(cs))
+		if cv == C.CVM_UNBOUND {
+			return 0, fmt.Errorf("failed to lower BigInt constant")
+		}
+		return cv, nil
 	case val.KindFloat64:
 		return C.cvm_float_new(v.cvm, C.double(c.AsFloat64())), nil
 	case val.KindInlineStr, val.KindString:

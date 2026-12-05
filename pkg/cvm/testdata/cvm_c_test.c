@@ -88,6 +88,456 @@ static void test_go_proxy_deferred_handles(CvmVM *vm) {
     assert(seen == N);
 }
 
+static CvmType *make_test_class(CvmVM *vm, const char *name, CvmType **bases, uint16_t nbases) {
+    CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmTuple *bt = cvm_tuple_new(vm, nbases);
+    for (uint16_t i = 0; i < nbases; i++) {
+        cvm_incref(cvm_from_obj(bases[i]));
+        bt->items[i] = cvm_from_obj(bases[i]);
+    }
+    CvmType *t = cvm_type_new(vm, nv, bt, NULL, vm->type_type,
+                              CVM_TPFLAG_HEAPTYPE | CVM_TPFLAG_BASETYPE);
+    cvm_decref(vm, nv);
+    cvm_decref(vm, cvm_from_obj(bt));
+    return t;
+}
+
+static void test_type_c3_mro_and_version_propagation(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Diamond: A(object), B(A), C(A), D(B, C) -> MRO(D) = (D, B, C, A, object) */
+    CvmType *b_obj[1] = { vm->type_object };
+    CvmType *A = make_test_class(vm, "A", b_obj, 1);
+    assert(A != NULL);
+
+    CvmType *b_A[1] = { A };
+    CvmType *B = make_test_class(vm, "B", b_A, 1);
+    CvmType *C = make_test_class(vm, "C", b_A, 1);
+    assert(B != NULL && C != NULL);
+
+    CvmType *b_BC[2] = { B, C };
+    CvmType *D = make_test_class(vm, "D", b_BC, 2);
+    assert(D != NULL);
+
+    assert(D->mro != NULL && D->mro->hdr.aux == 5);
+    assert(D->mro->items[0] == cvm_from_obj(D));
+    assert(D->mro->items[1] == cvm_from_obj(B));
+    assert(D->mro->items[2] == cvm_from_obj(C));
+    assert(D->mro->items[3] == cvm_from_obj(A));
+    assert(D->mro->items[4] == cvm_from_obj(vm->type_object));
+
+    assert(cvm_type_is_subclass(D, A));
+    assert(cvm_type_is_subclass(D, vm->type_object));
+    assert(!cvm_type_is_subclass(A, D));
+
+    /* Subclass version propagation */
+    uint64_t va = A->type_version;
+    uint64_t vb = B->type_version;
+    uint64_t vc = C->type_version;
+    uint64_t vd = D->type_version;
+    cvm_type_modified(vm, A);
+    assert(A->type_version > va);
+    assert(B->type_version > vb);
+    assert(C->type_version > vc);
+    assert(D->type_version > vd);
+
+    /* Inconsistent MRO: Bad(A, B) where B(A) should fail with TypeError */
+    CvmType *b_AB[2] = { A, B };
+    CvmType *Bad = make_test_class(vm, "Bad", b_AB, 2);
+    assert(Bad == NULL);
+    assert(vm->exc_pending);
+    assert(strcmp(vm->exc_type, "TypeError") == 0);
+    cvm_clear_exception(vm);
+
+    cvm_decref(vm, cvm_from_obj(D));
+    cvm_decref(vm, cvm_from_obj(C));
+    cvm_decref(vm, cvm_from_obj(B));
+    cvm_decref(vm, cvm_from_obj(A));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_weak_subclass_unregistration(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    CvmType *b_obj[1] = { vm->type_object };
+    CvmType *Base = make_test_class(vm, "Base", b_obj, 1);
+    assert(Base != NULL);
+    assert(Base->subclasses_len == 0);
+
+    /* Create a local subclass, drop it, collect, verify Base->subclasses_len == 0 */
+    {
+        CvmType *b_base[1] = { Base };
+        CvmType *LocalSub = make_test_class(vm, "LocalSub", b_base, 1);
+        assert(LocalSub != NULL);
+        assert(Base->subclasses_len == 1);
+        assert(Base->subclasses[0] == LocalSub);
+        cvm_decref(vm, cvm_from_obj(LocalSub));
+    }
+    cvm_gc_collect(vm);
+    assert(Base->subclasses_len == 0);
+
+    /* Modifying Base must not touch any freed subclass pointer (ASan-verified). */
+    uint64_t v0 = Base->type_version;
+    cvm_type_modified(vm, Base);
+    assert(Base->type_version > v0);
+
+    cvm_decref(vm, cvm_from_obj(Base));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_shape_transitions_and_fused_bundles(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    CvmType *b_obj[1] = { vm->type_object };
+    CvmType *Pt = make_test_class(vm, "Point", b_obj, 1);
+    assert(Pt != NULL);
+
+    /* Fused inline slots for 1..12 attrs, then heap growth at attr 13..16 */
+    CvmInstance *p1 = cvm_instance_new(vm, Pt);
+    assert(p1->slots == p1->inline_slots);
+    assert(p1->inline_cap >= 4);
+
+    CvmValue kx = cvm_string_new(vm, "x", 1);
+    CvmValue ky = cvm_string_new(vm, "y", 1);
+    assert(cvm_instance_set_slot(vm, p1, kx, cvm_from_smi(10), NULL, NULL));
+    assert(cvm_instance_set_slot(vm, p1, ky, cvm_from_smi(20), NULL, NULL));
+    assert(p1->slots == p1->inline_slots);
+
+    /* Second instance following same transition path gets identical shape_id */
+    CvmInstance *p2 = cvm_instance_new(vm, Pt);
+    assert(cvm_instance_set_slot(vm, p2, kx, cvm_from_smi(30), NULL, NULL));
+    assert(cvm_instance_set_slot(vm, p2, ky, cvm_from_smi(40), NULL, NULL));
+    assert(p2->shape == p1->shape);
+    assert(p2->hdr.aux == p1->hdr.aux);
+
+    CvmValue out = CVM_UNBOUND;
+    assert(cvm_instance_get_slot(p1, kx, &out, NULL) && out == cvm_from_smi(10));
+    assert(cvm_instance_get_slot(p2, ky, &out, NULL) && out == cvm_from_smi(40));
+
+    /* Grow p1 past 12 slots to trigger heap slot array transition */
+    for (int i = 0; i < 16; i++) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "attr_%d", i);
+        CvmValue ka = cvm_string_new(vm, buf, (uint32_t)strlen(buf));
+        assert(cvm_instance_set_slot(vm, p1, ka, cvm_from_smi(i * 100), NULL, NULL));
+        cvm_decref(vm, ka);
+    }
+    assert(p1->slots != p1->inline_slots);
+    assert(p1->slot_cap >= 18);
+
+    /* Materialize lazy __dict__ */
+    CvmDict *d = cvm_instance_get_dict(vm, p2);
+    assert(d != NULL);
+    assert(cvm_dict_get(d, kx, &out) && out == cvm_from_smi(30));
+
+    cvm_decref(vm, kx);
+    cvm_decref(vm, ky);
+    cvm_decref(vm, cvm_from_obj(p1));
+    cvm_decref(vm, cvm_from_obj(p2));
+    cvm_decref(vm, cvm_from_obj(Pt));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_instance_and_type_cycles(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    CvmType *b_obj[1] = { vm->type_object };
+    CvmType *Node = make_test_class(vm, "Node", b_obj, 1);
+    CvmInstance *n1 = cvm_instance_new(vm, Node);
+    CvmInstance *n2 = cvm_instance_new(vm, Node);
+
+    CvmValue k_next = cvm_string_new(vm, "next", 4);
+    CvmValue k_inst = cvm_string_new(vm, "inst", 4);
+    assert(cvm_instance_set_slot(vm, n1, k_next, cvm_from_obj(n2), NULL, NULL));
+    assert(cvm_instance_set_slot(vm, n2, k_next, cvm_from_obj(n1), NULL, NULL));
+    /* Also create a type <-> instance cycle */
+    cvm_dict_set(vm, Node->dict, k_inst, cvm_from_obj(n1));
+
+    cvm_decref(vm, k_next);
+    cvm_decref(vm, k_inst);
+    cvm_decref(vm, cvm_from_obj(n1));
+    cvm_decref(vm, cvm_from_obj(n2));
+    cvm_decref(vm, cvm_from_obj(Node));
+
+    assert(cvm_live_objects(vm) > base_live);
+    uint64_t collected = cvm_gc_collect(vm);
+    assert(collected >= 3);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_split_table_dict_and_32b_view(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Verify 32-byte CvmDictView slab size */
+    static_assert(sizeof(CvmGCHead) + sizeof(CvmDictView) == 32, "CvmDictView must be 32 B");
+
+    CvmValue k_x = cvm_string_new(vm, "x", 1);
+    CvmValue k_y = cvm_string_new(vm, "y", 1);
+    CvmValue k_z = cvm_string_new(vm, "z", 1);
+    CvmValue keys_arr[2] = { k_x, k_y };
+
+    CvmDictKeys *shared = cvm_dict_keys_new_split(vm, keys_arr, 2);
+    assert(shared != NULL && shared->refcnt == 1);
+
+    CvmValue vals1[2] = { cvm_from_smi(10), cvm_from_smi(20) };
+    CvmValue vals2[2] = { cvm_from_smi(30), cvm_from_smi(40) };
+    CvmDict *d1 = cvm_dict_new_split(vm, shared, vals1);
+    CvmDict *d2 = cvm_dict_new_split(vm, shared, vals2);
+    assert(shared->refcnt == 3);
+    assert(d1->values != NULL && d2->values != NULL);
+    assert(d1->keys == d2->keys);
+
+    /* In-place update on existing key preserves split mode */
+    cvm_dict_set(vm, d1, k_x, cvm_from_smi(100));
+    assert(d1->values != NULL);
+    CvmValue out = CVM_UNBOUND;
+    assert(cvm_dict_get(d1, k_x, &out) && out == cvm_from_smi(100));
+    assert(cvm_dict_get(d2, k_x, &out) && out == cvm_from_smi(30));
+
+    /* Key mismatch triggers automatic split -> combined fallback on d1 only */
+    cvm_dict_set(vm, d1, k_z, cvm_from_smi(999));
+    assert(d1->values == NULL);
+    assert(d2->values != NULL);
+    assert(d1->count == 3);
+    assert(cvm_dict_get(d1, k_z, &out) && out == cvm_from_smi(999));
+
+    /* Deletion triggers automatic split -> combined fallback on d2 */
+    assert(cvm_dict_del(vm, d2, k_y));
+    assert(d2->values == NULL);
+    assert(d2->count == 1);
+    assert(!cvm_dict_get(d2, k_y, &out));
+
+    /* DictView iteration & mutation detection */
+    CvmDictView *kv = cvm_dict_view_new(vm, d1, CVM_DICT_VIEW_KEYS);
+    CvmValue it = cvm_get_iter(vm, cvm_from_obj(kv));
+    bool ex = false;
+    CvmValue first = cvm_iter_next(vm, it, &ex);
+    assert(!ex && cvm_val_equal(first, k_x));
+    cvm_decref(vm, first);
+
+    /* Mutate dict size during iteration -> RuntimeError */
+    cvm_dict_del(vm, d1, k_z);
+    CvmValue second = cvm_iter_next(vm, it, &ex);
+    assert(second == CVM_UNBOUND && vm->exc_pending);
+    assert(strcmp(vm->exc_type, "RuntimeError") == 0);
+    cvm_clear_exception(vm);
+
+    cvm_decref(vm, it);
+    cvm_decref(vm, cvm_from_obj(kv));
+
+    /* Cycle between dict and dict_view */
+    CvmDict *dc = cvm_dict_new(vm, 4);
+    CvmDictView *dvc = cvm_dict_view_new(vm, dc, CVM_DICT_VIEW_ITEMS);
+    cvm_dict_set(vm, dc, k_x, cvm_from_obj(dvc));
+    cvm_decref(vm, cvm_from_obj(dvc));
+    cvm_decref(vm, cvm_from_obj(dc));
+
+    cvm_dict_keys_decref(vm, shared);
+    cvm_decref(vm, cvm_from_obj(d1));
+    cvm_decref(vm, cvm_from_obj(d2));
+    cvm_decref(vm, k_x);
+    cvm_decref(vm, k_y);
+    cvm_decref(vm, k_z);
+
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_bigint_arithmetic_and_smi_norm(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* SMI max overflow -> CvmBigInt, then subtract 1 -> back to SMI */
+    CvmValue smax = cvm_from_smi(CVM_SMI_MAX);
+    CvmValue big1 = cvm_int_add(vm, smax, cvm_from_smi(1));
+    assert(cvm_is_obj(big1) && cvm_as_obj(big1)->kind == CVM_OBJ_BIGINT);
+    CvmValue back1 = cvm_int_sub(vm, big1, cvm_from_smi(1));
+    assert(cvm_is_smi(back1) && back1 == smax);
+
+    /* SMI min underflow -> CvmBigInt, then add 1 -> back to SMI */
+    CvmValue smin = cvm_from_smi(CVM_SMI_MIN);
+    CvmValue big2 = cvm_int_sub(vm, smin, cvm_from_smi(1));
+    assert(cvm_is_obj(big2) && cvm_as_obj(big2)->kind == CVM_OBJ_BIGINT);
+    CvmValue back2 = cvm_int_add(vm, big2, cvm_from_smi(1));
+    assert(cvm_is_smi(back2) && back2 == smin);
+
+    /* Hash consistency between CvmBigInt and CvmInt64 for int64-range values */
+    CvmValue i64 = cvm_int_from_i64(vm, CVM_SMI_MAX + 1);
+    assert(cvm_val_hash(big1) == cvm_val_hash(i64));
+    assert(cvm_val_equal(big1, i64));
+    cvm_decref(vm, i64);
+
+    /* 2**100, divmod, pow(..., mod), from_str / to_str */
+    CvmValue p100 = cvm_int_lshift(vm, cvm_from_smi(1), cvm_from_smi(100));
+    CvmValue s100 = cvm_bigint_to_str(vm, p100, 10);
+    CvmValue expected = cvm_string_new(vm, "1267650600228229401496703205376", 31);
+    assert(cvm_val_equal(s100, expected));
+    CvmValue parsed = cvm_bigint_from_str(vm, "1267650600228229401496703205376", 31, 10);
+    assert(cvm_int_cmp(p100, parsed) == 0);
+
+    /* Python negative floor division & modulo */
+    CvmValue q = CVM_UNBOUND, r = CVM_UNBOUND;
+    assert(cvm_int_divmod(vm, cvm_from_smi(-7), cvm_from_smi(3), &q, &r));
+    assert(q == cvm_from_smi(-3) && r == cvm_from_smi(2));
+
+    /* 3-arg modular exponentiation */
+    CvmValue mp = cvm_int_pow(vm, cvm_from_smi(2), cvm_from_smi(100), cvm_from_smi(1000000007));
+    assert(mp == cvm_from_smi(976371285));
+
+    cvm_decref(vm, mp);
+    cvm_decref(vm, parsed);
+    cvm_decref(vm, expected);
+    cvm_decref(vm, s100);
+    cvm_decref(vm, p100);
+    cvm_decref(vm, big1);
+    cvm_decref(vm, big2);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_set_and_frozenset_cycles_and_hash(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    CvmSet *fs1 = cvm_set_new(vm, 4, true);
+    CvmSet *fs2 = cvm_set_new(vm, 4, true);
+    cvm_set_add(vm, fs1, cvm_from_smi(1));
+    cvm_set_add(vm, fs1, cvm_from_smi(2));
+    cvm_set_add(vm, fs2, cvm_from_smi(2));
+    cvm_set_add(vm, fs2, cvm_from_smi(1));
+    assert(cvm_set_equal(fs1, fs2));
+    assert(cvm_val_hash(cvm_from_obj(fs1)) == cvm_val_hash(cvm_from_obj(fs2)));
+
+    /* Use frozenset as dict key */
+    CvmDict *d = cvm_dict_new(vm, 4);
+    cvm_dict_set(vm, d, cvm_from_obj(fs1), cvm_from_smi(42));
+    CvmValue out = CVM_UNBOUND;
+    assert(cvm_dict_get(d, cvm_from_obj(fs2), &out) && out == cvm_from_smi(42));
+
+    /* GC cycle: set -> tuple -> list -> set */
+    CvmSet *sc = cvm_set_new(vm, 4, false);
+    CvmList *lc = cvm_list_new(vm, 2);
+    cvm_list_append(vm, lc, cvm_from_obj(sc));
+    CvmDict *dc = cvm_dict_new(vm, 4);
+    cvm_dict_set(vm, dc, cvm_from_obj(fs1), cvm_from_obj(lc));
+    cvm_decref(vm, cvm_from_obj(dc));
+    cvm_decref(vm, cvm_from_obj(lc));
+    cvm_decref(vm, cvm_from_obj(sc));
+
+    cvm_decref(vm, cvm_from_obj(d));
+    cvm_decref(vm, cvm_from_obj(fs1));
+    cvm_decref(vm, cvm_from_obj(fs2));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_cell_closure_cycles(CvmVM *vm) {
+    assert(sizeof(CvmGCHead) + sizeof(CvmCell) == 32);
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Create cycle: cell -> func -> closure(tuple) -> cell */
+    CvmCell *cell = cvm_cell_new(vm, CVM_UNBOUND);
+    CvmTuple *clos = cvm_tuple_new(vm, 1);
+    cvm_incref(cvm_from_obj(cell));
+    clos->items[0] = cvm_from_obj(cell);
+
+    CvmValue name = cvm_string_new(vm, "rec_fn", 6);
+    CvmCodeObject *co = cvm_code_new(vm, NULL, 0, 0, 0, 0, 0, 0, 0, 16, 1, 0, name);
+    CvmFunc *fn = cvm_func_new_ex(vm, co, vm->globals, name, NULL, NULL, clos, NULL);
+    cvm_decref(vm, cvm_from_obj(co));
+    cvm_decref(vm, name);
+
+    /* Close the cycle: cell->val = fn */
+    cvm_incref(cvm_from_obj(fn));
+    cell->val = cvm_from_obj(fn);
+
+    cvm_decref(vm, cvm_from_obj(clos));
+    cvm_decref(vm, cvm_from_obj(fn));
+    cvm_decref(vm, cvm_from_obj(cell));
+
+    uint64_t freed = cvm_gc_collect(vm);
+    assert(freed >= 3);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_generator_frame_pool_and_cleanup(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Build bytecode for a simple 2-yield generator:
+     *   0: LOAD_CONST 0 (10)
+     *   1: YIELD_VALUE
+     *   2: POP_TOP
+     *   3: LOAD_CONST 1 (20)
+     *   4: YIELD_VALUE
+     *   5: POP_TOP
+     *   6: LOAD_CONST 2 (99)
+     *   7: RETURN
+     */
+    uint32_t bc[8] = {
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 0U,
+        ((uint32_t)CVM_OP_YIELD_VALUE << 24),
+        ((uint32_t)CVM_OP_POP_TOP << 24),
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 1U,
+        ((uint32_t)CVM_OP_YIELD_VALUE << 24),
+        ((uint32_t)CVM_OP_POP_TOP << 24),
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 2U,
+        ((uint32_t)CVM_OP_RETURN << 24),
+    };
+    CvmValue gname = cvm_string_new(vm, "gen_fn", 6);
+    CvmCodeObject *co = cvm_code_new(vm, bc, 8, 3, 0, 0, 0, 1, 0, 16, 1, CVM_CO_GENERATOR, gname);
+    cvm_code_set_const(vm, co, 0, cvm_from_smi(10));
+    cvm_code_set_const(vm, co, 1, cvm_from_smi(20));
+    cvm_code_set_const(vm, co, 2, cvm_from_smi(99));
+    CvmFunc *fn = cvm_func_new(vm, co, vm->globals, gname);
+    cvm_decref(vm, cvm_from_obj(co));
+    cvm_decref(vm, gname);
+
+    /* 1. Suspended & abandoned generator: verify frame_buf returns to pool on dealloc. */
+    CvmValue g1_v = cvm_call_value(vm, cvm_from_obj(fn), NULL, 0, NULL);
+    assert(cvm_is_obj(g1_v) && cvm_as_obj(g1_v)->kind == CVM_OBJ_GEN);
+    CvmGenerator *g1 = (CvmGenerator *)cvm_as_obj(g1_v);
+    bool ex = false;
+    CvmValue y1 = cvm_gen_send(vm, g1, CVM_NONE, &ex);
+    assert(!ex && cvm_is_smi(y1) && cvm_as_smi(y1) == 10);
+    assert(g1->state == CVM_GEN_SUSPENDED);
+    cvm_decref(vm, g1_v);
+    assert(vm->gen_buf_pool_len >= 1);
+
+    /* 2. Closed generator reuses pooled frame_buf, then closes cleanly. */
+    CvmValue g2_v = cvm_call_value(vm, cvm_from_obj(fn), NULL, 0, NULL);
+    CvmGenerator *g2 = (CvmGenerator *)cvm_as_obj(g2_v);
+    CvmValue y2 = cvm_gen_send(vm, g2, CVM_NONE, &ex);
+    assert(!ex && cvm_as_smi(y2) == 10);
+    assert(cvm_gen_close(vm, g2));
+    assert(g2->state == CVM_GEN_CLOSED);
+    cvm_decref(vm, g2_v);
+
+    /* 3. Exhausted generator raises StopIteration with .value == 99. */
+    CvmValue g3_v = cvm_call_value(vm, cvm_from_obj(fn), NULL, 0, NULL);
+    CvmGenerator *g3 = (CvmGenerator *)cvm_as_obj(g3_v);
+    assert(cvm_as_smi(cvm_gen_send(vm, g3, CVM_NONE, NULL)) == 10);
+    assert(cvm_as_smi(cvm_gen_send(vm, g3, CVM_NONE, NULL)) == 20);
+    CvmValue done = cvm_gen_send(vm, g3, CVM_NONE, NULL);
+    assert(done == CVM_UNBOUND && vm->exc_pending);
+    assert(cvm_is_obj(vm->exc_val) && cvm_as_obj(vm->exc_val)->kind == CVM_OBJ_EXC);
+    CvmException *si = (CvmException *)cvm_as_obj(vm->exc_val);
+    assert(si->exc_type == vm->type_stop_iteration);
+    assert(cvm_is_smi(si->stop_val) && cvm_as_smi(si->stop_val) == 99);
+    cvm_clear_exception(vm);
+    cvm_decref(vm, g3_v);
+
+    /* 4. Generator self-reference cycle in frame_buf collected by GC. */
+    CvmValue g4_v = cvm_call_value(vm, cvm_from_obj(fn), NULL, 0, NULL);
+    CvmGenerator *g4 = (CvmGenerator *)cvm_as_obj(g4_v);
+    cvm_incref(g4_v);
+    g4->frame_buf[0] = g4_v;
+    cvm_decref(vm, g4_v);
+
+    cvm_decref(vm, cvm_from_obj(fn));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -95,6 +545,15 @@ int main(void) {
     test_slab_size_classes(&vm);
     test_gc_cycles(&vm);
     test_go_proxy_deferred_handles(&vm);
+    test_type_c3_mro_and_version_propagation(&vm);
+    test_weak_subclass_unregistration(&vm);
+    test_shape_transitions_and_fused_bundles(&vm);
+    test_instance_and_type_cycles(&vm);
+    test_split_table_dict_and_32b_view(&vm);
+    test_bigint_arithmetic_and_smi_norm(&vm);
+    test_set_and_frozenset_cycles_and_hash(&vm);
+    test_cell_closure_cycles(&vm);
+    test_generator_frame_pool_and_cleanup(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);
