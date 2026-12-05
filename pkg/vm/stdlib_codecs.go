@@ -52,17 +52,241 @@ func initCodecInfoType() {
 	})
 }
 
-func makeCodecInfo(name string, encFn, decFn val.Value) val.Value {
+func raiseCodecError(ctx *val.ExecContext, err error, isEncode bool) {
+	if err == nil {
+		return
+	}
+	if detail, ok := err.(*val.UnicodeEncodeDetail); ok {
+		val.RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+		return
+	}
+	if detail, ok := err.(*val.UnicodeDecodeDetail); ok {
+		val.RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
+		return
+	}
+	msg := err.Error()
+	switch {
+	case strings.HasPrefix(msg, "LookupError: "):
+		ctx.Raise(val.NewException(val.LookupErrorType, strings.TrimPrefix(msg, "LookupError: ")))
+	case strings.HasPrefix(msg, "UnicodeDecodeError: "):
+		ctx.Raise(val.NewException(val.UnicodeDecodeErrorType, strings.TrimPrefix(msg, "UnicodeDecodeError: ")))
+	case strings.HasPrefix(msg, "UnicodeEncodeError: "):
+		ctx.Raise(val.NewException(val.UnicodeEncodeErrorType, strings.TrimPrefix(msg, "UnicodeEncodeError: ")))
+	case strings.HasPrefix(msg, "UnicodeError: "):
+		ctx.Raise(val.NewException(val.UnicodeErrorType, strings.TrimPrefix(msg, "UnicodeError: ")))
+	default:
+		if isEncode {
+			ctx.Raise(val.NewException(val.UnicodeEncodeErrorType, msg))
+		} else {
+			ctx.Raise(val.NewException(val.UnicodeDecodeErrorType, msg))
+		}
+	}
+}
+
+func codecExtractBytes(ctx *val.ExecContext, v val.Value) ([]byte, bool) {
+	switch {
+	case v.IsBytes():
+		return v.AsBytes().Data, true
+	case v.IsByteArray():
+		return v.AsByteArray().Data, true
+	case v.IsMemoryView():
+		var buf val.PyBuffer
+		if err := v.AsMemoryView().GetBuffer(ctx, &buf, val.PyBUF_SIMPLE); err != nil {
+			ctx.Raise(val.NewException(val.TypeErrorType, err.Error()))
+			return nil, false
+		}
+		out := append([]byte(nil), buf.Buf...)
+		v.AsMemoryView().ReleaseBuffer(&buf)
+		return out, true
+	default:
+		ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+		return nil, false
+	}
+}
+
+func codecErrorsArg(args []val.Value, kwnames []val.Value, posIdx int) string {
+	pa := posArgs(args, kwnames)
+	if len(pa) > posIdx && pa[posIdx].IsAnyString() {
+		return pa[posIdx].AsString()
+	}
+	if v, ok := kwArg(args, kwnames, "errors"); ok && v.IsAnyString() {
+		return v.AsString()
+	}
+	return "strict"
+}
+
+func makeCodecEncodeFunc(codecName string) val.Value {
+	return val.NewBuiltinFuncVal(codecName+"_encode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 || !pa[0].IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "encode() argument 1 must be str"))
+			return val.NoneVal()
+		}
+		s := pa[0].AsString()
+		errs := codecErrorsArg(args, kwnames, 1)
+		b, err := val.EncodeStringToBytes(s, codecName, errs)
+		if err != nil {
+			raiseCodecError(ctx, err, true)
+			return val.NoneVal()
+		}
+		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(utf8.RuneCountInString(s))))
+	})
+}
+
+func makeCodecDecodeFunc(codecName string) val.Value {
+	return val.NewBuiltinFuncVal(codecName+"_decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "decode() missing required argument"))
+			return val.NoneVal()
+		}
+		b, ok := codecExtractBytes(ctx, pa[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		errs := codecErrorsArg(args, kwnames, 1)
+		s, err := val.DecodeBytesWithErrors(b, codecName, errs)
+		if err != nil {
+			raiseCodecError(ctx, err, false)
+			return val.NoneVal()
+		}
+		return val.NewTupleVal(val.NewStringVal(s), val.Int64Val(int64(len(b))))
+	})
+}
+
+func makeIncrementalEncoderType(codecName string) *val.PyType {
+	t := val.MustNewType("IncrementalEncoder", []*val.PyType{val.ObjectType}, nil)
+	t.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsInstance() {
+			return val.NoneVal()
+		}
+		errs := codecErrorsArg(args, kwnames, 1)
+		args[0].AsInstance().SetAttr(val.InternString("errors"), val.NewStringVal(errs))
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("encode"), val.NewBuiltinFuncVal("encode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 2 || !pa[1].IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "encode() argument must be str"))
+			return val.NoneVal()
+		}
+		errs := "strict"
+		if pa[0].IsInstance() {
+			if ev, ok := pa[0].AsInstance().GetAttr(val.InternString("errors")); ok && ev.IsAnyString() {
+				errs = ev.AsString()
+			}
+		}
+		b, err := val.EncodeStringToBytes(pa[1].AsString(), codecName, errs)
+		if err != nil {
+			raiseCodecError(ctx, err, true)
+			return val.NoneVal()
+		}
+		return val.NewBytesVal(b)
+	}))
+	t.Dict.Set(val.InternString("reset"), val.NewBuiltinFuncVal("reset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("getstate"), val.NewBuiltinFuncVal("getstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.Int64Val(0)
+	}))
+	t.Dict.Set(val.InternString("setstate"), val.NewBuiltinFuncVal("setstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+	t.InvalidateVersion()
+	return t
+}
+
+func makeIncrementalDecoderType(codecName string) *val.PyType {
+	t := val.MustNewType("IncrementalDecoder", []*val.PyType{val.ObjectType}, nil)
+	t.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsInstance() {
+			return val.NoneVal()
+		}
+		errs := codecErrorsArg(args, kwnames, 1)
+		inst := args[0].AsInstance()
+		inst.SetAttr(val.InternString("errors"), val.NewStringVal(errs))
+		inst.SetAttr(val.InternString("_buffer"), val.NewBytesVal(nil))
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("decode"), val.NewBuiltinFuncVal("decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "decode() missing required argument"))
+			return val.NoneVal()
+		}
+		b, ok := codecExtractBytes(ctx, pa[1])
+		if !ok {
+			return val.NoneVal()
+		}
+		errs := "strict"
+		var buf []byte
+		if pa[0].IsInstance() {
+			inst := pa[0].AsInstance()
+			if ev, ok := inst.GetAttr(val.InternString("errors")); ok && ev.IsAnyString() {
+				errs = ev.AsString()
+			}
+			if bv, ok := inst.GetAttr(val.InternString("_buffer")); ok && bv.IsBytes() {
+				buf = bv.AsBytes().Data
+			}
+		}
+		data := b
+		if len(buf) > 0 {
+			data = make([]byte, len(buf)+len(b))
+			copy(data, buf)
+			copy(data[len(buf):], b)
+		}
+		if pa[0].IsInstance() {
+			pa[0].AsInstance().SetAttr(val.InternString("_buffer"), val.NewBytesVal(nil))
+		}
+		s, err := val.DecodeBytesWithErrors(data, codecName, errs)
+		if err != nil {
+			raiseCodecError(ctx, err, false)
+			return val.NoneVal()
+		}
+		return val.NewStringVal(s)
+	}))
+	t.Dict.Set(val.InternString("reset"), val.NewBuiltinFuncVal("reset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) >= 1 && args[0].IsInstance() {
+			args[0].AsInstance().SetAttr(val.InternString("_buffer"), val.NewBytesVal(nil))
+		}
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("getstate"), val.NewBuiltinFuncVal("getstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) >= 1 && args[0].IsInstance() {
+			if bv, ok := args[0].AsInstance().GetAttr(val.InternString("_buffer")); ok && bv.IsBytes() {
+				return val.NewTupleVal(bv, val.Int64Val(0))
+			}
+		}
+		return val.NewTupleVal(val.NewBytesVal(nil), val.Int64Val(0))
+	}))
+	t.Dict.Set(val.InternString("setstate"), val.NewBuiltinFuncVal("setstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) >= 2 && args[0].IsInstance() && args[1].IsTuple() {
+			items := args[1].AsTuple().Items
+			if len(items) >= 1 && items[0].IsBytes() {
+				args[0].AsInstance().SetAttr(val.InternString("_buffer"), items[0])
+			}
+		}
+		return val.NoneVal()
+	}))
+	t.InvalidateVersion()
+	return t
+}
+
+func makeCodecInfoForName(modName, codecInfoName string) val.Value {
 	initCodecInfoType()
+	encFn := makeCodecEncodeFunc(modName)
+	decFn := makeCodecDecodeFunc(modName)
+	incEnc := makeIncrementalEncoderType(modName)
+	incDec := makeIncrementalDecoderType(modName)
 	v := val.NewInstanceOfType(codecInfoType)
 	inst := v.AsInstance()
-	inst.SetAttr(val.InternString("name"), val.NewStringVal(name))
+	inst.SetAttr(val.InternString("name"), val.NewStringVal(codecInfoName))
 	inst.SetAttr(val.InternString("encode"), encFn)
 	inst.SetAttr(val.InternString("decode"), decFn)
 	inst.SetAttr(val.InternString("streamreader"), val.NoneVal())
 	inst.SetAttr(val.InternString("streamwriter"), val.NoneVal())
-	inst.SetAttr(val.InternString("incrementalencoder"), val.NoneVal())
-	inst.SetAttr(val.InternString("incrementaldecoder"), val.NoneVal())
+	inst.SetAttr(val.InternString("incrementalencoder"), val.TypeVal(incEnc))
+	inst.SetAttr(val.InternString("incrementaldecoder"), val.TypeVal(incDec))
 	return v
 }
 
@@ -113,26 +337,11 @@ func (e *Engine) createCodecsModule() val.Value {
 			}
 		}
 
-		switch norm {
-		case "utf_8", "utf8", "u8":
-			utf8Enc, _ := mod.Dict.Get(val.InternString("utf_8_encode"))
-			utf8Dec, _ := mod.Dict.Get(val.InternString("utf_8_decode"))
-			return makeCodecInfo("utf-8", utf8Enc, utf8Dec)
-		case "ascii", "us_ascii", "646":
-			asciiEnc, _ := mod.Dict.Get(val.InternString("ascii_encode"))
-			asciiDec, _ := mod.Dict.Get(val.InternString("ascii_decode"))
-			return makeCodecInfo("ascii", asciiEnc, asciiDec)
-		case "latin_1", "latin1", "iso_8859_1", "8859", "cp819":
-			latinEnc, _ := mod.Dict.Get(val.InternString("latin_1_encode"))
-			latinDec, _ := mod.Dict.Get(val.InternString("latin_1_decode"))
-			return makeCodecInfo("latin-1", latinEnc, latinDec)
-		case "raw_unicode_escape":
-			rawEnc, _ := mod.Dict.Get(val.InternString("raw_unicode_escape_encode"))
-			rawDec, _ := mod.Dict.Get(val.InternString("raw_unicode_escape_decode"))
-			return makeCodecInfo("raw-unicode-escape", rawEnc, rawDec)
+		if modName, codecInfoName, ok := val.CanonicalCodecName(enc); ok {
+			return makeCodecInfoForName(modName, codecInfoName)
 		}
 
-		ctx.Raise(val.NewException(val.LookupErrorType, "unknown encoding:"+enc))
+		ctx.Raise(val.NewException(val.LookupErrorType, "unknown encoding: "+enc))
 		return val.NoneVal()
 	}))
 

@@ -70,6 +70,34 @@ func (e *Engine) createUnicodedataModule() val.Value {
 		}
 		return val.InternString(unicodedata.Category(r))
 	})
+	def("bidirectional", func(ctx *val.ExecContext, args []val.Value) val.Value {
+		r, ok := unicodedataChar(ctx, "bidirectional", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.InternString(unicodedata.Bidirectional(r))
+	})
+	def("combining", func(ctx *val.ExecContext, args []val.Value) val.Value {
+		r, ok := unicodedataChar(ctx, "combining", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.Int64Val(int64(unicodedata.Combining(r)))
+	})
+	def("mirrored", func(ctx *val.ExecContext, args []val.Value) val.Value {
+		r, ok := unicodedataChar(ctx, "mirrored", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.Int64Val(int64(unicodedata.Mirrored(r)))
+	})
+	def("decomposition", func(ctx *val.ExecContext, args []val.Value) val.Value {
+		r, ok := unicodedataChar(ctx, "decomposition", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.NewStringVal(unicodedata.Decomposition(r))
+	})
 	numeric := func(fn string) func(ctx *val.ExecContext, args []val.Value) val.Value {
 		return func(ctx *val.ExecContext, args []val.Value) val.Value {
 			r, ok := unicodedataChar(ctx, fn, args, 0)

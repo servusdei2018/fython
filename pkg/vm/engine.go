@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -646,30 +647,105 @@ func boolToInt64(b bool) int64 {
 	return 0
 }
 
+var (
+	sysFlagsTypeOnce sync.Once
+	sysFlagsType     *val.PyType
+)
+
+var sysFlagsSeqNames = [...]string{
+	"debug",
+	"inspect",
+	"interactive",
+	"optimize",
+	"dont_write_bytecode",
+	"no_user_site",
+	"no_site",
+	"ignore_environment",
+	"verbose",
+	"bytes_warning",
+	"quiet",
+	"hash_randomization",
+	"isolated",
+	"dev_mode",
+	"utf8_mode",
+	"warn_default_encoding",
+	"safe_path",
+	"int_max_str_digits",
+}
+
+func initSysFlagsType() {
+	sysFlagsTypeOnce.Do(func() {
+		t := val.MustNewType("flags", []*val.PyType{val.TupleType}, nil)
+		t.Dict.Set(val.InternString("__module__"), val.InternString("sys"))
+		t.Dict.Set(val.InternString("n_sequence_fields"), val.Int64Val(int64(len(sysFlagsSeqNames))))
+		t.Dict.Set(val.InternString("n_fields"), val.Int64Val(22))
+		t.Dict.Set(val.InternString("n_unnamed_fields"), val.Int64Val(0))
+		t.Slots.TpRepr = func(ctx *val.ExecContext, o val.Value) val.Value {
+			items := o.AsTuple().Items
+			var b strings.Builder
+			b.WriteString("sys.flags(")
+			for i, name := range sysFlagsSeqNames {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(name)
+				b.WriteByte('=')
+				if i < len(items) {
+					b.WriteString(val.PyRepr(ctx, items[i]))
+				} else {
+					b.WriteString("0")
+				}
+			}
+			b.WriteByte(')')
+			return val.NewStringVal(b.String())
+		}
+		t.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 || !args[0].IsTuple() {
+				return val.NewStringVal("sys.flags()")
+			}
+			return t.Slots.TpRepr(ctx, args[0])
+		}))
+		t.InvalidateVersion()
+		sysFlagsType = t
+	})
+}
+
 func newSysFlags(eff RuntimeConfig) val.Value {
-	flags := val.NewInstanceOfType(val.ObjectType)
-	inst := flags.AsInstance()
-	set := func(name string, v val.Value) { inst.SetAttr(val.InternString(name), v) }
-	set("debug", val.Int64Val(0))
-	set("inspect", val.Int64Val(boolToInt64(eff.Interactive)))
-	set("interactive", val.Int64Val(boolToInt64(eff.Interactive)))
-	set("optimize", val.Int64Val(int64(eff.Optimize)))
-	set("dont_write_bytecode", val.Int64Val(boolToInt64(eff.DontWriteBytecode)))
-	set("no_user_site", val.Int64Val(boolToInt64(eff.NoUserSite)))
-	set("no_site", val.Int64Val(boolToInt64(eff.NoSite)))
-	set("ignore_environment", val.Int64Val(boolToInt64(eff.IgnoreEnv)))
-	set("verbose", val.Int64Val(0))
-	set("bytes_warning", val.Int64Val(0))
-	set("quiet", val.Int64Val(boolToInt64(eff.Quiet)))
-	set("hash_randomization", val.Int64Val(1))
-	set("isolated", val.Int64Val(boolToInt64(eff.Isolated)))
-	set("dev_mode", val.BoolVal(false))
-	set("utf8_mode", val.Int64Val(1))
-	set("warn_default_encoding", val.Int64Val(0))
-	set("safe_path", val.BoolVal(eff.Isolated))
-	set("context_aware_warnings", val.Int64Val(0))
-	set("unbuffered", val.Int64Val(boolToInt64(eff.Unbuffered)))
-	return flags
+	initSysFlagsType()
+	seqVals := []val.Value{
+		val.Int64Val(0), // debug
+		val.Int64Val(boolToInt64(eff.Interactive)),       // inspect
+		val.Int64Val(boolToInt64(eff.Interactive)),       // interactive
+		val.Int64Val(int64(eff.Optimize)),                // optimize
+		val.Int64Val(boolToInt64(eff.DontWriteBytecode)), // dont_write_bytecode
+		val.Int64Val(boolToInt64(eff.NoUserSite)),        // no_user_site
+		val.Int64Val(boolToInt64(eff.NoSite)),            // no_site
+		val.Int64Val(boolToInt64(eff.IgnoreEnv)),         // ignore_environment
+		val.Int64Val(0),                                  // verbose
+		val.Int64Val(0),                                  // bytes_warning
+		val.Int64Val(boolToInt64(eff.Quiet)),             // quiet
+		val.Int64Val(1),                                  // hash_randomization
+		val.Int64Val(boolToInt64(eff.Isolated)),          // isolated
+		val.BoolVal(false),                               // dev_mode
+		val.Int64Val(1),                                  // utf8_mode
+		val.Int64Val(0),                                  // warn_default_encoding
+		val.BoolVal(eff.Isolated),                        // safe_path
+		val.Int64Val(4300),                               // int_max_str_digits
+	}
+	tupVal := val.NewTupleVal(seqVals...)
+	tup := tupVal.AsTuple()
+	tup.Header.Type = sysFlagsType
+	tup.Attrs = val.NewDictVal(24).AsDict()
+	for i, name := range sysFlagsSeqNames {
+		tup.Attrs.Set(val.InternString(name), seqVals[i])
+	}
+	// Non-sequence fields matching CPython 3.15.2 sys.flags.
+	tup.Attrs.Set(val.InternString("gil"), val.Int64Val(1))
+	tup.Attrs.Set(val.InternString("thread_inherit_context"), val.Int64Val(0))
+	tup.Attrs.Set(val.InternString("context_aware_warnings"), val.Int64Val(0))
+	tup.Attrs.Set(val.InternString("lazy_imports"), val.Int64Val(-1))
+	tup.Attrs.Set(val.InternString("unbuffered"), val.Int64Val(boolToInt64(eff.Unbuffered)))
+	return tupVal
 }
 
 func (e *Engine) sysPrefix() (string, string) {

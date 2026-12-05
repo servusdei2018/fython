@@ -2739,7 +2739,7 @@ func LoadMethodNoBind(ctx *ExecContext, obj, name Value) (Value, Value) {
 		switch obj.Kind() {
 		case KindInstance, KindInt64, KindBigInt, KindFloat64, KindComplex, KindBool, KindNone,
 			KindString, KindInlineStr, KindBytes, KindByteArray, KindList, KindTuple,
-			KindDict, KindSet, KindSlice, KindRange:
+			KindDict, KindSet, KindSlice, KindRange, KindHeapRange:
 			if interned == strClass {
 				return UnboundVal(), TypeVal(tp)
 			}

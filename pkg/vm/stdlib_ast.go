@@ -928,34 +928,52 @@ func unmangleCodeObject(co *CodeObject) {
 	if co == nil {
 		return
 	}
+	if co.Name != "" {
+		co.Name = pyast.DecodeSynthIdent(co.Name)
+	}
+	if co.QualName != "" {
+		co.QualName = pyast.DecodeSynthIdent(co.QualName)
+	}
 	for i, v := range co.VarNames {
+		if !v.IsAnyString() {
+			continue
+		}
 		s := v.AsString()
-		if strings.HasPrefix(s, pyast.SynthAtPrefix) {
+		if pyast.IsSynthIdent(s) {
 			co.VarNames[i] = val.InternString(pyast.DecodeSynthIdent(s))
 		}
 	}
 	for i, v := range co.ParamNames {
+		if !v.IsAnyString() {
+			continue
+		}
 		s := v.AsString()
-		if strings.HasPrefix(s, pyast.SynthAtPrefix) {
+		if pyast.IsSynthIdent(s) {
 			co.ParamNames[i] = val.InternString(pyast.DecodeSynthIdent(s))
 		}
 	}
 	for i, v := range co.FreeVars {
+		if !v.IsAnyString() {
+			continue
+		}
 		s := v.AsString()
-		if strings.HasPrefix(s, pyast.SynthAtPrefix) {
+		if pyast.IsSynthIdent(s) {
 			co.FreeVars[i] = val.InternString(pyast.DecodeSynthIdent(s))
 		}
 	}
 	for i, v := range co.CellVars {
+		if !v.IsAnyString() {
+			continue
+		}
 		s := v.AsString()
-		if strings.HasPrefix(s, pyast.SynthAtPrefix) {
+		if pyast.IsSynthIdent(s) {
 			co.CellVars[i] = val.InternString(pyast.DecodeSynthIdent(s))
 		}
 	}
 	for i, c := range co.Consts {
 		if c.IsAnyString() {
 			s := c.AsString()
-			if strings.HasPrefix(s, pyast.SynthAtPrefix) {
+			if pyast.IsSynthIdent(s) {
 				co.Consts[i] = val.InternString(pyast.DecodeSynthIdent(s))
 			}
 		} else if c.Kind() == val.KindCode {

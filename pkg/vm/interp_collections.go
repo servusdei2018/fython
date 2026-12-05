@@ -476,9 +476,9 @@ func (vm *VM) opUnpackSequence(st *loopState, inst uint32, ip, sp int) (int, int
 	seq := stack[sp]
 	var items []val.Value
 	switch {
-	case seq.IsTuple():
+	case seq.IsTuple() && seq.Type() == val.TupleType:
 		items = seq.AsTuple().Items
-	case seq.IsList():
+	case seq.IsList() && seq.Type() == val.ListType:
 		items = seq.AsList().Items
 	case seq.IsAnyString():
 		r := val.StringValRunes(seq)
@@ -959,6 +959,19 @@ func (vm *VM) opListExtend(st *loopState, inst uint32, ip, sp int) (int, int, lo
 				lst.Items = lst.Items[:base+added]
 				for i := range added {
 					lst.Items[base+i] = val.Int64Val(start + int64(i))
+				}
+			}
+		case iterVal.IsHeapRange():
+			r := iterVal.AsHeapRange()
+			if n, ok := val.RangeLen(r.Start, r.Stop, r.Step); ok && n > 0 {
+				added = n
+				base := len(lst.Items)
+				lst.Items = appendListGrown(lst.Items, added)
+				lst.Items = lst.Items[:base+added]
+				cur := r.Start
+				for i := range added {
+					lst.Items[base+i] = val.Int64Val(cur)
+					cur += r.Step
 				}
 			}
 		default:

@@ -463,7 +463,7 @@ func (vm *VM) isMatchSequence(subject val.Value) bool {
 	if subject.IsDict() {
 		return false
 	}
-	if subject.IsList() || subject.IsTuple() || subject.IsRange() || subject.IsMemoryView() {
+	if subject.IsList() || subject.IsTuple() || subject.IsRange() || subject.IsHeapRange() || subject.IsMemoryView() {
 		return true
 	}
 	if tp == DequeType || (arrayType != nil && tp == arrayType) {

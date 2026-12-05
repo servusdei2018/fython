@@ -2508,14 +2508,16 @@ func (vm *VM) opCallBuiltinFast(st *loopState, inst uint32, ip, sp int) (int, in
 			case val.BuiltinFastLen:
 				if argc == 1 {
 					arg := stack[newBase]
+					// Exact built-in containers only; subclasses must fall
+					// through to honour an overridden __len__.
 					switch {
-					case arg.IsList():
+					case arg.IsList() && arg.Type() == val.ListType:
 						stack[retSP] = val.Int64Val(int64(len(arg.AsList().Items)))
 						return ip + 1, retSP + 1, ctlNext
-					case arg.IsTuple():
+					case arg.IsTuple() && arg.Type() == val.TupleType:
 						stack[retSP] = val.Int64Val(int64(len(arg.AsTuple().Items)))
 						return ip + 1, retSP + 1, ctlNext
-					case arg.IsDict():
+					case arg.IsDict() && arg.Type() == val.DictType:
 						stack[retSP] = val.Int64Val(int64(arg.AsDict().Len()))
 						return ip + 1, retSP + 1, ctlNext
 					case val.IsInlineStrASCII(arg):

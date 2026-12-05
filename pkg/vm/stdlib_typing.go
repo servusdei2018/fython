@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"unsafe"
@@ -875,6 +876,107 @@ func installUnionMethods() {
 		}
 		return makeUnion([]val.Value{args[1], args[0]})
 	}))
+	unionSubscript := func(ctx *val.ExecContext, obj, item val.Value) val.Value {
+		u := asUnion(obj)
+		params := collectTypeParams(ctx, u.Args)
+		if len(params) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'types.UnionType' object is not subscriptable"))
+			return val.NoneVal()
+		}
+		var subs []val.Value
+		if item.IsTuple() {
+			subs = item.AsTuple().Items
+		} else {
+			subs = []val.Value{item}
+		}
+		if len(subs) != len(params) {
+			ctx.Raise(val.NewException(val.TypeErrorType, fmt.Sprintf("Too %s arguments for %s; actual %d, expected %d",
+				func() string {
+					if len(subs) > len(params) {
+						return "many"
+					}
+					return "few"
+				}(), unionRepr(ctx, u.Args), len(subs), len(params))))
+			return val.NoneVal()
+		}
+		var substVal func(v val.Value) val.Value
+		substVal = func(v val.Value) val.Value {
+			for i, p := range params {
+				if v == p {
+					return subs[i]
+				}
+			}
+			if v.HeaderPtr() != nil && v.Kind() == val.KindNative {
+				if v.Type() == UnionType {
+					subU := asUnion(v)
+					subParams := collectTypeParams(ctx, subU.Args)
+					if len(subParams) > 0 {
+						newSubArgs := make([]val.Value, len(subU.Args))
+						for i, a := range subU.Args {
+							newSubArgs[i] = substVal(a)
+						}
+						return makeUnion(newSubArgs)
+					}
+				} else if v.Type() == GenericAliasType || val.IsSubclass(v.Type(), GenericAliasType) {
+					subGA := asGenericAlias(v)
+					subParams := collectTypeParams(ctx, subGA.Args)
+					if len(subParams) > 0 {
+						newSubArgs := make([]val.Value, len(subGA.Args))
+						for i, a := range subGA.Args {
+							newSubArgs[i] = substVal(a)
+						}
+						return newGenericAliasWithCls(v.Type(), subGA.Origin, newSubArgs)
+					}
+				}
+			}
+			// Handle Python-level generic aliases (e.g. typing._GenericAlias)
+			// that expose __parameters__ and support subscripting.
+			if v.IsInstance() {
+				subParamsVal := val.GetAttrCtx(ctx, v, nameParameters)
+				if ctx.HasException() {
+					ctx.ClearException()
+				} else if subParamsVal.IsTuple() && len(subParamsVal.AsTuple().Items) > 0 {
+					spItems := subParamsVal.AsTuple().Items
+					mapped := make([]val.Value, len(spItems))
+					changed := false
+					for i, sp := range spItems {
+						m := substVal(sp)
+						mapped[i] = m
+						if m != sp {
+							changed = true
+						}
+					}
+					if changed {
+						var idxArg val.Value
+						if len(mapped) == 1 {
+							idxArg = mapped[0]
+						} else {
+							idxArg = val.NewTupleVal(mapped...)
+						}
+						res := val.GetItemCtx(ctx, v, idxArg)
+						if !ctx.HasException() {
+							return res
+						}
+						ctx.ClearException()
+					}
+				}
+			}
+			return v
+		}
+		newArgs := make([]val.Value, len(u.Args))
+		for i, a := range u.Args {
+			newArgs[i] = substVal(a)
+		}
+		return makeUnion(newArgs)
+	}
+	UnionType.Slots.MpSubscript = unionSubscript
+	UnionType.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("UnionType.__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__getitem__' requires 2 arguments"))
+			return val.NoneVal()
+		}
+		return unionSubscript(ctx, args[0], args[1])
+	}))
 	UnionType.InvalidateVersion()
 }
 
@@ -1166,6 +1268,79 @@ func installGenericAliasMethods() {
 			return val.NotImplementedVal()
 		}
 		return makeUnion([]val.Value{args[1], args[0]})
+	}))
+	genericAliasSubscript := func(ctx *val.ExecContext, obj, item val.Value) val.Value {
+		ga := asGenericAlias(obj)
+		params := collectTypeParams(ctx, ga.Args)
+		if len(params) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, genericAliasRepr(ctx, ga)+" is not a generic class"))
+			return val.NoneVal()
+		}
+		var subs []val.Value
+		if item.IsTuple() {
+			subs = item.AsTuple().Items
+		} else {
+			subs = []val.Value{item}
+		}
+		if len(subs) != len(params) {
+			ctx.Raise(val.NewException(val.TypeErrorType, fmt.Sprintf("Too %s arguments for %s; actual %d, expected %d",
+				func() string {
+					if len(subs) > len(params) {
+						return "many"
+					}
+					return "few"
+				}(), genericAliasRepr(ctx, ga), len(subs), len(params))))
+			return val.NoneVal()
+		}
+		var substVal func(v val.Value) val.Value
+		substVal = func(v val.Value) val.Value {
+			for i, p := range params {
+				if v == p {
+					return subs[i]
+				}
+			}
+			if v.IsList() {
+				orig := v.AsList().Items
+				out := make([]val.Value, len(orig))
+				for i, e := range orig {
+					out[i] = substVal(e)
+				}
+				return val.NewListVal(out...)
+			}
+			if v.IsTuple() {
+				orig := v.AsTuple().Items
+				out := make([]val.Value, len(orig))
+				for i, e := range orig {
+					out[i] = substVal(e)
+				}
+				return val.NewTupleVal(out...)
+			}
+			if v.HeaderPtr() != nil && (v.Type() == GenericAliasType || val.IsSubclass(v.Type(), GenericAliasType)) && v.Kind() == val.KindNative {
+				subGA := asGenericAlias(v)
+				subParams := collectTypeParams(ctx, subGA.Args)
+				if len(subParams) > 0 {
+					newSubArgs := make([]val.Value, len(subGA.Args))
+					for i, a := range subGA.Args {
+						newSubArgs[i] = substVal(a)
+					}
+					return newGenericAliasWithCls(v.Type(), subGA.Origin, newSubArgs)
+				}
+			}
+			return v
+		}
+		newArgs := make([]val.Value, len(ga.Args))
+		for i, a := range ga.Args {
+			newArgs[i] = substVal(a)
+		}
+		return newGenericAliasWithCls(obj.Type(), ga.Origin, newArgs)
+	}
+	GenericAliasType.Slots.MpSubscript = genericAliasSubscript
+	GenericAliasType.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("GenericAlias.__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__getitem__' requires 2 arguments"))
+			return val.NoneVal()
+		}
+		return genericAliasSubscript(ctx, args[0], args[1])
 	}))
 	GenericAliasType.InvalidateVersion()
 }

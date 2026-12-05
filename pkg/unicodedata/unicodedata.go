@@ -19,6 +19,9 @@ import (
 	"sync"
 	"unicode"
 	"unsafe"
+
+	"golang.org/x/text/unicode/bidi"
+	"golang.org/x/text/unicode/norm"
 )
 
 //go:embed names.txt.gz
@@ -358,4 +361,142 @@ func composePair(a, b rune) (rune, bool) {
 	}
 	c, ok := compose[[2]rune{a, b}]
 	return c, ok
+}
+
+// Decomposition returns the character decomposition mapping assigned to r as a
+// space-separated hex string (matching CPython's unicodedata.decomposition).
+func Decomposition(r rune) string {
+	// Algorithmic Hangul decomposition.
+	if r >= sBase && r < sBase+sCount {
+		sIdx := int(r - sBase)
+		l := 0x1100 + sIdx/nCount
+		v := 0x1161 + (sIdx%nCount)/tCount
+		t := 0x11A7 + sIdx%tCount
+		if t != 0x11A7 {
+			return formatHexRune(rune(l)) + " " + formatHexRune(rune(v)) + " " + formatHexRune(rune(t))
+		}
+		return formatHexRune(rune(l)) + " " + formatHexRune(rune(v))
+	}
+	loadDecomp()
+	d, ok := decomp[r]
+	if !ok || len(d.runes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if d.compat {
+		b.WriteString("<compat> ")
+	}
+	for i, cp := range d.runes {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(formatHexRune(cp))
+	}
+	return b.String()
+}
+
+func formatHexRune(r rune) string {
+	s := strings.ToUpper(strconv.FormatInt(int64(r), 16))
+	for len(s) < 4 {
+		s = "0" + s
+	}
+	return s
+}
+
+// Bidirectional returns the Unicode Bidi_Class string for r, matching CPython's
+// unicodedata.bidirectional(chr).
+func Bidirectional(r rune) string {
+	if Category(r) == "Cn" {
+		return ""
+	}
+	switch r {
+	case 0x202A:
+		return "LRE"
+	case 0x202B:
+		return "RLE"
+	case 0x202C:
+		return "PDF"
+	case 0x202D:
+		return "LRO"
+	case 0x202E:
+		return "RLO"
+	case 0x2066:
+		return "LRI"
+	case 0x2067:
+		return "RLI"
+	case 0x2068:
+		return "FSI"
+	case 0x2069:
+		return "PDI"
+	}
+	props, _ := bidi.LookupRune(r)
+	switch props.Class() {
+	case bidi.L:
+		return "L"
+	case bidi.R:
+		return "R"
+	case bidi.EN:
+		return "EN"
+	case bidi.ES:
+		return "ES"
+	case bidi.ET:
+		return "ET"
+	case bidi.AN:
+		return "AN"
+	case bidi.CS:
+		return "CS"
+	case bidi.B:
+		return "B"
+	case bidi.S:
+		return "S"
+	case bidi.WS:
+		return "WS"
+	case bidi.ON:
+		return "ON"
+	case bidi.BN:
+		return "BN"
+	case bidi.NSM:
+		return "NSM"
+	case bidi.AL:
+		return "AL"
+	case bidi.LRO:
+		return "LRO"
+	case bidi.RLO:
+		return "RLO"
+	case bidi.LRE:
+		return "LRE"
+	case bidi.RLE:
+		return "RLE"
+	case bidi.PDF:
+		return "PDF"
+	case bidi.LRI:
+		return "LRI"
+	case bidi.RLI:
+		return "RLI"
+	case bidi.FSI:
+		return "FSI"
+	case bidi.PDI:
+		return "PDI"
+	default:
+		return ""
+	}
+}
+
+// Combining returns the canonical combining class (CCC) for r, matching
+// CPython's unicodedata.combining(chr).
+func Combining(r rune) int {
+	return int(norm.NFD.PropertiesString(string(r)).CCC())
+}
+
+// Mirrored returns 1 if r has the Bidi_Mirrored property, else 0.
+func Mirrored(r rune) int {
+	props, _ := bidi.LookupRune(r)
+	if props.IsBracket() {
+		return 1
+	}
+	switch r {
+	case '<', '>', 0x00AB, 0x00BB, 0x2039, 0x203A:
+		return 1
+	}
+	return 0
 }

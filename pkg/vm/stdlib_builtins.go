@@ -1975,7 +1975,7 @@ func iterFor(ctx *val.ExecContext, o val.Value) *val.PyIter {
 }
 
 func isPrimitiveIterable(o val.Value) bool {
-	return o.IsList() || o.IsTuple() || o.IsDict() || o.IsSet() || o.IsRange() || o.IsAnyString()
+	return o.IsList() || o.IsTuple() || o.IsDict() || o.IsSet() || o.IsRange() || o.IsHeapRange() || o.IsAnyString()
 }
 
 // dunderDivmod is the forward data-model slot name for divmod(). pkg/val only

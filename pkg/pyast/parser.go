@@ -2,6 +2,8 @@ package pyast
 
 import (
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Mode selects the grammar start symbol, mirroring compile()'s mode argument.
@@ -186,7 +188,13 @@ func (p *Parser) parseName() string {
 		p.failSyntax()
 	}
 	p.advance()
-	return p.txt(t)
+	s := p.txt(t)
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return norm.NFKC.String(s)
+		}
+	}
+	return s
 }
 
 // ---- node helpers ---------------------------------------------------------

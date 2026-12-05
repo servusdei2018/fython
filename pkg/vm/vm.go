@@ -1555,16 +1555,19 @@ func (vm *VM) initBuiltins() {
 			return val.NoneVal()
 		}
 		a := args[0]
-		if a.IsList() {
+		// Only the exact built-in containers take the unboxed fast path: a
+		// subclass may override __len__, which must be honoured via its SqLen
+		// slot (CPython resolves __len__ through the type).
+		if a.IsList() && a.Type() == val.ListType {
 			return val.Int64Val(int64(len(a.AsList().Items)))
 		}
-		if a.IsTuple() {
+		if a.IsTuple() && a.Type() == val.TupleType {
 			return val.Int64Val(int64(len(a.AsTuple().Items)))
 		}
-		if a.IsDict() {
+		if a.IsDict() && a.Type() == val.DictType {
 			return val.Int64Val(int64(a.AsDict().Len()))
 		}
-		if a.IsAnyString() {
+		if a.IsAnyString() && a.Type() == val.StrType {
 			return val.Int64Val(int64(a.StringLen()))
 		}
 		if a.IsBytes() {
@@ -1871,15 +1874,26 @@ func (vm *VM) initBuiltins() {
 		if frameIdx < 0 || frameIdx >= len(vmInstance.frames) {
 			return val.DictVal(vmInstance.globals)
 		}
+		// If the active frame has an explicit locals mapping (e.g. class body or
+		// exec(code, globals, locals)), return that mapping directly.
+		if vmInstance.activeState != nil {
+			if curLocals := vmInstance.activeState.curLocals; !curLocals.IsNone() && curLocals.HeaderPtr() != nil {
+				return curLocals
+			}
+		}
 		fVal := vmInstance.materializeFrame(frameIdx)
 		if fVal.IsFrame() {
 			f := fVal.AsFrame()
-			if !f.LocalsProxy.IsNone() {
-				return f.LocalsProxy
+			// At module scope (non-optimized frame without separate locals),
+			// Python's locals() IS globals() so bindings such as `from x import *`
+			// are visible via locals().
+			if co := AsCodeObject(f.CO); co != nil && (co.Flags&CO_OPTIMIZED) == 0 {
+				return val.DictVal(f.Globals)
 			}
-			proxy := &val.PyLocalsProxy{Frame: f}
-			f.LocalsProxy = val.NewLocalsProxyVal(proxy)
-			return f.LocalsProxy
+			// In optimized function scopes, PEP 667 specifies that locals()
+			// returns a fresh dict snapshot (while frame.f_locals returns the
+			// live FrameLocalsProxy).
+			return val.SnapshotFrameLocals(f)
 		}
 		return val.DictVal(vmInstance.globals)
 	}))

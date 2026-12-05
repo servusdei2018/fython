@@ -197,6 +197,9 @@ func (e *Engine) createOperatorModule() val.Value {
 	set("mul", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.MulCtx(ctx, args[0], args[1])
 	})
+	set("matmul", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.MatMul(ctx, args[0], args[1])
+	})
 	set("truediv", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.TrueDiv(args[0], args[1])
 	})
@@ -344,10 +347,72 @@ func (e *Engine) createOperatorModule() val.Value {
 		return val.NoneVal()
 	}))
 
-	// In-place aliases
-	for _, name := range []string{"add", "sub", "mul", "truediv", "floordiv", "mod", "pow", "and_", "or_", "xor", "lshift", "rshift", "concat"} {
-		fn, _ := mod.Dict.Get(val.InternString(name))
-		mod.Dict.Set(val.InternString("i"+name), fn)
+	// In-place operations: try the in-place dunder first, falling back to the
+	// corresponding binary operation, and expose each under its own CPython name.
+	inplaceOps := []struct {
+		name   string
+		dunder string
+		src    string
+	}{
+		{"iadd", "__iadd__", "add"},
+		{"isub", "__isub__", "sub"},
+		{"imul", "__imul__", "mul"},
+		{"imatmul", "__imatmul__", "matmul"},
+		{"itruediv", "__itruediv__", "truediv"},
+		{"ifloordiv", "__ifloordiv__", "floordiv"},
+		{"imod", "__imod__", "mod"},
+		{"ipow", "__ipow__", "pow"},
+		{"iand", "__iand__", "and_"},
+		{"ior", "__ior__", "or_"},
+		{"ixor", "__ixor__", "xor"},
+		{"ilshift", "__ilshift__", "lshift"},
+		{"irshift", "__irshift__", "rshift"},
+		{"iconcat", "__iconcat__", "concat"},
+	}
+	for _, spec := range inplaceOps {
+		opName := spec.name
+		dunderKey := val.InternString(spec.dunder)
+		fallbackFn, _ := mod.Dict.Get(val.InternString(spec.src))
+		fn := val.NewBuiltinFuncVal(opName, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, opName+" expected 2 arguments"))
+				return val.NoneVal()
+			}
+			if tp := args[0].Type(); tp != nil {
+				if m, _, ok := tp.LookupMRO(dunderKey); ok {
+					res := ctx.Invoke2(m, args[0], args[1])
+					if ctx.HasException() {
+						return val.NoneVal()
+					}
+					if !res.IsNotImplemented() {
+						return res
+					}
+				}
+			}
+			return ctx.Invoke2(fallbackFn, args[0], args[1])
+		})
+		mod.Dict.Set(val.InternString(opName), fn)
+	}
+
+	// CPython dunder aliases (operator.__add__, operator.__matmul__, etc.).
+	dunderAliases := map[string]string{
+		"abs": "abs", "add": "add", "and": "and_", "concat": "concat",
+		"contains": "contains", "delitem": "delitem", "eq": "eq",
+		"floordiv": "floordiv", "ge": "ge", "getitem": "getitem",
+		"gt": "gt", "iadd": "iadd", "iand": "iand", "iconcat": "iconcat",
+		"ifloordiv": "ifloordiv", "ilshift": "ilshift", "imatmul": "imatmul",
+		"imod": "imod", "imul": "imul", "index": "index", "inv": "inv",
+		"invert": "invert", "ior": "ior", "ipow": "ipow", "irshift": "irshift",
+		"isub": "isub", "itruediv": "itruediv", "ixor": "ixor", "le": "le",
+		"lshift": "lshift", "lt": "lt", "matmul": "matmul", "mod": "mod",
+		"mul": "mul", "ne": "ne", "neg": "neg", "not": "not_", "or": "or_",
+		"pos": "pos", "pow": "pow", "rshift": "rshift", "setitem": "setitem",
+		"sub": "sub", "truediv": "truediv", "xor": "xor",
+	}
+	for dunder, src := range dunderAliases {
+		if fn, ok := mod.Dict.Get(val.InternString(src)); ok {
+			mod.Dict.Set(val.InternString("__"+dunder+"__"), fn)
+		}
 	}
 
 	// index & length_hint

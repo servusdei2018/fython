@@ -2,12 +2,54 @@ package vm
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
+
+var (
+	localZoneMu     sync.RWMutex
+	fythonLocalZone *time.Location
+)
+
+// currentLocalLocation returns the active local timezone for Fython's time
+// module without mutating Go's process-global time.Local (safe under -race).
+func currentLocalLocation() *time.Location {
+	localZoneMu.RLock()
+	loc := fythonLocalZone
+	localZoneMu.RUnlock()
+	if loc != nil {
+		return loc
+	}
+	return time.Local
+}
+
+// refreshLocalLocation reloads the timezone from $TZ (falling back to
+// time.Local when unset or unrecognized) under localZoneMu.
+func refreshLocalLocation() *time.Location {
+	var loc *time.Location
+	if tz, ok := os.LookupEnv("TZ"); ok {
+		tzName := strings.TrimPrefix(tz, ":")
+		switch tzName {
+		case "", "UTC", "GMT", "UTC0", "GMT0":
+			loc = time.UTC
+		default:
+			if loaded, err := time.LoadLocation(tzName); err == nil {
+				loc = loaded
+			}
+		}
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	localZoneMu.Lock()
+	fythonLocalZone = loc
+	localZoneMu.Unlock()
+	return loc
+}
 
 var startTime = time.Now()
 
@@ -240,7 +282,7 @@ func (e *Engine) createTimeModule() val.Value {
 		if !ok {
 			return val.NoneVal()
 		}
-		return timeToStructTime(t.Local())
+		return timeToStructTime(t.In(currentLocalLocation()))
 	}))
 
 	mod.Dict.Set(val.InternString("gmtime"), val.NewModuleFuncVal("gmtime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -368,8 +410,159 @@ func (e *Engine) createTimeModule() val.Value {
 		return newStructTimeVal(vals9, zone, gmtoff, true)
 	}))
 
+	// readTimeFields extracts the nine integer fields of a struct_time / tuple.
+	readTimeFields := func(ctx *val.ExecContext, v val.Value) ([]int64, bool) {
+		items := val.ExtractIterableItems(ctx, v)
+		if ctx.HasException() {
+			return nil, false
+		}
+		if len(items) != 9 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "Tuple or struct_time argument required"))
+			return nil, false
+		}
+		out := make([]int64, 9)
+		for i := range out {
+			n, ok := intOf(ctx, items[i])
+			if !ok {
+				ctx.Raise(val.NewException(val.TypeErrorType, "time tuple members must be integers"))
+				return nil, false
+			}
+			out[i] = n
+		}
+		return out, true
+	}
+
+	mod.Dict.Set(val.InternString("mktime"), val.NewBuiltinFuncVal("mktime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "mktime() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		f, ok := readTimeFields(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		loc := currentLocalLocation()
+		t := time.Date(int(f[0]), time.Month(f[1]), int(f[2]), int(f[3]), int(f[4]), int(f[5]), 0, loc)
+		return val.Float64Val(float64(t.Unix()) + float64(t.Nanosecond())/1e9)
+	}))
+
+	mod.Dict.Set(val.InternString("asctime"), val.NewBuiltinFuncVal("asctime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		var f []int64
+		if len(args) > 0 && !args[0].IsNone() {
+			var ok bool
+			f, ok = readTimeFields(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			if f[1] < 1 || f[1] > 12 {
+				ctx.Raise(val.NewValueError("month out of range"))
+				return val.NoneVal()
+			}
+			if f[2] < 1 || f[2] > 31 {
+				ctx.Raise(val.NewValueError("day of month out of range"))
+				return val.NoneVal()
+			}
+			if f[3] < 0 || f[3] > 23 {
+				ctx.Raise(val.NewValueError("hour out of range"))
+				return val.NoneVal()
+			}
+			if f[4] < 0 || f[4] > 59 {
+				ctx.Raise(val.NewValueError("minute out of range"))
+				return val.NoneVal()
+			}
+			if f[5] < 0 || f[5] > 61 {
+				ctx.Raise(val.NewValueError("seconds out of range"))
+				return val.NoneVal()
+			}
+			if f[6] < 0 || f[6] > 6 {
+				ctx.Raise(val.NewValueError("day of week out of range"))
+				return val.NoneVal()
+			}
+		} else {
+			f = localTimeFields(time.Now().In(currentLocalLocation()))
+		}
+		return val.NewStringVal(formatASCIITime(f))
+	}))
+
+	mod.Dict.Set(val.InternString("ctime"), val.NewBuiltinFuncVal("ctime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		loc := currentLocalLocation()
+		t := time.Now().In(loc)
+		if len(args) > 0 && !args[0].IsNone() {
+			secs, ok := toFloat(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			secInt := int64(secs)
+			t = time.Unix(secInt, int64((secs-float64(secInt))*1e9)).In(loc)
+		}
+		return val.NewStringVal(formatASCIITime(localTimeFields(t)))
+	}))
+
+	// tzset() reloads the timezone from $TZ into Fython's synchronized local
+	// timezone state without mutating Go's global time.Local (safe under -race).
+	mod.Dict.Set(val.InternString("tzset"), val.NewBuiltinFuncVal("tzset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		loc := refreshLocalLocation()
+		now := time.Now().In(loc)
+		jan := time.Date(now.Year(), time.January, 1, 0, 0, 0, 0, loc)
+		jul := time.Date(now.Year(), time.July, 1, 0, 0, 0, 0, loc)
+		janName, janOff := jan.Zone()
+		julName, julOff := jul.Zone()
+		stdName, stdOff, dstName, dstOff, hasDST := janName, janOff, julName, julOff, 0
+		if janOff != julOff {
+			hasDST = 1
+			if julOff < janOff {
+				stdName, stdOff, dstName, dstOff = julName, julOff, janName, janOff
+			}
+		} else {
+			dstName, dstOff = stdName, stdOff
+		}
+		mod.Dict.Set(val.InternString("timezone"), val.Int64Val(int64(-stdOff)))
+		mod.Dict.Set(val.InternString("altzone"), val.Int64Val(int64(-dstOff)))
+		mod.Dict.Set(val.InternString("daylight"), val.Int64Val(int64(hasDST)))
+		mod.Dict.Set(val.InternString("tzname"), val.NewTupleVal(val.NewStringVal(stdName), val.NewStringVal(dstName)))
+		return val.NoneVal()
+	}))
+
 	initStructTimeType()
 	mod.Dict.Set(val.InternString("struct_time"), val.TypeVal(structTimeType))
 
 	return modVal
+}
+
+// localTimeFields returns the nine struct_time fields of t in its own location.
+func localTimeFields(t time.Time) []int64 {
+	wday := (int(t.Weekday()) + 6) % 7 // Monday = 0
+	_, offset := t.Zone()
+	isdst := int64(0)
+	if loc := t.Location(); loc != time.UTC {
+		_, jan := time.Date(t.Year(), time.January, 1, 0, 0, 0, 0, loc).Zone()
+		_, jul := time.Date(t.Year(), time.July, 1, 0, 0, 0, 0, loc).Zone()
+		if offset != min(jan, jul) {
+			isdst = 1
+		}
+	}
+	return []int64{
+		int64(t.Year()), int64(t.Month()), int64(t.Day()),
+		int64(t.Hour()), int64(t.Minute()), int64(t.Second()),
+		int64(wday), int64(t.YearDay()), isdst,
+	}
+}
+
+var asciiWdayNames = [...]string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+var asciiMonNames = [...]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+
+// formatASCIITime renders the nine-field tuple as CPython's asctime string,
+// e.g. "Sun Jun 20 23:21:05 1993" (day space-padded to two columns).
+func formatASCIITime(f []int64) string {
+	wday := int(f[6]) % 7
+	if wday < 0 {
+		wday += 7
+	}
+	mon := int(f[1]) - 1
+	monName := "???"
+	if mon >= 0 && mon < len(asciiMonNames) {
+		monName = asciiMonNames[mon]
+	}
+	return fmt.Sprintf("%s %s %2d %02d:%02d:%02d %04d",
+		asciiWdayNames[wday], monName, f[2], f[3], f[4], f[5], f[0])
 }

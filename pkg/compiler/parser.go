@@ -591,7 +591,7 @@ func (p *Parser) parseClassDefFull(startPos uint32, decorators ExprSlice) (StmtI
 func (p *Parser) parseReturnStmt() (StmtID, error) {
 	tok, _ := p.expect(TOKEN_RETURN)
 	var val ExprID
-	if p.cur.Type != TOKEN_NEWLINE && p.cur.Type != TOKEN_SEMI && p.cur.Type != TOKEN_EOF {
+	if p.cur.Type != TOKEN_NEWLINE && p.cur.Type != TOKEN_SEMI && p.cur.Type != TOKEN_EOF && p.cur.Type != TOKEN_DEDENT {
 		var err error
 		val, err = p.parseExpr()
 		if err != nil {
@@ -898,7 +898,7 @@ func (p *Parser) parseRaiseStmt() (StmtID, error) {
 	startTok, _ := p.expect(TOKEN_RAISE)
 	var exc ExprID
 	var from ExprID
-	if p.cur.Type != TOKEN_NEWLINE && p.cur.Type != TOKEN_SEMI && p.cur.Type != TOKEN_EOF {
+	if p.cur.Type != TOKEN_NEWLINE && p.cur.Type != TOKEN_SEMI && p.cur.Type != TOKEN_EOF && p.cur.Type != TOKEN_DEDENT {
 		var err error
 		exc, err = p.parseExpr()
 		if err != nil {
@@ -3591,7 +3591,7 @@ func (p *Parser) parseYield() (ExprID, error) {
 		}), nil
 	}
 	var val ExprID
-	if p.cur.Type != TOKEN_NEWLINE && p.cur.Type != TOKEN_SEMI && p.cur.Type != TOKEN_EOF &&
+	if p.cur.Type != TOKEN_NEWLINE && p.cur.Type != TOKEN_SEMI && p.cur.Type != TOKEN_EOF && p.cur.Type != TOKEN_DEDENT &&
 		p.cur.Type != TOKEN_RPAREN && p.cur.Type != TOKEN_RBRACKET && p.cur.Type != TOKEN_RBRACE &&
 		p.cur.Type != TOKEN_COLON && p.cur.Type != TOKEN_COMMA {
 		var err error

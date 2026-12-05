@@ -1,6 +1,7 @@
 package pyast
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math"
 	"math/big"
@@ -39,21 +40,60 @@ type UnparseOptions struct {
 	PadLines bool
 }
 
-const SynthAtPrefix = "__fy_synth_at_"
+const (
+	SynthAtPrefix = "__fy_synth_at_"
+	SynthIdPrefix = "__fy_synth_id_"
+)
 
+// encodeSynthIdent rewrites a name that is not a legal identifier into a
+// placeholder the parser accepts. Legal identifiers pass through unchanged and
+// names beginning with '@' keep their historical placeholder, so both spellings
+// are recovered verbatim on decode. Everything else -- for example the
+// compiler-generated "<builder:...>" function names that templating and
+// routing builders synthesize -- is hex-encoded.
 func encodeSynthIdent(name string) string {
+	if isIdentifier(name) {
+		return name
+	}
 	if strings.HasPrefix(name, "@") {
 		return SynthAtPrefix + name[1:]
 	}
-	return name
+	return SynthIdPrefix + hex.EncodeToString([]byte(name))
 }
 
-// DecodeSynthIdent restores synthesized @ identifiers.
+// IsSynthIdent reports whether name carries a synthesized-identifier prefix.
+func IsSynthIdent(name string) bool {
+	return strings.HasPrefix(name, SynthAtPrefix) || strings.HasPrefix(name, SynthIdPrefix)
+}
+
+// DecodeSynthIdent restores the original spelling of a synthesized identifier.
 func DecodeSynthIdent(name string) string {
 	if strings.HasPrefix(name, SynthAtPrefix) {
 		return "@" + name[len(SynthAtPrefix):]
 	}
+	if strings.HasPrefix(name, SynthIdPrefix) {
+		if b, err := hex.DecodeString(name[len(SynthIdPrefix):]); err == nil {
+			return string(b)
+		}
+	}
 	return name
+}
+
+// isIdentifier reports whether name is a legal Python identifier (ASCII or
+// Unicode letter/underscore start, then letters, digits, or underscores).
+func isIdentifier(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r == '_' || unicode.IsLetter(r):
+		case i > 0 && unicode.IsDigit(r):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 type unparser struct {
@@ -71,6 +111,9 @@ func Unparse(n *Node, opts UnparseOptions) string {
 	switch n.Spec.Name {
 	case "Module", "Interactive":
 		u.stmts(n.List("body"))
+		if u.sb.Len() > 0 && !strings.HasSuffix(u.sb.String(), "\n") {
+			u.sb.WriteByte('\n')
+		}
 	case "Expression":
 		u.expr(n.Node("body"), pTest)
 	case "FunctionType":
@@ -318,7 +361,7 @@ func (u *unparser) stmt(n *Node) {
 				u.write(" ")
 				u.expr(t, pTest)
 				if nm, ok := h.Get("name").(string); ok && nm != "" {
-					u.write(" as " + nm)
+					u.write(" as " + encodeSynthIdent(nm))
 				}
 			}
 			u.block(h.List("body"))
@@ -354,9 +397,9 @@ func (u *unparser) stmt(n *Node) {
 			u.expr(d, pTest)
 		}
 		if n.Spec.Name == "AsyncFunctionDef" {
-			u.fill("async def " + n.Str("name"))
+			u.fill("async def " + encodeSynthIdent(n.Str("name")))
 		} else {
-			u.fill("def " + n.Str("name"))
+			u.fill("def " + encodeSynthIdent(n.Str("name")))
 		}
 		u.typeParams(n.List("type_params"))
 		u.write("(")
@@ -372,7 +415,7 @@ func (u *unparser) stmt(n *Node) {
 			u.fill("@")
 			u.expr(d, pTest)
 		}
-		u.fill("class " + n.Str("name"))
+		u.fill("class " + encodeSynthIdent(n.Str("name")))
 		u.typeParams(n.List("type_params"))
 		bases, kws := n.List("bases"), n.List("keywords")
 		if len(bases) > 0 || len(kws) > 0 {
@@ -426,7 +469,7 @@ func (u *unparser) aliases(as []*Node) {
 		if i > 0 {
 			u.write(", ")
 		}
-		u.write(encodeSynthIdent(a.Str("name")))
+		u.write(a.Str("name"))
 		if as, ok := a.Get("asname").(string); ok && as != "" {
 			u.write(" as " + encodeSynthIdent(as))
 		}
@@ -444,15 +487,15 @@ func (u *unparser) typeParams(tps []*Node) {
 		}
 		switch tp.Spec.Name {
 		case "TypeVar":
-			u.write(tp.Str("name"))
+			u.write(encodeSynthIdent(tp.Str("name")))
 			if b := tp.Node("bound"); b != nil {
 				u.write(": ")
 				u.expr(b, pTest)
 			}
 		case "TypeVarTuple":
-			u.write("*" + tp.Str("name"))
+			u.write("*" + encodeSynthIdent(tp.Str("name")))
 		case "ParamSpec":
-			u.write("**" + tp.Str("name"))
+			u.write("**" + encodeSynthIdent(tp.Str("name")))
 		}
 		if d := tp.Node("default_value"); d != nil {
 			u.write(" = ")
@@ -578,7 +621,7 @@ func (u *unparser) pattern(n *Node) {
 			if !first {
 				u.write(", ")
 			}
-			u.write("**" + r)
+			u.write("**" + encodeSynthIdent(r))
 		}
 		u.write("}")
 	case "MatchClass":
@@ -599,7 +642,7 @@ func (u *unparser) pattern(n *Node) {
 				u.write(", ")
 			}
 			first = false
-			u.write(a + "=")
+			u.write(encodeSynthIdent(a) + "=")
 			u.pattern(kp[i])
 		}
 		u.write(")")
@@ -608,7 +651,7 @@ func (u *unparser) pattern(n *Node) {
 		if name == "" {
 			name = "_"
 		}
-		u.write("*" + name)
+		u.write("*" + encodeSynthIdent(name))
 	case "MatchAs":
 		pat := n.Node("pattern")
 		name, _ := n.Get("name").(string)
@@ -616,12 +659,12 @@ func (u *unparser) pattern(n *Node) {
 		case pat == nil && name == "":
 			u.write("_")
 		case pat == nil:
-			u.write(name)
+			u.write(encodeSynthIdent(name))
 		default:
 			// parenthesize or-patterns' alternatives that are themselves 'as'
 			u.write("(")
 			u.pattern(pat)
-			u.write(" as " + name + ")")
+			u.write(" as " + encodeSynthIdent(name) + ")")
 		}
 	case "MatchOr":
 		for i, p := range n.List("patterns") {

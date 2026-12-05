@@ -17,9 +17,10 @@ func implementationName() string {
 	return "cpython"
 }
 
-// cacheTag returns sys.implementation.cache_tag matching the version.
+// cacheTag returns sys.implementation.cache_tag. Distinct from CPython's
+// "cpython-315" so Fython never loads CPython-written .pyc files (or vice versa).
 func cacheTag() string {
-	return "cpython-315"
+	return "fython-315"
 }
 
 // hostMultiarch returns the GNU multiarch triple for the host (for sysconfig / SOABI).

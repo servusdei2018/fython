@@ -36,6 +36,7 @@ const (
 	KindIter           // Heap-allocated sequence/generator iterator (*PyIter)
 	KindGenerator      // Heap-allocated detached generator frame (*PyGenerator)
 	KindRange          // Unboxed range(start, stop) packed in Value.num
+	KindHeapRange      // Heap-allocated stepped or large range (*PyRange)
 	KindChan           // Heap-allocated Go channel wrapper (*PyChan)
 	KindModule         // Heap-allocated Python module (*PyModule)
 	KindBytes          // Heap-allocated immutable bytes (*PyBytes)
@@ -189,7 +190,7 @@ func (k Kind) String() string {
 		return "iterator"
 	case KindGenerator:
 		return "generator"
-	case KindRange:
+	case KindRange, KindHeapRange:
 		return "range"
 	case KindChan:
 		return "channel"
@@ -690,6 +691,40 @@ func (v Value) RangeStart() int32 {
 // RangeStop returns the stop index of an unboxed range Value.
 func (v Value) RangeStop() int32 {
 	return int32(v.num)
+}
+
+// IsHeapRange reports whether v is a heap-allocated *PyRange Value.
+func (v Value) IsHeapRange() bool {
+	return v.ptr != nil && v.ptr.Kind == KindHeapRange
+}
+
+// AsHeapRange returns the underlying *PyRange of a KindHeapRange Value.
+func (v Value) AsHeapRange() *PyRange {
+	return (*PyRange)(unsafe.Pointer(v.ptr))
+}
+
+// NewHeapRangeVal allocates a *PyRange for stepped or out-of-int32 ranges.
+func NewHeapRangeVal(start, stop, step int64) Value {
+	r := &PyRange{
+		Header: ObjectHeader{Kind: KindHeapRange, Type: RangeType},
+		Start:  start,
+		Stop:   stop,
+		Step:   step,
+	}
+	return ObjectVal(&r.Header)
+}
+
+// RangeBounds extracts (start, stop, step, true) from either an unboxed
+// RangeVal or a heap *PyRange.
+func (v Value) RangeBounds() (start, stop, step int64, ok bool) {
+	if v.ptr == &tagRange {
+		return int64(v.RangeStart()), int64(v.RangeStop()), 1, true
+	}
+	if v.ptr != nil && v.ptr.Kind == KindHeapRange {
+		r := (*PyRange)(unsafe.Pointer(v.ptr))
+		return r.Start, r.Stop, r.Step, true
+	}
+	return 0, 0, 0, false
 }
 
 // IsDataDescriptor reports whether v has FlagDataDescriptor set in its ObjectHeader.
@@ -1444,6 +1479,12 @@ func (v Value) String() string {
 			return fmt.Sprintf("range(0, %d)", stop)
 		}
 		return fmt.Sprintf("range(%d, %d)", start, stop)
+	case KindHeapRange:
+		r := v.AsHeapRange()
+		if r.Step == 1 {
+			return fmt.Sprintf("range(%d, %d)", r.Start, r.Stop)
+		}
+		return fmt.Sprintf("range(%d, %d, %d)", r.Start, r.Stop, r.Step)
 	case KindGenerator:
 		return fmt.Sprintf("<generator object %s at %p>", v.AsGenerator().Name, v.ptr)
 	case KindCoroutine:

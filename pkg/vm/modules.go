@@ -634,33 +634,97 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 				filePath = "stdlib:" + vfsPath
 				isPackage = isPkg
 				found = true
-			} else if strings.HasPrefix(currName, "_sysconfigdata_") {
-				modVal := val.NewModuleVal(currName, "")
-				prefix, base := vm.engine.sysPrefix()
-				btv := buildSysconfigData(prefix, base)
-				modVal.AsModule().Dict.Set(nameBuildTimeVars, val.DictVal(btv))
-				vm.modules.Set(internedCurr, modVal)
-				if i > 0 {
-					if parentVal.IsModule() {
-						parentVal.AsModule().Dict.Set(val.InternString(parts[i]), modVal)
-					} else {
-						val.SetAttrCtx(&vm.execCtx, parentVal, val.InternString(parts[i]), modVal)
+			} else {
+				switch {
+				case strings.HasPrefix(currName, "_sysconfigdata_"):
+					modVal := val.NewModuleVal(currName, "")
+					prefix, base := vm.engine.sysPrefix()
+					btv := buildSysconfigData(prefix, base)
+					modVal.AsModule().Dict.Set(nameBuildTimeVars, val.DictVal(btv))
+					vm.modules.Set(internedCurr, modVal)
+					if i > 0 {
+						if parentVal.IsModule() {
+							parentVal.AsModule().Dict.Set(val.InternString(parts[i]), modVal)
+						} else {
+							val.SetAttrCtx(&vm.execCtx, parentVal, val.InternString(parts[i]), modVal)
+						}
+					}
+					parentVal = modVal
+					continue
+				case strings.HasPrefix(currName, "encodings.") && i == 1:
+					if subMod, ok := vm.engine.createDynamicEncodingSubmodule(parts[i]); ok {
+						vm.modules.Set(internedCurr, subMod)
+						if parentVal.IsModule() {
+							parentVal.AsModule().Dict.Set(val.InternString(parts[i]), subMod)
+						} else {
+							val.SetAttrCtx(&vm.execCtx, parentVal, val.InternString(parts[i]), subMod)
+						}
+						parentVal = subMod
+						continue
+					}
+				case currName == "_sysconfig":
+					modVal := vm.createSysconfigModule()
+					vm.modules.Set(internedCurr, modVal)
+					if i > 0 {
+						if parentVal.IsModule() {
+							parentVal.AsModule().Dict.Set(val.InternString(parts[i]), modVal)
+						} else {
+							val.SetAttrCtx(&vm.execCtx, parentVal, val.InternString(parts[i]), modVal)
+						}
+					}
+					parentVal = modVal
+					continue
+				default:
+					// PEP 420 implicit namespace package: collect matching subdirectories
+					// across searchDirs (both filesystem and zip archives).
+					var nsPortions []string
+					for _, dir := range searchDirs {
+						if strings.HasPrefix(dir, "stdlib:") {
+							continue
+						}
+						if archPath, prefix, arch, ok := splitZipArchivePath(dir); ok && arch != nil {
+							nsDir := parts[i]
+							if prefix != "" {
+								nsDir = strings.TrimSuffix(prefix, "/") + "/" + parts[i]
+							}
+							if arch.dirs[nsDir] {
+								nsPortions = append(nsPortions, archPath+"/"+nsDir)
+							}
+							continue
+						}
+						candDir := filepath.Join(dir, parts[i])
+						if info, err := os.Stat(candDir); err == nil && info.IsDir() {
+							nsPortions = append(nsPortions, candDir)
+						}
+					}
+					if len(nsPortions) > 0 {
+						modVal := val.NewModuleVal(currName, "")
+						mod := modVal.AsModule()
+						mod.Package = currName
+						pathItems := make([]val.Value, len(nsPortions))
+						for idx, p := range nsPortions {
+							pathItems[idx] = val.NewStringVal(p)
+						}
+						mod.Dict.Set(namePath, val.NewListVal(pathItems...))
+						mod.Dict.Set(namePackage, val.InternString(currName))
+						mod.Dict.Set(nameFile, val.NoneVal())
+						spec := newNamespaceModuleSpecVal(currName, nsPortions)
+						mod.Dict.Set(nameSpec, spec)
+						if loader, ok := spec.AsInstance().GetAttr(nameLoader); ok {
+							mod.Dict.Set(nameLoader, loader)
+						}
+						vm.modules.Set(internedCurr, modVal)
+						if i > 0 {
+							if parentVal.IsModule() {
+								parentVal.AsModule().Dict.Set(val.InternString(parts[i]), modVal)
+							} else {
+								val.SetAttrCtx(&vm.execCtx, parentVal, val.InternString(parts[i]), modVal)
+							}
+						}
+						parentVal = modVal
+						continue
 					}
 				}
-				parentVal = modVal
-				continue
-			} else if currName == "_sysconfig" {
-				modVal := vm.createSysconfigModule()
-				vm.modules.Set(internedCurr, modVal)
-				if i > 0 {
-					if parentVal.IsModule() {
-						parentVal.AsModule().Dict.Set(val.InternString(parts[i]), modVal)
-					} else {
-						val.SetAttrCtx(&vm.execCtx, parentVal, val.InternString(parts[i]), modVal)
-					}
-				}
-				parentVal = modVal
-				continue
 			}
 		}
 

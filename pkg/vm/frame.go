@@ -1094,8 +1094,14 @@ func NewCodeVal(co *CodeObject) val.Value {
 	return val.ObjectVal(&co.Header)
 }
 
-// AsCodeObject performs a zero-cost offset-0 downcast from val.Value to *CodeObject.
+// AsCodeObject performs an offset-0 downcast from val.Value to *CodeObject.
+// It returns nil when v is not a code object so callers that may hold a
+// non-code value (for example compile() after a syntax error raised None)
+// fail gracefully instead of reinterpreting an unrelated header as bytecode.
 func AsCodeObject(v val.Value) *CodeObject {
+	if !v.IsCode() {
+		return nil
+	}
 	return (*CodeObject)(unsafe.Pointer(v.HeaderPtr()))
 }
 

@@ -790,6 +790,15 @@ func NewListWithCap(capHint int) Value {
 	return Value{num: 0, ptr: &obj.Header}
 }
 
+// PyRange is a heap-allocated range(start, stop, step) for non-unit steps or
+// bounds outside int32. Step-1 int32 ranges use unboxed RangeVal instead.
+type PyRange struct {
+	Header ObjectHeader
+	Start  int64
+	Stop   int64
+	Step   int64
+}
+
 // ListLenHint returns the exact length of a known-length iterable without
 // materializing it. It covers PyList, PyTuple, PyRange, PyDict, PySet,
 // PyString and PyBytes, unwrapping PyIter to its source object. ok is false
@@ -801,6 +810,10 @@ func ListLenHint(v Value) (int, bool) {
 	if v.ptr == &tagRange {
 		n := int(int64(v.RangeStop()) - int64(v.RangeStart()))
 		return max(n, 0), true
+	}
+	if v.IsHeapRange() {
+		r := v.AsHeapRange()
+		return rangeLen(r.Start, r.Stop, r.Step)
 	}
 	switch v.ptr.Kind {
 	case KindList:
@@ -1934,6 +1947,12 @@ func NewIterVal(obj Value) Value {
 		it.Cur = int64(obj.RangeStart())
 		it.Stop = int64(obj.RangeStop())
 		it.Step = 1
+	case obj.IsHeapRange():
+		r := obj.AsHeapRange()
+		it.Kind = IterKindRange
+		it.Cur = r.Start
+		it.Stop = r.Stop
+		it.Step = r.Step
 	case obj.IsGenerator():
 		it.Kind = IterKindGenerator
 	case obj.IsSet():
@@ -5669,7 +5688,7 @@ func isUnhashableValue(v Value) (string, bool) {
 		return "", false
 	}
 	switch v.ptr.Kind {
-	case KindString, KindBigInt, KindComplex, KindBytes, KindRange:
+	case KindString, KindBigInt, KindComplex, KindBytes, KindRange, KindHeapRange:
 		return "", false
 	case KindList, KindDict, KindByteArray:
 		tp := v.Type()

@@ -36,7 +36,7 @@ func TestSymlinkedVenvExecutableProbe(t *testing.T) {
 	probe := `
 import sys, sysconfig
 assert sys.implementation.name == "cpython", f"impl={sys.implementation.name!r}"
-assert sys.implementation.cache_tag == "cpython-315", f"cache_tag={sys.implementation.cache_tag!r}"
+assert sys.implementation.cache_tag == "fython-315", f"cache_tag={sys.implementation.cache_tag!r}"
 assert sys.version_info[0] == 3 and sys.version_info.major == 3
 assert sys.version_info[1] == 15 and sys.version_info.minor == 15
 assert sys.hexversion == 0x030f00f0

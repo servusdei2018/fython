@@ -865,7 +865,7 @@ func (vm *VM) runRegLoop(st *loopState, rc *RegCode, entryFrameIdx int) (val.Val
 				rd := uint8(inst >> 48)
 				seq := *(*val.Value)(unsafe.Add(regsPtr, uintptr(uint8(inst>>40))*16))
 				count := int(uint8(inst >> 32))
-				if seq.IsTuple() {
+				if seq.IsTuple() && seq.Type() == val.TupleType {
 					items := seq.AsTuple().Items
 					if len(items) == count {
 						for i := range count {
@@ -874,7 +874,7 @@ func (vm *VM) runRegLoop(st *loopState, rc *RegCode, entryFrameIdx int) (val.Val
 						ip++
 						continue
 					}
-				} else if seq.IsList() {
+				} else if seq.IsList() && seq.Type() == val.ListType {
 					items := seq.AsList().Items
 					if len(items) == count {
 						for i := range count {

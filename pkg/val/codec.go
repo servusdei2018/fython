@@ -556,13 +556,16 @@ func EncodeStringToBytes(s string, encoding string, errors string) ([]byte, erro
 		errNorm = "strict"
 	}
 	switch norm {
-	case "", "utf_8", "utf8", "u8", "utf_8_sig", "utf8_sig":
-		// str is valid UTF-8; utf-8 encode is identity (sig handled by caller if needed)
+	case "", "utf_8", "utf8", "u8":
 		out := make([]byte, len(s))
 		copy(out, s)
-		// Validate? Go strings from fython are valid UTF-8; still check strict for surrogates? skip
 		return out, nil
-	case "ascii", "us_ascii", "646", "idna":
+	case "utf_8_sig", "utf8_sig":
+		out := make([]byte, 3+len(s))
+		out[0], out[1], out[2] = 0xEF, 0xBB, 0xBF
+		copy(out[3:], s)
+		return out, nil
+	case "ascii", "us_ascii", "646":
 		if IsASCII(s) {
 			out := make([]byte, len(s))
 			copy(out, s)
@@ -595,7 +598,16 @@ func EncodeStringToBytes(s string, encoding string, errors string) ([]byte, erro
 	case "cp437", "437", "ibm437", "cspc8codepage437", "cp850", "850", "ibm850", "cspc850multilingual":
 		return encodeWithErrors(s, norm, errNorm, encoding)
 	default:
-		return nil, fmt.Errorf("LookupError: unknown encoding: %s", encoding)
+		modName := ResolveCodecModName(encoding)
+		switch modName {
+		case "utf_8", "utf_8_sig", "ascii", "latin_1", "raw_unicode_escape", "unicode_escape",
+			"utf_16", "utf_16_le", "utf_16_be", "utf_32", "utf_32_le", "utf_32_be",
+			"cp1252", "cp437", "cp850":
+			if modName != norm {
+				return EncodeStringToBytes(s, modName, errors)
+			}
+		}
+		return EncodeExtCodec(s, modName, errNorm, encoding)
 	}
 }
 
@@ -837,7 +849,7 @@ func DecodeBytesWithErrors(data []byte, encoding string, errors string) (string,
 			return string(d), nil
 		}
 		return decodeUTF8WithErrors(d, encoding, errNorm)
-	case "ascii", "us_ascii", "646", "idna":
+	case "ascii", "us_ascii", "646":
 		for i, b := range data {
 			if b > 127 {
 				switch errNorm {
@@ -944,7 +956,16 @@ func DecodeBytesWithErrors(data []byte, encoding string, errors string) (string,
 		}
 		return sb.String(), nil
 	default:
-		return "", fmt.Errorf("LookupError: unknown encoding: %s", encoding)
+		modName := ResolveCodecModName(encoding)
+		switch modName {
+		case "utf_8", "utf_8_sig", "ascii", "latin_1", "raw_unicode_escape", "unicode_escape",
+			"utf_16", "utf_16_le", "utf_16_be", "utf_32", "utf_32_le", "utf_32_be",
+			"cp1252", "cp437", "cp850":
+			if modName != norm {
+				return DecodeBytesWithErrors(data, modName, errors)
+			}
+		}
+		return DecodeExtCodec(data, modName, errNorm, encoding)
 	}
 }
 

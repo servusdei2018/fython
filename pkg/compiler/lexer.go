@@ -3,6 +3,10 @@ package compiler
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 type fstringState struct {
@@ -181,8 +185,21 @@ func (l *Lexer) NextToken() Token {
 				return tok
 			}
 
-			for l.pos < len(l.src) && isIdentPart(l.src[l.pos]) {
-				l.pos++
+			for l.pos < len(l.src) {
+				b := l.src[l.pos]
+				if b < 0x80 {
+					if !isIdentPart(b) {
+						break
+					}
+					l.pos++
+					l.col++
+					continue
+				}
+				r, sz := utf8.DecodeRune(l.src[l.pos:])
+				if r == utf8.RuneError && sz == 1 || !isUnicodeIdentPart(r) {
+					break
+				}
+				l.pos += sz
 				l.col++
 			}
 			text := string(l.src[startPos:l.pos])
@@ -193,6 +210,39 @@ func (l *Lexer) NextToken() Token {
 				End:   uint32(l.pos),
 				Line:  tokLine,
 				Col:   tokCol,
+			}
+		}
+
+		// Non-ASCII Unicode identifier (PEP 3131)
+		if ch >= 0x80 {
+			r, sz := utf8.DecodeRune(l.src[l.pos:])
+			if (r != utf8.RuneError || sz != 1) && isUnicodeIdentStart(r) {
+				l.pos += sz
+				l.col++
+				for l.pos < len(l.src) {
+					b := l.src[l.pos]
+					if b < 0x80 {
+						if !isIdentPart(b) {
+							break
+						}
+						l.pos++
+						l.col++
+						continue
+					}
+					r2, sz2 := utf8.DecodeRune(l.src[l.pos:])
+					if (r2 == utf8.RuneError && sz2 == 1) || !isUnicodeIdentPart(r2) {
+						break
+					}
+					l.pos += sz2
+					l.col++
+				}
+				return Token{
+					Type:  TOKEN_IDENT,
+					Start: startPos,
+					End:   uint32(l.pos),
+					Line:  tokLine,
+					Col:   tokCol,
+				}
 			}
 		}
 
@@ -909,6 +959,63 @@ func isIdentStart(c byte) bool {
 
 func isIdentPart(c byte) bool {
 	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func isBaseIdentCont(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) ||
+		unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Mn, r) ||
+		unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Nd, r) ||
+		unicode.Is(unicode.Pc, r) || unicode.Is(unicode.Other_ID_Continue, r)
+}
+
+// isUnicodeIdentStart implements PEP 3131 XID_Start for non-ASCII runes.
+func isUnicodeIdentStart(r rune) bool {
+	if unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Other_ID_Start, r) {
+		return true
+	}
+	// Check NFKC-normalized form per PEP 3131 (e.g. U+2118 / compatibility forms).
+	if s := norm.NFKC.String(string(r)); s != string(r) && len(s) > 0 {
+		first, sz := utf8.DecodeRuneInString(s)
+		if first == '_' || unicode.IsLetter(first) || unicode.Is(unicode.Nl, first) || unicode.Is(unicode.Other_ID_Start, first) {
+			for _, rest := range s[sz:] {
+				if !isBaseIdentCont(rest) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// isUnicodeIdentPart implements PEP 3131 XID_Continue for non-ASCII runes.
+func isUnicodeIdentPart(r rune) bool {
+	if isUnicodeIdentStart(r) || unicode.IsDigit(r) ||
+		unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
+		unicode.Is(unicode.Nd, r) || unicode.Is(unicode.Pc, r) ||
+		unicode.Is(unicode.Other_ID_Continue, r) {
+		return true
+	}
+	if s := norm.NFKC.String(string(r)); s != string(r) && len(s) > 0 {
+		for _, rest := range s {
+			if !isBaseIdentCont(rest) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// NormalizeIdentifier applies PEP 3131 NFKC normalization to identifiers,
+// returning s unchanged on the zero-allocation ASCII fast path.
+func NormalizeIdentifier(s string) string {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return norm.NFKC.String(s)
+		}
+	}
+	return s
 }
 
 func isDigit(c byte) bool {

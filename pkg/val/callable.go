@@ -2877,19 +2877,31 @@ func BuiltinLen(ctx *ExecContext, callable Value, args []Value, kwnames []Value)
 		}
 		return Int64Val(int64(utf8.RuneCountInString(s)))
 	}
+	// The unboxed fast paths apply to exact built-in types only: a subclass may
+	// override __len__, and len() must honour it (CPython resolves __len__ via
+	// the type). Subclasses fall through to the SqLen slot installed by
+	// syncDunderSlots.
 	switch x.ptr.Kind {
 	case KindList:
-		return Int64Val(int64(len(x.AsList().Items)))
-	case KindString:
-		s := x.AsStringObj().Data
-		if isASCII(s) {
-			return Int64Val(int64(len(s)))
+		if x.Type() == ListType {
+			return Int64Val(int64(len(x.AsList().Items)))
 		}
-		return Int64Val(int64(utf8.RuneCountInString(s)))
+	case KindString:
+		if x.Type() == StrType {
+			s := x.AsStringObj().Data
+			if isASCII(s) {
+				return Int64Val(int64(len(s)))
+			}
+			return Int64Val(int64(utf8.RuneCountInString(s)))
+		}
 	case KindDict:
-		return Int64Val(int64(x.AsDict().Len()))
+		if x.Type() == DictType {
+			return Int64Val(int64(x.AsDict().Len()))
+		}
 	case KindTuple:
-		return Int64Val(int64(len(x.AsTuple().Items)))
+		if x.Type() == TupleType {
+			return Int64Val(int64(len(x.AsTuple().Items)))
+		}
 	}
 	sqLen := x.Type().Slots.SqLen
 	if sqLen == nil {
@@ -3519,6 +3531,18 @@ func tracebackTpSetAttr(ctx *ExecContext, obj, name, value Value) Value {
 	}
 	tb.Next = value
 	return NoneVal()
+}
+
+// SnapshotFrameLocals builds a fresh dict containing the current bound locals
+// of frame f (PEP 667 function-scope locals() semantics).
+func SnapshotFrameLocals(f *PyFrame) Value {
+	pairs := localsProxyCollectPairs(&PyLocalsProxy{Frame: f})
+	d := NewDictVal(len(pairs))
+	dict := d.AsDict()
+	for _, e := range pairs {
+		dict.Set(e.Key, e.Value)
+	}
+	return d
 }
 
 func localsProxyCollectPairs(p *PyLocalsProxy) []DictEntry {
@@ -4660,10 +4684,24 @@ func ExtractIterableItems(ctx *ExecContext, arg Value) []Value {
 		}
 		return res
 	}
+	if arg.IsHeapRange() {
+		r := arg.AsHeapRange()
+		n, ok := rangeLen(r.Start, r.Stop, r.Step)
+		if !ok || n <= 0 {
+			return []Value{}
+		}
+		res := make([]Value, n)
+		cur := r.Start
+		for i := range res {
+			res[i] = Int64Val(cur)
+			cur += r.Step
+		}
+		return res
+	}
 	if arg.IsSet() {
 		return arg.AsSet().Items()
 	}
-	if arg.IsList() {
+	if arg.IsList() && arg.Type() == ListType {
 		l := arg.AsList()
 		if MultiThreadedFlag.Load() {
 			l.mu.RLock()
@@ -4676,7 +4714,7 @@ func ExtractIterableItems(ctx *ExecContext, arg Value) []Value {
 		copy(res, l.Items)
 		return res
 	}
-	if arg.IsTuple() {
+	if arg.IsTuple() && arg.Type() == TupleType {
 		t := arg.AsTuple()
 		res := make([]Value, len(t.Items))
 		copy(res, t.Items)
@@ -6998,7 +7036,12 @@ func initTypes() {
 			if detail, ok := err.(*UnicodeEncodeDetail); ok {
 				return RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
 			}
-			ctx.Raise(NewException(LookupErrorType, err.Error()))
+			msg := err.Error()
+			if after, ok := strings.CutPrefix(msg, "UnicodeError: "); ok {
+				ctx.Raise(NewException(UnicodeErrorType, after))
+			} else {
+				ctx.Raise(NewException(LookupErrorType, strings.TrimPrefix(msg, "LookupError: ")))
+			}
 			return NoneVal()
 		}
 		return NewBytesVal(b)
@@ -7029,6 +7072,20 @@ func initTypes() {
 			items := make([]Value, n)
 			for i := range items {
 				items[i] = Int64Val(start + int64(i))
+			}
+			return NewListFromOwnedSlice(items)
+		}
+		if src.IsHeapRange() {
+			r := src.AsHeapRange()
+			n, ok := rangeLen(r.Start, r.Stop, r.Step)
+			if !ok || n <= 0 {
+				return NewListVal()
+			}
+			items := make([]Value, n)
+			cur := r.Start
+			for i := range items {
+				items[i] = Int64Val(cur)
+				cur += r.Step
 			}
 			return NewListFromOwnedSlice(items)
 		}
@@ -7107,6 +7164,19 @@ func initTypes() {
 				items := make([]Value, n)
 				for i := range items {
 					items[i] = Int64Val(start + int64(i))
+				}
+				l.Items = items
+			}
+			return NoneVal()
+		}
+		if src.IsHeapRange() {
+			r := src.AsHeapRange()
+			if n, ok := rangeLen(r.Start, r.Stop, r.Step); ok && n > 0 {
+				items := make([]Value, n)
+				cur := r.Start
+				for i := range items {
+					items[i] = Int64Val(cur)
+					cur += r.Step
 				}
 				l.Items = items
 			}
@@ -7817,6 +7887,14 @@ func initTypes() {
 			stop := int64(arg.RangeStop())
 			n := max(int(stop-start), 0)
 			return newRangeTupleOfType(cls, start, 1, n)
+		}
+		if arg.IsHeapRange() {
+			r := arg.AsHeapRange()
+			n, ok := rangeLen(r.Start, r.Stop, r.Step)
+			if !ok || n < 0 {
+				n = 0
+			}
+			return newRangeTupleOfType(cls, r.Start, r.Step, n)
 		}
 		if arg.IsGenerator() {
 			gen := arg.AsGenerator()
@@ -8843,65 +8921,133 @@ func initTypes() {
 	}))
 
 	RangeType = MustNewType("range", []*PyType{ObjectType}, nil)
-	RangeType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
-		var start, stop, step int64
-		step = 1
-		switch {
-		case len(args) == 1:
-			stop = args[0].AsInt64()
-		case len(args) == 2:
-			start = args[0].AsInt64()
-			stop = args[1].AsInt64()
-		case len(args) >= 3:
-			start = args[0].AsInt64()
-			stop = args[1].AsInt64()
-			step = args[2].AsInt64()
-		}
+	makeRangeVal := func(start, stop, step int64) Value {
 		if step == 1 && start >= -0x80000000 && start <= 0x7FFFFFFF && stop >= -0x80000000 && stop <= 0x7FFFFFFF {
 			return RangeVal(int32(start), int32(stop))
 		}
-		return NewRangeIterVal(start, stop, step)
+		return NewHeapRangeVal(start, stop, step)
 	}
-	RangeType.Slots.SqLen = func(ctx *ExecContext, o Value) int64 {
-		if o.ptr == &tagRange {
-			start := o.RangeStart()
-			stop := o.RangeStop()
-			if stop > start {
-				return int64(stop - start)
+	rangeArgInt := func(ctx *ExecContext, v Value) (int64, bool) {
+		switch {
+		case v.IsInt64():
+			return v.AsInt64(), true
+		case v.IsBool():
+			if v.AsBool() {
+				return 1, true
 			}
+			return 0, true
+		default:
+			if tp := v.Type(); tp != nil {
+				if idxFn, _, ok := tp.LookupMRO(InternString("__index__")); ok {
+					res := ctx.Invoke1(idxFn, v)
+					if ctx != nil && ctx.HasException() {
+						return 0, false
+					}
+					if res.IsInt64() {
+						return res.AsInt64(), true
+					}
+					if res.IsBool() {
+						if res.AsBool() {
+							return 1, true
+						}
+						return 0, true
+					}
+				}
+			}
+			raiseTypeError(ctx, fmt.Sprintf("'%s' object cannot be interpreted as an integer", v.Type().Name))
+			return 0, false
+		}
+	}
+	RangeType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(kwnames) > 0 {
+			return raiseTypeError(ctx, "range() takes no keyword arguments")
+		}
+		var start, stop, step int64
+		step = 1
+		var ok bool
+		switch len(args) {
+		case 0:
+			return raiseTypeError(ctx, "range expected at least 1 argument, got 0")
+		case 1:
+			stop, ok = rangeArgInt(ctx, args[0])
+		case 2:
+			start, ok = rangeArgInt(ctx, args[0])
+			if ok {
+				stop, ok = rangeArgInt(ctx, args[1])
+			}
+		case 3:
+			start, ok = rangeArgInt(ctx, args[0])
+			if ok {
+				stop, ok = rangeArgInt(ctx, args[1])
+			}
+			if ok {
+				step, ok = rangeArgInt(ctx, args[2])
+			}
+		default:
+			return raiseTypeError(ctx, fmt.Sprintf("range expected at most 3 arguments, got %d", len(args)))
+		}
+		if !ok {
+			return NoneVal()
+		}
+		if step == 0 {
+			return RaiseValueError(ctx, "range() arg 3 must not be zero")
+		}
+		return makeRangeVal(start, stop, step)
+	}
+	rangeSqLen := func(ctx *ExecContext, o Value) int64 {
+		start, stop, step, ok := o.RangeBounds()
+		if !ok {
 			return 0
 		}
-		return 0
+		n, _ := rangeLen(start, stop, step)
+		return int64(n)
 	}
-	RangeType.Slots.TpIter = func(ctx *ExecContext, o Value) Value {
-		if o.ptr == &tagRange {
-			start := int64(o.RangeStart())
-			stop := int64(o.RangeStop())
-			return NewRangeIterVal(start, stop, 1)
+	rangeTpIter := func(ctx *ExecContext, o Value) Value {
+		if start, stop, step, ok := o.RangeBounds(); ok {
+			return NewRangeIterVal(start, stop, step)
 		}
 		return o
 	}
+	RangeType.Slots.SqLen = rangeSqLen
+	RangeType.Slots.TpIter = rangeTpIter
+	RangeType.Slots.SqContains = func(ctx *ExecContext, o, item Value) Value {
+		start, stop, step, ok := o.RangeBounds()
+		if !ok {
+			return BoolVal(false)
+		}
+		var x int64
+		switch {
+		case item.IsInt64():
+			x = item.AsInt64()
+		case item.IsBool():
+			if item.AsBool() {
+				x = 1
+			}
+		default:
+			return BoolVal(false)
+		}
+		if step > 0 {
+			return BoolVal(x >= start && x < stop && (x-start)%step == 0)
+		}
+		return BoolVal(x <= start && x > stop && (start-x)%(-step) == 0)
+	}
 	RangeType.Slots.MpSubscript = func(ctx *ExecContext, o, key Value) Value {
-		if o.ptr != &tagRange {
+		start, stop, step, ok := o.RangeBounds()
+		if !ok {
 			return raiseTypeError(ctx, "'range' object is not subscriptable")
 		}
-		start := int64(o.RangeStart())
-		stop := int64(o.RangeStop())
-		n := max(stop-start, 0)
+		nInt, _ := rangeLen(start, stop, step)
+		n := int64(nInt)
 		if key.IsSlice() {
 			sl := key.AsSlice()
 			s, e, st, _, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, int(n))
 			if err != nil {
 				return raiseTypeError(ctx, err.Error())
 			}
-			if st == 1 {
-				return RangeVal(int32(start+int64(s)), int32(start+int64(e)))
-			}
-			out := make([]Value, 0)
-			for i := s; (st > 0 && i < e) || (st < 0 && i > e); i += st {
-				out = append(out, Int64Val(start+int64(i)))
-			}
-			return NewListVal(out...)
+			newStart := start + int64(s)*step
+			newStop := start + int64(e)*step
+			newStep := step * int64(st)
+			return makeRangeVal(newStart, newStop, newStep)
 		}
 		var idx int64
 		switch {
@@ -8944,7 +9090,7 @@ func initTypes() {
 		if idx < 0 || idx >= n {
 			return RaiseIndexError(ctx, "range index out of range")
 		}
-		return Int64Val(start + idx)
+		return Int64Val(start + idx*step)
 	}
 	RangeType.Slots.TpIterNext = func(ctx *ExecContext, o Value) (Value, IterStatus) {
 		if o.IsIter() {
@@ -8957,18 +9103,99 @@ func initTypes() {
 		}
 		return NoneVal(), IterExhausted
 	}
+	RangeType.Slots.TpRichCompare = func(ctx *ExecContext, a, b Value, op int) Value {
+		if op != int(CmpEQ) && op != int(CmpNEQ) {
+			return NotImplementedVal()
+		}
+		aStart, aStop, aStep, aOK := a.RangeBounds()
+		bStart, bStop, bStep, bOK := b.RangeBounds()
+		if !aOK || !bOK {
+			return NotImplementedVal()
+		}
+		aLen, _ := rangeLen(aStart, aStop, aStep)
+		bLen, _ := rangeLen(bStart, bStop, bStep)
+		eq := aLen == bLen
+		if eq && aLen > 0 {
+			eq = aStart == bStart && (aLen == 1 || aStep == bStep)
+		}
+		if op == int(CmpNEQ) {
+			eq = !eq
+		}
+		return BoolVal(eq)
+	}
+	RangeType.Dict.Set(InternString("__eq__"), NewBuiltinFuncVal("__eq__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			return NotImplementedVal()
+		}
+		return RangeType.Slots.TpRichCompare(ctx, args[0], args[1], int(CmpEQ))
+	}))
+	RangeType.Dict.Set(InternString("__ne__"), NewBuiltinFuncVal("__ne__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			return NotImplementedVal()
+		}
+		return RangeType.Slots.TpRichCompare(ctx, args[0], args[1], int(CmpNEQ))
+	}))
 	RangeType.Dict.Set(InternString("__len__"), NewBuiltinFuncVal("__len__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			return Int64Val(0)
 		}
-		return Int64Val(RangeType.Slots.SqLen(ctx, args[0]))
+		return Int64Val(rangeSqLen(ctx, args[0]))
+	}))
+	RangeType.Dict.Set(InternString("__bool__"), NewBuiltinFuncVal("__bool__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return BoolVal(false)
+		}
+		return BoolVal(rangeSqLen(ctx, args[0]) > 0)
 	}))
 	RangeType.Dict.Set(InternString("__iter__"), NewBuiltinFuncVal("__iter__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			return NoneVal()
 		}
-		return RangeType.Slots.TpIter(ctx, args[0])
+		return rangeTpIter(ctx, args[0])
 	}))
+	RangeType.Dict.Set(InternString("__reversed__"), NewBuiltinFuncVal("__reversed__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return NoneVal()
+		}
+		start, stop, step, ok := args[0].RangeBounds()
+		if !ok {
+			return NoneVal()
+		}
+		n, _ := rangeLen(start, stop, step)
+		if n == 0 {
+			return NewRangeIterVal(0, 0, 1)
+		}
+		last := start + int64(n-1)*step
+		return NewRangeIterVal(last, start-step, -step)
+	}))
+	RangeType.Dict.Set(InternString("start"), NewPropertyVal(NewBuiltinFuncVal("range.start", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return NoneVal()
+		}
+		if start, _, _, ok := args[0].RangeBounds(); ok {
+			return Int64Val(start)
+		}
+		return NoneVal()
+	}), Value{}, Value{}))
+	RangeType.Dict.Set(InternString("stop"), NewPropertyVal(NewBuiltinFuncVal("range.stop", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return NoneVal()
+		}
+		if _, stop, _, ok := args[0].RangeBounds(); ok {
+			return Int64Val(stop)
+		}
+		return NoneVal()
+	}), Value{}, Value{}))
+	RangeType.Dict.Set(InternString("step"), NewPropertyVal(NewBuiltinFuncVal("range.step", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return NoneVal()
+		}
+		if _, _, step, ok := args[0].RangeBounds(); ok {
+			return Int64Val(step)
+		}
+		return NoneVal()
+	}), Value{}, Value{}))
+	RangeType.InvalidateVersion()
 
 	GeneratorType = MustNewType("generator", []*PyType{ObjectType}, nil)
 	GeneratorType.Slots.TpIter = func(ctx *ExecContext, o Value) Value { return o }
@@ -11628,6 +11855,7 @@ func initTypes() {
 	builtinTypes[KindCell] = CellType
 	builtinTypes[KindIter] = IterType
 	builtinTypes[KindRange] = RangeType
+	builtinTypes[KindHeapRange] = RangeType
 	builtinTypes[KindGenerator] = GeneratorType
 	builtinTypes[KindCoroutine] = CoroutineType
 	builtinTypes[KindFuture] = FutureType
