@@ -260,6 +260,8 @@ type pyFile struct {
 	// newline translation for text-mode writes: 0 = none, '\n' = LF pass-through,
 	// '\r' = \n -> \r, "\r\n" = \n -> \r\n. Validated at open time.
 	newlineMode uint8
+	// synthFD is the synthetic fdMap key when this file wraps a synthetic fd (0 = none).
+	synthFD int
 }
 
 const (
@@ -1973,6 +1975,13 @@ func initIOTypes() {
 					pf.writeBuf = nil
 				}
 				if pf.f != os.Stdin && pf.f != os.Stdout && pf.f != os.Stderr {
+					if pf.synthFD > 0 {
+						fdMutex.Lock()
+						if fdMap[pf.synthFD] == pf.f {
+							delete(fdMap, pf.synthFD)
+						}
+						fdMutex.Unlock()
+					}
 					_ = pf.f.Close()
 					pf.isClosed = true
 				}
@@ -2315,6 +2324,9 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.OSErrorType, "file has no descriptor"))
 				return val.NoneVal()
 			}
+			if pf.synthFD > 0 {
+				return val.Int64Val(int64(pf.synthFD))
+			}
 			return val.Int64Val(int64(pf.f.Fd()))
 		}))
 		FileType.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
@@ -2358,6 +2370,13 @@ func initIOTypes() {
 					pf.writeBuf = nil
 				}
 				if pf.f != os.Stdin && pf.f != os.Stdout && pf.f != os.Stderr {
+					if pf.synthFD > 0 {
+						fdMutex.Lock()
+						if fdMap[pf.synthFD] == pf.f {
+							delete(fdMap, pf.synthFD)
+						}
+						fdMutex.Unlock()
+					}
 					_ = pf.f.Close()
 					pf.isClosed = true
 				}
@@ -2420,10 +2439,10 @@ func openFileBuiltinCtx(ctx *val.ExecContext, file string, mode string) val.Valu
 }
 
 func openFileBuiltinValCtx(ctx *val.ExecContext, fileVal val.Value, mode string) val.Value {
-	return openFileBuiltinValCtxEx(ctx, fileVal, mode, val.NoneVal(), false)
+	return openFileBuiltinValCtxEx(ctx, fileVal, mode, val.NoneVal(), false, val.NoneVal())
 }
 
-func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode string, newlineVal val.Value, hasNewline bool) val.Value {
+func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode string, newlineVal val.Value, hasNewline bool, openerVal val.Value) val.Value {
 	initIOTypes()
 	if mode == "" {
 		mode = "r"
@@ -2433,6 +2452,7 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 
 	var f *os.File
 	var err error
+	synthFD := 0
 	if fileVal.IsInt64() {
 		fd := int(fileVal.AsInt64())
 		fdMutex.Lock()
@@ -2440,6 +2460,7 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 		fdMutex.Unlock()
 		if ok {
 			f = existing
+			synthFD = fd
 		} else {
 			f, err = wrapUnownedFD(fd, fmt.Sprintf("<fdopen %d>", fd))
 			if err != nil {
@@ -2465,10 +2486,39 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 			flag |= os.O_RDWR
 		}
 		pathStr := fileVal.AsString()
-		f, err = os.OpenFile(pathStr, flag, 0666)
-		if err != nil {
-			ctx.Raise(val.NewException(val.FileNotFoundErrorType, err.Error()))
-			return val.NoneVal()
+		if !openerVal.IsNone() && openerVal.HeaderPtr() != nil {
+			fdVal := ctx.Call(openerVal, []val.Value{val.NewStringVal(pathStr), val.Int64Val(int64(flag))}, nil)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if !fdVal.IsInt64() {
+				ctx.Raise(val.NewTypeError("opener must return an integer file descriptor"))
+				return val.NoneVal()
+			}
+			fd := int(fdVal.AsInt64())
+			if fd < 0 {
+				ctx.Raise(val.NewValueError("opener returned negative file descriptor"))
+				return val.NoneVal()
+			}
+			fdMutex.Lock()
+			existing, ok := fdMap[fd]
+			fdMutex.Unlock()
+			if ok {
+				f = existing
+				synthFD = fd
+			} else {
+				f = os.NewFile(uintptr(fd), pathStr)
+			}
+		} else {
+			f, err = os.OpenFile(pathStr, flag, 0666)
+			if err != nil {
+				return raiseOSError(ctx, err, pathStr)
+			}
+			if fi, statErr := f.Stat(); statErr == nil && fi.IsDir() {
+				_ = f.Close()
+				ctx.Raise(val.NewException(val.IsADirectoryErrorType, fmt.Sprintf("[Errno 21] Is a directory: %q", pathStr)))
+				return val.NoneVal()
+			}
 		}
 	}
 
@@ -2500,6 +2550,7 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 		binary:      binary,
 		pooledBuf:   pooledBuf,
 		newlineMode: nlMode,
+		synthFD:     synthFD,
 	}
 	pf.inst.SetAttr(nameMode, val.NewStringVal(mode))
 	if fileVal.IsAnyString() {
@@ -2512,6 +2563,7 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 			reader:   pf.reader,
 			writeBuf: writeBuf,
 			binary:   true,
+			synthFD:  synthFD,
 		}
 		bufPf.inst.SetAttr(nameMode, val.NewStringVal(mode+"b"))
 		pf.inst.SetAttr(nameBuffer, val.ObjectVal(&bufPf.inst.Header))
@@ -3849,7 +3901,13 @@ func (e *Engine) createIOModule() val.Value {
 		} else if v, ok := kwArg(args, kwnames, "newline"); ok {
 			newlineVal, hasNewline = v, true
 		}
-		return openFileBuiltinValCtxEx(ctx, targetVal, mode, newlineVal, hasNewline)
+		openerVal := val.NoneVal()
+		if len(pa) >= 8 {
+			openerVal = pa[7]
+		} else if v, ok := kwArg(args, kwnames, "opener"); ok {
+			openerVal = v
+		}
+		return openFileBuiltinValCtxEx(ctx, targetVal, mode, newlineVal, hasNewline, openerVal)
 	})
 
 	ioMod.Dict.Set(val.InternString("open"), openFn)

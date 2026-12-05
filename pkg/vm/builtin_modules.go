@@ -39,6 +39,25 @@ func init() {
 			}
 			return asyncioMod
 		},
+		"asyncio.base_events": func(vm *VM) val.Value {
+			return vm.engine.createAsyncioBaseEventsModule()
+		},
+		"asyncio.subprocess": func(vm *VM) val.Value {
+			if m, ok := vm.modules.Get(val.InternString("asyncio")); ok && m.IsModule() {
+				if sub, ok := m.AsModule().Dict.Get(val.InternString("subprocess")); ok {
+					return sub
+				}
+			}
+			return vm.engine.createAsyncioSubprocessModule()
+		},
+		"asyncio.futures": func(vm *VM) val.Value {
+			if m, ok := vm.modules.Get(val.InternString("asyncio")); ok && m.IsModule() {
+				if sub, ok := m.AsModule().Dict.Get(val.InternString("futures")); ok {
+					return sub
+				}
+			}
+			return vm.engine.createAsyncioFuturesModule()
+		},
 		"_weakref":                func(vm *VM) val.Value { return vm.engine.createWeakrefCModule() },
 		"weakref":                 func(vm *VM) val.Value { return vm.engine.createWeakrefModule() },
 		"inspect":                 func(vm *VM) val.Value { return vm.engine.createInspectModule() },

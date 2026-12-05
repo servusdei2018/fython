@@ -4344,27 +4344,6 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 			ip++
 			return ip, sp, ctlReload
 		}
-	case argc == 1 && methIdx < uint16(len(st.consts)):
-		switch st.consts[methIdx] {
-		case nameExists:
-			pathVal := stack[newBase+1]
-			if pathVal.IsAnyString() {
-				_, err := os.Stat(pathVal.AsString())
-				stack[retSP] = val.BoolVal(err == nil)
-				sp = retSP + 1
-				ip++
-				return ip, sp, ctlReload
-			}
-		case nameRemove, nameUnlink:
-			pathVal := stack[newBase+1]
-			if pathVal.IsAnyString() {
-				_ = os.Remove(pathVal.AsString())
-				stack[retSP] = val.NoneVal()
-				sp = retSP + 1
-				ip++
-				return ip, sp, ctlReload
-			}
-		}
 	}
 	if vm.hasTrackedViews && totalArgs > 0 {
 		markViewsEscaped(stack[newBase : newBase+totalArgs])
@@ -4444,24 +4423,22 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 				st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_METHOD_DESCR))
 				return vm.pushInlineCoroutine(st, receiver.AsCoroutine(), ip, sp, retSP, genModeCoroSend, stack[newBase+1])
 			}
-			if methIdx >= uint16(len(st.consts)) || (attrName != nameExists && attrName != nameRemove && attrName != nameUnlink) {
-				isMatchOptSite := false
-				if !val.MultiThreadedFlag.Load() &&
-					(targetVal == patternMatchBuiltin || targetVal == patternSearchBuiltin || targetVal == patternFullMatchBuiltin) {
-					boolOnly, r := classifyMatchCallSite(st, ip)
-					isMatchOptSite = boolOnly || r >= 0
+			isMatchOptSite := false
+			if !val.MultiThreadedFlag.Load() &&
+				(targetVal == patternMatchBuiltin || targetVal == patternSearchBuiltin || targetVal == patternFullMatchBuiltin) {
+				boolOnly, r := classifyMatchCallSite(st, ip)
+				isMatchOptSite = boolOnly || r >= 0
+			}
+			if !isMatchOptSite && pic[0].ReceiverType == tp && pic[1].ReceiverType == nil && pic[1].Shape == nil {
+				st.cache.ic[ip] = ICSlot{
+					Kind:            ICKindMethodDescr,
+					ExpectedTypeVer: tp.Version(),
+					CachedVal:       targetVal,
+					NativeFn:        nativeFn,
 				}
-				if !isMatchOptSite && pic[0].ReceiverType == tp && pic[1].ReceiverType == nil && pic[1].Shape == nil {
-					st.cache.ic[ip] = ICSlot{
-						Kind:            ICKindMethodDescr,
-						ExpectedTypeVer: tp.Version(),
-						CachedVal:       targetVal,
-						NativeFn:        nativeFn,
-					}
-					st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_METHOD_DESCR_FAST))
-				} else {
-					st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_METHOD_DESCR))
-				}
+				st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_METHOD_DESCR_FAST))
+			} else {
+				st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_METHOD_DESCR))
 			}
 			if argc == 1 && targetVal == val.StrJoinBuiltin && receiver.IsAnyString() && stack[newBase+1].IsGenerator() {
 				return vm.pushStrJoinGenerator(st, receiver, stack[newBase+1].AsGenerator(), ip, sp, retSP)
@@ -4780,8 +4757,7 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 			}
 		case nativeFn != nil:
 			if methIdx >= uint16(len(st.consts)) || (st.consts[methIdx] != nameWrite && st.consts[methIdx] != nameEnter &&
-				st.consts[methIdx] != nameGetValue && st.consts[methIdx] != nameRead && st.consts[methIdx] != nameExit &&
-				st.consts[methIdx] != nameExists && st.consts[methIdx] != nameRemove && st.consts[methIdx] != nameUnlink) {
+				st.consts[methIdx] != nameGetValue && st.consts[methIdx] != nameRead && st.consts[methIdx] != nameExit) {
 				if pic[0].Shape == instShape && pic[1].Shape == nil && pic[1].ReceiverType == nil && instShape != nil && instShape.ID != 0 {
 					st.cache.ic[ip] = ICSlot{
 						Kind:            ICKindMethodDescr,

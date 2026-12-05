@@ -25,13 +25,13 @@ func (e *Engine) createSelectModule() val.Value {
 
 	extractFD := func(ctx *val.ExecContext, v val.Value) (int, bool) {
 		if v.IsInt64() {
-			return int(v.AsInt64()), true
+			return realFDForPyFD(int(v.AsInt64())), true
 		}
 		if v.IsInstance() {
 			if fn, _, ok := v.Type().LookupMRO(val.InternString("fileno")); ok {
 				res := ctx.Invoke1(fn, v)
 				if res.IsInt64() {
-					return int(res.AsInt64()), true
+					return realFDForPyFD(int(res.AsInt64())), true
 				}
 			}
 		}

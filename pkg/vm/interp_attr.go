@@ -528,7 +528,7 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						stack[sp-1] = t.Items[tg.Index]
 						return ip + 1, sp, ctlNext
 					}
-				case descr.IsProperty():
+				case descr.IsProperty() && descr.Type() == val.PropertyType:
 					prop := descr.AsProperty()
 					if prop.FGet.IsFunction() || prop.FGet.IsBuiltinFunc() {
 						*entry = ICSlot{
@@ -857,7 +857,7 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 					}
 					stack[sp-1] = smVal
 					return ip + 1, sp, ctlNext
-				case !descr.IsProperty() && descr.Type() != nil && descr.Type().Slots.TpDescrGet != nil:
+				case (!descr.IsProperty() || descr.Type() != val.PropertyType) && descr.Type() != nil && descr.Type().Slots.TpDescrGet != nil:
 					*entry = ICSlot{
 						Kind:            ICKindNativeDescr,
 						ExpectedTypeVer: typeVer,

@@ -574,7 +574,14 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 							if !loaderVal.IsNone() {
 								if execFn, ok := vmGetAttrSafe(&vm.execCtx, loaderVal, "exec_module"); ok && !execFn.IsNone() {
 									vm.execCtx.Call(execFn, []val.Value{modVal}, nil)
-									if vmHasException(vm) {
+									if vm.execCtx.HasException() {
+										exc := vm.execCtx.ActiveException
+										vm.execCtx.ClearException()
+										vm.unhandledException = exc
+										vm.modules.Delete(internedCurr)
+										return val.NoneVal(), nil
+									}
+									if !vm.unhandledException.IsNone() && vm.unhandledException.HeaderPtr() != nil {
 										vm.modules.Delete(internedCurr)
 										return val.NoneVal(), nil
 									}
@@ -964,7 +971,8 @@ func (vm *VM) ImportFrom(modVal val.Value, symbolName string, callerGlobals *val
 	if vm.execCtx.HasException() {
 		exc := vm.execCtx.ActiveException
 		vm.execCtx.ClearException()
-		return val.NoneVal(), fmt.Errorf("%s", val.PyStr(&vm.execCtx, exc))
+		vm.unhandledException = exc
+		return val.NoneVal(), nil
 	}
 
 	// 3. Fall back to loading submodule mod.Name + "." + symbolName

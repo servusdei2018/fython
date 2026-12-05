@@ -166,12 +166,14 @@ type PyBoundMethod struct {
 
 // PyProperty represents a Python @property data descriptor (fget, fset, fdel).
 // Header MUST be at byte offset 0 and has FlagDataDescriptor set.
+// Attrs is lazily allocated only for Python subclasses of property.
 type PyProperty struct {
 	Header ObjectHeader
 	FGet   Value
 	FSet   Value
 	FDel   Value
 	Doc    Value
+	Attrs  *PyDict
 }
 
 // PySuper represents a Python super(ThisClass, Self) proxy object for cooperative MRO traversal.
@@ -8409,65 +8411,183 @@ func initTypes() {
 	PropertyType = MustNewType("property", []*PyType{ObjectType}, nil)
 	PropertyType.Slots.TpDescrGet = propertyDescrGet
 	PropertyType.Slots.TpDescrSet = propertyDescrSet
+	propertyInitFields := func(ctx *ExecContext, p *PyProperty, args []Value, kwnames []Value) {
+		posCount := len(args) - len(kwnames)
+		fget, fset, fdel, doc := NoneVal(), NoneVal(), NoneVal(), NoneVal()
+		hasDoc := false
+		if posCount > 0 {
+			fget = args[0]
+		}
+		if posCount > 1 {
+			fset = args[1]
+		}
+		if posCount > 2 {
+			fdel = args[2]
+		}
+		if posCount > 3 {
+			doc = args[3]
+			hasDoc = true
+		}
+		for i, kn := range kwnames {
+			v := args[posCount+i]
+			switch kn.AsString() {
+			case "fget":
+				fget = v
+			case "fset":
+				fset = v
+			case "fdel":
+				fdel = v
+			case "doc":
+				doc = v
+				hasDoc = true
+			}
+		}
+		if (!hasDoc || doc.IsNone()) && fget.ptr != nil && !fget.IsNone() && ctx != nil {
+			if d, ok := LookupAttrOptional(ctx, fget, InternString("__doc__")); ok && !d.IsNone() {
+				doc = d
+			} else if ctx.HasException() {
+				ctx.ClearException()
+			}
+		}
+		p.FGet = fget
+		p.FSet = fset
+		p.FDel = fdel
+		p.Doc = doc
+	}
 	PropertyType.Slots.TpGetAttr = func(ctx *ExecContext, obj, name Value) Value {
+		if !obj.IsProperty() {
+			return ObjectGetAttr(ctx, obj, name)
+		}
 		p := obj.AsProperty()
+		interned := InternValue(name)
 		switch {
-		case name.StringEquals("fget"):
+		case interned.StringEquals("fget"):
 			if p.FGet.ptr != nil || p.FGet.num != 0 {
 				return p.FGet
 			}
 			return NoneVal()
-		case name.StringEquals("fset"):
+		case interned.StringEquals("fset"):
 			if p.FSet.ptr != nil || p.FSet.num != 0 {
 				return p.FSet
 			}
 			return NoneVal()
-		case name.StringEquals("fdel"):
+		case interned.StringEquals("fdel"):
 			if p.FDel.ptr != nil || p.FDel.num != 0 {
 				return p.FDel
 			}
 			return NoneVal()
-		case name.StringEquals("__doc__"):
+		case interned.StringEquals("__doc__"):
 			if p.Doc.ptr != nil || p.Doc.num != 0 {
 				return p.Doc
 			}
 			return NoneVal()
+		case interned.StringEquals("__dict__"):
+			if obj.Type() != PropertyType {
+				if p.Attrs == nil {
+					p.Attrs = NewDictVal(4).AsDict()
+				}
+				return DictVal(p.Attrs)
+			}
 		}
-		return ObjectType.Slots.TpGetAttr(ctx, obj, name)
-	}
-	PropertyType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
-		var fget, fset, fdel, doc Value
-		fget = NoneVal()
-		fset = NoneVal()
-		fdel = NoneVal()
-		doc = NoneVal()
-		if len(args) > 0 {
-			fget = args[0]
-		}
-		if len(args) > 1 {
-			fset = args[1]
-		}
-		if len(args) > 2 {
-			fdel = args[2]
-		}
-		if len(args) > 3 {
-			doc = args[3]
-		}
-		if len(kwnames) > 0 {
-			kwStart := len(args) - len(kwnames)
-			for i, kn := range kwnames {
-				val := args[kwStart+i]
-				switch kn.AsString() {
-				case "fget":
-					fget = val
-				case "fset":
-					fset = val
-				case "fdel":
-					fdel = val
-				case "doc":
-					doc = val
+		// For property subclasses, check instance Attrs before non-data descriptors
+		// (data descriptors on the class still take precedence per Python's model).
+		if p.Attrs != nil {
+			tp := obj.Type()
+			if descr, _, ok := tp.LookupMRO(interned); ok {
+				descrType := descr.Type()
+				if descr.IsDataDescriptor() || (descrType.Slots.TpDescrGet != nil && descrType.Slots.TpDescrSet != nil) {
+					if descrType.Slots.TpDescrGet != nil {
+						return descrType.Slots.TpDescrGet(ctx, descr, obj, tp)
+					}
 				}
 			}
+			if v, ok := p.Attrs.Get(interned); ok {
+				return v
+			}
+		}
+		return ObjectGetAttr(ctx, obj, interned)
+	}
+	PropertyType.Slots.TpSetAttr = func(ctx *ExecContext, obj, name, value Value) Value {
+		if !obj.IsProperty() {
+			SetAttrCtx(ctx, obj, name, value)
+			return NoneVal()
+		}
+		p := obj.AsProperty()
+		interned := InternValue(name)
+		switch {
+		case interned.StringEquals("fget"), interned.StringEquals("fset"), interned.StringEquals("fdel"):
+			ctx.Raise(NewException(AttributeErrorType, fmt.Sprintf("property '%s' of '%s' object has no setter", interned.AsString(), obj.Type().Name)))
+			return NoneVal()
+		case interned.StringEquals("__doc__"):
+			if value.IsUnbound() {
+				p.Doc = NoneVal()
+			} else {
+				p.Doc = value
+			}
+			return NoneVal()
+		}
+		// Respect data descriptors on property subclasses.
+		tp := obj.Type()
+		if descr, _, ok := tp.LookupMRO(interned); ok {
+			descrType := descr.Type()
+			if descrType.Slots.TpDescrSet != nil {
+				descrType.Slots.TpDescrSet(ctx, descr, obj, value)
+				return NoneVal()
+			}
+		}
+		if tp == PropertyType {
+			ctx.Raise(NewException(AttributeErrorType, fmt.Sprintf("'property' object has no attribute '%s'", interned.AsString())))
+			return NoneVal()
+		}
+		if p.Attrs == nil {
+			if value.IsUnbound() {
+				ctx.Raise(NewException(AttributeErrorType, fmt.Sprintf("'%s' object has no attribute '%s'", tp.Name, interned.AsString())))
+				return NoneVal()
+			}
+			p.Attrs = NewDictVal(4).AsDict()
+		}
+		if value.IsUnbound() {
+			if !p.Attrs.Delete(interned) {
+				ctx.Raise(NewException(AttributeErrorType, fmt.Sprintf("'%s' object has no attribute '%s'", tp.Name, interned.AsString())))
+			}
+			return NoneVal()
+		}
+		p.Attrs.Set(interned, value)
+		return NoneVal()
+	}
+	PropertyType.Dict.Set(InternString("__new__"), NewBuiltinFuncVal("property.__new__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		cls := PropertyType
+		if len(args) > 0 && args[0].IsType() {
+			cls = args[0].AsType()
+		}
+		obj := &PyProperty{
+			Header: ObjectHeader{
+				Kind:  KindProperty,
+				Flags: FlagDataDescriptor,
+				Type:  cls,
+			},
+			FGet: NoneVal(),
+			FSet: NoneVal(),
+			FDel: NoneVal(),
+			Doc:  NoneVal(),
+		}
+		return ObjectVal(&obj.Header)
+	}))
+	PropertyType.Dict.Set(InternString("__init__"), NewBuiltinFuncVal("property.__init__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !args[0].IsProperty() {
+			return NoneVal()
+		}
+		propertyInitFields(ctx, args[0].AsProperty(), args[1:], kwnames)
+		return NoneVal()
+	}))
+	PropertyType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		p := NewPropertyVal(NoneVal(), NoneVal(), NoneVal())
+		propertyInitFields(ctx, p.AsProperty(), args, kwnames)
+		return p
+	}
+	propertyCopyWith := func(ctx *ExecContext, selfVal, fget, fset, fdel, doc Value) Value {
+		if selfVal.Type() != PropertyType {
+			return ctx.Call(TypeVal(selfVal.Type()), []Value{fget, fset, fdel, doc}, nil)
 		}
 		p := NewPropertyVal(fget, fset, fdel)
 		p.AsProperty().Doc = doc
@@ -8479,9 +8599,7 @@ func initTypes() {
 			return NoneVal()
 		}
 		self := args[0].AsProperty()
-		p := NewPropertyVal(args[1], self.FSet, self.FDel)
-		p.AsProperty().Doc = self.Doc
-		return p
+		return propertyCopyWith(ctx, args[0], args[1], self.FSet, self.FDel, self.Doc)
 	}))
 	PropertyType.Dict.Set(InternString("setter"), NewBuiltinFuncVal("setter", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 2 {
@@ -8489,9 +8607,7 @@ func initTypes() {
 			return NoneVal()
 		}
 		self := args[0].AsProperty()
-		p := NewPropertyVal(self.FGet, args[1], self.FDel)
-		p.AsProperty().Doc = self.Doc
-		return p
+		return propertyCopyWith(ctx, args[0], self.FGet, args[1], self.FDel, self.Doc)
 	}))
 	PropertyType.Dict.Set(InternString("deleter"), NewBuiltinFuncVal("deleter", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 2 {
@@ -8499,9 +8615,7 @@ func initTypes() {
 			return NoneVal()
 		}
 		self := args[0].AsProperty()
-		p := NewPropertyVal(self.FGet, self.FSet, args[1])
-		p.AsProperty().Doc = self.Doc
-		return p
+		return propertyCopyWith(ctx, args[0], self.FGet, self.FSet, args[1], self.Doc)
 	}))
 	PropertyType.Dict.Set(DunderGet, NewBuiltinFuncVal("property.__get__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 2 {
@@ -8522,6 +8636,14 @@ func initTypes() {
 			return NoneVal()
 		}
 		propertyDescrSet(ctx, args[0], args[1], args[2])
+		return NoneVal()
+	}))
+	PropertyType.Dict.Set(InternString("__delete__"), NewBuiltinFuncVal("property.__delete__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__delete__' of 'property' object needs an argument"))
+			return NoneVal()
+		}
+		propertyDescrSet(ctx, args[0], args[1], UnboundVal())
 		return NoneVal()
 	}))
 
@@ -12130,6 +12252,18 @@ func initTypes() {
 				l.Attrs = NewDictVal(4).AsDict()
 			}
 			l.Attrs.Set(interned, value)
+			return NoneVal()
+		}
+		if obj.IsProperty() && tp != PropertyType {
+			p := obj.AsProperty()
+			if interned.StringEquals("__doc__") {
+				p.Doc = value
+				return NoneVal()
+			}
+			if p.Attrs == nil {
+				p.Attrs = NewDictVal(4).AsDict()
+			}
+			p.Attrs.Set(interned, value)
 			return NoneVal()
 		}
 		if k := obj.Kind(); k == KindFuture || k == KindTask {

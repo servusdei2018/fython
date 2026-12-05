@@ -2933,6 +2933,20 @@ func (p *Parser) parsePrimary() (ExprID, error) {
 						Kind: ExprKindStarred,
 						Left: arg,
 					})
+					if ok, isAsync := p.matchCompStart(); ok {
+						compIdx, err := p.parseCompClauses(isAsync)
+						if err != nil {
+							return ExprNone, err
+						}
+						if len(posArgs) > 0 || len(kwArgs) > 0 || p.cur.Type != TOKEN_RPAREN {
+							return ExprNone, errors.New("SyntaxError: Generator expression must be parenthesized")
+						}
+						starred = p.arena.AllocExpr(ASTExpr{
+							Kind:  ExprKindGeneratorExp,
+							Left:  starred,
+							Extra: compIdx,
+						})
+					}
 					posArgs = append(posArgs, starred)
 				case isIdentToken(p.cur.Type) && p.peek().Type == TOKEN_ASSIGN:
 					nameTok, _ := p.expectIdent()
@@ -3428,6 +3442,23 @@ func (p *Parser) parseAtom() (ExprID, error) {
 			if err != nil {
 				return ExprNone, err
 			}
+			// PEP 798: dict comprehension with unpacking: {**d for d in ds}
+			if ok, isAsync := p.matchCompStart(); ok {
+				compIdx, err := p.parseCompClauses(isAsync)
+				if err != nil {
+					return ExprNone, err
+				}
+				p.arena.Comps[compIdx].IsDict = true
+				if _, err := p.expect(TOKEN_RBRACE); err != nil {
+					return ExprNone, err
+				}
+				return p.arena.AllocExpr(ASTExpr{
+					Kind:  ExprKindDictComp,
+					Left:  ExprNone,
+					Right: v,
+					Extra: compIdx,
+				}), nil
+			}
 			// Collect locally: parsing a nested dict literal appends to the
 			// arena, so this literal's pairs are only contiguous once complete.
 			pairs := []ASTDictPair{{Key: ExprNone, Value: v}}
@@ -3465,9 +3496,15 @@ func (p *Parser) parseAtom() (ExprID, error) {
 		}
 
 		if p.match(TOKEN_COLON) {
+			if p.arena.GetExpr(firstKey).Kind == ExprKindStarred {
+				return ExprNone, errors.New("SyntaxError: invalid syntax")
+			}
 			firstVal, err := p.parseTernary()
 			if err != nil {
 				return ExprNone, err
+			}
+			if p.arena.GetExpr(firstVal).Kind == ExprKindStarred {
+				return ExprNone, errors.New("SyntaxError: invalid syntax")
 			}
 
 			// Check for dict comprehension: {k: v for target in iter if cond}

@@ -1930,7 +1930,13 @@ func (vm *VM) initBuiltins() {
 		} else if v, ok := kwArg(args, kwnames, "newline"); ok {
 			newlineVal, hasNewline = v, true
 		}
-		return openFileBuiltinValCtxEx(ctx, val.NewStringVal(file), mode, newlineVal, hasNewline)
+		openerVal := val.NoneVal()
+		if len(pa) >= 8 {
+			openerVal = pa[7]
+		} else if v, ok := kwArg(args, kwnames, "opener"); ok {
+			openerVal = v
+		}
+		return openFileBuiltinValCtxEx(ctx, val.NewStringVal(file), mode, newlineVal, hasNewline, openerVal)
 	}))
 
 	// Built-in exception types
@@ -3687,9 +3693,6 @@ var (
 	nameGetValue = val.InternString("getvalue")
 	nameRead     = val.InternString("read")
 	nameWrite    = val.InternString("write")
-	nameExists   = val.InternString("exists")
-	nameRemove   = val.InternString("remove")
-	nameUnlink   = val.InternString("unlink")
 )
 
 // prepareStoreAttr prepares a value for an attribute store and resolves the
@@ -5519,7 +5522,7 @@ func (vm *VM) loadAttrInstanceSlow(instObj *val.PyInstance, obj, attrName val.Va
 			vm.activeFrameIdx = frameIdx
 			return descr.Type().Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
 		}
-		if descr.IsProperty() {
+		if descr.IsProperty() && descr.Type() == val.PropertyType {
 			prop := descr.AsProperty()
 			if prop.FGet.IsFunction() {
 				var curCache *VMCodeCache
@@ -5674,7 +5677,7 @@ func (vm *VM) storeAttrInstanceSlow(instObj *val.PyInstance, obj, attrName, v va
 				return
 			}
 		}
-		if descr.IsProperty() {
+		if descr.IsProperty() && descr.Type() == val.PropertyType {
 			prop := descr.AsProperty()
 			if prop.FSet.IsFunction() || prop.FSet.IsBuiltinFunc() {
 				curIC[ip] = ICSlot{
@@ -5686,7 +5689,7 @@ func (vm *VM) storeAttrInstanceSlow(instObj *val.PyInstance, obj, attrName, v va
 		}
 		descrType := descr.Type()
 		if descrType.Slots.TpDescrSet != nil {
-			if !descr.IsProperty() || (descr.AsProperty().FSet.IsNone() || descr.AsProperty().FSet.IsUnbound()) {
+			if !descr.IsProperty() || descr.Type() != val.PropertyType || descr.AsProperty().FSet.IsNone() || descr.AsProperty().FSet.IsUnbound() {
 				kind := ICKindDataDescriptor
 				if descrType.Name == "struct_field_descriptor" {
 					kind = ICKindNativeDescr

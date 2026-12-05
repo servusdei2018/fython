@@ -1171,7 +1171,7 @@ func installGenericAliasMethods() {
 	GenericAliasType.Dict.Set(val.InternString("__parameters__"), val.NewPropertyVal(paramsGetter, val.NoneVal(), val.NoneVal()))
 	GenericAliasType.Dict.Set(val.InternString("__unpacked__"), val.NewPropertyVal(unpackedGetter, val.NoneVal(), val.NoneVal()))
 
-	GenericAliasType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	genericAliasTypeCall := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		pos, _, ok := splitKeywords(ctx, args, kwnames)
 		if !ok {
 			return val.NoneVal()
@@ -1188,6 +1188,7 @@ func installGenericAliasMethods() {
 		}
 		return newGenericAlias(pos[0], items)
 	}
+	GenericAliasType.Slots.TpCall = genericAliasTypeCall
 	GenericAliasType.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, name val.Value) val.Value {
 		ga := asGenericAlias(obj)
 		switch name.AsString() {
@@ -1335,6 +1336,14 @@ func installGenericAliasMethods() {
 		return newGenericAliasWithCls(obj.Type(), ga.Origin, newArgs)
 	}
 	GenericAliasType.Slots.MpSubscript = genericAliasSubscript
+	GenericAliasType.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal("GenericAlias.__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__call__' requires an argument"))
+			return val.NoneVal()
+		}
+		origin := asGenericAlias(args[0]).Origin
+		return ctx.Call(origin, args[1:], kwnames)
+	}))
 	GenericAliasType.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("GenericAlias.__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 2 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__getitem__' requires 2 arguments"))
@@ -1343,6 +1352,7 @@ func installGenericAliasMethods() {
 		return genericAliasSubscript(ctx, args[0], args[1])
 	}))
 	GenericAliasType.InvalidateVersion()
+	GenericAliasType.Slots.TpCall = genericAliasTypeCall
 }
 
 func installParamSpecArgsMethods() {

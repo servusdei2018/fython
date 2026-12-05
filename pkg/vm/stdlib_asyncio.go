@@ -461,11 +461,19 @@ func runnerLazyInit(ctx *val.ExecContext, r *pyRunner, e *Engine) error {
 				loop = asEventLoopObj(factoryRes).loop
 			}
 		}
+		var curVM *VM
+		if ctx != nil && ctx.VM != nil {
+			curVM, _ = ctx.VM.(*VM)
+		}
 		if loop == nil {
-			loop = NewEventLoop(e, e.asyncMode)
+			loop = NewEventLoopWithVM(e, e.asyncMode, curVM)
 		}
 	} else {
-		loop = NewEventLoop(e, e.asyncMode)
+		var curVM *VM
+		if ctx != nil && ctx.VM != nil {
+			curVM, _ = ctx.VM.(*VM)
+		}
+		loop = NewEventLoopWithVM(e, e.asyncMode, curVM)
 	}
 	// Debug flag ignored (no loop debug support), stored for compat.
 	r.loop = loop
@@ -1419,7 +1427,12 @@ func (e *Engine) createAsyncioModule() val.Value {
 
 	// Event loop management
 	mod.Dict.Set(val.InternString("get_running_loop"), val.NewBuiltinFuncVal("get_running_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		loop := GetCurrentEventLoopCtx(ctx)
+		var loop *EventLoop
+		if ctx != nil && ctx.VM != nil {
+			if v, ok := ctx.VM.(*VM); ok {
+				loop = v.EventLoop()
+			}
+		}
 		if loop == nil || !loop.IsRunning() {
 			ctx.Raise(val.NewRuntimeError("no running event loop"))
 			return val.NoneVal()
@@ -1436,6 +1449,147 @@ func (e *Engine) createAsyncioModule() val.Value {
 		return newPyEventLoopVal(loop)
 	}))
 
+	mod.Dict.Set(val.InternString("new_event_loop"), val.NewBuiltinFuncVal("new_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return newPyEventLoopVal(NewEventLoop(e, e.asyncMode))
+	}))
+
+	mod.Dict.Set(val.InternString("set_event_loop"), val.NewBuiltinFuncVal("set_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || args[0].IsNone() {
+			SetCurrentEventLoop(nil)
+			return val.NoneVal()
+		}
+		if val.IsInstance(args[0], EventLoopType) {
+			pe := (*pyEventLoop)(val.AsPointer(args[0]))
+			SetCurrentEventLoop(pe.loop)
+		}
+		return val.NoneVal()
+	}))
+
+	// Abstract & base loop/protocol/transport classes
+	mod.Dict.Set(val.InternString("AbstractEventLoop"), val.TypeVal(EventLoopType))
+	mod.Dict.Set(val.InternString("BaseEventLoop"), val.TypeVal(EventLoopType))
+	for _, clsName := range []string{
+		"BaseProtocol", "Protocol", "BufferedProtocol", "DatagramProtocol", "SubprocessProtocol",
+		"BaseTransport", "ReadTransport", "WriteTransport", "Transport", "DatagramTransport", "SubprocessTransport",
+		"Handle", "TimerHandle", "AbstractChildWatcher",
+	} {
+		t := val.MustNewType(clsName, []*val.PyType{val.ObjectType}, nil)
+		t.Dict.Set(val.InternString("__module__"), val.InternString("asyncio"))
+		t.InvalidateVersion()
+		mod.Dict.Set(val.InternString(clsName), val.TypeVal(t))
+	}
+
+	// Python 3.12+ eager_task_factory (real PyFunction so __code__ is a CodeType)
+	eagerCO := &CodeObject{
+		Header:   val.ObjectHeader{Kind: val.KindCode, Type: val.CodeType},
+		Name:     "eager_task_factory",
+		QualName: "eager_task_factory",
+		FileName: "<asyncio>",
+		Flags:    CO_OPTIMIZED | CO_NEWLOCALS | CO_VARKEYWORDS,
+	}
+	eagerFn := &val.PyFunction{
+		Header:  val.ObjectHeader{Kind: val.KindFunction, Type: val.FunctionType},
+		Name:    "eager_task_factory",
+		Code:    NewCodeVal(eagerCO),
+		Globals: mod.Dict,
+	}
+	mod.Dict.Set(val.InternString("eager_task_factory"), val.ObjectVal(&eagerFn.Header))
+	mod.Dict.Set(val.InternString("create_eager_task_factory"), val.NewBuiltinFuncVal("create_eager_task_factory", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.ObjectVal(&eagerFn.Header)
+	}))
+
+	// Python 3.14+ async stack introspection hooks
+	mod.Dict.Set(val.InternString("future_add_to_awaited_by"), val.NewBuiltinFuncVal("future_add_to_awaited_by", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+	mod.Dict.Set(val.InternString("future_discard_from_awaited_by"), val.NewBuiltinFuncVal("future_discard_from_awaited_by", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+
+	// Submodules
+	mod.Dict.Set(val.InternString("futures"), e.createAsyncioFuturesModule())
+	mod.Dict.Set(val.InternString("subprocess"), e.createAsyncioSubprocessModule())
+
+	mod.Dict.Set(val.InternString("FIRST_COMPLETED"), val.InternString("FIRST_COMPLETED"))
+	mod.Dict.Set(val.InternString("FIRST_EXCEPTION"), val.InternString("FIRST_EXCEPTION"))
+	mod.Dict.Set(val.InternString("ALL_COMPLETED"), val.InternString("ALL_COMPLETED"))
+
+	mod.Dict.Set(val.InternString("iscoroutine"), val.NewBuiltinFuncVal("iscoroutine", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.BoolVal(false)
+		}
+		return val.BoolVal(args[0].IsCoroutine())
+	}))
+
+	mod.Dict.Set(val.InternString("shield"), val.NewBuiltinFuncVal("shield", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "shield() missing 1 required positional argument: 'arg'"))
+			return val.NoneVal()
+		}
+		ensureFn, _ := mod.Dict.Get(val.InternString("ensure_future"))
+		return ctx.Invoke1(ensureFn, args[0])
+	}))
+
+	mod.Dict.Set(val.InternString("wait"), val.NewBuiltinFuncVal("wait", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "wait() missing 1 required positional argument: 'fs'"))
+			return val.NoneVal()
+		}
+		items := val.ExtractIterableItems(ctx, args[0])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		done := val.NewSetVal()
+		pending := val.NewSetVal()
+		for _, item := range items {
+			if item.IsFuture() || item.IsTask() {
+				done.AsSet().Add(item)
+			} else {
+				pending.AsSet().Add(item)
+			}
+		}
+		futVal := val.NewFutureVal()
+		futVal.AsFuture().SetResult(val.NewTupleVal(done, pending))
+		return futVal
+	}))
+
+	mod.Dict.Set(val.InternString("wrap_future"), val.NewBuiltinFuncVal("wrap_future", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "wrap_future() missing 1 required positional argument: 'future'"))
+			return val.NoneVal()
+		}
+		if args[0].IsFuture() || args[0].IsTask() {
+			return args[0]
+		}
+		return val.NewFutureVal()
+	}))
+
+	mod.Dict.Set(val.InternString("run_coroutine_threadsafe"), val.NewBuiltinFuncVal("run_coroutine_threadsafe", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "run_coroutine_threadsafe() takes 2 positional arguments"))
+			return val.NoneVal()
+		}
+		var loop *EventLoop
+		if val.IsInstance(args[1], EventLoopType) {
+			loop = (*pyEventLoop)(val.AsPointer(args[1])).loop
+		}
+		if loop == nil {
+			loop = NewEventLoop(e, e.asyncMode)
+		}
+		futVal := val.NewFutureVal()
+		go func() {
+			res, err := loop.RunUntilComplete(args[0])
+			if err != nil {
+				futVal.AsFuture().SetException(panicToPyException(err))
+			} else {
+				futVal.AsFuture().SetResult(res)
+			}
+		}()
+		return futVal
+	}))
+
+	mod.Dict.Set(val.InternString("base_events"), e.createAsyncioBaseEventsModule())
+
 	// Helper to set execution mode from Python
 	mod.Dict.Set(val.InternString("set_mode"), val.NewBuiltinFuncVal("set_mode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
@@ -1451,6 +1605,65 @@ func (e *Engine) createAsyncioModule() val.Value {
 		return val.NoneVal()
 	}))
 
+	return modVal
+}
+
+// createAsyncioFuturesModule builds the asyncio.futures submodule.
+func (e *Engine) createAsyncioFuturesModule() val.Value {
+	initAsyncIOTypes()
+	modVal := val.NewModuleVal("asyncio.futures", "")
+	mod := modVal.AsModule()
+	mod.Package = "asyncio"
+	mod.Dict.Set(val.InternString("Future"), val.TypeVal(val.FutureType))
+	mod.Dict.Set(val.InternString("isfuture"), val.NewBuiltinFuncVal("isfuture", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.BoolVal(false)
+		}
+		return val.BoolVal(args[0].IsFuture() || args[0].IsTask())
+	}))
+	return modVal
+}
+
+// createAsyncioSubprocessModule builds the asyncio.subprocess submodule.
+func (e *Engine) createAsyncioSubprocessModule() val.Value {
+	initAsyncIOTypes()
+	modVal := val.NewModuleVal("asyncio.subprocess", "")
+	mod := modVal.AsModule()
+	mod.Package = "asyncio"
+	mod.Dict.Set(val.InternString("PIPE"), val.Int64Val(-1))
+	mod.Dict.Set(val.InternString("STDOUT"), val.Int64Val(-2))
+	mod.Dict.Set(val.InternString("DEVNULL"), val.Int64Val(-3))
+	for _, clsName := range []string{"SubprocessStreamProtocol", "Process"} {
+		t := val.MustNewType(clsName, []*val.PyType{val.ObjectType}, nil)
+		t.Dict.Set(val.InternString("__module__"), val.InternString("asyncio.subprocess"))
+		t.InvalidateVersion()
+		mod.Dict.Set(val.InternString(clsName), val.TypeVal(t))
+	}
+	return modVal
+}
+
+// createAsyncioBaseEventsModule builds the asyncio.base_events submodule.
+func (e *Engine) createAsyncioBaseEventsModule() val.Value {
+	initAsyncIOTypes()
+	modVal := val.NewModuleVal("asyncio.base_events", "")
+	mod := modVal.AsModule()
+	mod.Package = "asyncio"
+	mod.Dict.Set(val.InternString("BaseEventLoop"), val.TypeVal(EventLoopType))
+	mod.Dict.Set(val.InternString("_run_until_complete_cb"), val.NewBuiltinFuncVal("_run_until_complete_cb", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NoneVal()
+		}
+		fut := args[0]
+		if getLoopFn, ok := val.LookupAttrOptional(ctx, fut, val.InternString("get_loop")); ok {
+			loopVal := ctx.Call(getLoopFn, nil, nil)
+			if !ctx.HasException() {
+				if stopFn, ok := val.LookupAttrOptional(ctx, loopVal, val.InternString("stop")); ok {
+					ctx.Call(stopFn, nil, nil)
+				}
+			}
+		}
+		return val.NoneVal()
+	}))
 	return modVal
 }
 

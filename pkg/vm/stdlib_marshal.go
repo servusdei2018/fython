@@ -14,20 +14,22 @@ import (
 
 // Standard Python marshal type tags
 const (
-	tagNull     = '0'
-	tagNone     = 'N'
-	tagFalse    = 'F'
-	tagTrue     = 'T'
-	tagStopIter = 'S'
-	tagInt      = 'i'
-	tagFloat    = 'g'
-	tagString   = 's'
-	tagBytes    = 'y'
-	tagTuple    = '('
-	tagList     = '['
-	tagDict     = '{'
-	tagSet      = '<'
-	tagCode     = 'c'
+	tagNull      = '0'
+	tagNone      = 'N'
+	tagFalse     = 'F'
+	tagTrue      = 'T'
+	tagStopIter  = 'S'
+	tagInt       = 'i'
+	tagFloat     = 'g'
+	tagString    = 's'
+	tagBytes     = 'y'
+	tagTuple     = '('
+	tagList      = '['
+	tagDict      = '{'
+	tagSet       = '<'
+	tagFrozenSet = '>'
+	tagEllipsis  = '.'
+	tagCode      = 'c'
 )
 
 func marshalValue(b *bytes.Buffer, v val.Value) error {
@@ -117,46 +119,39 @@ func marshalValue(b *bytes.Buffer, v val.Value) error {
 		b.WriteByte(tagNull)
 		return nil
 	}
-	if v.IsCode() {
-		b.WriteByte(tagCode)
-		co := (*CodeObject)(val.AsPointer(v))
-		// Serialize key CodeObject fields: Name, FileName, Code, Consts, NumLocals, NumParams
-		var lenBuf [4]byte
-
-		// Name
-		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(co.Name)))
-		b.Write(lenBuf[:])
-		b.WriteString(co.Name)
-
-		// FileName
-		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(co.FileName)))
-		b.Write(lenBuf[:])
-		b.WriteString(co.FileName)
-
-		// FirstLineNo, NumLocals, NumParams, MaxStackSize
-		var intBuf [16]byte
-		binary.LittleEndian.PutUint32(intBuf[0:4], uint32(co.FirstLineNo))
-		binary.LittleEndian.PutUint32(intBuf[4:8], uint32(co.NumLocals))
-		binary.LittleEndian.PutUint32(intBuf[8:12], uint32(co.NumParams))
-		binary.LittleEndian.PutUint32(intBuf[12:16], uint32(co.MaxStackSize))
-		b.Write(intBuf[:])
-
-		// Code instructions
-		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(co.Code)))
-		b.Write(lenBuf[:])
-		for _, inst := range co.Code {
-			binary.LittleEndian.PutUint32(lenBuf[:], inst)
-			b.Write(lenBuf[:])
+	if v.IsSet() {
+		s := v.AsSet()
+		if v.Type() == val.FrozenSetType {
+			b.WriteByte(tagFrozenSet)
+		} else {
+			b.WriteByte(tagSet)
 		}
-
-		// Consts
-		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(co.Consts)))
+		items := s.Items()
+		var lenBuf [4]byte
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(items)))
 		b.Write(lenBuf[:])
-		for _, c := range co.Consts {
-			if err := marshalValue(b, c); err != nil {
+		for _, item := range items {
+			if err := marshalValue(b, item); err != nil {
 				return err
 			}
 		}
+		return nil
+	}
+	if v == val.EllipsisVal() {
+		b.WriteByte(tagEllipsis)
+		return nil
+	}
+	if v.IsCode() {
+		co := (*CodeObject)(val.AsPointer(v))
+		payload, err := SerializeCodeObject(co, 0, 0, [32]byte{})
+		if err != nil {
+			return err
+		}
+		b.WriteByte(tagCode)
+		var lenBuf [4]byte
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+		b.Write(lenBuf[:])
+		b.Write(payload)
 		return nil
 	}
 
@@ -264,73 +259,41 @@ func unmarshalValue(r *bytes.Reader) (val.Value, error) {
 			d.AsDict().Set(k, v)
 		}
 		return d, nil
-	case tagCode:
+	case tagSet, tagFrozenSet:
 		var lenBuf [4]byte
 		if _, err := r.Read(lenBuf[:]); err != nil {
 			return val.NoneVal(), err
 		}
-		nameLen := int(binary.LittleEndian.Uint32(lenBuf[:]))
-		nameBytes := make([]byte, nameLen)
-		if _, err := r.Read(nameBytes); err != nil {
-			return val.NoneVal(), err
-		}
-
-		if _, err := r.Read(lenBuf[:]); err != nil {
-			return val.NoneVal(), err
-		}
-		fileLen := int(binary.LittleEndian.Uint32(lenBuf[:]))
-		fileBytes := make([]byte, fileLen)
-		if _, err := r.Read(fileBytes); err != nil {
-			return val.NoneVal(), err
-		}
-
-		var intBuf [16]byte
-		if _, err := r.Read(intBuf[:]); err != nil {
-			return val.NoneVal(), err
-		}
-		firstLine := int(binary.LittleEndian.Uint32(intBuf[0:4]))
-		numLocals := int(binary.LittleEndian.Uint32(intBuf[4:8]))
-		numParams := int(binary.LittleEndian.Uint32(intBuf[8:12]))
-		maxStack := int(binary.LittleEndian.Uint32(intBuf[12:16]))
-
-		if _, err := r.Read(lenBuf[:]); err != nil {
-			return val.NoneVal(), err
-		}
-		codeLen := int(binary.LittleEndian.Uint32(lenBuf[:]))
-		code := make([]uint32, codeLen)
-		for i := range codeLen {
-			if _, err := r.Read(lenBuf[:]); err != nil {
-				return val.NoneVal(), err
-			}
-			code[i] = binary.LittleEndian.Uint32(lenBuf[:])
-		}
-
-		if _, err := r.Read(lenBuf[:]); err != nil {
-			return val.NoneVal(), err
-		}
-		constsLen := int(binary.LittleEndian.Uint32(lenBuf[:]))
-		consts := make([]val.Value, constsLen)
-		for i := range constsLen {
-			c, err := unmarshalValue(r)
+		length := int(binary.LittleEndian.Uint32(lenBuf[:]))
+		items := make([]val.Value, length)
+		for i := range length {
+			v, err := unmarshalValue(r)
 			if err != nil {
 				return val.NoneVal(), err
 			}
-			consts[i] = c
+			items[i] = v
 		}
-
-		co := &CodeObject{
-			Header:       val.ObjectHeader{Kind: val.KindCode, Type: val.CodeType},
-			Name:         string(nameBytes),
-			FileName:     string(fileBytes),
-			FirstLineNo:  firstLine,
-			NumLocals:    numLocals,
-			NumParams:    numParams,
-			MaxStackSize: maxStack,
-			Code:         code,
-			Consts:       consts,
+		if tag == tagFrozenSet {
+			return val.NewFrozenSetVal(items...), nil
 		}
-		co.Init()
-		return val.ObjectVal(&co.Header), nil
+		return val.NewSetVal(items...), nil
+	case tagEllipsis:
+		return val.EllipsisVal(), nil
+	case tagCode:
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			return val.NoneVal(), err
+		}
+		payloadLen := int(binary.LittleEndian.Uint32(lenBuf[:]))
+		payload := make([]byte, payloadLen)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return val.NoneVal(), err
+		}
+		co, _, err := DeserializeCodeObject(payload)
+		if err != nil {
+			return val.NoneVal(), err
+		}
+		return NewCodeVal(co), nil
 	default:
 		return val.NoneVal(), fmt.Errorf("ValueError: bad marshal data (unknown tag %q)", tag)
 	}

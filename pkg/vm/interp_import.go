@@ -24,6 +24,12 @@ func (vm *VM) opImportName(st *loopState, inst uint32, ip, sp int) (int, int, lo
 		st.raiseExc = exc
 		return ip, sp, ctlRaise
 	}
+	if vm.execCtx.HasException() {
+		exc := vm.execCtx.ActiveException
+		vm.execCtx.ClearException()
+		st.raiseExc = exc
+		return ip, sp, ctlRaise
+	}
 	if err != nil {
 		exc := panicToPyException(err)
 		st.raiseExc = exc
@@ -53,6 +59,12 @@ func (vm *VM) opImportFrom(st *loopState, inst uint32, ip, sp int) (int, int, lo
 		st.raiseExc = exc
 		return ip, sp, ctlRaise
 	}
+	if vm.execCtx.HasException() {
+		exc := vm.execCtx.ActiveException
+		vm.execCtx.ClearException()
+		st.raiseExc = exc
+		return ip, sp, ctlRaise
+	}
 	if err != nil {
 		exc := panicToPyException(err)
 		st.raiseExc = exc
@@ -77,6 +89,12 @@ func (vm *VM) opImportStar(st *loopState, ip, sp int) (int, int, loopCtl) {
 	if !vm.unhandledException.IsNone() && vm.unhandledException.HeaderPtr() != nil {
 		exc := vm.unhandledException
 		vm.unhandledException = val.NoneVal()
+		st.raiseExc = exc
+		return ip, sp, ctlRaise
+	}
+	if vm.execCtx.HasException() {
+		exc := vm.execCtx.ActiveException
+		vm.execCtx.ClearException()
 		st.raiseExc = exc
 		return ip, sp, ctlRaise
 	}

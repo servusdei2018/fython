@@ -347,6 +347,9 @@ results = asyncio.run(main())
 
 // 10. Multi-Core Scheduling Mode
 func TestMultiCoreAsyncMode(t *testing.T) {
+	t.Cleanup(func() {
+		vm.DefaultEngine().SetAsyncMode(vm.AsyncModeSingleThread)
+	})
 	src := `
 import asyncio
 

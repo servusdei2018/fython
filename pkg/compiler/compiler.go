@@ -3689,10 +3689,22 @@ func (c *Compiler) compileListComp(expr *ASTExpr) error {
 					return err
 				}
 			} else {
-				if err := c.compileExpr(expr.Left); err != nil {
-					return err
+				if elt := c.arena.GetExpr(expr.Left); elt.Kind == ExprKindStarred {
+					if err := c.compileExpr(elt.Left); err != nil {
+						return err
+					}
+					c.emitOp(vm.OP_GET_ITER, 0, 0)
+					unpackLoop := len(c.code)
+					unpackEnd := c.emitOp(vm.OP_FOR_ITER, 0, 0)
+					c.emitOp(vm.OP_LIST_APPEND, 0, uint16(depth+1))
+					c.emitOp(vm.OP_JUMP, 0, uint16(unpackLoop))
+					c.patchJump(unpackEnd, len(c.code))
+				} else {
+					if err := c.compileExpr(expr.Left); err != nil {
+						return err
+					}
+					c.emitOp(vm.OP_LIST_APPEND, 0, uint16(depth))
 				}
-				c.emitOp(vm.OP_LIST_APPEND, 0, uint16(depth))
 			}
 
 			c.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -3748,10 +3760,22 @@ func (c *Compiler) compileListComp(expr *ASTExpr) error {
 				return err
 			}
 		} else {
-			if err := c.compileExpr(expr.Left); err != nil {
-				return err
+			if elt := c.arena.GetExpr(expr.Left); elt.Kind == ExprKindStarred {
+				if err := c.compileExpr(elt.Left); err != nil {
+					return err
+				}
+				c.emitOp(vm.OP_GET_ITER, 0, 0)
+				unpackLoop := len(c.code)
+				unpackEnd := c.emitOp(vm.OP_FOR_ITER, 0, 0)
+				c.emitOp(vm.OP_LIST_APPEND, 0, uint16(depth+2))
+				c.emitOp(vm.OP_JUMP, 0, uint16(unpackLoop))
+				c.patchJump(unpackEnd, len(c.code))
+			} else {
+				if err := c.compileExpr(expr.Left); err != nil {
+					return err
+				}
+				c.emitOp(vm.OP_LIST_APPEND, 0, uint16(depth+1))
 			}
-			c.emitOp(vm.OP_LIST_APPEND, 0, uint16(depth+1))
 		}
 
 		c.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -3770,8 +3794,16 @@ func (c *Compiler) compileDictComp(expr *ASTExpr) error {
 	defer restore()
 	restoreCell := c.compBindCellRemap(expr.Extra)
 	defer restoreCell()
-	// 1. Build initial comprehension dict (ArgA=1 selects 1-alloc fused small dict)
+	// 1. Build initial comprehension dict (ArgA=1 selects 1-alloc fused small dict).
+	// For PEP 798 {**d for d in ds}, hold the dict in a temp local so every
+	// clause depth merges cleanly via the mapping-only OP_BUILD_MAP_UNPACK.
+	isUnpackDict := expr.Left == ExprNone
+	dictSlot := -1
 	c.emitOp(vm.OP_BUILD_MAP, 1, 0)
+	if isUnpackDict {
+		dictSlot = c.allocTempLocal()
+		c.emitOp(vm.OP_STORE_FAST, 0, uint16(dictSlot))
+	}
 
 	var compileClause func(currIdx uint32, depth int, hasFilter bool) error
 	compileClause = func(currIdx uint32, depth int, hasFilter bool) error {
@@ -3817,13 +3849,22 @@ func (c *Compiler) compileDictComp(expr *ASTExpr) error {
 					return err
 				}
 			} else {
-				if err := c.compileExpr(expr.Left); err != nil {
-					return err
+				if isUnpackDict {
+					c.emitOp(vm.OP_LOAD_FAST, 0, uint16(dictSlot))
+					if err := c.compileExpr(expr.Right); err != nil {
+						return err
+					}
+					c.emitOp(vm.OP_BUILD_MAP_UNPACK, 0, 2)
+					c.emitOp(vm.OP_STORE_FAST, 0, uint16(dictSlot))
+				} else {
+					if err := c.compileExpr(expr.Left); err != nil {
+						return err
+					}
+					if err := c.compileExpr(expr.Right); err != nil {
+						return err
+					}
+					c.emitOp(vm.OP_MAP_ADD, 0, uint16(depth+1))
 				}
-				if err := c.compileExpr(expr.Right); err != nil {
-					return err
-				}
-				c.emitOp(vm.OP_MAP_ADD, 0, uint16(depth+1))
 			}
 
 			c.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -3879,17 +3920,26 @@ func (c *Compiler) compileDictComp(expr *ASTExpr) error {
 				return err
 			}
 		} else {
-			if err := c.compileExpr(expr.Left); err != nil {
-				return err
+			if isUnpackDict {
+				c.emitOp(vm.OP_LOAD_FAST, 0, uint16(dictSlot))
+				if err := c.compileExpr(expr.Right); err != nil {
+					return err
+				}
+				c.emitOp(vm.OP_BUILD_MAP_UNPACK, 0, 2)
+				c.emitOp(vm.OP_STORE_FAST, 0, uint16(dictSlot))
+			} else {
+				if err := c.compileExpr(expr.Left); err != nil {
+					return err
+				}
+				if err := c.compileExpr(expr.Right); err != nil {
+					return err
+				}
+				compKind := uint8(1) // 1 = unfiltered comprehension, 2 = filtered comprehension
+				if filtered {
+					compKind = 2
+				}
+				c.emitOp(vm.OP_MAP_ADD, compKind, uint16(depth+2))
 			}
-			if err := c.compileExpr(expr.Right); err != nil {
-				return err
-			}
-			compKind := uint8(1) // 1 = unfiltered comprehension, 2 = filtered comprehension
-			if filtered {
-				compKind = 2
-			}
-			c.emitOp(vm.OP_MAP_ADD, compKind, uint16(depth+2))
 		}
 
 		c.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -3900,7 +3950,13 @@ func (c *Compiler) compileDictComp(expr *ASTExpr) error {
 		return nil
 	}
 
-	return compileClause(expr.Extra, 1, false)
+	if err := compileClause(expr.Extra, 1, false); err != nil {
+		return err
+	}
+	if isUnpackDict {
+		c.emitOp(vm.OP_LOAD_FAST, 0, uint16(dictSlot))
+	}
+	return nil
 }
 
 func isJumpOp(op vm.Opcode) bool {
@@ -4742,10 +4798,22 @@ func (c *Compiler) compileSetComp(expr *ASTExpr) error {
 					return err
 				}
 			} else {
-				if err := c.compileExpr(expr.Left); err != nil {
-					return err
+				if elt := c.arena.GetExpr(expr.Left); elt.Kind == ExprKindStarred {
+					if err := c.compileExpr(elt.Left); err != nil {
+						return err
+					}
+					c.emitOp(vm.OP_GET_ITER, 0, 0)
+					unpackLoop := len(c.code)
+					unpackEnd := c.emitOp(vm.OP_FOR_ITER, 0, 0)
+					c.emitOp(vm.OP_SET_ADD, 0, uint16(depth+1))
+					c.emitOp(vm.OP_JUMP, 0, uint16(unpackLoop))
+					c.patchJump(unpackEnd, len(c.code))
+				} else {
+					if err := c.compileExpr(expr.Left); err != nil {
+						return err
+					}
+					c.emitOp(vm.OP_SET_ADD, 0, uint16(depth))
 				}
-				c.emitOp(vm.OP_SET_ADD, 0, uint16(depth))
 			}
 
 			c.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -4801,14 +4869,26 @@ func (c *Compiler) compileSetComp(expr *ASTExpr) error {
 				return err
 			}
 		} else {
-			if err := c.compileExpr(expr.Left); err != nil {
-				return err
-			}
 			compKind := uint8(1) // 1 = unfiltered comprehension, 2 = filtered comprehension
 			if filtered {
 				compKind = 2
 			}
-			c.emitOp(vm.OP_SET_ADD, compKind, uint16(depth+1))
+			if elt := c.arena.GetExpr(expr.Left); elt.Kind == ExprKindStarred {
+				if err := c.compileExpr(elt.Left); err != nil {
+					return err
+				}
+				c.emitOp(vm.OP_GET_ITER, 0, 0)
+				unpackLoop := len(c.code)
+				unpackEnd := c.emitOp(vm.OP_FOR_ITER, 0, 0)
+				c.emitOp(vm.OP_SET_ADD, compKind, uint16(depth+2))
+				c.emitOp(vm.OP_JUMP, 0, uint16(unpackLoop))
+				c.patchJump(unpackEnd, len(c.code))
+			} else {
+				if err := c.compileExpr(expr.Left); err != nil {
+					return err
+				}
+				c.emitOp(vm.OP_SET_ADD, compKind, uint16(depth+1))
+			}
 		}
 
 		c.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -4899,11 +4979,24 @@ func (c *Compiler) compileGenExp(expr *ASTExpr) error {
 					return err
 				}
 			} else {
-				if err := subCompiler.compileExpr(expr.Left); err != nil {
-					return err
+				if elt := c.arena.GetExpr(expr.Left); elt.Kind == ExprKindStarred {
+					if err := subCompiler.compileExpr(elt.Left); err != nil {
+						return err
+					}
+					subCompiler.emitOp(vm.OP_GET_ITER, 0, 0)
+					unpackLoop := len(subCompiler.code)
+					unpackEnd := subCompiler.emitOp(vm.OP_FOR_ITER, 0, 0)
+					subCompiler.emitOp(vm.OP_YIELD_VALUE, 0, 0)
+					subCompiler.emitOp(vm.OP_POP_TOP, 0, 0)
+					subCompiler.emitOp(vm.OP_JUMP, 0, uint16(unpackLoop))
+					subCompiler.patchJump(unpackEnd, len(subCompiler.code))
+				} else {
+					if err := subCompiler.compileExpr(expr.Left); err != nil {
+						return err
+					}
+					subCompiler.emitOp(vm.OP_YIELD_VALUE, 0, 0)
+					subCompiler.emitOp(vm.OP_POP_TOP, 0, 0)
 				}
-				subCompiler.emitOp(vm.OP_YIELD_VALUE, 0, 0)
-				subCompiler.emitOp(vm.OP_POP_TOP, 0, 0)
 			}
 
 			subCompiler.emitOp(vm.OP_JUMP, 0, uint16(loopStart))
@@ -4961,11 +5054,24 @@ func (c *Compiler) compileGenExp(expr *ASTExpr) error {
 				return err
 			}
 		} else {
-			if err := subCompiler.compileExpr(expr.Left); err != nil {
-				return err
+			if elt := c.arena.GetExpr(expr.Left); elt.Kind == ExprKindStarred {
+				if err := subCompiler.compileExpr(elt.Left); err != nil {
+					return err
+				}
+				subCompiler.emitOp(vm.OP_GET_ITER, 0, 0)
+				unpackLoop := len(subCompiler.code)
+				unpackEnd := subCompiler.emitOp(vm.OP_FOR_ITER, 0, 0)
+				subCompiler.emitOp(vm.OP_YIELD_VALUE, 0, 0)
+				subCompiler.emitOp(vm.OP_POP_TOP, 0, 0)
+				subCompiler.emitOp(vm.OP_JUMP, 0, uint16(unpackLoop))
+				subCompiler.patchJump(unpackEnd, len(subCompiler.code))
+			} else {
+				if err := subCompiler.compileExpr(expr.Left); err != nil {
+					return err
+				}
+				subCompiler.emitOp(vm.OP_YIELD_VALUE, 0, 0)
+				subCompiler.emitOp(vm.OP_POP_TOP, 0, 0)
 			}
-			subCompiler.emitOp(vm.OP_YIELD_VALUE, 0, 0)
-			subCompiler.emitOp(vm.OP_POP_TOP, 0, 0)
 		}
 
 		subCompiler.emitOp(vm.OP_JUMP, 0, uint16(loopStart))

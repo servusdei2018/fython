@@ -98,19 +98,20 @@ func (q *LockFreeTaskQueue) Pop() *val.PyTask {
 
 // EventLoop manages coroutine scheduling and bridges tasks to Go's runtime network poller.
 type EventLoop struct {
-	engine     *Engine
-	vm         *VM
-	ownsVM     bool
-	queue      *LockFreeTaskQueue
-	mode       AsyncMode
-	stopChan   chan struct{}
-	running    atomic.Bool
-	activeTask atomic.Pointer[val.PyTask]
-	callSoonMu sync.Mutex
-	callSoon   []func()
-	tasksMu    sync.Mutex
-	tasks      map[*val.PyTask]struct{}
-	taskSeq    atomic.Uint64
+	engine         *Engine
+	vm             *VM
+	ownsVM         bool
+	queue          *LockFreeTaskQueue
+	mode           AsyncMode
+	stopChan       chan struct{}
+	running        atomic.Bool
+	activeTask     atomic.Pointer[val.PyTask]
+	callSoonMu     sync.Mutex
+	callSoonExecMu sync.Mutex
+	callSoon       []func()
+	tasksMu        sync.Mutex
+	tasks          map[*val.PyTask]struct{}
+	taskSeq        atomic.Uint64
 }
 
 // Time returns the event loop's monotonic clock in seconds (sharing time.monotonic()).
@@ -438,6 +439,10 @@ func (l *EventLoop) runSingleThread(rootTask *val.PyTask) (val.Value, error) {
 
 func (l *EventLoop) runMultiCore(rootTask *val.PyTask) (val.Value, error) {
 	numWorkers := max(runtime.NumCPU(), 2)
+	var loopThreadID int64
+	if l.vm != nil {
+		loopThreadID = l.vm.execCtx.ThreadID
+	}
 
 	var wg sync.WaitGroup
 	done := make(chan struct{})
@@ -445,7 +450,14 @@ func (l *EventLoop) runMultiCore(rootTask *val.PyTask) (val.Value, error) {
 	for range numWorkers {
 		wg.Go(func() {
 			workerVM := l.engine.AcquireVM()
-			defer l.engine.ReleaseVM(workerVM)
+			workerVM.eventLoop = l
+			prevTID := workerVM.execCtx.ThreadID
+			workerVM.execCtx.ThreadID = loopThreadID
+			defer func() {
+				workerVM.eventLoop = nil
+				workerVM.execCtx.ThreadID = prevTID
+				l.engine.ReleaseVM(workerVM)
+			}()
 
 			for {
 				select {
@@ -454,9 +466,15 @@ func (l *EventLoop) runMultiCore(rootTask *val.PyTask) (val.Value, error) {
 				default:
 				}
 
-				l.drainCallSoon()
+				if l.callSoonExecMu.TryLock() {
+					l.drainCallSoon()
+					l.callSoonExecMu.Unlock()
+				}
 				task := l.queue.Pop()
 				if task == nil {
+					if rootTask.IsDone() {
+						return
+					}
 					select {
 					case <-l.queue.wake:
 						continue

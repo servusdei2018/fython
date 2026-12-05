@@ -2333,7 +2333,7 @@ func (vm *VM) regLoadAttrSlow(st *loopState, rc *RegCode, obj, attrName val.Valu
 						st.stack[base+int(rd)] = t.Items[tg.Index]
 						return ip + 1, rc, ctlReload
 					}
-				} else if descr.IsProperty() {
+				} else if descr.IsProperty() && descr.Type() == val.PropertyType {
 					prop := descr.AsProperty()
 					if prop.FGet.IsFunction() || prop.FGet.IsBuiltinFunc() {
 						cc := vm.cacheForPropertyFGet(prop.FGet)

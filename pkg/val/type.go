@@ -2302,6 +2302,37 @@ func defaultObjectGetAttrOptional(ctx *ExecContext, obj, name Value) (Value, boo
 		}
 	}
 
+	if obj.IsProperty() {
+		p := obj.AsProperty()
+		switch {
+		case interned.StringEquals("fget"):
+			if p.FGet.ptr != nil || p.FGet.num != 0 {
+				return p.FGet, true
+			}
+			return NoneVal(), true
+		case interned.StringEquals("fset"):
+			if p.FSet.ptr != nil || p.FSet.num != 0 {
+				return p.FSet, true
+			}
+			return NoneVal(), true
+		case interned.StringEquals("fdel"):
+			if p.FDel.ptr != nil || p.FDel.num != 0 {
+				return p.FDel, true
+			}
+			return NoneVal(), true
+		case interned.StringEquals("__doc__"):
+			if p.Doc.ptr != nil || p.Doc.num != 0 {
+				return p.Doc, true
+			}
+			return NoneVal(), true
+		}
+		if tp != PropertyType && p.Attrs != nil {
+			if val, ok := p.Attrs.Get(interned); ok {
+				return val, true
+			}
+		}
+	}
+
 	if k := obj.Kind(); k == KindFuture || k == KindTask {
 		if d := AsyncAttrs(obj, false); d != nil {
 			if val, ok := d.Get(interned); ok {
@@ -2380,6 +2411,13 @@ func defaultObjectGetAttrOptional(ctx *ExecContext, obj, name Value) (Value, boo
 				t.Attrs = NewDictVal(4).AsDict()
 			}
 			return Value{num: uint64(KindDict), ptr: &t.Attrs.Header}, true
+		}
+		if obj.IsProperty() && tp != PropertyType {
+			p := obj.AsProperty()
+			if p.Attrs == nil {
+				p.Attrs = NewDictVal(4).AsDict()
+			}
+			return Value{num: uint64(KindDict), ptr: &p.Attrs.Header}, true
 		}
 	}
 
@@ -2504,6 +2542,19 @@ func objectSetAttr(ctx *ExecContext, obj, name, value Value) Value {
 			t.Attrs = NewDictVal(4).AsDict()
 		}
 		t.Attrs.Set(interned, value)
+		return NoneVal()
+	}
+
+	if obj.IsProperty() && tp != PropertyType {
+		p := obj.AsProperty()
+		if interned.StringEquals("__doc__") {
+			p.Doc = value
+			return NoneVal()
+		}
+		if p.Attrs == nil {
+			p.Attrs = NewDictVal(4).AsDict()
+		}
+		p.Attrs.Set(interned, value)
 		return NoneVal()
 	}
 

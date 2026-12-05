@@ -330,7 +330,16 @@ func (p *Parser) parseCallArgs(lp int) (args, kws []*Node) {
 		case p.isOp(t, "*"):
 			p.advance()
 			v := p.parseExpression()
-			args = append(args, p.done(New("Starred", v, load()), start))
+			st := p.done(New("Starred", v, load()), start)
+			if p.atKw("for") || (p.atKw("async") && p.isKw(p.peek(1), "for")) {
+				gens := p.parseCompFor()
+				if !p.atOp(")") || len(args) > 0 || len(kws) > 0 {
+					p.failAt("SyntaxError", "Generator expression must be parenthesized", start)
+				}
+				g := p.doneRange(New("GeneratorExp", st, gens), lp, p.cur().End)
+				return []*Node{g}, nil
+			}
+			args = append(args, st)
 		case p.isOp(t, "**"):
 			p.advance()
 			v := p.parseExpression()

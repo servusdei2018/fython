@@ -939,8 +939,10 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 				return err
 			}
 		} else {
-			if err := st.visitExpr(expr.Left); err != nil {
-				return err
+			if expr.Left != ExprNone {
+				if err := st.visitExpr(expr.Left); err != nil {
+					return err
+				}
 			}
 			if err := st.visitExpr(expr.Right); err != nil {
 				return err
