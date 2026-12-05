@@ -19,10 +19,17 @@ func (vm *VM) opLoadLocals(st *loopState, ip, sp int) (int, int, loopCtl) {
 func (vm *VM) opLoadClosure(st *loopState, inst uint32, ip, sp int) (int, int, loopCtl) {
 	stack := st.stack
 	bx := int(uint16(inst))
-	if bx < len(st.cellPtrs) && st.cellPtrs[bx] != nil {
+	switch {
+	case bx < len(st.cellPtrs) && st.cellPtrs[bx] != nil:
 		stack[sp] = val.ObjectVal(&st.cellPtrs[bx].Header)
-	} else {
+	case bx < len(st.cells):
 		stack[sp] = st.cells[bx]
+	default:
+		// A closure reference outside the frame's cell table. Treat it as an
+		// empty/unbound cell instead of indexing past the slice: the eventual
+		// name lookup then raises a Python-level NameError rather than crashing
+		// the whole process with a Go bounds panic.
+		stack[sp] = val.UnboundVal()
 	}
 	sp++
 	ip++

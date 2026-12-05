@@ -1801,11 +1801,17 @@ func (vm *VM) initBuiltins() {
 		}
 
 		namesMap := make(map[string]bool)
-		for _, base := range tp.MRO {
-			if base.Dict != nil {
-				for _, item := range base.Dict.Items() {
-					if item.Key.IsAnyString() {
-						namesMap[item.Key.AsString()] = true
+		// For a class object, tp is its metaclass. CPython's dir(cls) is exactly
+		// the union of the class MRO's __dict__s, so metaclass-only attributes
+		// (mro, __subclasses__, __call__, ...) must not leak in. The obj.IsType()
+		// arm below adds the class MRO; non-class objects still use tp.MRO.
+		if !obj.IsType() {
+			for _, base := range tp.MRO {
+				if base.Dict != nil {
+					for _, item := range base.Dict.Items() {
+						if item.Key.IsAnyString() {
+							namesMap[item.Key.AsString()] = true
+						}
 					}
 				}
 			}

@@ -1074,8 +1074,17 @@ func (vm *VM) opCompareSlow(st *loopState, inst uint32, ip, sp int) (int, int, l
 	}
 	// Fast path for exact built-in containment checks (IN / NOT_IN) without
 	// entering compareOpSafe -> RichCompare -> InCtx or returning ctlReload.
+	//
+	// Membership still has to invoke Python __hash__/__eq__ for instance
+	// elements and custom containers. Publish the current IP/SP before touching
+	// the container so an invoked frame is placed above the two operands rather
+	// than over the caller's locals, and reload the stack slice if the call grew
+	// it (mirrors the tuple-compare and generic fallbacks below).
 	if cmpOp == CMP_IN || cmpOp == CMP_NOT_IN {
 		val.ClearEphemeral(a)
+		origData := unsafe.SliceData(stack)
+		st.ip = ip
+		vm.execCtx.SP = sp
 		bType := b.Type()
 		var found bool
 		var handled bool
@@ -1138,12 +1147,19 @@ func (vm *VM) opCompareSlow(st *loopState, inst uint32, ip, sp int) (int, int, l
 			found = val.StringContains(b, a)
 			handled = true
 		}
+		if unsafe.SliceData(vm.execCtx.Stack) != origData ||
+			(st.stackIsVM && unsafe.SliceData(vm.stack) != origData) {
+			stack = st.syncStackFromExecCtx(vm, stack)
+		}
 		if handled {
 			if cmpOp == CMP_NOT_IN {
 				found = !found
 			}
 			stack[sp-2] = val.BoolVal(found)
-			return ip + 1, sp - 1, ctlNext
+			if unsafe.SliceData(stack) == origData {
+				return ip + 1, sp - 1, ctlNext
+			}
+			return ip + 1, sp - 1, ctlReload
 		}
 	}
 	// Fast path for exact built-in tuple and string ordering/equality.

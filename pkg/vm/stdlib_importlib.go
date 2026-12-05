@@ -399,7 +399,7 @@ func initImportlibTypes() {
 				if ctx != nil && ctx.HasException() {
 					panic(ctx.ActiveException)
 				}
-				ctx.Raise(val.NewImportError(err.Error()))
+				ctx.Raise(val.NewImportError(stripImportErrorPrefix(err.Error())))
 				return val.NoneVal()
 			}
 			return val.NoneVal()
@@ -968,7 +968,7 @@ func (e *Engine) createImpModule() val.Value {
 			return val.NoneVal()
 		}
 		if err := execExtensionModule(ctx, args[1], pathStr); err != nil {
-			ctx.Raise(val.NewImportError(err.Error()))
+			ctx.Raise(val.NewImportError(stripImportErrorPrefix(err.Error())))
 			return val.NoneVal()
 		}
 		return val.Int64Val(0)
@@ -1306,7 +1306,14 @@ func (e *Engine) createFrozenImportlibExternalModule() val.Value {
 		}
 		loaderVal := a[2]
 		if loaderVal.IsUnbound() || loaderVal.IsNone() {
-			loaderVal = newSourceFileLoaderVal(nameStr, locStr)
+			// Pick a loader by suffix like importlib.machinery's file-loaders
+			// table: native extensions must not be handed to SourceFileLoader,
+			// which would otherwise try to parse the .so as Python source.
+			if isExtensionFile(locStr) {
+				loaderVal = newExtensionFileLoaderVal(nameStr, locStr)
+			} else {
+				loaderVal = newSourceFileLoaderVal(nameStr, locStr)
+			}
 		}
 		isPkg := false
 		var subLocs []string

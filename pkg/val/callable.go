@@ -1178,6 +1178,32 @@ func staticMethodTpCall(ctx *ExecContext, callable Value, args []Value, kwnames 
 	return NoneVal()
 }
 
+// methodWrapperTpGetAttr surfaces the CPython 3.10+ descriptor metadata that
+// classmethod/staticmethod wrappers expose by default: __func__, __wrapped__ and
+// the wrapped callable's __name__/__qualname__/__doc__/__module__/__annotations__.
+// Anything else falls through to the normal wrapper attribute lookup (__get__,
+// the wrapper's own __dict__, ...). Decorators such as @fixture rely on this to
+// introspect the function underneath a @staticmethod.
+func methodWrapperTpGetAttr(ctx *ExecContext, wrapper, wrapped, name Value) Value {
+	if name.StringEquals("__func__") || name.StringEquals("__wrapped__") {
+		return wrapped
+	}
+	if name.StringEquals("__name__") || name.StringEquals("__qualname__") ||
+		name.StringEquals("__doc__") || name.StringEquals("__module__") ||
+		name.StringEquals("__annotations__") {
+		return GetAttrCtx(ctx, wrapped, name)
+	}
+	return objectGetAttr(ctx, wrapper, name)
+}
+
+func staticMethodTpGetAttr(ctx *ExecContext, obj, name Value) Value {
+	return methodWrapperTpGetAttr(ctx, obj, obj.AsStaticMethod().Callable, name)
+}
+
+func classMethodTpGetAttr(ctx *ExecContext, obj, name Value) Value {
+	return methodWrapperTpGetAttr(ctx, obj, obj.AsClassMethod().Callable, name)
+}
+
 // Descriptor and Callable TypeSlot implementations.
 
 func functionDescrGet(ctx *ExecContext, descr, obj Value, owner *PyType) Value {
@@ -8708,6 +8734,7 @@ func initTypes() {
 	ClassMethodType = MustNewType("classmethod", []*PyType{ObjectType}, nil)
 	ClassMethodType.Slots.TpDescrGet = classMethodDescrGet
 	ClassMethodType.Slots.TpCall = classMethodTpCall
+	ClassMethodType.Slots.TpGetAttr = classMethodTpGetAttr
 	ClassMethodType.Dict.Set(DunderGet, NewBuiltinFuncVal("classmethod.__get__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			ctx.Raise(NewException(TypeErrorType, "descriptor '__get__' of 'classmethod' object needs an argument"))
@@ -8728,6 +8755,7 @@ func initTypes() {
 	StaticMethodType = MustNewType("staticmethod", []*PyType{ObjectType}, nil)
 	StaticMethodType.Slots.TpDescrGet = staticMethodDescrGet
 	StaticMethodType.Slots.TpCall = staticMethodTpCall
+	StaticMethodType.Slots.TpGetAttr = staticMethodTpGetAttr
 	StaticMethodType.Dict.Set(DunderGet, NewBuiltinFuncVal("staticmethod.__get__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			ctx.Raise(NewException(TypeErrorType, "descriptor '__get__' of 'staticmethod' object needs an argument"))

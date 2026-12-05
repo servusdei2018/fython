@@ -52,7 +52,7 @@ func ensureShim() (dynload.Handle, error) {
 	if shimLoaded {
 		return shimHandle, nil
 	}
-	return 0, errors.New("fython: ABI shim not found (build shim/libfython_abi3.*); extension loading disabled")
+	return 0, errors.New("ImportError: cannot load C extension: Fython is running with CGO disabled and the ABI shim was not found; build shim/libfython_abi3.* or set FYTHON_SHIM to enable native extensions (pure-Python fallbacks are unaffected)")
 }
 
 func shimCandidates() []string {
@@ -96,6 +96,12 @@ func shimCandidates() []string {
 	}
 	_ = goarch
 	return out
+}
+
+// stripImportErrorPrefix removes a leading "ImportError: " so a caller that
+// already raises an ImportError does not double the class name in the message.
+func stripImportErrorPrefix(msg string) string {
+	return strings.TrimSpace(strings.TrimPrefix(msg, "ImportError:"))
 }
 
 // isExtensionFile reports whether path ends with a known extension suffix.
