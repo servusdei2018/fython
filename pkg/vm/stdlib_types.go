@@ -264,8 +264,7 @@ func initTypesModule() {
 			return val.ObjectVal((*val.ObjectHeader)(unsafe.Pointer(&newAttr.Header)))
 		}))
 
-		LazyImportType = val.MustNewType("lazy_import", []*val.PyType{val.ObjectType}, nil)
-		LazyImportType.InvalidateVersion()
+		LazyImportType = val.LazyImportType
 	})
 }
 

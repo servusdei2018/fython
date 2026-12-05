@@ -203,11 +203,11 @@ func NewEngine() *Engine {
 }
 
 func (e *Engine) newSysModules() *val.PyDict {
-	modules, _ := e.newSysModulesWithDiscovery()
+	modules, _, _ := e.newSysModulesWithDiscovery()
 	return modules
 }
 
-func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string) {
+func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEntryPoint) {
 	initImportlibTypes()
 	initZipImportTypes()
 	initLazyTypingHooks()
@@ -292,6 +292,31 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string) {
 	sysMod.Dict.Set(val.InternString("implementation"), implementationModule(verInfo))
 
 	sysMod.Dict.Set(val.InternString("flags"), newSysFlags(eff))
+	sysMod.Dict.Set(val.InternString("get_lazy_imports"), val.NewBuiltinFuncVal("get_lazy_imports", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok && vmInst.lazyImportsMode == "all" {
+				return val.InternString("all")
+			}
+		}
+		return val.InternString("normal")
+	}))
+	sysMod.Dict.Set(val.InternString("set_lazy_imports"), val.NewBuiltinFuncVal("set_lazy_imports", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 || !args[0].IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "set_lazy_imports() takes exactly one str argument"))
+			return val.NoneVal()
+		}
+		mode := args[0].AsString()
+		if mode != "normal" && mode != "all" {
+			ctx.Raise(val.NewException(val.ValueErrorType, "mode must be 'normal' or 'all'"))
+			return val.NoneVal()
+		}
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok {
+				vmInst.lazyImportsMode = mode
+			}
+		}
+		return val.NoneVal()
+	}))
 
 	// PEP 451 / 302 import hooks
 	sysMod.Dict.Set(nameMetaPath, val.NewListVal(
@@ -609,7 +634,7 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string) {
 		finalizeBuiltinModule(m)
 	}
 
-	return modules, disc.pthImports
+	return modules, disc.pthImports, disc.startEntries
 }
 
 var (
@@ -743,7 +768,11 @@ func newSysFlags(eff RuntimeConfig) val.Value {
 	tup.Attrs.Set(val.InternString("gil"), val.Int64Val(1))
 	tup.Attrs.Set(val.InternString("thread_inherit_context"), val.Int64Val(0))
 	tup.Attrs.Set(val.InternString("context_aware_warnings"), val.Int64Val(0))
-	tup.Attrs.Set(val.InternString("lazy_imports"), val.Int64Val(-1))
+	lazyFlag := int64(-1)
+	if eff.LazyImports == "all" {
+		lazyFlag = 1
+	}
+	tup.Attrs.Set(val.InternString("lazy_imports"), val.Int64Val(lazyFlag))
 	tup.Attrs.Set(val.InternString("unbuffered"), val.Int64Val(boolToInt64(eff.Unbuffered)))
 	return tupVal
 }
@@ -848,8 +877,9 @@ func (e *Engine) newVMInternal(stackCap, frameCap int) *VM {
 	}
 	modules := e.sharedModules
 	var pthImports []string
+	var startEntries []startEntryPoint
 	if !e.isSharedModules || modules == nil {
-		modules, pthImports = e.newSysModulesWithDiscovery()
+		modules, pthImports, startEntries = e.newSysModulesWithDiscovery()
 	}
 	v := &VM{
 		engine:       e,
@@ -908,6 +938,11 @@ func (e *Engine) newVMInternal(stackCap, frameCap int) *VM {
 	v.execCtx.Stack = v.stack
 	v.execCtx.CallHook = v.callFromHook
 	v.execCtx.VM = v
+	if eff := e.runtimeConfig.Effective(); eff.LazyImports == "all" {
+		v.lazyImportsMode = "all"
+	} else {
+		v.lazyImportsMode = "normal"
+	}
 	if !e.isSharedModules {
 		mainModVal := val.NewModuleVal("__main__", "")
 		mainModVal.AsModule().Dict = v.globals
@@ -928,6 +963,9 @@ func (e *Engine) newVMInternal(stackCap, frameCap int) *VM {
 			v.RunCode(co)
 			v.unhandledException = val.NoneVal()
 		}
+	}
+	for _, ep := range startEntries {
+		v.runStartEntryPoint(ep)
 	}
 	return v
 }

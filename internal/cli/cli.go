@@ -173,6 +173,9 @@ func (c *CLI) Run() error {
 	inv := c.Resolve()
 	rtCfg := inv.toRuntimeConfig()
 	eff := rtCfg.Effective()
+	if err := eff.Validate(); err != nil {
+		return err
+	}
 
 	prevOpt := compiler.DefaultOptimizeLevel()
 	compiler.SetDefaultOptimizeLevel(eff.Optimize)

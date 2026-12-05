@@ -1102,6 +1102,22 @@ func initIOTypes() {
 			return val.NewBytesVal(res)
 		}))
 
+		BytesIOType.Dict.Set(val.InternString("getbuffer"), val.NewBuiltinFuncVal("getbuffer", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			bio := (*pyBytesIO)(val.AsPointer(args[0]))
+			isMT := val.IsMultiThreaded()
+			if isMT {
+				bio.mu.RLock()
+				defer bio.mu.RUnlock()
+			}
+			if bio.isClosed {
+				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
+				return val.NoneVal()
+			}
+			res := make([]byte, len(bio.buf))
+			copy(res, bio.buf)
+			return val.NewMemoryViewVal(val.NewByteArrayVal(res))
+		}))
+
 		BytesIOType.Dict.Set(val.InternString("seek"), val.NewBuiltinFuncVal("seek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) < 2 {
 				ctx.Raise(val.NewException(val.TypeErrorType, "seek() takes at least 1 argument"))

@@ -48,6 +48,14 @@ var invokeArgBufPool = sync.Pool{
 // ResolveLazyImportHook allows resolving a PyLazyImport placeholder through the VM.
 var ResolveLazyImportHook func(vm any, mod *PyModule, name Value, lazyVal Value) (Value, error)
 
+// CallerModuleNameHook returns the __name__ of the currently executing module
+// frame, or "__main__" when unavailable.
+var CallerModuleNameHook func(ctx *ExecContext) string
+
+// ResolveCopyregNewObjHook returns copyreg.__newobj__ from the active VM so
+// object.__reduce_ex__ serializes cleanly across all pickle protocols (0..5).
+var ResolveCopyregNewObjHook func(ctx *ExecContext) Value
+
 // JoinGeneratorHook drains a generator directly into a separator-joined
 // string without per-yield call overhead. It returns (result, true) when
 // handled (including when an exception was set on ctx), or (Value{}, false)
@@ -608,7 +616,9 @@ var (
 	EllipsisType          *PyType
 	MappingProxyType      *PyType
 	FrozenDictType        *PyType
+	frozenDictHashBuiltin Value
 	SentinelType          *PyType
+	LazyImportType        *PyType
 
 	// Built-in exception types
 	BaseExceptionType             *PyType

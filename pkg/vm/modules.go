@@ -903,6 +903,38 @@ func init() {
 		}
 		return vm.resolveLazyImport(mod, name, lazyVal)
 	}
+	val.CallerModuleNameHook = func(ctx *val.ExecContext) string {
+		if ctx == nil || ctx.VM == nil {
+			return "__main__"
+		}
+		vm, ok := ctx.VM.(*VM)
+		if !ok || vm == nil {
+			return "__main__"
+		}
+		if g := vm.currentGlobals(); g != nil {
+			if v, ok := g.Get(nameDunderName); ok && v.IsAnyString() {
+				return v.AsString()
+			}
+		}
+		return "__main__"
+	}
+	val.ResolveCopyregNewObjHook = func(ctx *val.ExecContext) val.Value {
+		if ctx == nil || ctx.VM == nil {
+			return val.Value{}
+		}
+		vm, ok := ctx.VM.(*VM)
+		if !ok || vm == nil {
+			return val.Value{}
+		}
+		modVal, err := vm.ImportModule("copyreg", 0, true, nil)
+		if err != nil || !modVal.IsModule() {
+			return val.Value{}
+		}
+		if fn, ok := modVal.AsModule().Dict.Get(val.InternString("__newobj__")); ok {
+			return fn
+		}
+		return val.Value{}
+	}
 }
 
 func (vm *VM) resolveLazyImport(mod *val.PyModule, name val.Value, lazyVal val.Value) (val.Value, error) {
@@ -924,7 +956,8 @@ func (vm *VM) resolveLazyImport(mod *val.PyModule, name val.Value, lazyVal val.V
 		}
 	}
 
-	targetMod, err := vm.ImportModule(targetModName, 0, true, nil)
+	returnLeaf := li.ReturnLeaf || li.Symbol != ""
+	targetMod, err := vm.ImportModule(targetModName, 0, returnLeaf, nil)
 	if err != nil {
 		return val.NoneVal(), err
 	}

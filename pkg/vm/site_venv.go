@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,6 +69,15 @@ type RuntimeConfig struct {
 	Quiet             bool
 	WarnOptions       []string
 	XOptions          map[string]string // "" value means boolean True
+	LazyImports       string            // "", "normal", or "all"
+}
+
+// Validate checks runtime configuration invariants matching CPython 3.15.2.
+func (cfg RuntimeConfig) Validate() error {
+	if cfg.LazyImports != "" && cfg.LazyImports != "all" && cfg.LazyImports != "normal" {
+		return fmt.Errorf("config_init_lazy_imports: invalid value %q; expected 'all' or 'normal'", cfg.LazyImports)
+	}
+	return nil
 }
 
 // EffectiveRuntimeConfig merges explicit RuntimeConfig settings with PYTHON* environment variables
@@ -110,6 +120,18 @@ func (cfg RuntimeConfig) Effective() RuntimeConfig {
 				}
 			}
 		}
+		if out.LazyImports == "" {
+			if liEnv := os.Getenv("PYTHON_LAZY_IMPORTS"); liEnv != "" {
+				out.LazyImports = liEnv
+			}
+		}
+	}
+	if v, ok := out.XOptions["lazy_imports"]; ok {
+		if v == "" {
+			out.LazyImports = "<empty>"
+		} else {
+			out.LazyImports = v
+		}
 	}
 	if out.Executable == "" {
 		out.Executable = resolveExecutable()
@@ -117,11 +139,17 @@ func (cfg RuntimeConfig) Effective() RuntimeConfig {
 	return out
 }
 
+type startEntryPoint struct {
+	file string
+	spec string
+}
+
 type venvDiscovery struct {
-	prefix     string
-	basePrefix string
-	paths      []string
-	pthImports []string
+	prefix       string
+	basePrefix   string
+	paths        []string
+	pthImports   []string
+	startEntries []startEntryPoint
 }
 
 // discoverVenvAndPaths resolves sys.prefix, sys.base_prefix, FYTHONPATH/PYTHONPATH,
@@ -184,25 +212,28 @@ func discoverVenvAndPaths(cfg RuntimeConfig, baseSearchPaths []string) venvDisco
 		}
 	}
 
-	// 5. Discover site-packages and process .pth files unless -S (NoSite) is passed
+	// 5. Discover site-packages and process .pth and .start files unless -S (NoSite) is passed
 	var pthImports []string
+	var startEntries []startEntryPoint
 	if !eff.NoSite && venvRoot != "" {
 		siteDirs := findSitePackagesDirs(venvRoot)
 		for _, sdir := range siteDirs {
 			addPath(sdir)
-			extraPaths, imports := processPthDirectory(sdir)
+			extraPaths, imports, starts := processSiteDirectory(sdir)
 			for _, ep := range extraPaths {
 				addPath(ep)
 			}
 			pthImports = append(pthImports, imports...)
+			startEntries = append(startEntries, starts...)
 		}
 	}
 
 	return venvDiscovery{
-		prefix:     prefix,
-		basePrefix: basePrefix,
-		paths:      paths,
-		pthImports: pthImports,
+		prefix:       prefix,
+		basePrefix:   basePrefix,
+		paths:        paths,
+		pthImports:   pthImports,
+		startEntries: startEntries,
 	}
 }
 
@@ -303,32 +334,57 @@ func findSitePackagesDirs(venvRoot string) []string {
 	return dirs
 }
 
-// processPthDirectory reads all *.pth files in siteDir in sorted order,
-// returning existing directory/archive paths to append and any "import ..." lines to execute.
-func processPthDirectory(siteDir string) ([]string, []string) {
+// processSiteDirectory reads all non-hidden *.pth and *.start files in siteDir
+// in sorted order per PEP 829. When <name>.start exists alongside <name>.pth,
+// import lines in <name>.pth are suppressed while path entries are preserved.
+func processSiteDirectory(siteDir string) ([]string, []string, []startEntryPoint) {
 	entries, err := os.ReadDir(siteDir)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	var pthFiles []string
+	var pthNames []string
+	var startNames []string
+	startStems := make(map[string]bool)
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".pth") {
-			pthFiles = append(pthFiles, filepath.Join(siteDir, e.Name()))
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if strings.HasSuffix(name, ".pth") {
+			pthNames = append(pthNames, name)
+		} else if strings.HasSuffix(name, ".start") {
+			startNames = append(startNames, name)
+			startStems[strings.TrimSuffix(name, ".start")] = true
 		}
 	}
-	sort.Strings(pthFiles)
+	sort.Strings(pthNames)
+	sort.Strings(startNames)
 
 	var addedPaths []string
 	var importLines []string
-	for _, pthPath := range pthFiles {
-		pPaths, pImports := parseSinglePthFile(siteDir, pthPath)
+	for _, name := range pthNames {
+		stem := strings.TrimSuffix(name, ".pth")
+		suppressImports := startStems[stem]
+		pPaths, pImports := parseSinglePthFile(siteDir, filepath.Join(siteDir, name), suppressImports)
 		addedPaths = append(addedPaths, pPaths...)
 		importLines = append(importLines, pImports...)
 	}
-	return addedPaths, importLines
+
+	var startEntries []startEntryPoint
+	for _, name := range startNames {
+		fullPath := filepath.Join(siteDir, name)
+		specs := parseSingleStartFile(fullPath)
+		for _, spec := range specs {
+			startEntries = append(startEntries, startEntryPoint{file: fullPath, spec: spec})
+		}
+	}
+	return addedPaths, importLines, startEntries
 }
 
-func parseSinglePthFile(siteDir, pthPath string) ([]string, []string) {
+func parseSinglePthFile(siteDir, pthPath string, suppressImports bool) ([]string, []string) {
 	f, err := os.Open(pthPath)
 	if err != nil {
 		return nil, nil
@@ -338,13 +394,21 @@ func parseSinglePthFile(siteDir, pthPath string) ([]string, []string) {
 	var addedPaths []string
 	var importLines []string
 	sc := bufio.NewScanner(f)
+	first := true
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		raw := sc.Text()
+		if first {
+			raw = strings.TrimPrefix(raw, "\ufeff")
+			first = false
+		}
+		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if strings.HasPrefix(line, "import ") || strings.HasPrefix(line, "import\t") {
-			importLines = append(importLines, line)
+			if !suppressImports {
+				importLines = append(importLines, line)
+			}
 			continue
 		}
 		resolved := line
@@ -357,6 +421,85 @@ func parseSinglePthFile(siteDir, pthPath string) ([]string, []string) {
 		}
 	}
 	return addedPaths, importLines
+}
+
+func parseSingleStartFile(startPath string) []string {
+	f, err := os.Open(startPath)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	var specs []string
+	sc := bufio.NewScanner(f)
+	first := true
+	for sc.Scan() {
+		raw := sc.Text()
+		if first {
+			raw = strings.TrimPrefix(raw, "\ufeff")
+			first = false
+		}
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		specs = append(specs, line)
+	}
+	return specs
+}
+
+func isValidDottedIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(s, ".") {
+		if part == "" {
+			return false
+		}
+		for i, r := range part {
+			isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r >= 0x80
+			isDigit := r >= '0' && r <= '9'
+			if i == 0 && !isLetter {
+				return false
+			}
+			if i > 0 && !isLetter && !isDigit {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (vm *VM) runStartEntryPoint(ep startEntryPoint) {
+	modPart, attrPart, ok := strings.Cut(ep.spec, ":")
+	if !ok || !isValidDottedIdentifier(modPart) || !isValidDottedIdentifier(attrPart) {
+		fmt.Fprintf(os.Stderr, "Invalid entry point syntax in %s: %q\n", ep.file, ep.spec)
+		return
+	}
+	modVal, err := vm.ImportModule(modPart, 0, true, vm.globals)
+	if err != nil || !vm.unhandledException.IsNone() || vm.execCtx.HasException() {
+		fmt.Fprintf(os.Stderr, "Error resolving entry point %s from %s\n", ep.spec, ep.file)
+		vm.unhandledException = val.NoneVal()
+		vm.execCtx.ClearException()
+		return
+	}
+	cur := modVal
+	for attr := range strings.SplitSeq(attrPart, ".") {
+		next := val.GetAttrCtx(&vm.execCtx, cur, val.InternString(attr))
+		if vm.execCtx.HasException() || !vm.unhandledException.IsNone() {
+			fmt.Fprintf(os.Stderr, "Error resolving entry point %s from %s\n", ep.spec, ep.file)
+			vm.unhandledException = val.NoneVal()
+			vm.execCtx.ClearException()
+			return
+		}
+		cur = next
+	}
+	_ = vm.execCtx.Invoke0(cur)
+	if vm.execCtx.HasException() || !vm.unhandledException.IsNone() {
+		fmt.Fprintf(os.Stderr, "Error in entry point %s from %s\n", ep.spec, ep.file)
+		vm.unhandledException = val.NoneVal()
+		vm.execCtx.ClearException()
+	}
 }
 
 func (e *Engine) createSiteModule() val.Value {
@@ -402,7 +545,7 @@ func (e *Engine) createSiteModule() val.Value {
 
 func (vm *VM) addSiteDir(siteDir string) {
 	cleanDir := filepath.Clean(siteDir)
-	extraPaths, imports := processPthDirectory(cleanDir)
+	extraPaths, imports, startEntries := processSiteDirectory(cleanDir)
 	allNew := append([]string{cleanDir}, extraPaths...)
 
 	if sysVal, ok := vm.modules.Get(nameSys); ok && sysVal.IsModule() {
@@ -433,5 +576,9 @@ func (vm *VM) addSiteDir(siteDir string) {
 			vm.RunCode(co)
 			vm.unhandledException = val.NoneVal()
 		}
+	}
+
+	for _, ep := range startEntries {
+		vm.runStartEntryPoint(ep)
 	}
 }

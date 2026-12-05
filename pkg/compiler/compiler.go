@@ -79,6 +79,7 @@ type Compiler struct {
 	maxStackDepth  int
 	activeLoop     *LoopContext
 	activeCleanup  *CleanupBlock
+	inTryDepth     int
 	nextChildIdx   int
 	lineStarts     []int
 	lineSpans      []vm.LineSpanEntry
@@ -928,6 +929,9 @@ func (c *Compiler) compileStmt(stmtID StmtID) error {
 		imp := c.arena.GetImport(stmt.Extra)
 		if imp != nil {
 			if imp.IsLazy {
+				if err := c.validateLazyImportScope(false, false, ""); err != nil {
+					return err
+				}
 				for _, alias := range c.arena.GetAliasSlice(imp.Aliases) {
 					if err := c.compileNameLoad("__build_lazy_import__"); err != nil {
 						return err
@@ -967,6 +971,9 @@ func (c *Compiler) compileStmt(stmtID StmtID) error {
 		impFrom := c.arena.GetImportFrom(stmt.Extra)
 		if impFrom != nil {
 			if impFrom.IsLazy {
+				if err := c.validateLazyImportScope(true, impFrom.IsStar, impFrom.Module); err != nil {
+					return err
+				}
 				for _, alias := range c.arena.GetAliasSlice(impFrom.Aliases) {
 					if err := c.compileNameLoad("__build_lazy_import__"); err != nil {
 						return err
@@ -1805,7 +1812,30 @@ func (c *Compiler) allocTempLocal() int {
 	return offset
 }
 
+func (c *Compiler) validateLazyImportScope(isFrom, isStar bool, module string) error {
+	if isFrom && isStar {
+		return errors.New("SyntaxError: lazy from ... import * is not allowed")
+	}
+	if isFrom && module == "__future__" {
+		return errors.New("SyntaxError: lazy from __future__ import is not allowed")
+	}
+	if c.scope != nil {
+		switch c.scope.Kind {
+		case ScopeFunction:
+			return errors.New("SyntaxError: lazy import not allowed inside functions")
+		case ScopeClass:
+			return errors.New("SyntaxError: lazy import not allowed inside classes")
+		}
+	}
+	if c.inTryDepth > 0 {
+		return errors.New("SyntaxError: lazy import not allowed inside try/except blocks")
+	}
+	return nil
+}
+
 func (c *Compiler) compileTryStmt(stmt *ASTStmt) error {
+	c.inTryDepth++
+	defer func() { c.inTryDepth-- }()
 	tryStmt := &c.arena.TryStmts[stmt.Extra]
 
 	var finallyCleanup *CleanupBlock

@@ -3585,7 +3585,8 @@ func (vm *VM) dispatchRegColdSub(st *loopState, rc *RegCode, rd, ra, rb uint8, m
 	case REG_COLD_IMPORT_NAME:
 		st.stack[scratchBase] = st.stack[base+int(ra)]
 		st.stack[scratchBase+1] = st.stack[base+int(rb)]
-		_, _, ctl := vm.opImportName(st, Encode(OP_IMPORT_NAME, meta.argA, meta.argBx), ip, scratchBase+2)
+		tier1IP := rc.tier1PC(ip)
+		_, _, ctl := vm.opImportName(st, Encode(OP_IMPORT_NAME, meta.argA, meta.argBx), tier1IP, scratchBase+2)
 		if ctl == ctlRaise {
 			return ip, rc, ctlRaise
 		}

@@ -1157,6 +1157,7 @@ type VM struct {
 	context              *val.PyContext
 	bindingOSPath        bool
 	pendingVirtualenvPth bool
+	lazyImportsMode      string
 	coroFreeList         []*val.PyCoroutine
 	genFreeList          []*val.PyGenerator
 	iterFreeList         []*val.PyIter

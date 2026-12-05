@@ -58,7 +58,6 @@ var (
 	strKeys            = InternString("keys")
 	strUpdate          = InternString("update")
 	strAttrName        = InternString("name")
-	strUnderscoreRepr  = InternString("_repr")
 	strSentinelRepr    = InternString("<sentinel>")
 	strCode            = InternString("code")
 	strMsg             = InternString("msg")

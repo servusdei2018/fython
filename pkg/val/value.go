@@ -374,6 +374,22 @@ func (v Value) HeaderPtr() *ObjectHeader {
 	return v.ptr
 }
 
+// IdentityID returns a stable Python id(obj) integer. Heap objects use their
+// header pointer; unboxed primitives (int64, float64, bool, inline str) mix
+// their tag pointer with their payload so distinct values have distinct IDs.
+func IdentityID(v Value) int64 {
+	if v.ptr == &tagInt64 || v.ptr == &tagFloat64 || v.ptr == &tagBool || v.ptr == &tagInlineStr {
+		tag := uint64(uintptr(unsafe.Pointer(v.ptr)))
+		mixed := (v.num ^ (v.num >> 30)) * 0xbf58476d1ce4e5b9
+		mixed ^= (mixed >> 27)
+		mixed *= 0x94d049bb133111eb
+		mixed ^= (mixed >> 31)
+		// Set bit 60 (outside 48-bit user-space heap addresses) and keep positive.
+		return int64(((tag ^ mixed) & ((1 << 60) - 1)) | (1 << 60))
+	}
+	return int64(uintptr(unsafe.Pointer(v.ptr)))
+}
+
 // AsPointer returns the unsafe.Pointer to the underlying heap object header.
 func AsPointer(v Value) unsafe.Pointer {
 	return unsafe.Pointer(v.ptr)
@@ -1064,6 +1080,9 @@ func equalsStructural(a, b Value) bool {
 		}
 		return true
 	}
+	if a.ptr.Kind == KindMappingProxy && b.ptr.Kind == KindMappingProxy {
+		return equalsStructural(a.AsMappingProxy().Mapping, b.AsMappingProxy().Mapping)
+	}
 	if a.ptr.Kind == KindDict && b.ptr.Kind == KindDict {
 		da := a.AsDict()
 		db := b.AsDict()
@@ -1168,6 +1187,11 @@ func HashValue(v Value) uint32 {
 			return h
 		}
 	}
+	if v.ptr.Kind == KindMappingProxy && v.ptr.Type == FrozenDictType {
+		if h := atomic.LoadUint32(&v.ptr.Hash); h != 0 {
+			return h
+		}
+	}
 	if v.ptr == &tagFloat64 {
 		return mix64To32(uint64(HashDouble(math.Float64frombits(v.num))))
 	}
@@ -1204,6 +1228,11 @@ func TryHashValue(ctx *ExecContext, v Value) (uint32, Value, bool) {
 		}
 	}
 	if v.ptr.Kind == KindSet && v.ptr.Type == FrozenSetType {
+		if h := atomic.LoadUint32(&v.ptr.Hash); h != 0 {
+			return h, Value{}, true
+		}
+	}
+	if v.ptr.Kind == KindMappingProxy && v.ptr.Type == FrozenDictType {
 		if h := atomic.LoadUint32(&v.ptr.Hash); h != 0 {
 			return h, Value{}, true
 		}
@@ -1275,6 +1304,45 @@ func hashFrozenSet(s *PySet) uint32 {
 }
 
 //go:noinline
+func hashFrozenDict(ctx *ExecContext, mp *PyMappingProxy) (uint32, Value, bool) {
+	if h := atomic.LoadUint32(&mp.Header.Hash); h != 0 {
+		return h, Value{}, true
+	}
+	var acc uint64
+	var count int
+	if mp.Mapping.IsDict() {
+		d := mp.Mapping.AsDict()
+		count = d.Len()
+		var hashExc Value
+		hashOK := true
+		d.ForEachActive(func(k, v Value) bool {
+			kh, exc, ok := TryHashValue(ctx, k)
+			if !ok {
+				hashExc = exc
+				hashOK = false
+				return false
+			}
+			vh, exc, ok := TryHashValue(ctx, v)
+			if !ok {
+				hashExc = exc
+				hashOK = false
+				return false
+			}
+			ph := (uint64(kh) * 1000003) ^ uint64(vh)
+			acc ^= ((ph ^ 89869747) ^ (ph << 16)) * 3644798167
+			return true
+		})
+		if !hashOK {
+			return 0, hashExc, false
+		}
+	}
+	acc ^= uint64(count+1) * 1927868237
+	h := mix64To32(acc)
+	atomic.StoreUint32(&mp.Header.Hash, h)
+	return h, Value{}, true
+}
+
+//go:noinline
 func hashValueSlowCtx(ctx *ExecContext, v Value) (uint32, Value, bool) {
 	if v.ptr != nil && v.ptr.Kind == KindWeakRef {
 		h64, exc, ok := weakRefPythonHash(ctx, v)
@@ -1306,6 +1374,12 @@ func hashValueSlowCtx(ctx *ExecContext, v Value) (uint32, Value, bool) {
 		tp := v.ptr.Type
 		if tp == FrozenSetType || tp.dunderHash.ptr == nil || tp.dunderHash == frozenSetHashBuiltin {
 			return hashFrozenSet(v.AsSet()), Value{}, true
+		}
+	}
+	if v.ptr.Kind == KindMappingProxy && v.ptr.Type != nil && (v.ptr.Type == FrozenDictType || IsSubclass(v.ptr.Type, FrozenDictType)) {
+		tp := v.ptr.Type
+		if tp == FrozenDictType || tp.dunderHash.ptr == nil || tp.dunderHash == frozenDictHashBuiltin {
+			return hashFrozenDict(ctx, v.AsMappingProxy())
 		}
 	}
 	if v.ptr.Kind == KindBytes {

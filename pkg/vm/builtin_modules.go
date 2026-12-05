@@ -26,7 +26,31 @@ var builtinModuleLoaders map[string]builtinModuleLoader
 func init() {
 	builtinModuleLoaders = map[string]builtinModuleLoader{
 		"json": func(vm *VM) val.Value { return vm.engine.createJSONModule() },
-		"math": func(vm *VM) val.Value { return vm.engine.createMathModule() },
+		"math": func(vm *VM) val.Value {
+			mathModVal := vm.engine.createMathModule()
+			mathIntModVal := vm.engine.createMathIntegerModule(mathModVal.AsModule())
+			finalizeBuiltinModule(mathIntModVal)
+			vm.modules.Set(val.InternString("math.integer"), mathIntModVal)
+			mathModVal.AsModule().Dict.Set(val.InternString("integer"), mathIntModVal)
+			return mathModVal
+		},
+		"math.integer": func(vm *VM) val.Value {
+			if existing, ok := vm.modules.Get(val.InternString("math.integer")); ok {
+				return existing
+			}
+			mathModVal, err := vm.ImportModule("math", 0, true, nil)
+			if err == nil && mathModVal.IsModule() {
+				if existing, ok := vm.modules.Get(val.InternString("math.integer")); ok {
+					return existing
+				}
+				mathIntModVal := vm.engine.createMathIntegerModule(mathModVal.AsModule())
+				finalizeBuiltinModule(mathIntModVal)
+				mathModVal.AsModule().Dict.Set(val.InternString("integer"), mathIntModVal)
+				return mathIntModVal
+			}
+			mathModVal = vm.engine.createMathModule()
+			return vm.engine.createMathIntegerModule(mathModVal.AsModule())
+		},
 		"time": func(vm *VM) val.Value { return vm.engine.createTimeModule() },
 		"os":   func(vm *VM) val.Value { return vm.engine.createOSModule() },
 		"io":   func(vm *VM) val.Value { return vm.engine.createIOModule() },

@@ -511,9 +511,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "id() takes exactly one argument")
 		}
-		obj := args[0]
-		ptrVal := int64(uintptr(unsafe.Pointer(obj.HeaderPtr())))
-		return val.Int64Val(ptrVal)
+		return val.Int64Val(val.IdentityID(args[0]))
 	}))
 
 	d.Set(val.InternString("hash"), val.NewBuiltinFuncVal("hash", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

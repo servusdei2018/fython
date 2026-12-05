@@ -2561,7 +2561,7 @@ func (vm *VM) opCallBuiltinFast(st *loopState, inst uint32, ip, sp int) (int, in
 			case val.BuiltinFastID:
 				if argc == 1 {
 					if hdr := stack[newBase].HeaderPtr(); hdr != nil {
-						stack[retSP] = val.Int64Val(int64(uintptr(unsafe.Pointer(hdr))))
+						stack[retSP] = val.Int64Val(val.IdentityID(stack[newBase]))
 						return ip + 1, retSP + 1, ctlNext
 					}
 				}

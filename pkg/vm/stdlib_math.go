@@ -580,6 +580,172 @@ func (e *Engine) createMathModule() val.Value {
 		return val.NewBigIntVal(res)
 	}))
 
+	mathArgToBigInt := func(ctx *val.ExecContext, v val.Value) (*big.Int, bool) {
+		arg := v
+		if !arg.IsInt64() && !arg.IsBool() && arg.Kind() != val.KindBigInt {
+			if tp := arg.Type(); tp != nil {
+				if idxFn, _, ok := tp.LookupMRO(nameIndex); ok {
+					arg = ctx.Invoke1(idxFn, arg)
+					if ctx.HasException() {
+						return nil, false
+					}
+					if !arg.IsInt64() && !arg.IsBool() && arg.Kind() != val.KindBigInt {
+						ctx.Raise(val.NewException(val.TypeErrorType, "__index__ returned non-int (type "+arg.Type().Name+")"))
+						return nil, false
+					}
+				}
+			}
+		}
+		switch {
+		case arg.IsInt64():
+			return big.NewInt(arg.AsInt64()), true
+		case arg.IsBool():
+			if arg.AsBool() {
+				return big.NewInt(1), true
+			}
+			return big.NewInt(0), true
+		case arg.Kind() == val.KindBigInt:
+			return new(big.Int).Set(&arg.AsBigInt().Val), true
+		default:
+			ctx.Raise(val.NewException(val.TypeErrorType, "'"+v.Type().Name+"' object cannot be interpreted as an integer"))
+			return nil, false
+		}
+	}
+	bigIntToVal := func(z *big.Int) val.Value {
+		if z.IsInt64() {
+			return val.Int64Val(z.Int64())
+		}
+		return val.NewBigIntVal(z)
+	}
+
+	mod.Dict.Set(val.InternString("comb"), val.NewBuiltinFuncVal("comb", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) > 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "math.comb() takes no keyword arguments"))
+			return val.NoneVal()
+		}
+		if len(args) != 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "comb expected 2 arguments"))
+			return val.NoneVal()
+		}
+		n, ok := mathArgToBigInt(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		k, ok := mathArgToBigInt(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
+		if n.Sign() < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "n must be a non-negative integer"))
+			return val.NoneVal()
+		}
+		if k.Sign() < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "k must be a non-negative integer"))
+			return val.NoneVal()
+		}
+		cmp := k.Cmp(n)
+		if cmp > 0 {
+			return val.Int64Val(0)
+		}
+		if k.Sign() == 0 || cmp == 0 {
+			return val.Int64Val(1)
+		}
+		nMinusK := new(big.Int).Sub(n, k)
+		if nMinusK.Cmp(k) < 0 {
+			k = nMinusK
+		}
+		if n.IsInt64() && k.IsInt64() {
+			return bigIntToVal(new(big.Int).Binomial(n.Int64(), k.Int64()))
+		}
+		if !k.IsInt64() {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "comb() result is too large"))
+			return val.NoneVal()
+		}
+		ki := k.Int64()
+		res := big.NewInt(1)
+		term := new(big.Int)
+		div := new(big.Int)
+		for i := range ki {
+			term.Sub(n, big.NewInt(i))
+			res.Mul(res, term)
+			div.SetInt64(i + 1)
+			res.Quo(res, div)
+		}
+		return bigIntToVal(res)
+	}))
+
+	mod.Dict.Set(val.InternString("perm"), val.NewBuiltinFuncVal("perm", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) > 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "math.perm() takes no keyword arguments"))
+			return val.NoneVal()
+		}
+		if len(args) < 1 || len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "perm expected 1 or 2 arguments"))
+			return val.NoneVal()
+		}
+		n, ok := mathArgToBigInt(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		if n.Sign() < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "n must be a non-negative integer"))
+			return val.NoneVal()
+		}
+		if len(args) == 1 || args[1].IsNone() {
+			if !n.IsInt64() {
+				ctx.Raise(val.NewException(val.OverflowErrorType, "perm() argument is too large"))
+				return val.NoneVal()
+			}
+			ni := n.Int64()
+			if ni <= 20 {
+				return val.Int64Val(factorialTable[ni])
+			}
+			return val.NewBigIntVal(new(big.Int).MulRange(1, ni))
+		}
+		k, ok := mathArgToBigInt(ctx, args[1])
+		if !ok {
+			return val.NoneVal()
+		}
+		if k.Sign() < 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "k must be a non-negative integer"))
+			return val.NoneVal()
+		}
+		if k.Cmp(n) > 0 {
+			return val.Int64Val(0)
+		}
+		if k.Sign() == 0 {
+			return val.Int64Val(1)
+		}
+		if n.IsInt64() && k.IsInt64() {
+			ni := n.Int64()
+			ki := k.Int64()
+			return bigIntToVal(new(big.Int).MulRange(ni-ki+1, ni))
+		}
+		if !k.IsInt64() {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "perm() result is too large"))
+			return val.NoneVal()
+		}
+		ki := k.Int64()
+		res := big.NewInt(1)
+		term := new(big.Int)
+		for i := range ki {
+			term.Sub(n, big.NewInt(i))
+			res.Mul(res, term)
+		}
+		return bigIntToVal(res)
+	}))
+
+	return modVal
+}
+
+func (e *Engine) createMathIntegerModule(mathMod *val.PyModule) val.Value {
+	modVal := val.NewModuleVal("math.integer", "Integer-specific mathematics functions")
+	mod := modVal.AsModule()
+	for _, name := range []string{"comb", "factorial", "gcd", "isqrt", "lcm", "perm"} {
+		if fn, ok := mathMod.Dict.Get(val.InternString(name)); ok {
+			mod.Dict.Set(val.InternString(name), fn)
+		}
+	}
 	return modVal
 }
 

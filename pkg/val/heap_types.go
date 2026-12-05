@@ -7414,22 +7414,32 @@ func (d *PyDict) PopItem() (Value, Value, bool) {
 	return NoneVal(), NoneVal(), false
 }
 
-// PyLazyImport represents a PEP 690 lazy import placeholder.
+// PyLazyImport represents a PEP 810 lazy import placeholder.
 type PyLazyImport struct {
-	Header  ObjectHeader
-	Module  string
-	Symbol  string
-	Level   int
-	Package string
+	Header     ObjectHeader
+	Module     string
+	Symbol     string
+	Level      int
+	Package    string
+	ReturnLeaf bool
 }
 
 func NewLazyImportVal(module, symbol string, level int, pkg string) Value {
+	return NewLazyImportValWithLeaf(module, symbol, level, pkg, true)
+}
+
+func NewLazyImportValWithLeaf(module, symbol string, level int, pkg string, returnLeaf bool) Value {
+	tp := LazyImportType
+	if tp == nil {
+		tp = ObjectType
+	}
 	li := &PyLazyImport{
-		Header:  ObjectHeader{Kind: KindLazyImport, Type: ObjectType},
-		Module:  module,
-		Symbol:  symbol,
-		Level:   level,
-		Package: pkg,
+		Header:     ObjectHeader{Kind: KindLazyImport, Type: tp},
+		Module:     module,
+		Symbol:     symbol,
+		Level:      level,
+		Package:    pkg,
+		ReturnLeaf: returnLeaf,
 	}
 	return Value{num: 0, ptr: &li.Header}
 }

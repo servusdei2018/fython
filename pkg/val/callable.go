@@ -7845,6 +7845,81 @@ func initTypes() {
 		}
 		return BoolVal(!equalsStructural(args[0], args[1]))
 	}))
+	DictType.Dict.Set(strOr, NewBuiltinFuncVal("dict.__or__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !args[0].IsDict() {
+			return NotImplementedVal()
+		}
+		return mergeMappingUnion(args[0], args[1], false)
+	}))
+	DictType.Dict.Set(DunderROr, NewBuiltinFuncVal("dict.__ror__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !args[0].IsDict() {
+			return NotImplementedVal()
+		}
+		if isFrozenDict(args[1]) {
+			return mergeMappingUnion(args[1], args[0], true)
+		}
+		return mergeMappingUnion(args[1], args[0], false)
+	}))
+	dictIOrBuiltin := NewBuiltinFuncVal("dict.__ior__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !args[0].IsDict() {
+			return NotImplementedVal()
+		}
+		d := args[0].AsDict()
+		other := args[1]
+		switch {
+		case other.IsDict():
+			other.AsDict().ForEachActive(func(k, v Value) bool {
+				d.Set(k, v)
+				return true
+			})
+			return args[0]
+		case other.IsMappingProxy() && other.AsMappingProxy().Mapping.IsDict():
+			other.AsMappingProxy().Mapping.AsDict().ForEachActive(func(k, v Value) bool {
+				d.Set(k, v)
+				return true
+			})
+			return args[0]
+		default:
+			keysFn := GetAttrCtx(ctx, other, InternString("keys"))
+			if ctx != nil && !ctx.HasException() {
+				keys := ExtractIterableItems(ctx, ctx.Invoke0(keysFn))
+				if ctx.HasException() {
+					return NoneVal()
+				}
+				for _, k := range keys {
+					v := GetItemCtx(ctx, other, k)
+					if ctx.HasException() {
+						return NoneVal()
+					}
+					d.Set(k, v)
+				}
+				return args[0]
+			}
+			if ctx != nil {
+				ctx.ClearException()
+			}
+			items := ExtractIterableItems(ctx, other)
+			if ctx != nil && ctx.HasException() {
+				return NoneVal()
+			}
+			for _, it := range items {
+				pair := ExtractIterableItems(ctx, it)
+				if ctx != nil && ctx.HasException() {
+					return NoneVal()
+				}
+				if len(pair) != 2 {
+					if ctx != nil {
+						ctx.Raise(NewException(ValueErrorType, "dictionary update sequence element has invalid length"))
+					}
+					return NoneVal()
+				}
+				d.Set(pair[0], pair[1])
+			}
+			return args[0]
+		}
+	})
+	DictType.Dict.Set(DunderIOr, dictIOrBuiltin)
+	DictType.dunderIOr = dictIOrBuiltin
 
 	TupleType = MustNewType("tuple", []*PyType{ObjectType}, nil)
 	emptyTuple.Header.Type = TupleType
@@ -8406,6 +8481,13 @@ func initTypes() {
 	})
 	FunctionType.Dict.Set(InternString("__call__"), funcCall)
 	BuiltinFuncType.Dict.Set(InternString("__call__"), funcCall)
+	BuiltinFuncType.Dict.Set(strReduce, NewBuiltinFuncVal("builtin_function_or_method.__reduce__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || args[0].Kind() != KindBuiltinFunc {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__reduce__' of 'builtin_function_or_method' object needs an argument"))
+			return NoneVal()
+		}
+		return InternString(args[0].AsBuiltinFunc().Name)
+	}))
 	BoundMethodType.Dict.Set(InternString("__call__"), funcCall)
 
 	PropertyType = MustNewType("property", []*PyType{ObjectType}, nil)
@@ -8808,12 +8890,14 @@ func initTypes() {
 		}
 		return BoolVal(false)
 	}))
+	MappingProxyType.Dict.Set(InternString("__hash__"), NoneVal())
+	MappingProxyType.dunderHash = NoneVal()
 
 	FrozenDictType = MustNewType("frozendict", []*PyType{ObjectType}, nil)
 	FrozenDictType.Slots.MpSubscript = MappingProxyType.Slots.MpSubscript
 	FrozenDictType.Slots.SqLen = MappingProxyType.Slots.SqLen
 	FrozenDictType.Slots.TpIter = MappingProxyType.Slots.TpIter
-	FrozenDictType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+	buildFrozenDict := func(ctx *ExecContext, cls *PyType, args []Value, kwnames []Value) Value {
 		targetDict := NewDictVal(8).AsDict()
 		posArgs := args
 		if len(kwnames) > 0 {
@@ -8851,18 +8935,68 @@ func initTypes() {
 				targetDict.Set(name, args[kwStart+i])
 			}
 		}
+		if cls == nil {
+			cls = FrozenDictType
+		}
 		mp := &PyMappingProxy{
 			Header: ObjectHeader{
 				Kind: KindMappingProxy,
-				Type: FrozenDictType,
+				Type: cls,
 			},
 			Mapping: DictVal(targetDict),
 		}
 		return Value{ptr: &mp.Header}
 	}
+	frozenDictNewBuiltin := NewBuiltinFuncVal("frozendict.__new__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		cls := FrozenDictType
+		var rest []Value
+		if len(args) > 0 {
+			if args[0].IsType() {
+				cls = args[0].AsType()
+			}
+			rest = args[1:]
+		}
+		return buildFrozenDict(ctx, cls, rest, kwnames)
+	})
+	FrozenDictType.Dict.Set(DunderNew, frozenDictNewBuiltin)
+	FrozenDictType.dunderNew = frozenDictNewBuiltin
+	FrozenDictType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		return buildFrozenDict(ctx, FrozenDictType, args, kwnames)
+	}
 	for _, it := range MappingProxyType.Dict.Items() {
 		FrozenDictType.Dict.Set(it.Key, it.Value)
 	}
+	frozenDictHashBuiltin = NewBuiltinFuncVal("frozendict.__hash__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !isFrozenDict(args[0]) {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__hash__' of 'frozendict' object needs an argument"))
+			return NoneVal()
+		}
+		h, exc, ok := hashFrozenDict(ctx, args[0].AsMappingProxy())
+		if !ok {
+			if ctx != nil && exc.HeaderPtr() != nil {
+				ctx.Raise(exc)
+			}
+			return NoneVal()
+		}
+		return Int64Val(int64(h))
+	})
+	FrozenDictType.Dict.Set(InternString("__hash__"), frozenDictHashBuiltin)
+	FrozenDictType.dunderHash = frozenDictHashBuiltin
+	FrozenDictType.Dict.Set(strOr, NewBuiltinFuncVal("frozendict.__or__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !isFrozenDict(args[0]) {
+			return NotImplementedVal()
+		}
+		return mergeMappingUnion(args[0], args[1], true)
+	}))
+	FrozenDictType.Dict.Set(DunderROr, NewBuiltinFuncVal("frozendict.__ror__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !isFrozenDict(args[0]) {
+			return NotImplementedVal()
+		}
+		if args[1].IsDict() {
+			return mergeMappingUnion(args[1], args[0], false)
+		}
+		return mergeMappingUnion(args[1], args[0], true)
+	}))
 	FrozenDictType.Dict.Set(InternString("copy"), NewBuiltinFuncVal("copy", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			ctx.Raise(NewException(TypeErrorType, "descriptor 'copy' of 'frozendict' object needs an argument"))
@@ -8883,46 +9017,103 @@ func initTypes() {
 	EllipsisType = MustNewType("ellipsis", []*PyType{ObjectType}, nil)
 
 	SentinelType = MustNewType("sentinel", []*PyType{ObjectType}, nil)
+	SentinelType.Flags |= FlagForbidDynamicAttrs
 	SentinelType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		posCount := len(args) - len(kwnames)
-		var nameVal Value
-		reprVal := NoneVal()
-		if posCount > 0 {
-			nameVal = args[0]
+		if posCount < 1 {
+			ctx.Raise(NewException(TypeErrorType, "sentinel() missing required argument 'name' (pos 1)"))
+			return NoneVal()
 		}
 		if posCount > 1 {
-			reprVal = args[1]
+			ctx.Raise(NewException(TypeErrorType, "sentinel() takes at most 1 positional argument"))
+			return NoneVal()
 		}
+		nameVal := args[0]
+		reprVal := NoneVal()
 		for i, kn := range kwnames {
 			kv := args[posCount+i]
 			switch kn.AsString() {
-			case "name":
-				nameVal = kv
 			case "repr":
 				reprVal = kv
+			default:
+				ctx.Raise(NewException(TypeErrorType, "sentinel() got an unexpected keyword argument '"+kn.AsString()+"'"))
+				return NoneVal()
 			}
 		}
 		if !nameVal.IsAnyString() {
-			ctx.Raise(NewException(TypeErrorType, "sentinel() requires a string 'name' argument"))
+			ctx.Raise(NewException(TypeErrorType, "sentinel() argument 'name' must be str"))
 			return NoneVal()
 		}
-		inst := NewInstanceOfType(SentinelType)
-		inst.AsInstance().SetAttr(strAttrName, nameVal)
+		if !reprVal.IsNone() && !reprVal.IsAnyString() {
+			ctx.Raise(NewException(TypeErrorType, "sentinel() argument 'repr' must be str or None"))
+			return NoneVal()
+		}
 		if reprVal.IsNone() {
 			reprVal = NewStringVal(nameVal.AsString())
 		}
-		inst.AsInstance().SetAttr(strUnderscoreRepr, reprVal)
+		modName := "__main__"
+		if CallerModuleNameHook != nil {
+			if m := CallerModuleNameHook(ctx); m != "" {
+				modName = m
+			}
+		}
+		inst := NewInstanceOfType(SentinelType)
+		inst.AsInstance().Slots = []Value{nameVal, NewStringVal(modName), reprVal}
 		return inst
 	}
-	SentinelType.Dict.Set(InternString("__repr__"), NewBuiltinFuncVal("sentinel.__repr__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
-		if len(args) > 0 && args[0].IsInstance() {
-			if r, ok := args[0].AsInstance().GetAttr(strUnderscoreRepr); ok {
-				return r
+	SentinelType.Slots.TpGetAttr = func(ctx *ExecContext, obj, name Value) Value {
+		if obj.IsInstance() {
+			slots := obj.AsInstance().Slots
+			if len(slots) >= 2 {
+				if name.StringEquals("__name__") {
+					return slots[0]
+				}
+				if name.StringEquals("__module__") {
+					return slots[1]
+				}
 			}
+		}
+		return ObjectType.Slots.TpGetAttr(ctx, obj, name)
+	}
+	SentinelType.Slots.TpSetAttr = func(ctx *ExecContext, obj, name, val Value) Value {
+		if name.StringEquals("__name__") || name.StringEquals("__module__") {
+			ctx.Raise(NewException(AttributeErrorType, "readonly attribute"))
+			return NoneVal()
+		}
+		ctx.Raise(NewException(AttributeErrorType, "'sentinel' object has no attribute '"+name.AsString()+"' and no __dict__ for setting new attributes"))
+		return NoneVal()
+	}
+	SentinelType.Dict.Set(InternString("__repr__"), NewBuiltinFuncVal("sentinel.__repr__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) > 0 && args[0].IsInstance() && len(args[0].AsInstance().Slots) >= 3 {
+			return args[0].AsInstance().Slots[2]
 		}
 		return strSentinelRepr
 	}))
+	SentinelType.Dict.Set(InternString("__copy__"), NewBuiltinFuncVal("sentinel.__copy__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__copy__' of 'sentinel' object needs an argument"))
+			return NoneVal()
+		}
+		return args[0]
+	}))
+	SentinelType.Dict.Set(InternString("__deepcopy__"), NewBuiltinFuncVal("sentinel.__deepcopy__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__deepcopy__' of 'sentinel' object needs an argument"))
+			return NoneVal()
+		}
+		return args[0]
+	}))
+	SentinelType.Dict.Set(strReduce, NewBuiltinFuncVal("sentinel.__reduce__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !args[0].IsInstance() || len(args[0].AsInstance().Slots) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__reduce__' of 'sentinel' object needs an argument"))
+			return NoneVal()
+		}
+		return args[0].AsInstance().Slots[0]
+	}))
 	tagEllipsis.Type = EllipsisType
+
+	LazyImportType = MustNewType("lazy_import", []*PyType{ObjectType}, nil)
+	LazyImportType.InvalidateVersion()
 
 	SuperType = MustNewType("super", []*PyType{ObjectType}, nil)
 	SuperType.Slots.TpGetAttr = superGetAttr
@@ -12002,7 +12193,7 @@ func initTypes() {
 	builtinTypes[KindSet] = SetType
 	builtinTypes[KindNative] = ObjectType
 	builtinTypes[KindComplex] = ComplexType
-	builtinTypes[KindLazyImport] = ObjectType
+	builtinTypes[KindLazyImport] = LazyImportType
 
 	tagNone.Type = NoneType
 	tagBool.Type = BoolType
@@ -12368,6 +12559,17 @@ func initTypes() {
 	ObjectType.Dict.Set(InternString("__sizeof__"), NewBuiltinFuncVal("object.__sizeof__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		return Int64Val(64)
 	}))
+	objectNewObjFallback := NewBuiltinFuncVal("__newobj__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(NewException(TypeErrorType, "__newobj__() requires a type argument"))
+			return NoneVal()
+		}
+		cls := args[0].AsType()
+		if cls.dunderNew.ptr != nil {
+			return ctx.Call(cls.dunderNew, args, kwnames)
+		}
+		return NewInstanceOfType(cls)
+	})
 	ObjectType.Dict.Set(InternString("__reduce_ex__"), NewBuiltinFuncVal("object.__reduce_ex__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			return NoneVal()
@@ -12380,6 +12582,12 @@ func initTypes() {
 
 		cls := self.Type()
 		clsVal := TypeVal(cls)
+		newObjFn := objectNewObjFallback
+		if ResolveCopyregNewObjHook != nil {
+			if resolved := ResolveCopyregNewObjHook(ctx); resolved.HeaderPtr() != nil && !resolved.IsNone() {
+				newObjFn = resolved
+			}
+		}
 
 		if self.IsInstance() {
 			inst := self.AsInstance()
@@ -12413,18 +12621,18 @@ func initTypes() {
 			}
 
 			state := NoneVal()
-			if slotState.HeaderPtr() != nil {
+			if !slotState.IsNone() {
 				state = NewTupleVal(NoneVal(), slotState)
-			} else if dictState.HeaderPtr() != nil && !dictState.IsNone() {
+			} else if !dictState.IsNone() {
 				state = dictState
 			}
 
 			if !state.IsNone() {
-				return NewTupleVal(ObjectNewBuiltin, NewTupleVal(clsVal), state)
+				return NewTupleVal(newObjFn, NewTupleVal(clsVal), state)
 			}
 		}
 
-		return NewTupleVal(ObjectNewBuiltin, NewTupleVal(clsVal))
+		return NewTupleVal(newObjFn, NewTupleVal(clsVal))
 	}))
 	ObjectType.Dict.Set(InternString("__reduce__"), NewBuiltinFuncVal("object.__reduce__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {

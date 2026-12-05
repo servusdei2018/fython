@@ -2142,6 +2142,50 @@ func BitAnd(ctx *ExecContext, a, b Value) Value {
 // with the normal __or__ lookup.
 var UnionOrHook func(ctx *ExecContext, a, b Value) (Value, bool)
 
+// isFrozenDict reports whether v is a frozendict (or frozendict subclass) instance.
+func isFrozenDict(v Value) bool {
+	if !v.IsMappingProxy() {
+		return false
+	}
+	tp := v.Type()
+	return tp != nil && FrozenDictType != nil && (tp == FrozenDictType || IsSubclass(tp, FrozenDictType))
+}
+
+// extractDictBacking returns the backing *PyDict for a dict or frozendict.
+func extractDictBacking(v Value) (*PyDict, bool) {
+	if v.IsDict() {
+		return v.AsDict(), true
+	}
+	if isFrozenDict(v) && v.AsMappingProxy().Mapping.IsDict() {
+		return v.AsMappingProxy().Mapping.AsDict(), true
+	}
+	return nil, false
+}
+
+// mergeMappingUnion merges left and right (dict or frozendict) into either a
+// frozendict (asFrozen=true) or a dict (asFrozen=false), with right-hand keys winning.
+func mergeMappingUnion(left, right Value, asFrozen bool) Value {
+	da, okA := extractDictBacking(left)
+	db, okB := extractDictBacking(right)
+	if !okA || !okB {
+		return NotImplementedVal()
+	}
+	merged := NewDictVal(da.Len() + db.Len())
+	md := merged.AsDict()
+	da.ForEachActive(func(k, v Value) bool {
+		md.Set(k, v)
+		return true
+	})
+	db.ForEachActive(func(k, v Value) bool {
+		md.Set(k, v)
+		return true
+	})
+	if asFrozen {
+		return NewFrozenDictVal(merged)
+	}
+	return merged
+}
+
 // BitOr performs Python bitwise or (a | b).
 func BitOr(ctx *ExecContext, a, b Value) Value {
 	if (a.ptr == &tagInt64 || a.ptr == &tagBool) && (b.ptr == &tagInt64 || b.ptr == &tagBool) {
@@ -2231,20 +2275,8 @@ func BitOr(ctx *ExecContext, a, b Value) Value {
 			}
 		}
 	}
-	if a.IsDict() && b.IsDict() {
-		da := a.AsDict()
-		db := b.AsDict()
-		merged := NewDictVal(da.Len() + db.Len())
-		md := merged.AsDict()
-		da.ForEachActive(func(k, v Value) bool {
-			md.Set(k, v)
-			return true
-		})
-		db.ForEachActive(func(k, v Value) bool {
-			md.Set(k, v)
-			return true
-		})
-		return merged
+	if (a.IsDict() || isFrozenDict(a)) && (b.IsDict() || isFrozenDict(b)) {
+		return mergeMappingUnion(a, b, isFrozenDict(a))
 	}
 	if m, _, ok := b.Type().LookupMRO(DunderROr); ok {
 		if ctx != nil {
