@@ -23,7 +23,11 @@ var (
 func getFythonBinary(t *testing.T) string {
 	t.Helper()
 	builtFythonOnce.Do(func() {
-		tmpDir := t.TempDir()
+		tmpDir, err := os.MkdirTemp("", "fython-build-bin-*") //nolint:usetesting // binary must outlive a single test; sync.Once shares it across tests, so t.TempDir cleanup would delete it too early
+		if err != nil {
+			builtFythonErr = err
+			return
+		}
 		binPath := filepath.Join(tmpDir, "fython")
 		cmd := exec.Command("go", "build", "-o", binPath, "../../cmd/fython")
 		out, err := cmd.CombinedOutput()

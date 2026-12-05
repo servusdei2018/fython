@@ -18,6 +18,7 @@ type cachedZipArchive struct {
 	archivePath string
 	modTimeNano int64
 	size        int64
+	raw         []byte // retained for in-memory virtual zip archives (modTimeNano == 0)
 	files       map[string][]byte
 	dirs        map[string]bool
 }
@@ -63,9 +64,12 @@ func RegisterVirtualZipArchive(virtualPath string, raw []byte) (*cachedZipArchiv
 		}
 	}
 	cleanPath := filepath.Clean(virtualPath)
+	rawCopy := make([]byte, len(raw))
+	copy(rawCopy, raw)
 	cached := &cachedZipArchive{
 		archivePath: cleanPath,
-		size:        int64(len(raw)),
+		size:        int64(len(rawCopy)),
+		raw:         rawCopy,
 		files:       files,
 		dirs:        dirs,
 	}

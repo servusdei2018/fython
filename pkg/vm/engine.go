@@ -339,7 +339,7 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	builtinNames := []val.Value{
 		val.InternString("sys"), val.InternString("builtins"), val.InternString("_imp"),
 		val.InternString("_frozen_importlib"), val.InternString("_frozen_importlib_external"),
-		val.InternString("zipimport"), val.InternString("site"), val.InternString("_abc"),
+		val.InternString("zipimport"), val.InternString("site"), val.InternString("venv"), val.InternString("_abc"),
 		val.InternString("_collections"), val.InternString("itertools"), val.InternString("_functools"),
 		val.InternString("_operator"), val.InternString("operator"), val.InternString("_sre"),
 		val.InternString("re"), val.InternString("_types"), val.InternString("types"),

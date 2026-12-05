@@ -160,6 +160,7 @@ func init() {
 		},
 		"zipimport": func(vm *VM) val.Value { return vm.engine.createZipImportModule() },
 		"site":      func(vm *VM) val.Value { return vm.engine.createSiteModule() },
+		"venv":      func(vm *VM) val.Value { return vm.engine.createVenvModule() },
 		"test": func(vm *VM) val.Value {
 			testMod, testSupportMod := vm.engine.createTestPackage()
 			vm.modules.Set(nameTestSupport, testSupportMod)

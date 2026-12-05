@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -32,6 +33,12 @@ var (
 	NamespacePathType         *val.PyType
 	populateSentinel          val.Value
 )
+
+// runnableBuiltinModuleCode maps pure-Go builtin modules that support `-m <mod>`
+// execution via runpy to their entry-point stub source (zero .py stdlib overlays).
+var runnableBuiltinModuleCode = map[string]string{
+	"venv": "import sys, venv\nsys.exit(venv.main(sys.argv[1:]))\n",
+}
 
 func initImportlibTypes() {
 	importlibOnce.Do(func() {
@@ -463,6 +470,10 @@ func initImportlibTypes() {
 			return val.NoneVal()
 		}))
 		BuiltinImporterType.Dict.Set(val.InternString("get_code"), val.NewModuleFuncVal("get_code", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			fullname := extractFinderFullname(args)
+			if src, ok := runnableBuiltinModuleCode[fullname]; ok {
+				return compileSource(ctx, []byte(src), "<builtin:"+fullname+">", "exec")
+			}
 			return val.NoneVal()
 		}))
 		BuiltinImporterType.Dict.Set(val.InternString("get_source"), val.NewModuleFuncVal("get_source", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -579,7 +590,28 @@ func initImportlibTypes() {
 			if len(callArgs) > 0 && (callArgs[0] == val.TypeVal(PathFinderType) || (callArgs[0].IsInstance() && callArgs[0].Type() == PathFinderType)) {
 				callArgs = callArgs[1:]
 			}
-			return ctx.Call(findDist, callArgs, kwnames)
+			baseIter := ctx.Call(findDist, callArgs, kwnames)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			virtDists := findVirtualZipDistributions(ctx, vmInstance, metaMod, callArgs, kwnames)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if len(virtDists) == 0 {
+				return baseIter
+			}
+			// Combine base distributions and virtual-zip distributions into a list iterator.
+			combined := make([]val.Value, 0, len(virtDists)+4)
+			baseListVal := ctx.Invoke1(val.TypeVal(val.ListType), baseIter)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if baseListVal.IsList() {
+				combined = append(combined, baseListVal.AsList().Items...)
+			}
+			combined = append(combined, virtDists...)
+			return val.NewIterVal(val.NewListVal(combined...))
 		}))
 		PathFinderType.InvalidateVersion()
 	})
@@ -1339,4 +1371,222 @@ func (e *Engine) createFrozenImportlibExternalModule() val.Value {
 	}))
 
 	return modVal
+}
+
+// normalizePEP503Name normalizes a Python distribution name per PEP 503:
+// lowercase with any run of [-_.] collapsed to a single '-'.
+func normalizePEP503Name(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	inSep := false
+	for i := range len(name) {
+		c := name[i]
+		if c == '-' || c == '_' || c == '.' {
+			if !inSep {
+				b.WriteByte('-')
+				inSep = true
+			}
+			continue
+		}
+		inSep = false
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func distInfoNameFromArchive(arch *cachedZipArchive, dirKey, baseName string) string {
+	for _, metaFile := range []string{"METADATA", "PKG-INFO"} {
+		if raw, ok := arch.files[dirKey+"/"+metaFile]; ok {
+			for line := range strings.SplitSeq(string(raw), "\n") {
+				line = strings.TrimRight(line, "\r")
+				if line == "" {
+					break
+				}
+				if k, v, found := strings.Cut(line, ":"); found && strings.EqualFold(strings.TrimSpace(k), "Name") {
+					if trimmed := strings.TrimSpace(v); trimmed != "" {
+						return trimmed
+					}
+				}
+			}
+		}
+	}
+	stem := strings.TrimSuffix(strings.TrimSuffix(baseName, ".dist-info"), ".egg-info")
+	if idx := strings.IndexByte(stem, '-'); idx > 0 {
+		return stem[:idx]
+	}
+	return stem
+}
+
+// findVirtualZipDistributions scans sys.path (or context.path) for in-memory
+// virtual zip archives registered via RegisterVirtualZipArchive and yields
+// importlib.metadata.PathDistribution instances backed by zipfile.Path.
+func findVirtualZipDistributions(ctx *val.ExecContext, vmInstance *VM, metaMod val.Value, callArgs []val.Value, kwnames []val.Value) []val.Value {
+	posCount := len(callArgs) - len(kwnames)
+	contextVal := val.NoneVal()
+	if posCount > 0 {
+		contextVal = callArgs[0]
+	} else {
+		for i, kw := range kwnames {
+			if kw.AsString() == "context" {
+				contextVal = callArgs[posCount+i]
+				break
+			}
+		}
+	}
+
+	var nameFilter string
+	var searchPaths []string
+
+	if !contextVal.IsNone() && contextVal.HeaderPtr() != nil {
+		nameVal := val.GetAttrCtx(ctx, contextVal, val.InternString("name"))
+		if ctx.HasException() {
+			ctx.ClearException()
+		} else if nameVal.IsAnyString() {
+			nameFilter = nameVal.AsString()
+		}
+
+		pathVal := val.GetAttrCtx(ctx, contextVal, val.InternString("path"))
+		if ctx.HasException() {
+			ctx.ClearException()
+		} else if !pathVal.IsNone() {
+			listVal := ctx.Invoke1(val.TypeVal(val.ListType), pathVal)
+			if ctx.HasException() {
+				ctx.ClearException()
+			} else if listVal.IsList() {
+				for _, item := range listVal.AsList().Items {
+					if item.IsAnyString() {
+						searchPaths = append(searchPaths, item.AsString())
+					}
+				}
+			}
+		}
+	}
+
+	if len(searchPaths) == 0 {
+		if sysVal, ok := vmInstance.modules.Get(nameSys); ok && sysVal.IsModule() {
+			if pathVal, ok := sysVal.AsModule().Dict.Get(nameAttrPath); ok && pathVal.IsList() {
+				for _, item := range pathVal.AsList().Items {
+					if item.IsAnyString() {
+						searchPaths = append(searchPaths, item.AsString())
+					}
+				}
+			}
+		}
+	}
+
+	var targetNorm string
+	if nameFilter != "" {
+		targetNorm = normalizePEP503Name(nameFilter)
+	}
+
+	type archiveMatch struct {
+		arch    *cachedZipArchive
+		dirKeys []string
+	}
+	var matches []archiveMatch
+	seenArchPrefix := make(map[string]bool)
+
+	for _, p := range searchPaths {
+		archPath, innerPrefix, arch, ok := splitZipArchivePath(p)
+		if !ok || arch == nil || arch.modTimeNano != 0 || len(arch.raw) == 0 {
+			continue
+		}
+		dedupKey := archPath + "\x00" + innerPrefix
+		if seenArchPrefix[dedupKey] {
+			continue
+		}
+		seenArchPrefix[dedupKey] = true
+
+		prefixSlash := ""
+		if innerPrefix != "" {
+			prefixSlash = strings.TrimSuffix(innerPrefix, "/") + "/"
+		}
+		var dirKeys []string
+		for d := range arch.dirs {
+			rel := d
+			if prefixSlash != "" {
+				if !strings.HasPrefix(d, prefixSlash) {
+					continue
+				}
+				rel = strings.TrimPrefix(d, prefixSlash)
+			}
+			if rel == "" || strings.Contains(rel, "/") {
+				continue
+			}
+			if !strings.HasSuffix(rel, ".dist-info") && !strings.HasSuffix(rel, ".egg-info") {
+				continue
+			}
+			if targetNorm != "" {
+				distName := distInfoNameFromArchive(arch, d, rel)
+				if normalizePEP503Name(distName) != targetNorm {
+					continue
+				}
+			}
+			dirKeys = append(dirKeys, d)
+		}
+		if len(dirKeys) > 0 {
+			sort.Strings(dirKeys)
+			matches = append(matches, archiveMatch{arch: arch, dirKeys: dirKeys})
+		}
+	}
+
+	if len(matches) == 0 {
+		return nil
+	}
+
+	pathDistCls, ok := metaMod.AsModule().Dict.Get(val.InternString("PathDistribution"))
+	if !ok {
+		return nil
+	}
+	ioMod, err := vmInstance.ImportModule("io", 0, true, nil)
+	if err != nil || !ioMod.IsModule() {
+		return nil
+	}
+	bytesIOCls, ok := ioMod.AsModule().Dict.Get(val.InternString("BytesIO"))
+	if !ok {
+		return nil
+	}
+	zipMod, err := vmInstance.ImportModule("zipfile", 0, true, nil)
+	if err != nil || !zipMod.IsModule() {
+		return nil
+	}
+	zipFileCls, ok := zipMod.AsModule().Dict.Get(val.InternString("ZipFile"))
+	if !ok {
+		return nil
+	}
+	zipPathCls, ok := zipMod.AsModule().Dict.Get(val.InternString("Path"))
+	if !ok {
+		return nil
+	}
+
+	var results []val.Value
+	for _, m := range matches {
+		bio := ctx.Invoke1(bytesIOCls, val.NewBytesVal(m.arch.raw))
+		if ctx.HasException() {
+			return nil
+		}
+		zf := ctx.Invoke1(zipFileCls, bio)
+		if ctx.HasException() {
+			return nil
+		}
+		val.SetAttrCtx(ctx, zf, val.InternString("filename"), val.NewStringVal(m.arch.archivePath))
+		if ctx.HasException() {
+			ctx.ClearException()
+		}
+		for _, dirKey := range m.dirKeys {
+			zp := ctx.Call(zipPathCls, []val.Value{zf, val.NewStringVal(dirKey + "/")}, nil)
+			if ctx.HasException() {
+				return nil
+			}
+			dist := ctx.Invoke1(pathDistCls, zp)
+			if ctx.HasException() {
+				return nil
+			}
+			results = append(results, dist)
+		}
+	}
+	return results
 }

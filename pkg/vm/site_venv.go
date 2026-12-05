@@ -145,21 +145,67 @@ type startEntryPoint struct {
 }
 
 type venvDiscovery struct {
-	prefix       string
-	basePrefix   string
-	paths        []string
-	pthImports   []string
-	startEntries []startEntryPoint
+	prefix                    string
+	basePrefix                string
+	venvRoot                  string
+	includeSystemSitePackages bool
+	paths                     []string
+	pthImports                []string
+	startEntries              []startEntryPoint
+}
+
+type pyvenvCfgInfo struct {
+	home                      string
+	includeSystemSitePackages bool
+}
+
+// standaloneBasePrefix computes the fallback sys.base_prefix for a standalone
+// interpreter without mistaking a Go source checkout (containing go.mod) for
+// a Python installation prefix.
+func standaloneBasePrefix(executable string) string {
+	if executable != "" {
+		exeDir := filepath.Dir(executable)
+		base := filepath.Base(exeDir)
+		if base == "bin" || base == "Scripts" {
+			parent := filepath.Dir(exeDir)
+			if parent != "" && parent != "." && !fileExists(filepath.Join(parent, "go.mod")) {
+				return parent
+			}
+		}
+	}
+	return "/usr/local"
+}
+
+func userBaseDir(eff RuntimeConfig) string {
+	if !eff.IgnoreEnv && !eff.Isolated {
+		if ub := os.Getenv("PYTHONUSERBASE"); ub != "" {
+			return filepath.Clean(ub)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local")
+	}
+	return ""
+}
+
+func userSiteDir(eff RuntimeConfig) string {
+	base := userBaseDir(eff)
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "lib", "python3.15", "site-packages")
+}
+
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
 }
 
 // discoverVenvAndPaths resolves sys.prefix, sys.base_prefix, FYTHONPATH/PYTHONPATH,
-// virtualenv site-packages directories, and .pth files.
+// virtualenv site-packages directories, user site-packages, and .pth/.start files.
 func discoverVenvAndPaths(cfg RuntimeConfig, baseSearchPaths []string) venvDiscovery {
 	eff := cfg.Effective()
-	basePrefix := "/usr/local"
-	if exeDir := filepath.Dir(eff.Executable); exeDir != "" && exeDir != "." {
-		basePrefix = filepath.Dir(exeDir)
-	}
+	basePrefix := standaloneBasePrefix(eff.Executable)
 	prefix := basePrefix
 
 	var paths []string
@@ -205,49 +251,62 @@ func discoverVenvAndPaths(cfg RuntimeConfig, baseSearchPaths []string) venvDisco
 
 	// 4. Detect virtualenv root
 	venvRoot := detectVenvRoot(eff)
+	var cfgInfo pyvenvCfgInfo
 	if venvRoot != "" {
 		prefix = venvRoot
-		if cfgHome := parsePyvenvCfgHome(filepath.Join(venvRoot, "pyvenv.cfg")); cfgHome != "" {
-			basePrefix = filepath.Dir(cfgHome)
+		cfgInfo = parsePyvenvCfg(filepath.Join(venvRoot, "pyvenv.cfg"))
+		if cfgInfo.home != "" {
+			basePrefix = filepath.Dir(cfgInfo.home)
 		}
 	}
 
 	// 5. Discover site-packages and process .pth and .start files unless -S (NoSite) is passed
 	var pthImports []string
 	var startEntries []startEntryPoint
-	if !eff.NoSite && venvRoot != "" {
-		siteDirs := findSitePackagesDirs(venvRoot)
-		for _, sdir := range siteDirs {
-			addPath(sdir)
-			extraPaths, imports, starts := processSiteDirectory(sdir)
-			for _, ep := range extraPaths {
-				addPath(ep)
+	if !eff.NoSite {
+		if venvRoot != "" {
+			siteDirs := findSitePackagesDirs(venvRoot)
+			for _, sdir := range siteDirs {
+				addPath(sdir)
+				extraPaths, imports, starts := processSiteDirectory(sdir)
+				for _, ep := range extraPaths {
+					addPath(ep)
+				}
+				pthImports = append(pthImports, imports...)
+				startEntries = append(startEntries, starts...)
 			}
-			pthImports = append(pthImports, imports...)
-			startEntries = append(startEntries, starts...)
+		}
+
+		// User site-packages (~/.local/lib/python3.15/site-packages or PYTHONUSERBASE),
+		// respecting -s, -S, -I, -E, and pyvenv.cfg include-system-site-packages.
+		if !eff.NoUserSite && !eff.Isolated && (venvRoot == "" || cfgInfo.includeSystemSitePackages) {
+			if uSite := userSiteDir(eff); uSite != "" && dirExists(uSite) {
+				addPath(uSite)
+				extraPaths, imports, starts := processSiteDirectory(uSite)
+				for _, ep := range extraPaths {
+					addPath(ep)
+				}
+				pthImports = append(pthImports, imports...)
+				startEntries = append(startEntries, starts...)
+			}
 		}
 	}
 
 	return venvDiscovery{
-		prefix:       prefix,
-		basePrefix:   basePrefix,
-		paths:        paths,
-		pthImports:   pthImports,
-		startEntries: startEntries,
+		prefix:                    prefix,
+		basePrefix:                basePrefix,
+		venvRoot:                  venvRoot,
+		includeSystemSitePackages: cfgInfo.includeSystemSitePackages,
+		paths:                     paths,
+		pthImports:                pthImports,
+		startEntries:              startEntries,
 	}
 }
 
 func detectVenvRoot(eff RuntimeConfig) string {
-	// 1. Check VIRTUAL_ENV environment variable (unless -E or -I)
-	if !eff.IgnoreEnv && !eff.Isolated {
-		if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
-			if info, err := os.Stat(venv); err == nil && info.IsDir() {
-				return filepath.Clean(venv)
-			}
-		}
-	}
-
-	// 2. Check pyvenv.cfg adjacent to or one directory above os.Executable()
+	// 1. Check pyvenv.cfg adjacent to or one directory above the unresolved
+	// invoked executable (sys.executable). Takes precedence over VIRTUAL_ENV
+	// and applies even under -E/-I, matching CPython 3.15.
 	if eff.Executable != "" {
 		exeDir := filepath.Dir(eff.Executable)
 		for _, cand := range []string{exeDir, filepath.Dir(exeDir)} {
@@ -260,14 +319,25 @@ func detectVenvRoot(eff RuntimeConfig) string {
 		}
 	}
 
-	// 3. Check pyvenv.cfg or .venv/pyvenv.cfg in current working directory
-	if cwd, err := os.Getwd(); err == nil {
-		if fileExists(filepath.Join(cwd, "pyvenv.cfg")) {
-			return filepath.Clean(cwd)
+	// 2. Check VIRTUAL_ENV environment variable (unless -E or -I)
+	if !eff.IgnoreEnv && !eff.Isolated {
+		if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
+			if info, err := os.Stat(venv); err == nil && info.IsDir() {
+				return filepath.Clean(venv)
+			}
 		}
-		dotVenv := filepath.Join(cwd, ".venv")
-		if fileExists(filepath.Join(dotVenv, "pyvenv.cfg")) {
-			return filepath.Clean(dotVenv)
+	}
+
+	// 3. Check pyvenv.cfg or .venv/pyvenv.cfg in current working directory (unless -I)
+	if !eff.Isolated {
+		if cwd, err := os.Getwd(); err == nil {
+			if fileExists(filepath.Join(cwd, "pyvenv.cfg")) {
+				return filepath.Clean(cwd)
+			}
+			dotVenv := filepath.Join(cwd, ".venv")
+			if fileExists(filepath.Join(dotVenv, "pyvenv.cfg")) {
+				return filepath.Clean(dotVenv)
+			}
 		}
 	}
 
@@ -279,10 +349,11 @@ func fileExists(p string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func parsePyvenvCfgHome(cfgPath string) string {
+func parsePyvenvCfg(cfgPath string) pyvenvCfgInfo {
+	var info pyvenvCfgInfo
 	f, err := os.Open(cfgPath)
 	if err != nil {
-		return ""
+		return info
 	}
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
@@ -294,11 +365,14 @@ func parsePyvenvCfgHome(cfgPath string) string {
 		parts := strings.SplitN(line, "=", 2)
 		key := strings.TrimSpace(strings.ToLower(parts[0]))
 		valStr := strings.TrimSpace(parts[1])
-		if key == "home" {
-			return valStr
+		switch key {
+		case "home":
+			info.home = valStr
+		case "include-system-site-packages":
+			info.includeSystemSitePackages = strings.EqualFold(valStr, "true")
 		}
 	}
-	return ""
+	return info
 }
 
 // findSitePackagesDirs locates <venv>/lib/python3.*/site-packages (and lib64 / Lib / direct site-packages).
@@ -506,6 +580,39 @@ func (e *Engine) createSiteModule() val.Value {
 	modVal := val.NewModuleVal("site", "Append module search paths for third-party packages to sys.path")
 	mod := modVal.AsModule()
 
+	eff := e.runtimeConfig.Effective()
+	disc := discoverVenvAndPaths(e.runtimeConfig, e.searchPaths)
+	uBase := userBaseDir(eff)
+	uSite := userSiteDir(eff)
+	enableUserSite := !eff.NoUserSite && !eff.Isolated && (disc.venvRoot == "" || disc.includeSystemSitePackages)
+
+	mod.Dict.Set(val.InternString("ENABLE_USER_SITE"), val.BoolVal(enableUserSite))
+	if uBase != "" {
+		mod.Dict.Set(val.InternString("USER_BASE"), val.NewStringVal(uBase))
+	} else {
+		mod.Dict.Set(val.InternString("USER_BASE"), val.NoneVal())
+	}
+	if uSite != "" {
+		mod.Dict.Set(val.InternString("USER_SITE"), val.NewStringVal(uSite))
+	} else {
+		mod.Dict.Set(val.InternString("USER_SITE"), val.NoneVal())
+	}
+	mod.Dict.Set(val.InternString("PREFIXES"), val.NewListVal(val.NewStringVal(disc.prefix), val.NewStringVal(disc.prefix)))
+
+	mod.Dict.Set(val.InternString("getuserbase"), val.NewBuiltinFuncVal("getuserbase", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if uBase == "" {
+			return val.NoneVal()
+		}
+		return val.NewStringVal(uBase)
+	}))
+
+	mod.Dict.Set(val.InternString("getusersitepackages"), val.NewBuiltinFuncVal("getusersitepackages", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if uSite == "" {
+			return val.NoneVal()
+		}
+		return val.NewStringVal(uSite)
+	}))
+
 	mod.Dict.Set(val.InternString("addsitedir"), val.NewBuiltinFuncVal("addsitedir", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "addsitedir() requires sitedir"))
@@ -541,6 +648,169 @@ func (e *Engine) createSiteModule() val.Value {
 	}))
 
 	return modVal
+}
+
+// ProcessVirtualSiteArchive processes top-level non-hidden *.pth and PEP 829
+// *.start files inside a mounted virtual zip archive (such as a bundled app's
+// site-packages.zip), adding resolved virtual subdirectories to sys.path and
+// executing import lines and .start entry points.
+func ProcessVirtualSiteArchive(v *VM, virtualRoot string) {
+	if v == nil || virtualRoot == "" {
+		return
+	}
+	_, innerPrefix, arch, ok := splitZipArchivePath(virtualRoot)
+	if !ok || arch == nil {
+		return
+	}
+
+	var pthNames []string
+	var startNames []string
+	startStems := make(map[string]bool)
+	prefixSlash := ""
+	if innerPrefix != "" {
+		prefixSlash = strings.TrimSuffix(innerPrefix, "/") + "/"
+	}
+
+	for name := range arch.files {
+		rel := name
+		if prefixSlash != "" {
+			if !strings.HasPrefix(name, prefixSlash) {
+				continue
+			}
+			rel = strings.TrimPrefix(name, prefixSlash)
+		}
+		if strings.Contains(rel, "/") || strings.HasPrefix(rel, ".") {
+			continue
+		}
+		if strings.HasSuffix(rel, ".pth") {
+			pthNames = append(pthNames, rel)
+		} else if strings.HasSuffix(rel, ".start") {
+			startNames = append(startNames, rel)
+			startStems[strings.TrimSuffix(rel, ".start")] = true
+		}
+	}
+	sort.Strings(pthNames)
+	sort.Strings(startNames)
+
+	var extraPaths []string
+	var importLines []string
+	for _, rel := range pthNames {
+		fullKey := prefixSlash + rel
+		raw, exists := arch.files[fullKey]
+		if !exists {
+			continue
+		}
+		stem := strings.TrimSuffix(rel, ".pth")
+		suppressImports := startStems[stem]
+		pPaths, pImports := parsePthBytes(raw, suppressImports)
+		for _, p := range pPaths {
+			if filepath.IsAbs(p) {
+				continue
+			}
+			joined := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.Join(innerPrefix, p))), "/")
+			if joined == "." || joined == "" {
+				extraPaths = append(extraPaths, virtualRoot)
+			} else if arch.dirs[joined] {
+				extraPaths = append(extraPaths, strings.TrimSuffix(virtualRoot, "/")+"/"+strings.TrimPrefix(filepath.ToSlash(filepath.Clean(p)), "/"))
+			}
+		}
+		importLines = append(importLines, pImports...)
+	}
+
+	var startEntries []startEntryPoint
+	for _, rel := range startNames {
+		fullKey := prefixSlash + rel
+		raw, exists := arch.files[fullKey]
+		if !exists {
+			continue
+		}
+		specs := parseStartBytes(raw)
+		displayFile := strings.TrimSuffix(virtualRoot, "/") + "/" + rel
+		for _, spec := range specs {
+			startEntries = append(startEntries, startEntryPoint{file: displayFile, spec: spec})
+		}
+	}
+
+	if len(extraPaths) > 0 {
+		if sysVal, ok := v.modules.Get(nameSys); ok && sysVal.IsModule() {
+			if pathVal, ok := sysVal.AsModule().Dict.Get(nameAttrPath); ok && pathVal.IsList() {
+				list := pathVal.AsList()
+				existing := make(map[string]bool, len(list.Items))
+				for _, it := range list.Items {
+					if it.IsAnyString() {
+						existing[filepath.Clean(it.AsString())] = true
+					}
+				}
+				for _, p := range extraPaths {
+					if !existing[filepath.Clean(p)] {
+						existing[filepath.Clean(p)] = true
+						list.Items = append(list.Items, val.NewStringVal(p))
+					}
+				}
+			}
+		}
+	}
+
+	for _, impLine := range importLines {
+		if impLine == "import _virtualenv" {
+			v.pendingVirtualenvPth = true
+			continue
+		}
+		co, err := v.engine.CompileDynamic([]byte(impLine+"\n"), "<pth>", 0)
+		if err == nil && co != nil {
+			v.RunCode(co)
+			v.unhandledException = val.NoneVal()
+		}
+	}
+
+	for _, ep := range startEntries {
+		v.runStartEntryPoint(ep)
+	}
+}
+
+func parsePthBytes(raw []byte, suppressImports bool) ([]string, []string) {
+	var paths []string
+	var imports []string
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	first := true
+	for sc.Scan() {
+		line := sc.Text()
+		if first {
+			line = strings.TrimPrefix(line, "\ufeff")
+			first = false
+		}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "import ") || strings.HasPrefix(line, "import\t") {
+			if !suppressImports {
+				imports = append(imports, line)
+			}
+			continue
+		}
+		paths = append(paths, line)
+	}
+	return paths, imports
+}
+
+func parseStartBytes(raw []byte) []string {
+	var specs []string
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	first := true
+	for sc.Scan() {
+		line := sc.Text()
+		if first {
+			line = strings.TrimPrefix(line, "\ufeff")
+			first = false
+		}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		specs = append(specs, line)
+	}
+	return specs
 }
 
 func (vm *VM) addSiteDir(siteDir string) {
