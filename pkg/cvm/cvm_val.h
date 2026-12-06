@@ -98,6 +98,11 @@ typedef enum : uint8_t {
     CVM_OBJ_TRACEBACK    = 36,
     CVM_OBJ_COROUTINE    = 37,
     CVM_OBJ_ASYNC_GEN    = 38,
+    CVM_OBJ_SRE_PATTERN  = 39,
+    CVM_OBJ_SRE_MATCH    = 40,
+    CVM_OBJ_JSON_SCANNER = 41,
+    CVM_OBJ_JSON_ENCODER = 42,
+    CVM_OBJ_SRE_SCANNER  = 43,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -168,6 +173,8 @@ typedef struct CvmString {
     CvmObjHeader hdr;
     uint32_t     hash;
     uint32_t     len;
+    uint8_t      ascii; /* cached: all bytes < 0x80 (codepoint index == byte index) */
+    uint8_t      pad[3];
     char         data[]; /* NUL-terminated UTF-8 bytes */
 } CvmString;
 
@@ -304,6 +311,17 @@ typedef struct CvmMethodPICEntry {
     CvmValue target_fn;
 } CvmMethodPICEntry;
 
+/* Per-PC OP_LOAD_GLOBAL cache, guarded by globals ptr + globals->version +
+ * builtins->version. cached_val is borrowed (guarded by both versions). */
+typedef struct CvmGlobalICEntry {
+    CvmDict *globals;
+    uint32_t gver;
+    uint32_t bver;
+    uint8_t  valid;
+    uint8_t  pad[3];
+    CvmValue cached_val;
+} CvmGlobalICEntry;
+
 typedef struct CvmCodeObject {
     CvmObjHeader       hdr;
     uint32_t          *code;
@@ -317,6 +335,7 @@ typedef struct CvmCodeObject {
     CvmLineSpan       *line_table;
     CvmAttrPICEntry   *attr_pic;       /* lazily allocated on first miss */
     CvmMethodPICEntry *method_pic;     /* lazily allocated on first miss */
+    CvmGlobalICEntry  *global_ic;      /* lazily allocated on first global miss */
     CvmDictKeys      **const_key_pic;  /* lazily allocated cache for OP_BUILD_CONST_KEY_MAP */
     CvmTierAAttrEntry *tier_a_attr;    /* lazily allocated Tier A AttributeError pass cache */
     CvmValue           name;
@@ -352,7 +371,83 @@ typedef struct CvmGoProxy {
     uint64_t     handle_id;
     uint32_t     proxy_flags;
     uint32_t     reserved;
+    /* Lightweight bound-method cache (owned refs): last callable getattr
+     * result by name. Only BUILTIN_FN/FUNC/BOUNDED results are cached. */
+    CvmValue     cached_name;
+    CvmValue     cached_result;
 } CvmGoProxy;
+
+/* Native _sre pattern (CPython SRE bytecode program). */
+typedef struct CvmSrePattern {
+    CvmObjHeader hdr;
+    CvmValue     pattern_str;  /* original pattern (str/bytes) or None */
+    CvmValue     groupindex;   /* dict name->int, owned */
+    CvmValue     indexgroup;   /* tuple name-or-None per group, owned (or template parts) */
+    uint32_t    *code;
+    uint32_t     code_len;
+    uint32_t     flags;
+    uint32_t     ngroups;      /* capturing groups excluding group 0 */
+    uint8_t      is_bytes;
+    uint8_t      pad[3];
+    /* Parsed INFO block (first-char fast reject). */
+    uint32_t     info_mask;
+    uint32_t     info_lo;
+    uint32_t     info_hi;
+    uint32_t    *info_prefix;     /* codepoints, malloc'd */
+    uint32_t     info_prefix_len;
+    uint32_t     info_prefix_skip;
+    int32_t     *info_overlap;    /* malloc'd, prefix_len entries */
+    uint32_t    *info_charset;    /* copied charset program, malloc'd */
+    uint32_t     info_charset_len;
+} CvmSrePattern;
+
+/* Native _sre match (also used for scanner with code==NULL pattern refs). */
+typedef struct CvmSreMatch {
+    CvmObjHeader hdr;
+    CvmValue     pattern;  /* owned CvmSrePattern value */
+    CvmValue     string;   /* owned subject (str/bytes) */
+    int32_t     *spans;    /* 2*(ngroups+1) codepoint indices, -1 unset, malloc'd */
+    uint32_t     ngroups;
+    int32_t      pos;
+    int32_t      endpos;
+    int32_t      lastindex; /* 0 = none set yet */
+} CvmSreMatch;
+
+/* Native _sre scanner (stateful search cursor over a subject). */
+typedef struct CvmSreScanner {
+    CvmObjHeader hdr;
+    CvmValue     pattern; /* owned CvmSrePattern value */
+    CvmValue     string;  /* owned subject */
+    int32_t      pos;
+    int32_t      endpos;
+} CvmSreScanner;
+
+/* Native _json scanner callable state. */
+typedef struct CvmJsonScanner {
+    CvmObjHeader hdr;
+    CvmValue     context;
+    CvmValue     object_hook;
+    CvmValue     object_pairs_hook;
+    CvmValue     parse_int;
+    CvmValue     parse_float;
+    CvmValue     parse_constant;
+    CvmValue     memo;
+    bool         strict;
+} CvmJsonScanner;
+
+/* Native _json encoder callable state. */
+typedef struct CvmJsonEncoder {
+    CvmObjHeader hdr;
+    CvmValue     default_fn;
+    CvmValue     encoder_fn;  /* encode_basestring[_ascii] */
+    CvmValue     indent;      /* None or string */
+    CvmValue     key_sep;
+    CvmValue     item_sep;
+    bool         sort_keys;
+    bool         skipkeys;
+    bool         allow_nan;
+    bool         check_circular;
+} CvmJsonEncoder;
 
 /* Descriptor & protocol function pointers on CvmType */
 typedef CvmValue (*CvmDescrGetFn)(CvmVM *vm, CvmValue descr, CvmValue obj, CvmType *obj_type);
@@ -503,6 +598,7 @@ typedef enum : uint8_t {
     CVM_ITER_MAP        = 10,
     CVM_ITER_FILTER     = 11,
     CVM_ITER_BYTES      = 12,
+    CVM_ITER_SEQPROTO   = 13,
 } CvmIterKind;
 
 struct CvmIter {
@@ -696,6 +792,12 @@ typedef struct CvmGCState {
     CvmGCGen gens[CVM_GC_NUM_GENS];
     bool     collecting;
     bool     enabled;
+    /* Throttled-collection counters (CPython-style generational triggers):
+     * tracks since last gen0 collect, gen0 collects since last gen1
+     * collect, gen1 collects since last gen2 collect. */
+    uint32_t pending0;
+    uint32_t pending1;
+    uint32_t pending2;
 } CvmGCState;
 
 typedef struct CvmCallFrame {
@@ -810,6 +912,11 @@ struct CvmVM {
     CvmType           *type_memoryview;
     CvmType           *type_coroutine;
     CvmType           *type_async_gen;
+    CvmType           *type_sre_pattern;
+    CvmType           *type_sre_match;
+    CvmType           *type_sre_scanner;
+    CvmType           *type_json_scanner;
+    CvmType           *type_json_encoder;
     CvmType           *type_property;
     CvmType           *type_staticmethod;
     CvmType           *type_classmethod;
@@ -971,6 +1078,10 @@ bool      cvm_val_as_i64(CvmValue v, int64_t *out);
 CvmValue  cvm_float_new(CvmVM *vm, double d);
 CvmValue  cvm_string_new(CvmVM *vm, const char *s, uint32_t len);
 CvmValue  cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b);
+/* Heap-string allocation with uninitialized data buffer (len must be > 6);
+ * caller fills *out_data[0..len) then calls cvm_string_finalize. */
+CvmValue  cvm_string_alloc_uninit(CvmVM *vm, uint32_t len, char **out_data);
+void      cvm_string_finalize(CvmValue v);
 
 CvmTuple    *cvm_tuple_new(CvmVM *vm, uint16_t len);
 CvmList     *cvm_list_new(CvmVM *vm, uint32_t cap);
@@ -1142,6 +1253,13 @@ CvmStaticMethod *cvm_staticmethod_new(CvmVM *vm, CvmValue callable);
 CvmClassMethod  *cvm_classmethod_new(CvmVM *vm, CvmValue callable);
 CvmSuper        *cvm_super_new(CvmVM *vm, CvmType *this_class, CvmValue obj, CvmType *obj_type);
 CvmModule       *cvm_module_new(CvmVM *vm, CvmValue name);
+/* Native _json / _sre extension modules (cvm_json.c / cvm_sre.c). */
+CvmValue         cvm_json_module_new(CvmVM *vm);
+CvmValue         cvm_sre_module_new(CvmVM *vm);
+CvmValue         cvm_sre_pattern_getattr(CvmVM *vm, CvmSrePattern *p, CvmValue name);
+CvmValue         cvm_sre_match_getattr(CvmVM *vm, CvmSreMatch *m, CvmValue name);
+CvmValue         cvm_json_scanner_call(CvmVM *vm, CvmJsonScanner *sc, const CvmValue *args, uint32_t argc);
+CvmValue         cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *args, uint32_t argc);
 
 CvmValue         cvm_type_lookup_mro(const CvmType *t, CvmValue name);
 CvmValue         cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name);

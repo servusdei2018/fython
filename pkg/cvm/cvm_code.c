@@ -223,6 +223,7 @@ void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co) {
     /* GUARDRAIL 3: PIC entries hold borrowed pointers; free arrays without decrefing. */
     free(co->attr_pic);
     free(co->method_pic);
+    free(co->global_ic);
     free(co->tier_a_attr);
     if (co->const_key_pic != NULL) {
         for (uint32_t i = 0; i < co->code_len; i++) {
@@ -243,6 +244,7 @@ void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co) {
     co->line_table = NULL;
     co->attr_pic = NULL;
     co->method_pic = NULL;
+    co->global_ic = NULL;
     co->tier_a_attr = NULL;
     co->const_key_pic = NULL;
 }

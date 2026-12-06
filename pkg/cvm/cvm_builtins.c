@@ -120,6 +120,15 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
         if (((const CvmInstance *)h)->base_val != CVM_UNBOUND) {
             return cvm_get_iter(vm, ((const CvmInstance *)h)->base_val);
         }
+        {
+            /* Sequence-protocol fallback: __getitem__(0..) until IndexError. */
+            CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
+            CvmValue gi_fn = cvm_type_lookup_mro(((const CvmInstance *)h)->type, k_gi);
+            cvm_decref(vm, k_gi);
+            if (gi_fn != CVM_UNBOUND) {
+                return cvm_from_obj(iter_alloc(vm, CVM_ITER_SEQPROTO, 0, obj, CVM_NONE, 0, 0, 1));
+            }
+        }
         break;
     }
     default:
@@ -175,6 +184,24 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
     uint8_t sub_kind = (uint8_t)(it->hdr.aux >> 8);
 
     switch (kind) {
+    case CVM_ITER_SEQPROTO: {
+        CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
+        CvmValue gi_fn = cvm_getattr(vm, it->target, k_gi);
+        cvm_decref(vm, k_gi);
+        if (gi_fn == CVM_UNBOUND) return CVM_UNBOUND;
+        CvmValue arg = cvm_from_smi(it->index);
+        CvmValue r = cvm_call_value(vm, gi_fn, &arg, 1, NULL);
+        cvm_decref(vm, gi_fn);
+        if (r == CVM_UNBOUND) {
+            if (vm->exc_pending && strcmp(vm->exc_type, "IndexError") == 0) {
+                cvm_clear_exception(vm);
+                *exhausted = true;
+            }
+            return CVM_UNBOUND;
+        }
+        it->index++;
+        return r;
+    }
     case CVM_ITER_RANGE: {
         int64_t cur = it->index;
         if ((it->step > 0 && cur >= it->stop) || (it->step < 0 && cur <= it->stop)) {
@@ -952,12 +979,49 @@ static CvmValue bi_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
 
 static CvmValue bi_ord(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
-    if (argc != 1 || !cvm_str_view(args[0], tmp, &p, &l) || l != 1) {
+    if (argc != 1) {
         cvm_set_exception(vm, "TypeError", "ord() expected a character");
         return CVM_UNBOUND;
     }
-    return cvm_from_smi((int64_t)(unsigned char)p[0]);
+    /* bytes/bytearray of length 1 */
+    {
+        const uint8_t *bp = NULL;
+        uint32_t bl = 0;
+        if (cvm_bytes_view(args[0], &bp, &bl)) {
+            if (bl != 1) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "ord() expected a character, but string of length %u found", bl);
+                cvm_set_exception(vm, "TypeError", buf);
+                return CVM_UNBOUND;
+            }
+            return cvm_from_smi((int64_t)bp[0]);
+        }
+    }
+    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    if (!cvm_str_view(args[0], tmp, &p, &l)) {
+        cvm_set_exception(vm, "TypeError", "ord() expected string of length 1, but int found");
+        return CVM_UNBOUND;
+    }
+    /* count codepoints */
+    int64_t ncp = 0;
+    for (uint32_t i = 0; i < l; i++) {
+        if (((uint8_t)p[i] & 0xC0U) != 0x80U) ncp++;
+    }
+    if (ncp != 1) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "ord() expected a character, but string of length %lld found",
+                 (long long)ncp);
+        cvm_set_exception(vm, "TypeError", buf);
+        return CVM_UNBOUND;
+    }
+    uint8_t c = (uint8_t)p[0];
+    uint32_t cp;
+    if (c < 0x80) cp = c;
+    else if ((c & 0xE0) == 0xC0 && l >= 2) cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)((uint8_t)p[1] & 0x3F);
+    else if ((c & 0xF0) == 0xE0 && l >= 3) cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((uint8_t)p[1] & 0x3F) << 6) | (uint32_t)((uint8_t)p[2] & 0x3F);
+    else if ((c & 0xF8) == 0xF0 && l >= 4) cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((uint8_t)p[1] & 0x3F) << 12) | ((uint32_t)((uint8_t)p[2] & 0x3F) << 6) | (uint32_t)((uint8_t)p[3] & 0x3F);
+    else cp = c;
+    return cvm_from_smi((int64_t)cp);
 }
 
 static CvmValue bi_chr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -1291,6 +1355,12 @@ static CvmValue ctor_int(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
         if (cvm_is_int_like(args[0])) {
             if (args[0] == CVM_TRUE) return cvm_from_smi(1);
             if (args[0] == CVM_FALSE) return cvm_from_smi(0);
+            if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_INSTANCE) {
+                CvmValue bv = ((const CvmInstance *)cvm_as_obj(args[0]))->base_val;
+                (void)cls;
+                (void)kw;
+                return ctor_int(vm, cls, &bv, 1, NULL);
+            }
             cvm_incref(args[0]);
             return args[0];
         }
@@ -1301,6 +1371,13 @@ static CvmValue ctor_int(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
         char tmp[7]; const char *p = NULL; uint32_t l = 0;
         if (cvm_str_view(args[0], tmp, &p, &l)) {
             return cvm_bigint_from_str(vm, p, l, 10);
+        }
+        {
+            const uint8_t *bp = NULL;
+            uint32_t bl = 0;
+            if (cvm_bytes_view(args[0], &bp, &bl)) {
+                return cvm_bigint_from_str(vm, (const char *)bp, bl, 10);
+            }
         }
         if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_INSTANCE) {
             CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
@@ -1325,11 +1402,22 @@ static CvmValue ctor_int(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
     if (argc == 2) {
         char tmp[7]; const char *p = NULL; uint32_t l = 0;
         int64_t base = 10;
-        if (!cvm_str_view(args[0], tmp, &p, &l) || !cvm_val_as_i64(args[1], &base)) {
+        if (!cvm_val_as_i64(args[1], &base)) {
             cvm_set_exception(vm, "TypeError", "int() can't convert non-string with explicit base");
             return CVM_UNBOUND;
         }
-        return cvm_bigint_from_str(vm, p, l, (int)base);
+        if (cvm_str_view(args[0], tmp, &p, &l)) {
+            return cvm_bigint_from_str(vm, p, l, (int)base);
+        }
+        {
+            const uint8_t *bp = NULL;
+            uint32_t bl = 0;
+            if (cvm_bytes_view(args[0], &bp, &bl)) {
+                return cvm_bigint_from_str(vm, (const char *)bp, bl, (int)base);
+            }
+        }
+        cvm_set_exception(vm, "TypeError", "int() can't convert non-string with explicit base");
+        return CVM_UNBOUND;
     }
     cvm_set_exception(vm, "TypeError", "int() takes at most 2 arguments");
     return CVM_UNBOUND;
@@ -1363,8 +1451,34 @@ static CvmValue ctor_float(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32
 }
 
 static CvmValue ctor_str(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)cls; (void)kw;
+    (void)cls;
     if (argc == 0) return cvm_string_new(vm, "", 0);
+    if (argc >= 2) {
+        const uint8_t *bp = NULL;
+        uint32_t bl = 0;
+        if (cvm_bytes_view(args[0], &bp, &bl)) {
+            char etmp[7];
+            const char *ep = NULL;
+            uint32_t el = 0;
+            char enc_buf[64];
+            const char *enc = "utf-8";
+            CvmValue enc_val = args[1];
+            if (enc_val == CVM_UNBOUND && kw != NULL) {
+                CvmValue k = cvm_string_new(vm, "encoding", 8);
+                CvmValue ev = CVM_UNBOUND;
+                if (cvm_dict_get(kw, k, &ev)) enc_val = ev;
+                cvm_decref(vm, k);
+            }
+            if (cvm_str_view(enc_val, etmp, &ep, &el)) {
+                if (el >= sizeof(enc_buf)) el = sizeof(enc_buf) - 1;
+                memcpy(enc_buf, ep, el);
+                enc_buf[el] = '\0';
+                enc = enc_buf;
+            }
+            return cvm_bytes_decode_val(vm, bp, bl, enc);
+        }
+    }
+    (void)kw;
     return cvm_val_to_str(vm, args[0]);
 }
 

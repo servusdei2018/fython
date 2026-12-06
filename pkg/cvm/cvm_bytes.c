@@ -451,6 +451,456 @@ static CvmValue bytes_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc,
     return cvm_from_bool(slen == 0 || memcmp(sp + (sl - slen), sub, slen) == 0);
 }
 
+/* Shared find/rfind/index/rindex/count core. sub must be bytes-like or int. */
+static bool bytes_find_setup(CvmVM *vm, const CvmValue *args, uint32_t argc, const char *fname,
+                             const uint8_t **p_out, uint32_t *len_out, const uint8_t **sub_out,
+                             uint32_t *slen_out, uint8_t single_buf[1], int64_t *start_out,
+                             int64_t *end_out) {
+    (void)vm;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc < 2 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "find requires bytes");
+        return false;
+    }
+    int64_t start = 0, end = (int64_t)len;
+    if (argc >= 3 && args[2] != CVM_NONE) {
+        if (!cvm_val_as_i64(args[2], &start)) {
+            cvm_set_exception(vm, "TypeError", "slice indices must be integers or None");
+            return false;
+        }
+        if (start < 0) start += (int64_t)len;
+        if (start < 0) start = 0;
+        if (start > (int64_t)len) start = (int64_t)len;
+    }
+    if (argc >= 4 && args[3] != CVM_NONE) {
+        if (!cvm_val_as_i64(args[3], &end)) {
+            cvm_set_exception(vm, "TypeError", "slice indices must be integers or None");
+            return false;
+        }
+        if (end < 0) end += (int64_t)len;
+        if (end < 0) end = 0;
+        if (end > (int64_t)len) end = (int64_t)len;
+    }
+    const uint8_t *sub = NULL;
+    uint32_t slen = 0;
+    int64_t sub_int = 0;
+    if (cvm_val_as_i64(args[1], &sub_int)) {
+        if (sub_int < 0 || sub_int > 255) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s() argument must be an integer in the range 0-255", fname);
+            cvm_set_exception(vm, "ValueError", buf);
+            return false;
+        }
+        single_buf[0] = (uint8_t)sub_int;
+        sub = single_buf;
+        slen = 1;
+    } else if (!cvm_bytes_view(args[1], &sub, &slen)) {
+        cvm_set_exception(vm, "TypeError", "a bytes-like object is required");
+        return false;
+    }
+    *p_out = p;
+    *len_out = len;
+    *sub_out = sub;
+    *slen_out = slen;
+    *start_out = start;
+    *end_out = end;
+    return true;
+}
+
+static int64_t bytes_memfind(const uint8_t *p, int64_t start, int64_t end, const uint8_t *sub, uint32_t slen) {
+    if (slen == 0) return (start <= end) ? start : -1;
+    if (end - start < (int64_t)slen) return -1;
+    for (int64_t i = start; i + (int64_t)slen <= end; i++) {
+        if (memcmp(p + i, sub, slen) == 0) return i;
+    }
+    return -1;
+}
+
+static int64_t bytes_memrfind(const uint8_t *p, int64_t start, int64_t end, const uint8_t *sub, uint32_t slen) {
+    if (slen == 0) return (start <= end) ? end : -1;
+    if (end - start < (int64_t)slen) return -1;
+    for (int64_t i = end - (int64_t)slen; i >= start; i--) {
+        if (memcmp(p + i, sub, slen) == 0) return i;
+    }
+    return -1;
+}
+
+static CvmValue bytes_m_find_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, int reverse, bool is_index) {
+    const uint8_t *p = NULL, *sub = NULL;
+    uint32_t len = 0, slen = 0;
+    uint8_t single[1];
+    int64_t start = 0, end = 0;
+    const char *fname = is_index ? (reverse ? "rindex" : "index") : (reverse ? "rfind" : "find");
+    if (!bytes_find_setup(vm, args, argc, fname, &p, &len, &sub, &slen, single, &start, &end)) {
+        return CVM_UNBOUND;
+    }
+    int64_t r = reverse ? bytes_memrfind(p, start, end, sub, slen) : bytes_memfind(p, start, end, sub, slen);
+    if (r < 0 && is_index) {
+        cvm_set_exception(vm, "ValueError", "subsection not found");
+        return CVM_UNBOUND;
+    }
+    return cvm_from_smi(r);
+}
+
+static CvmValue bytes_m_find(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    return bytes_m_find_impl(vm, args, argc, 0, false);
+}
+
+static CvmValue bytes_m_rfind(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    return bytes_m_find_impl(vm, args, argc, 1, false);
+}
+
+static CvmValue bytes_m_index(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    return bytes_m_find_impl(vm, args, argc, 0, true);
+}
+
+static CvmValue bytes_m_rindex(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    return bytes_m_find_impl(vm, args, argc, 1, true);
+}
+
+static CvmValue bytes_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL, *sub = NULL;
+    uint32_t len = 0, slen = 0;
+    uint8_t single[1];
+    int64_t start = 0, end = 0;
+    if (!bytes_find_setup(vm, args, argc, "count", &p, &len, &sub, &slen, single, &start, &end)) {
+        return CVM_UNBOUND;
+    }
+    if (end < start) return cvm_from_smi(0);
+    if (slen == 0) return cvm_from_smi(end - start + 1);
+    int64_t count = 0;
+    int64_t i = start;
+    while (i + (int64_t)slen <= end) {
+        if (memcmp(p + i, sub, slen) == 0) {
+            count++;
+            i += (int64_t)slen;
+        } else {
+            i++;
+        }
+    }
+    return cvm_from_smi(count);
+}
+
+static bool ba_reserve(CvmByteArray *ba, uint32_t need) {
+    if (need <= ba->cap) return true;
+    uint32_t ncap = ba->cap ? ba->cap : 16;
+    while (ncap < need) ncap *= 2;
+    uint8_t *nd = (uint8_t *)realloc(ba->data, (size_t)ncap + 1U);
+    if (!nd) return false;
+    ba->data = nd;
+    ba->cap = ncap;
+    return true;
+}
+
+static CvmValue bytearray_m_setitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 3 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_BYTEARRAY) {
+        cvm_set_exception(vm, "TypeError", "bytearray assignment requires a bytearray");
+        return CVM_UNBOUND;
+    }
+    CvmByteArray *ba = (CvmByteArray *)cvm_as_obj(args[0]);
+    CvmValue key = args[1];
+    CvmValue val = args[2];
+    int64_t idx = 0;
+    if (cvm_val_as_i64(key, &idx)) {
+        int64_t n = (int64_t)ba->len;
+        int64_t i = idx;
+        if (i < 0) i += n;
+        if (i < 0 || i >= n) {
+            cvm_set_exception(vm, "IndexError", "bytearray assignment index out of range");
+            return CVM_UNBOUND;
+        }
+        int64_t bv = 0;
+        if (cvm_val_as_i64(val, &bv)) {
+            if (bv < 0 || bv > 255) {
+                cvm_set_exception(vm, "ValueError", "bytearray assignment requires an integer in range(256)");
+                return CVM_UNBOUND;
+            }
+            ba->data[i] = (uint8_t)bv;
+            return CVM_NONE;
+        }
+        const uint8_t *vp = NULL;
+        uint32_t vl = 0;
+        if (cvm_bytes_view(val, &vp, &vl) && vl == 1) {
+            ba->data[i] = vp[0];
+            return CVM_NONE;
+        }
+        cvm_set_exception(vm, "TypeError", "'bytes' object cannot be interpreted as an integer");
+        return CVM_UNBOUND;
+    }
+    if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_SLICE) {
+        CvmSlice *sl = (CvmSlice *)cvm_as_obj(key);
+        const uint8_t *vp = NULL;
+        uint32_t vl = 0;
+        if (!cvm_bytes_view(val, &vp, &vl)) {
+            /* iterable of ints fallback: materialize via get_iter */
+            CvmValue it = cvm_get_iter(vm, val);
+            if (it == CVM_UNBOUND) return CVM_UNBOUND;
+            uint8_t *tmp = NULL;
+            uint32_t tlen = 0, tcap = 0;
+            for (;;) {
+                bool ex = false;
+                CvmValue item = cvm_iter_next(vm, it, &ex);
+                if (ex) break;
+                if (item == CVM_UNBOUND) {
+                    free(tmp);
+                    cvm_decref(vm, it);
+                    return CVM_UNBOUND;
+                }
+                int64_t bv = 0;
+                bool okv = cvm_val_as_i64(item, &bv);
+                cvm_decref(vm, item);
+                if (!okv || bv < 0 || bv > 255) {
+                    free(tmp);
+                    cvm_decref(vm, it);
+                    cvm_set_exception(vm, "ValueError", "bytearray assignment requires an integer in range(256)");
+                    return CVM_UNBOUND;
+                }
+                if (tlen == tcap) {
+                    tcap = tcap ? tcap * 2 : 16;
+                    tmp = (uint8_t *)realloc(tmp, tcap);
+                    if (!tmp) abort();
+                }
+                tmp[tlen++] = (uint8_t)bv;
+            }
+            cvm_decref(vm, it);
+            vp = tmp;
+            vl = tlen;
+            /* fall through to splice using tmp (freed after) */
+            int64_t sstep = 1;
+            if (sl->step != CVM_NONE && !cvm_val_as_i64(sl->step, &sstep)) {
+                free(tmp);
+                cvm_set_exception(vm, "TypeError", "slice indices must be integers or None");
+                return CVM_UNBOUND;
+            }
+            if (sstep == 0) {
+                free(tmp);
+                cvm_set_exception(vm, "ValueError", "slice step cannot be zero");
+                return CVM_UNBOUND;
+            }
+            int64_t n = (int64_t)ba->len;
+            int64_t start = (sstep > 0) ? 0 : n - 1;
+            int64_t stop = (sstep > 0) ? n : -1;
+            int64_t lower = (sstep > 0) ? 0 : -1;
+            int64_t upper = (sstep > 0) ? n : n - 1;
+            if (sl->start != CVM_NONE) {
+                if (!cvm_val_as_i64(sl->start, &start)) { free(tmp); cvm_set_exception(vm, "TypeError", "slice indices must be integers or None"); return CVM_UNBOUND; }
+                if (start < 0) start += n;
+                if (start < lower) start = lower;
+                if (start > upper) start = upper;
+            }
+            if (sl->stop != CVM_NONE) {
+                if (!cvm_val_as_i64(sl->stop, &stop)) { free(tmp); cvm_set_exception(vm, "TypeError", "slice indices must be integers or None"); return CVM_UNBOUND; }
+                if (stop < 0) stop += n;
+                if (stop < lower) stop = lower;
+                if (stop > upper) stop = upper;
+            }
+            if (sstep == 1) {
+                uint32_t seg = (stop > start) ? (uint32_t)(stop - start) : 0;
+                uint32_t newlen = ba->len - seg + vl;
+                if (!ba_reserve(ba, newlen)) { free(tmp); abort(); }
+                memmove(ba->data + start + vl, ba->data + stop, ba->len - (uint32_t)stop);
+                if (vl) memcpy(ba->data + start, vp, vl);
+                ba->len = newlen;
+                if (ba->data) ba->data[ba->len] = 0;
+                free(tmp);
+                return CVM_NONE;
+            }
+            /* extended slice: counts must match */
+            int64_t cnt = 0;
+            if (sstep > 0) cnt = (stop > start) ? (stop - start + sstep - 1) / sstep : 0;
+            else cnt = (start > stop) ? (start - stop - sstep - 1) / (-sstep) : 0;
+            if (cnt != (int64_t)vl) {
+                free(tmp);
+                cvm_set_exception(vm, "ValueError", "attempt to assign sequence of size to extended slice");
+                return CVM_UNBOUND;
+            }
+            int64_t pos = start;
+            for (uint32_t i = 0; i < vl; i++) {
+                ba->data[pos] = vp[i];
+                pos += sstep;
+            }
+            free(tmp);
+            return CVM_NONE;
+        }
+        /* bytes-like val: same splice logic without tmp copy */
+        {
+            int64_t sstep = 1;
+            if (sl->step != CVM_NONE && !cvm_val_as_i64(sl->step, &sstep)) {
+                cvm_set_exception(vm, "TypeError", "slice indices must be integers or None");
+                return CVM_UNBOUND;
+            }
+            if (sstep == 0) {
+                cvm_set_exception(vm, "ValueError", "slice step cannot be zero");
+                return CVM_UNBOUND;
+            }
+            int64_t n = (int64_t)ba->len;
+            int64_t start = (sstep > 0) ? 0 : n - 1;
+            int64_t stop = (sstep > 0) ? n : -1;
+            int64_t lower = (sstep > 0) ? 0 : -1;
+            int64_t upper = (sstep > 0) ? n : n - 1;
+            if (sl->start != CVM_NONE) {
+                if (!cvm_val_as_i64(sl->start, &start)) { cvm_set_exception(vm, "TypeError", "slice indices must be integers or None"); return CVM_UNBOUND; }
+                if (start < 0) start += n;
+                if (start < lower) start = lower;
+                if (start > upper) start = upper;
+            }
+            if (sl->stop != CVM_NONE) {
+                if (!cvm_val_as_i64(sl->stop, &stop)) { cvm_set_exception(vm, "TypeError", "slice indices must be integers or None"); return CVM_UNBOUND; }
+                if (stop < 0) stop += n;
+                if (stop < lower) stop = lower;
+                if (stop > upper) stop = upper;
+            }
+            if (sstep == 1) {
+                /* copy val first: it may alias ba's own buffer */
+                uint8_t *tmp = NULL;
+                if (vl) {
+                    tmp = (uint8_t *)malloc(vl);
+                    if (!tmp) abort();
+                    memcpy(tmp, vp, vl);
+                }
+                uint32_t seg = (stop > start) ? (uint32_t)(stop - start) : 0;
+                uint32_t newlen = ba->len - seg + vl;
+                if (!ba_reserve(ba, newlen)) abort();
+                memmove(ba->data + start + vl, ba->data + stop, ba->len - (uint32_t)stop);
+                if (vl) memcpy(ba->data + start, tmp, vl);
+                free(tmp);
+                ba->len = newlen;
+                if (ba->data) ba->data[ba->len] = 0;
+                return CVM_NONE;
+            }
+            int64_t cnt = 0;
+            if (sstep > 0) cnt = (stop > start) ? (stop - start + sstep - 1) / sstep : 0;
+            else cnt = (start > stop) ? (start - stop - sstep - 1) / (-sstep) : 0;
+            if (cnt != (int64_t)vl) {
+                cvm_set_exception(vm, "ValueError", "attempt to assign sequence of size to extended slice");
+                return CVM_UNBOUND;
+            }
+            int64_t pos = start;
+            for (uint32_t i = 0; i < vl; i++) {
+                ba->data[pos] = vp[i];
+                pos += sstep;
+            }
+            return CVM_NONE;
+        }
+    }
+    cvm_set_exception(vm, "TypeError", "bytearray indices must be integers or slices");
+    return CVM_UNBOUND;
+}
+
+static CvmValue bytes_m_translate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc < 2 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "translate requires a bytes-like object");
+        return CVM_UNBOUND;
+    }
+    bool is_ba = cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_BYTEARRAY;
+    int16_t table[256];
+    for (int i = 0; i < 256; i++) table[i] = (int16_t)i;
+    CvmValue dict_vals[256];
+    bool use_dict = false;
+    for (int i = 0; i < 256; i++) dict_vals[i] = CVM_UNBOUND;
+    const uint8_t *tp = NULL;
+    uint32_t tl = 0;
+    CvmValue tbl = args[1];
+    if (tbl == CVM_NONE) {
+        /* identity */
+    } else if (cvm_bytes_view(tbl, &tp, &tl)) {
+        if (tl != 256) {
+            cvm_set_exception(vm, "ValueError", "translation table must be of length 256");
+            return CVM_UNBOUND;
+        }
+        for (int i = 0; i < 256; i++) table[i] = (int16_t)tp[i];
+    } else if (cvm_is_obj(tbl) && cvm_as_obj(tbl)->kind == CVM_OBJ_DICT) {
+        use_dict = true;
+        CvmDict *d = (CvmDict *)cvm_as_obj(tbl);
+        uint32_t n = cvm_dict_nentries(d);
+        for (uint32_t idx = 0; idx < n; idx++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(d, idx, &k, &v)) continue;
+            int64_t ki = 0;
+            if (!cvm_val_as_i64(k, &ki) || ki < 0 || ki > 255) continue;
+            if (v == CVM_NONE) {
+                table[ki] = -1;
+            } else {
+                int64_t vi = 0;
+                if (cvm_val_as_i64(v, &vi)) {
+                    if (vi < 0 || vi > 255) {
+                        cvm_set_exception(vm, "ValueError", "bytearray mapping must be in range(256)");
+                        return CVM_UNBOUND;
+                    }
+                    table[ki] = (int16_t)vi;
+                } else {
+                    dict_vals[ki] = v;
+                }
+            }
+        }
+    } else {
+        cvm_set_exception(vm, "TypeError", "translate() argument must be a bytes-like object or dict");
+        return CVM_UNBOUND;
+    }
+    bool delset[256];
+    memset(delset, 0, sizeof(delset));
+    if (argc >= 3 && args[2] != CVM_NONE && args[2] != CVM_UNBOUND) {
+        const uint8_t *dp = NULL;
+        uint32_t dl = 0;
+        if (cvm_bytes_view(args[2], &dp, &dl)) {
+            for (uint32_t i = 0; i < dl; i++) delset[dp[i]] = true;
+        }
+    }
+    uint8_t *out = NULL;
+    size_t olen = 0, ocap = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (delset[c]) continue;
+        const uint8_t *src = NULL;
+        uint32_t slen = 0;
+        uint8_t single = 0;
+        if (use_dict && dict_vals[c] != CVM_UNBOUND) {
+            if (!cvm_bytes_view(dict_vals[c], &src, &slen)) continue;
+        } else {
+            if (table[c] < 0) continue;
+            single = (uint8_t)table[c];
+            src = &single;
+            slen = 1;
+        }
+        if (olen + slen > ocap) {
+            ocap = (olen + slen) * 2 + 16;
+            out = (uint8_t *)realloc(out, ocap);
+            if (!out) abort();
+        }
+        if (slen) memcpy(out + olen, src, slen);
+        olen += slen;
+    }
+    CvmValue res;
+    if (is_ba) {
+        res = cvm_from_obj((void *)cvm_bytearray_new(vm, out, (uint32_t)olen));
+    } else {
+        res = cvm_from_obj((void *)cvm_bytes_new(vm, out, (uint32_t)olen));
+    }
+    free(out);
+    return res;
+}
+
+static CvmValue bytes_m_take_bytes(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc < 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "take_bytes requires a bytes-like object");
+        return CVM_UNBOUND;
+    }
+    return cvm_from_obj((void *)cvm_bytes_new(vm, p, len));
+}
+
 static CvmValue bytes_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     const uint8_t *sep = NULL;
@@ -548,6 +998,9 @@ static CvmValue mv_m_tobytes(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
         return CVM_UNBOUND;
     }
+    if ((mv->hdr.aux & 0xFFU) != 0) {
+        return cvm_from_obj(cvm_bytes_new(vm, mv->ptr, (uint32_t)(mv->len * (int64_t)(mv->hdr.aux & 0xFFU))));
+    }
     if (mv->stride == 1) {
         return cvm_from_obj(cvm_bytes_new(vm, mv->ptr, (uint32_t)mv->len));
     }
@@ -556,6 +1009,71 @@ static CvmValue mv_m_tobytes(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         res->data[i] = mv->ptr[i * mv->stride];
     }
     return cvm_from_obj(res);
+}
+
+static CvmValue mv_m_cast(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_MEMORYVIEW) {
+        cvm_set_exception(vm, "TypeError", "cast() requires a memoryview");
+        return CVM_UNBOUND;
+    }
+    CvmMemoryView *mv = (CvmMemoryView *)cvm_as_obj(args[0]);
+    if (mv->released) {
+        cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
+        return CVM_UNBOUND;
+    }
+    char ftmp[7];
+    const char *fp = NULL;
+    uint32_t fl = 0;
+    if (!cvm_str_view(args[1], ftmp, &fp, &fl) || fl == 0) {
+        cvm_set_exception(vm, "TypeError", "cast() argument must be a string format");
+        return CVM_UNBOUND;
+    }
+    /* trim optional struct prefix */
+    uint32_t off = 0;
+    if (fl > 1 && (fp[0] == '@' || fp[0] == '=' || fp[0] == '<' || fp[0] == '>' || fp[0] == '!')) {
+        off = 1;
+    }
+    if (fl - off != 1) {
+        cvm_set_exception(vm, "TypeError", "memoryview: destination format must be a single format character");
+        return CVM_UNBOUND;
+    }
+    char code = fp[off];
+    int itemsize = 0;
+    switch (code) {
+    case 'B': case 'b': case 'c': itemsize = 1; break;
+    case 'H': case 'h': itemsize = 2; break;
+    case 'I': case 'i': case 'L': case 'l': case 'f': itemsize = 4; break;
+    case 'Q': case 'q': case 'd': itemsize = 8; break;
+    default:
+        cvm_set_exception(vm, "TypeError", "memoryview: unsupported format character");
+        return CVM_UNBOUND;
+    }
+    int64_t total = mv->len * mv->stride;
+    if (mv->stride != 1 && (mv->hdr.aux & 0xFFU) == 0 && mv->len > 0) {
+        /* strided non-contiguous view cannot be cast */
+        cvm_set_exception(vm, "TypeError", "memoryview: destination format requires a contiguous memoryview");
+        return CVM_UNBOUND;
+    }
+    if ((mv->hdr.aux & 0xFFU) != 0) {
+        total = mv->len * (int64_t)(mv->hdr.aux & 0xFFU);
+    }
+    if (total % itemsize != 0) {
+        cvm_set_exception(vm, "ValueError", "memoryview: length is not a multiple of element size");
+        return CVM_UNBOUND;
+    }
+    uint8_t cls = 0;
+    CvmMemoryView *nmv = (CvmMemoryView *)cvm_raw_alloc(&vm->alloc, sizeof(CvmMemoryView), &cls);
+    cvm_hdr_init(&nmv->hdr, CVM_OBJ_MEMORYVIEW, 0, cls, 0);
+    nmv->hdr.aux = (uint16_t)(itemsize | ((uint16_t)(uint8_t)code << 8));
+    nmv->ptr = mv->ptr;
+    nmv->len = total / itemsize;
+    nmv->stride = itemsize;
+    nmv->readonly = mv->readonly;
+    nmv->released = 0;
+    nmv->owner = mv->owner;
+    if (nmv->owner != CVM_UNBOUND && nmv->owner != CVM_NONE) cvm_incref(nmv->owner);
+    return cvm_from_obj((void *)nmv);
 }
 
 static CvmValue mv_m_tolist(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -570,8 +1088,55 @@ static CvmValue mv_m_tolist(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         return CVM_UNBOUND;
     }
     CvmList *lst = cvm_list_new(vm, (uint32_t)mv->len);
+    uint32_t itemsize = mv->hdr.aux & 0xFFU;
+    char fmtcode = (char)((mv->hdr.aux >> 8) & 0xFFU);
+    if (itemsize == 0) {
+        for (int64_t i = 0; i < mv->len; i++) {
+            cvm_list_append(vm, lst, cvm_from_smi((int64_t)mv->ptr[i * mv->stride]));
+        }
+        return cvm_from_obj(lst);
+    }
     for (int64_t i = 0; i < mv->len; i++) {
-        cvm_list_append(vm, lst, cvm_from_smi((int64_t)mv->ptr[i * mv->stride]));
+        const uint8_t *ep = mv->ptr + i * itemsize;
+        CvmValue v;
+        switch (fmtcode) {
+        case 'f': {
+            float f;
+            memcpy(&f, ep, 4);
+            v = cvm_float_new(vm, (double)f);
+            break;
+        }
+        case 'd': {
+            double d;
+            memcpy(&d, ep, 8);
+            v = cvm_float_new(vm, d);
+            break;
+        }
+        case 'b': case 'h': case 'i': case 'l': case 'q': {
+            int64_t sv = 0;
+            if (itemsize == 1) sv = (int8_t)ep[0];
+            else if (itemsize == 2) { int16_t x; memcpy(&x, ep, 2); sv = x; }
+            else if (itemsize == 4) { int32_t x; memcpy(&x, ep, 4); sv = x; }
+            else { int64_t x; memcpy(&x, ep, 8); sv = x; }
+            v = cvm_bigint_from_i64(vm, sv);
+            break;
+        }
+        case 'c': {
+            v = cvm_from_obj((void *)cvm_bytes_new(vm, ep, 1));
+            break;
+        }
+        default: {
+            uint64_t uv = 0;
+            if (itemsize == 1) uv = ep[0];
+            else if (itemsize == 2) { uint16_t x; memcpy(&x, ep, 2); uv = x; }
+            else if (itemsize == 4) { uint32_t x; memcpy(&x, ep, 4); uv = x; }
+            else { memcpy(&uv, ep, 8); }
+            v = (uv <= (uint64_t)INT64_MAX) ? cvm_from_smi((int64_t)uv) : cvm_bigint_from_i64(vm, (int64_t)uv);
+            break;
+        }
+        }
+        cvm_list_append(vm, lst, v);
+        cvm_decref(vm, v);
     }
     return cvm_from_obj(lst);
 }
@@ -708,10 +1273,19 @@ void cvm_bytes_register_methods(CvmVM *vm) {
         reg_bytes_meth(vm, btypes[i], "startswith", bytes_m_startswith);
         reg_bytes_meth(vm, btypes[i], "endswith", bytes_m_endswith);
         reg_bytes_meth(vm, btypes[i], "join", bytes_m_join);
+        reg_bytes_meth(vm, btypes[i], "find", bytes_m_find);
+        reg_bytes_meth(vm, btypes[i], "rfind", bytes_m_rfind);
+        reg_bytes_meth(vm, btypes[i], "index", bytes_m_index);
+        reg_bytes_meth(vm, btypes[i], "rindex", bytes_m_rindex);
+        reg_bytes_meth(vm, btypes[i], "count", bytes_m_count);
+        reg_bytes_meth(vm, btypes[i], "translate", bytes_m_translate);
+        reg_bytes_meth(vm, btypes[i], "take_bytes", bytes_m_take_bytes);
         reg_bytes_meth(vm, btypes[i], "lower", bytes_m_lower);
         reg_bytes_meth(vm, btypes[i], "upper", bytes_m_upper);
     }
+    reg_bytes_meth(vm, vm->type_bytearray, "__setitem__", bytearray_m_setitem);
 
+    reg_bytes_meth(vm, vm->type_memoryview, "cast", mv_m_cast);
     reg_bytes_meth(vm, vm->type_memoryview, "tobytes", mv_m_tobytes);
     reg_bytes_meth(vm, vm->type_memoryview, "tolist", mv_m_tolist);
     reg_bytes_meth(vm, vm->type_memoryview, "release", mv_m_release);

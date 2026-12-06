@@ -186,7 +186,6 @@ var goExtensionModules = map[string]bool{
 	"posixpath":                  true,
 	"pwd":                        true,
 	"pyexpat":                    true,
-	"re":                         true,
 	"resource":                   true,
 	"select":                     true,
 	"site":                       true,
@@ -881,6 +880,36 @@ func (v *VM) loadOrCompileStdlibPy(vfsPath string) (*vm.CodeObject, error) {
 	return co, nil
 }
 
+// findDiskLibRe locates an on-disk CPython Lib/re package directory whose
+// _constants.MAGIC matches our native _sre (20230612), so pure-Python Lib/re
+// can run in CVM on top of the C _sre engine. Returns (initFile, pkgDir).
+func findDiskLibRe() (string, string, bool) {
+	var roots []string
+	if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
+		roots = append(roots, filepath.Join(venv, "lib"), filepath.Join(venv, "lib64"))
+	}
+	if ph := os.Getenv("PYTHONHOME"); ph != "" {
+		roots = append(roots, filepath.Join(ph, "lib"), filepath.Join(ph, "lib64"))
+	}
+	roots = append(roots, "/usr/lib64", "/usr/lib", "/usr/local/lib64", "/usr/local/lib")
+	for _, root := range roots {
+		matches, _ := filepath.Glob(filepath.Join(root, "python*", "re", "__init__.py"))
+		for _, initFile := range matches {
+			// Verify MAGIC==20230612 in sibling _constants.py.
+			constFile := filepath.Join(filepath.Dir(initFile), "_constants.py")
+			data, err := os.ReadFile(constFile)
+			if err != nil {
+				continue
+			}
+			if !strings.Contains(string(data), "MAGIC = 20230612") {
+				continue
+			}
+			return initFile, filepath.Dir(initFile), true
+		}
+	}
+	return "", "", false
+}
+
 func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgDir string, isPkg bool, found bool) {
 	for _, dir := range searchPaths {
 		if dir == "" {
@@ -1049,7 +1078,39 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		var loaded C.CvmValue = C.cvm_val_unbound()
 
 		// 1. Extension-only Go bridge (Guardrail 1).
-		if goExtensionModules[currName] {
+		// Native C _json/_sre modules (Module B/C) intercept before the Go bridge.
+		if currName == "re" {
+			// Prefer on-disk pure-Python Lib/re (runs on native C _sre);
+			// fall back to the Go-host re bridge when unavailable.
+			if initFile, pkgDir, found := findDiskLibRe(); found {
+				co, err := v.loadOrCompileDiskPy(initFile)
+				if err != nil {
+					setCvmException(v.cvm, "SyntaxError", err.Error())
+					return -1
+				}
+				modV, err := v.execPurePythonModule(currName, initFile, pkgDir, true, co)
+				if err != nil {
+					setCvmException(v.cvm, "ImportError", err.Error())
+					return -1
+				}
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
+			} else {
+				modV, err := v.materializeGoExtensionModule(currName)
+				if err != nil {
+					excType, excMsg := splitGoErr(err)
+					setCvmException(v.cvm, excType, excMsg)
+					return -1
+				}
+				loaded = modV
+			}
+		} else if currName == "_json" {
+			loaded = C.cvm_json_module_new(v.cvm)
+		} else if currName == "_sre" {
+			loaded = C.cvm_sre_module_new(v.cvm)
+		} else if goExtensionModules[currName] {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
 				excType, excMsg := splitGoErr(err)
@@ -1114,6 +1175,15 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				}
 				modV, err := v.execPurePythonModule(currName, "<stdlib>/"+currName+".py", "", false, co)
 				if err != nil || C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
+			} else if currName == "re" || strings.HasPrefix(currName, "re.") {
+				// Fallback when no on-disk Lib/re is on sys.path: Go-host re bridge.
+				modV, err := v.materializeGoExtensionModule(currName)
+				if err != nil {
+					excType, excMsg := splitGoErr(err)
+					setCvmException(v.cvm, excType, excMsg)
 					return -1
 				}
 				loaded = modV

@@ -15,6 +15,8 @@ CvmValue cvm_go_proxy_new(CvmVM *vm, uint64_t handle_id, uint32_t proxy_flags) {
     p->handle_id = handle_id;
     p->proxy_flags = proxy_flags;
     p->reserved = 0;
+    p->cached_name = CVM_UNBOUND;
+    p->cached_result = CVM_UNBOUND;
     return cvm_from_obj(p);
 }
 
@@ -70,6 +72,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     vm->builtins = cvm_dict_new(vm, 64);
     cvm_types_init(vm);
     cvm_builtins_init(vm);
+    vm->gc.enabled = true;
 }
 
 void cvm_vm_destroy(CvmVM *vm) {

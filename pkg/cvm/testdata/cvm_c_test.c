@@ -538,6 +538,27 @@ static void test_generator_frame_pool_and_cleanup(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_throttled_gc_cycles(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Self-referential cycle with no external refs after decref. */
+    CvmList *a = cvm_list_new(vm, 2);
+    cvm_list_append(vm, a, cvm_from_obj(a));
+    cvm_decref(vm, cvm_from_obj(a));
+
+    /* Drive >700 tracked allocations so the throttled gen0 collector runs
+     * automatically from cvm_gc_track (no explicit cvm_gc_collect call). */
+    CvmList *keep[800];
+    for (int i = 0; i < 800; i++) {
+        keep[i] = cvm_list_new(vm, 0);
+    }
+    for (int i = 0; i < 800; i++) {
+        cvm_decref(vm, cvm_from_obj(keep[i]));
+    }
+    /* The unreachable cycle must have been reclaimed by automatic collection. */
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -554,6 +575,7 @@ int main(void) {
     test_set_and_frozenset_cycles_and_hash(&vm);
     test_cell_closure_cycles(&vm);
     test_generator_frame_pool_and_cleanup(&vm);
+    test_throttled_gc_cycles(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

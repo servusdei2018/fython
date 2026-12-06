@@ -24,10 +24,32 @@ static inline int cvm_proxy_dispatch(CvmVM *vm, CvmGoProxy *p, CvmProxyOp op,
 }
 
 CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue name) {
+    /* Bound-method cache: repeated `proxy.method` lookups (e.g. per-token
+     * `pattern.match`) reuse the previously created callable binding. Only
+     * callable results are cached; data attributes always re-dispatch. */
+    if (p->cached_result != CVM_UNBOUND && cvm_val_equal(p->cached_name, name)) {
+        CvmValue r = p->cached_result;
+        cvm_incref(r);
+        return r;
+    }
     CvmValue out = CVM_UNBOUND;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_GETATTR, 0, name, CVM_NONE, NULL, 0, NULL, &out);
     if (rc != 0) {
         return CVM_UNBOUND;
+    }
+    if (cvm_is_obj(out)) {
+        uint8_t k = cvm_as_obj(out)->kind;
+        if (k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_FUNC || k == CVM_OBJ_BOUND_METHOD ||
+            k == CVM_OBJ_METHOD_DESCR) {
+            CvmValue old_name = p->cached_name;
+            CvmValue old_res = p->cached_result;
+            cvm_incref(name);
+            cvm_incref(out);
+            p->cached_name = name;
+            p->cached_result = out;
+            if (old_name != CVM_UNBOUND) cvm_decref(vm, old_name);
+            if (old_res != CVM_UNBOUND) cvm_decref(vm, old_res);
+        }
     }
     return out;
 }

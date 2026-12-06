@@ -13,7 +13,11 @@ bool cvm_is_int_like(CvmValue v) {
     }
     if (cvm_is_obj(v)) {
         uint8_t k = cvm_as_obj(v)->kind;
-        return k == CVM_OBJ_INT64 || k == CVM_OBJ_BIGINT;
+        if (k == CVM_OBJ_INT64 || k == CVM_OBJ_BIGINT) return true;
+        if (k == CVM_OBJ_INSTANCE) {
+            const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
+            return inst->base_val != CVM_UNBOUND && cvm_is_int_like(inst->base_val);
+        }
     }
     return false;
 }
@@ -56,6 +60,13 @@ static void big_view_from_val(CvmValue v, BigView *out) {
         return;
     }
     const CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        const CvmInstance *inst = (const CvmInstance *)h;
+        if (inst->base_val != CVM_UNBOUND) {
+            big_view_from_val(inst->base_val, out);
+            return;
+        }
+    }
     if (h->kind == CVM_OBJ_INT64) {
         int64_t n = ((const CvmInt64 *)h)->val;
         if (n == 0) {

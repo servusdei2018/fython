@@ -158,6 +158,11 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_CLASSMETHOD:  return gc_pad + sizeof(CvmClassMethod);
     case CVM_OBJ_SUPER:        return gc_pad + sizeof(CvmSuper);
     case CVM_OBJ_MODULE:       return gc_pad + sizeof(CvmModule);
+    case CVM_OBJ_SRE_PATTERN:  return gc_pad + sizeof(CvmSrePattern);
+    case CVM_OBJ_SRE_MATCH:    return gc_pad + sizeof(CvmSreMatch);
+    case CVM_OBJ_SRE_SCANNER:  return gc_pad + sizeof(CvmSreScanner);
+    case CVM_OBJ_JSON_SCANNER: return gc_pad + sizeof(CvmJsonScanner);
+    case CVM_OBJ_JSON_ENCODER: return gc_pad + sizeof(CvmJsonEncoder);
     case CVM_OBJ_EXC:          return gc_pad + sizeof(CvmException);
     case CVM_OBJ_TRACEBACK:    return gc_pad + sizeof(CvmTraceback);
     default:                   return gc_pad + sizeof(CvmObjHeader);
@@ -188,9 +193,56 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     case CVM_OBJ_CODE:
         cvm_code_dealloc(vm, (CvmCodeObject *)h);
         break;
-    case CVM_OBJ_GO_PROXY:
-        cvm_push_dead_go_handle(vm, ((CvmGoProxy *)h)->handle_id);
+    case CVM_OBJ_GO_PROXY: {
+        CvmGoProxy *gp = (CvmGoProxy *)h;
+        if (gp->cached_name != CVM_UNBOUND) cvm_decref(vm, gp->cached_name);
+        if (gp->cached_result != CVM_UNBOUND) cvm_decref(vm, gp->cached_result);
+        gp->cached_name = CVM_UNBOUND;
+        gp->cached_result = CVM_UNBOUND;
+        cvm_push_dead_go_handle(vm, gp->handle_id);
         break;
+    }
+    case CVM_OBJ_SRE_PATTERN: {
+        CvmSrePattern *p = (CvmSrePattern *)h;
+        free(p->code);
+        free(p->info_prefix);
+        free(p->info_overlap);
+        free(p->info_charset);
+        if (p->pattern_str != CVM_UNBOUND) cvm_decref(vm, p->pattern_str);
+        if (p->groupindex != CVM_UNBOUND) cvm_decref(vm, p->groupindex);
+        if (p->indexgroup != CVM_UNBOUND) cvm_decref(vm, p->indexgroup);
+        break;
+    }
+    case CVM_OBJ_SRE_MATCH: {
+        CvmSreMatch *m = (CvmSreMatch *)h;
+        free(m->spans);
+        if (m->pattern != CVM_UNBOUND) cvm_decref(vm, m->pattern);
+        if (m->string != CVM_UNBOUND) cvm_decref(vm, m->string);
+        break;
+    }
+    case CVM_OBJ_SRE_SCANNER: {
+        CvmSreScanner *s = (CvmSreScanner *)h;
+        if (s->pattern != CVM_UNBOUND) cvm_decref(vm, s->pattern);
+        if (s->string != CVM_UNBOUND) cvm_decref(vm, s->string);
+        break;
+    }
+    case CVM_OBJ_JSON_SCANNER: {
+        CvmJsonScanner *s = (CvmJsonScanner *)h;
+        CvmValue vals[] = { s->context, s->object_hook, s->object_pairs_hook,
+                            s->parse_int, s->parse_float, s->parse_constant, s->memo };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            if (vals[i] != CVM_UNBOUND) cvm_decref(vm, vals[i]);
+        }
+        break;
+    }
+    case CVM_OBJ_JSON_ENCODER: {
+        CvmJsonEncoder *e = (CvmJsonEncoder *)h;
+        CvmValue vals[] = { e->default_fn, e->encoder_fn, e->indent, e->key_sep, e->item_sep };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            if (vals[i] != CVM_UNBOUND) cvm_decref(vm, vals[i]);
+        }
+        break;
+    }
     case CVM_OBJ_SHAPE:
         cvm_shape_dealloc(vm, (CvmShape *)h);
         break;
@@ -354,13 +406,30 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
 
 /* --- Constructors & Core Object Operations --- */
 
+/* Fast 64-bit bit-mix string hash (cached on heap CvmString at creation;
+ * SSTR values mix their tagged bits directly in cvm_val_hash). */
 static uint32_t fnv1a_bytes(const char *s, uint32_t len) {
-    uint32_t h = 2166136261U;
-    for (uint32_t i = 0; i < len; i++) {
-        h ^= (uint8_t)s[i];
-        h *= 16777619U;
+    uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t)len;
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, s, 8);
+        h ^= w;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        s += 8;
+        len -= 8;
     }
-    return h;
+    if (len > 0) {
+        uint64_t w = 0;
+        for (uint32_t i = 0; i < len; i++) {
+            w |= (uint64_t)(uint8_t)s[i] << (8U * i);
+        }
+        h ^= w;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+    }
+    h ^= h >> 33;
+    return (uint32_t)h;
 }
 
 static bool is_ascii_bytes(const char *s, uint32_t len) {
@@ -433,11 +502,32 @@ CvmValue cvm_string_new(CvmVM *vm, const char *s, uint32_t len) {
     cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
     ps->hash = fnv1a_bytes(s, len);
     ps->len = len;
+    ps->ascii = is_ascii_bytes(s, len) ? 1 : 0;
     if (len > 0) {
         memcpy(ps->data, s, len);
     }
     ps->data[len] = '\0';
     return cvm_from_obj(ps);
+}
+
+CvmValue cvm_string_alloc_uninit(CvmVM *vm, uint32_t len, char **out_data) {
+    size_t total = sizeof(CvmString) + (size_t)len + 1U;
+    uint8_t cls = 0;
+    CvmString *ps = (CvmString *)cvm_raw_alloc(&vm->alloc, total, &cls);
+    cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
+    ps->hash = 0;
+    ps->len = len;
+    ps->ascii = 1; /* recomputed in finalize */
+    ps->data[len] = '\0';
+    *out_data = ps->data;
+    return cvm_from_obj(ps);
+}
+
+void cvm_string_finalize(CvmValue v) {
+    CvmString *ps = (CvmString *)cvm_as_obj(v);
+    ps->data[ps->len] = '\0';
+    ps->hash = fnv1a_bytes(ps->data, ps->len);
+    ps->ascii = is_ascii_bytes(ps->data, ps->len) ? 1 : 0;
 }
 
 static bool extract_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint32_t *out_len) {
@@ -481,6 +571,7 @@ CvmValue cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b) {
     if (lb > 0) memcpy(ps->data + la, pb, lb);
     ps->data[total] = '\0';
     ps->len = total;
+    ps->ascii = (is_ascii_bytes(pa, la) && is_ascii_bytes(pb, lb)) ? 1 : 0;
     ps->hash = fnv1a_bytes(ps->data, total);
     return cvm_from_obj(ps);
 }
@@ -548,9 +639,11 @@ uint32_t cvm_val_hash(CvmValue v) {
         return cvm_val_hash(cvm_from_smi(1));
     }
     if (cvm_is_sstr(v)) {
-        char buf[7];
-        cvm_sstr_bytes(v, buf);
-        return fnv1a_bytes(buf, cvm_sstr_len(v));
+        uint64_t x = (uint64_t)v;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return (uint32_t)x;
     }
     if (cvm_is_imm(v)) {
         return (uint32_t)(v * 2654435761ULL);

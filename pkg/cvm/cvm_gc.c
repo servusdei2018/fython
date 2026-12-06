@@ -38,10 +38,12 @@ static void gc_list_remove(CvmGCHead *node) {
     node->gc_prev_gen = 0;
 }
 
+static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen);
+
 void cvm_gc_init(CvmVM *vm) {
     static const uint32_t kThresholds[CVM_GC_NUM_GENS] = { 700, 10, 10 };
     vm->gc.collecting = false;
-    vm->gc.enabled = true;
+    vm->gc.enabled = false; /* enabled by cvm_vm_init once fully built */
     for (uint32_t g = 0; g < CVM_GC_NUM_GENS; g++) {
         gc_list_init(&vm->gc.gens[g].head, g);
         vm->gc.gens[g].count = 0;
@@ -57,6 +59,23 @@ void cvm_gc_track(CvmVM *vm, CvmObjHeader *h) {
     CvmGCHead *node = cvm_obj_to_gc(h);
     gc_list_append(&vm->gc.gens[0].head, node, 0);
     vm->gc.gens[0].count++;
+    /* Throttled automatic collection (CPython-style generational counters):
+     * gen0 every threshold[0] tracked allocations, gen1 every threshold[1]
+     * gen0 collections, gen2 every threshold[2] gen1 collections. */
+    if (vm->gc.enabled && !vm->gc.collecting) {
+        if (++vm->gc.pending0 >= vm->gc.gens[0].threshold) {
+            vm->gc.pending0 = 0;
+            collect_generation(vm, 0);
+            if (++vm->gc.pending1 >= vm->gc.gens[1].threshold) {
+                vm->gc.pending1 = 0;
+                collect_generation(vm, 1);
+                if (++vm->gc.pending2 >= vm->gc.gens[2].threshold) {
+                    vm->gc.pending2 = 0;
+                    collect_generation(vm, 2);
+                }
+            }
+        }
+    }
 }
 
 void cvm_gc_untrack(CvmVM *vm, CvmObjHeader *h) {
@@ -258,6 +277,48 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
     case CVM_OBJ_MODULE: {
         CvmModule *m = (CvmModule *)h;
         if (m->dict != NULL) visit(cvm_from_obj(m->dict), ctx);
+        break;
+    }
+    case CVM_OBJ_GO_PROXY: {
+        CvmGoProxy *p = (CvmGoProxy *)h;
+        if (p->cached_name != CVM_UNBOUND) visit(p->cached_name, ctx);
+        if (p->cached_result != CVM_UNBOUND) visit(p->cached_result, ctx);
+        break;
+    }
+    case CVM_OBJ_SRE_PATTERN: {
+        CvmSrePattern *p = (CvmSrePattern *)h;
+        if (p->pattern_str != CVM_UNBOUND) visit(p->pattern_str, ctx);
+        if (p->groupindex != CVM_UNBOUND) visit(p->groupindex, ctx);
+        if (p->indexgroup != CVM_UNBOUND) visit(p->indexgroup, ctx);
+        break;
+    }
+    case CVM_OBJ_SRE_MATCH: {
+        CvmSreMatch *m = (CvmSreMatch *)h;
+        if (m->pattern != CVM_UNBOUND) visit(m->pattern, ctx);
+        if (m->string != CVM_UNBOUND) visit(m->string, ctx);
+        break;
+    }
+    case CVM_OBJ_SRE_SCANNER: {
+        CvmSreScanner *s = (CvmSreScanner *)h;
+        if (s->pattern != CVM_UNBOUND) visit(s->pattern, ctx);
+        if (s->string != CVM_UNBOUND) visit(s->string, ctx);
+        break;
+    }
+    case CVM_OBJ_JSON_SCANNER: {
+        CvmJsonScanner *s = (CvmJsonScanner *)h;
+        CvmValue vals[] = { s->context, s->object_hook, s->object_pairs_hook,
+                            s->parse_int, s->parse_float, s->parse_constant, s->memo };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            if (vals[i] != CVM_UNBOUND) visit(vals[i], ctx);
+        }
+        break;
+    }
+    case CVM_OBJ_JSON_ENCODER: {
+        CvmJsonEncoder *e = (CvmJsonEncoder *)h;
+        CvmValue vals[] = { e->default_fn, e->encoder_fn, e->indent, e->key_sep, e->item_sep };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            if (vals[i] != CVM_UNBOUND) visit(vals[i], ctx);
+        }
         break;
     }
     default:
@@ -463,6 +524,64 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmModule *m = (CvmModule *)h;
         CvmDict *d = m->dict; m->dict = NULL;
         if (d != NULL) cvm_decref(vm, cvm_from_obj(d));
+        break;
+    }
+    case CVM_OBJ_GO_PROXY: {
+        CvmGoProxy *p = (CvmGoProxy *)h;
+        if (p->cached_name != CVM_UNBOUND) cvm_decref(vm, p->cached_name);
+        if (p->cached_result != CVM_UNBOUND) cvm_decref(vm, p->cached_result);
+        p->cached_name = CVM_UNBOUND;
+        p->cached_result = CVM_UNBOUND;
+        break;
+    }
+    case CVM_OBJ_SRE_PATTERN: {
+        CvmSrePattern *p = (CvmSrePattern *)h;
+        free(p->code); p->code = NULL;
+        free(p->info_prefix); p->info_prefix = NULL;
+        free(p->info_overlap); p->info_overlap = NULL;
+        free(p->info_charset); p->info_charset = NULL;
+        if (p->pattern_str != CVM_UNBOUND) cvm_decref(vm, p->pattern_str);
+        if (p->groupindex != CVM_UNBOUND) cvm_decref(vm, p->groupindex);
+        if (p->indexgroup != CVM_UNBOUND) cvm_decref(vm, p->indexgroup);
+        p->pattern_str = CVM_UNBOUND;
+        p->groupindex = CVM_UNBOUND;
+        p->indexgroup = CVM_UNBOUND;
+        break;
+    }
+    case CVM_OBJ_SRE_MATCH: {
+        CvmSreMatch *m = (CvmSreMatch *)h;
+        free(m->spans); m->spans = NULL;
+        if (m->pattern != CVM_UNBOUND) cvm_decref(vm, m->pattern);
+        if (m->string != CVM_UNBOUND) cvm_decref(vm, m->string);
+        m->pattern = CVM_UNBOUND;
+        m->string = CVM_UNBOUND;
+        break;
+    }
+    case CVM_OBJ_SRE_SCANNER: {
+        CvmSreScanner *s = (CvmSreScanner *)h;
+        if (s->pattern != CVM_UNBOUND) cvm_decref(vm, s->pattern);
+        if (s->string != CVM_UNBOUND) cvm_decref(vm, s->string);
+        s->pattern = CVM_UNBOUND;
+        s->string = CVM_UNBOUND;
+        break;
+    }
+    case CVM_OBJ_JSON_SCANNER: {
+        CvmJsonScanner *s = (CvmJsonScanner *)h;
+        CvmValue *vals[] = { &s->context, &s->object_hook, &s->object_pairs_hook,
+                             &s->parse_int, &s->parse_float, &s->parse_constant, &s->memo };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            if (*vals[i] != CVM_UNBOUND) cvm_decref(vm, *vals[i]);
+            *vals[i] = CVM_UNBOUND;
+        }
+        break;
+    }
+    case CVM_OBJ_JSON_ENCODER: {
+        CvmJsonEncoder *e = (CvmJsonEncoder *)h;
+        CvmValue *vals[] = { &e->default_fn, &e->encoder_fn, &e->indent, &e->key_sep, &e->item_sep };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+            if (*vals[i] != CVM_UNBOUND) cvm_decref(vm, *vals[i]);
+            *vals[i] = CVM_UNBOUND;
+        }
         break;
     }
     default:
