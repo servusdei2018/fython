@@ -5,8 +5,7 @@ package cvm
 /*
 #cgo CFLAGS: -std=c23 -O3 -Wall -Wextra -Werror
 
-#include <stdlib.h>
-#include "cvm_vm.h"
+#include "cvm_cgo_helpers.h"
 
 extern int cvmInvokeGoHandle(uint64_t vm_id, uint64_t handle_id,
                              CvmValue *args, uint32_t argc, CvmValue *out_res);
@@ -19,111 +18,6 @@ static inline int cvm_go_invoke_bridge(uint64_t vm_id, uint64_t handle_id,
 static inline CvmGoInvokeFn cvm_go_invoke_fn_ptr(void) {
     return cvm_go_invoke_bridge;
 }
-
-static inline CvmValue cvm_val_none(void)      { return CVM_NONE; }
-static inline CvmValue cvm_val_false(void)     { return CVM_FALSE; }
-static inline CvmValue cvm_val_true(void)      { return CVM_TRUE; }
-
-static inline int cvm_val_kind_go(CvmValue v) {
-    if (cvm_is_smi(v))  return 100;
-    if (cvm_is_sstr(v)) return 101;
-    if (cvm_is_imm(v)) {
-        if (v == CVM_NONE)     return 102;
-        if (v == CVM_FALSE)    return 103;
-        if (v == CVM_TRUE)     return 104;
-        if (v == CVM_NOT_IMPL) return 105;
-        if (v == CVM_ELLIPSIS) return 106;
-        return 107;
-    }
-    return (int)cvm_as_obj(v)->kind;
-}
-
-static inline double cvm_float_val(CvmValue v) {
-    return ((const CvmFloat *)cvm_as_obj(v))->val;
-}
-
-static inline uint32_t cvm_str_extract(CvmValue v, char *buf, uint32_t cap) {
-    if (cvm_is_sstr(v)) {
-        char tmp[7];
-        cvm_sstr_bytes(v, tmp);
-        uint32_t n = cvm_sstr_len(v);
-        if (n > cap) n = cap;
-        if (n > 0) memcpy(buf, tmp, n);
-        return n;
-    }
-    const CvmString *ps = (const CvmString *)cvm_as_obj(v);
-    uint32_t n = ps->len;
-    if (n > cap) n = cap;
-    if (n > 0) memcpy(buf, ps->data, n);
-    return ps->len;
-}
-
-static inline uint32_t cvm_tuple_len(CvmValue v) {
-    return (uint32_t)cvm_as_obj(v)->aux;
-}
-
-static inline CvmValue cvm_tuple_item(CvmValue v, uint32_t idx) {
-    return ((const CvmTuple *)cvm_as_obj(v))->items[idx];
-}
-
-static inline uint32_t cvm_list_len(CvmValue v) {
-    return ((const CvmList *)cvm_as_obj(v))->len;
-}
-
-static inline CvmValue cvm_list_item(CvmValue v, uint32_t idx) {
-    return ((const CvmList *)cvm_as_obj(v))->items[idx];
-}
-
-static inline uint32_t cvm_dict_cap(CvmValue v) {
-    return cvm_dict_nentries((const CvmDict *)cvm_as_obj(v));
-}
-
-static inline int cvm_dict_entry_at(CvmValue v, uint32_t idx, CvmValue *out_k, CvmValue *out_v) {
-    return cvm_dict_entry_at_idx((const CvmDict *)cvm_as_obj(v), idx, out_k, out_v) ? 1 : 0;
-}
-
-static inline int cvm_bigint_extract_i64(CvmValue v, int64_t *out) {
-    return cvm_bigint_to_i64((const CvmBigInt *)cvm_as_obj(v), out) ? 1 : 0;
-}
-
-static inline uint32_t cvm_bigint_limbs_len(CvmValue v) {
-    return ((const CvmBigInt *)cvm_as_obj(v))->len;
-}
-
-static inline uint32_t cvm_bigint_limb_at(CvmValue v, uint32_t idx) {
-    return ((const CvmBigInt *)cvm_as_obj(v))->limbs[idx];
-}
-
-static inline int cvm_bigint_is_neg(CvmValue v) {
-    return ((const CvmBigInt *)cvm_as_obj(v))->hdr.aux != 0 ? 1 : 0;
-}
-
-static inline CvmValue cvm_arg_at(const CvmValue *args, uint32_t idx) {
-    return args[idx];
-}
-
-static inline void cvm_set_global_c(CvmVM *vm, const char *name, uint32_t name_len, CvmValue val) {
-    CvmValue k = cvm_string_new(vm, name, name_len);
-    cvm_dict_set(vm, vm->globals, k, val);
-    cvm_decref(vm, k);
-}
-
-static inline void cvm_set_builtin_c(CvmVM *vm, const char *name, uint32_t name_len, CvmValue val) {
-    CvmValue k = cvm_string_new(vm, name, name_len);
-    cvm_dict_set(vm, vm->builtins, k, val);
-    cvm_decref(vm, k);
-}
-
-static inline CvmValue cvm_get_global_c(CvmVM *vm, const char *name, uint32_t name_len, int *found) {
-    CvmValue k = cvm_string_new(vm, name, name_len);
-    CvmValue out = CVM_UNBOUND;
-    *found = cvm_dict_get(vm->globals, k, &out) ? 1 : 0;
-    if (*found) {
-        cvm_incref(out);
-    }
-    cvm_decref(vm, k);
-    return out;
-}
 */
 import "C"
 
@@ -131,12 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/val"
 	"github.com/servusdei2018/fython/pkg/vm"
 )
 
@@ -147,10 +43,14 @@ const Available = true
 type GoCallable func(v *VM, args []any) (any, error)
 
 type goHandleSlot struct {
-	gen  uint32
-	live bool
-	fn   GoCallable
-	next int32
+	gen     uint32
+	live    bool
+	isVal   bool
+	fn      GoCallable
+	pyVal   val.Value
+	modName string
+	symName string
+	next    int32
 }
 
 type cleanupArg struct {
@@ -176,10 +76,21 @@ type VM struct {
 	freeHead  int32
 	liveGoCnt int
 
+	goHostOnce    sync.Once
+	goVM          *vm.VM
+	goCtx         *val.ExecContext
+	runtimeCfg    vm.RuntimeConfig
+	hasRuntimeCfg bool
+
+	cgoStats *cgoStatsCollector
+
 	pendingMu       sync.Mutex
 	pendingDecref   []C.CvmValue
+	callbackHandles []*Handle
+	cvmCallbacks    map[*val.PyBuiltinFunc]*Handle
 	closed          bool
 	lastLiveObjects uint64
+	ownerTID        atomic.Uint64
 }
 
 var (
@@ -190,14 +101,29 @@ var (
 
 // NewVM allocates and initializes a new C23 VM instance.
 func NewVM() *VM {
+	return newVMInternal(vm.RuntimeConfig{}, false)
+}
+
+// NewVMWithConfig allocates a new C23 VM instance with the given RuntimeConfig.
+func NewVMWithConfig(cfg vm.RuntimeConfig) *VM {
+	return newVMInternal(cfg, true)
+}
+
+func newVMInternal(cfg vm.RuntimeConfig, hasCfg bool) *VM {
 	id := nextVM.Add(1)
 	raw := (*C.CvmVM)(C.malloc(C.size_t(unsafe.Sizeof(C.CvmVM{}))))
 	C.cvm_vm_init(raw, C.uint64_t(id), C.cvm_go_invoke_fn_ptr())
 
 	v := &VM{
-		cvm:      raw,
-		vmID:     id,
-		freeHead: -1,
+		cvm:           raw,
+		vmID:          id,
+		freeHead:      -1,
+		runtimeCfg:    cfg,
+		hasRuntimeCfg: hasCfg,
+	}
+	v.initBridgeHooks()
+	if cgoStatsEnabled {
+		v.cgoStats = &cgoStatsCollector{}
 	}
 
 	vmRegMu.Lock()
@@ -220,8 +146,17 @@ func (v *VM) Close() {
 	v.closed = true
 	pending := v.pendingDecref
 	v.pendingDecref = nil
+	cbHandles := v.callbackHandles
+	v.callbackHandles = nil
+	v.cvmCallbacks = nil
 	v.pendingMu.Unlock()
 
+	for _, h := range cbHandles {
+		if h != nil && h.released.CompareAndSwap(false, true) {
+			h.cleanup.Stop()
+			C.cvm_decref(v.cvm, h.val)
+		}
+	}
 	for _, cv := range pending {
 		C.cvm_decref(v.cvm, cv)
 	}
@@ -230,9 +165,14 @@ func (v *VM) Close() {
 	delete(vmReg, v.vmID)
 	vmRegMu.Unlock()
 
+	if v.cgoStats != nil {
+		v.DumpCGOStats(os.Stderr)
+	}
+
 	C.cvm_vm_destroy(v.cvm)
 	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
-	v.drainDeadGoHandles()
+	v.clearAllGoHandles()
+	v.closeGoHost()
 
 	C.free(unsafe.Pointer(v.cvm))
 	v.cvm = nil
@@ -347,10 +287,29 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 		return
 	}
 	slot.live = false
+	slot.isVal = false
 	slot.fn = nil
+	slot.pyVal = val.NoneVal()
+	slot.modName = ""
+	slot.symName = ""
 	slot.next = v.freeHead
 	v.freeHead = int32(idx)
 	v.liveGoCnt--
+}
+
+func (v *VM) clearAllGoHandles() {
+	v.handleMu.Lock()
+	defer v.handleMu.Unlock()
+	for i := range v.handles {
+		v.handles[i].live = false
+		v.handles[i].isVal = false
+		v.handles[i].fn = nil
+		v.handles[i].pyVal = val.NoneVal()
+		v.handles[i].modName = ""
+		v.handles[i].symName = ""
+	}
+	v.freeHead = -1
+	v.liveGoCnt = 0
 }
 
 func (v *VM) drainDeadGoHandles() {
@@ -438,6 +397,12 @@ func (v *VM) LiveObjects() uint64 {
 
 // Exec lowers a compiled *vm.CodeObject and executes it in the C23 VM.
 func (v *VM) Exec(co *vm.CodeObject) (*Handle, error) {
+	runtime.LockOSThread()
+	prevTID := v.ownerTID.Swap(uint64(C.cvm_current_tid()))
+	defer func() {
+		v.ownerTID.Store(prevTID)
+		runtime.UnlockOSThread()
+	}()
 	v.drainPendingDecrefs()
 	cCode, err := v.lowerCodeObject(co)
 	if err != nil {
@@ -450,8 +415,11 @@ func (v *VM) Exec(co *vm.CodeObject) (*Handle, error) {
 	if bool(v.cvm.exc_pending) {
 		excType := C.GoString(&v.cvm.exc_type[0])
 		excMsg := C.GoString(&v.cvm.exc_msg[0])
+		var tbBuf [192]C.char
+		C.cvm_exc_top_frame(v.cvm, &tbBuf[0], 192)
+		tbStr := C.GoString(&tbBuf[0])
 		C.cvm_clear_exception(v.cvm)
-		return nil, fmt.Errorf("%s: %s", excType, excMsg)
+		return nil, fmt.Errorf("%s: %s%s", excType, excMsg, tbStr)
 	}
 	return v.wrapOwnedHandle(res), nil
 }

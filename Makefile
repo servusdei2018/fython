@@ -1,4 +1,4 @@
-.PHONY: all build pgo-profile build-pgo test lint format clean shim test-extensions loop-metrics loop-metrics-bin loop-metrics-pgo
+.PHONY: all build build-cvm pgo-profile build-pgo test lint format clean shim test-extensions loop-metrics loop-metrics-bin loop-metrics-pgo
 
 export GOTOOLCHAIN ?= go1.27.0
 
@@ -21,6 +21,10 @@ all: lint test build
 build:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 go build -o $(BINARY) $(SRC)
+
+build-cvm:
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=1 CC=clang CGO_CFLAGS="-march=native" GOTOOLCHAIN=go1.27.0 go build -tags cvm -o $(BIN_DIR)/fython-cvm $(SRC)
 
 pgo-profile: build
 	python3 benchmarks/gen_pgo.py --binary $(BINARY) --output $(PGO_PROFILE)

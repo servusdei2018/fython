@@ -84,7 +84,7 @@ void cvm_vm_destroy(CvmVM *vm) {
     }
     cvm_builtins_destroy(vm);
     cvm_types_destroy(vm);
-    cvm_gc_collect(vm);
+    while (cvm_gc_collect(vm) > 0) {}
     cvm_gen_pool_destroy(vm);
     free(vm->dead_go_handles);
     vm->dead_go_handles = NULL;

@@ -488,13 +488,27 @@ CvmDictView *cvm_dict_view_new(CvmVM *vm, CvmDict *d, uint16_t kind) {
 
 /* --- Dict Methods --- */
 
+static CvmDict *unwrap_dict_val(CvmValue v) {
+    if (!cvm_is_obj(v)) return NULL;
+    CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_DICT) return (CvmDict *)h;
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((CvmInstance *)h)->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_DICT) {
+            return (CvmDict *)cvm_as_obj(bv);
+        }
+    }
+    return NULL;
+}
+
 static CvmDict *expect_dict_self(CvmVM *vm, const CvmValue *args, uint32_t argc, const char *mname) {
     (void)mname;
-    if (argc < 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_DICT) {
+    CvmDict *d = (argc >= 1) ? unwrap_dict_val(args[0]) : NULL;
+    if (d == NULL) {
         cvm_set_exception(vm, "TypeError", "descriptor requires a 'dict' object");
         return NULL;
     }
-    return (CvmDict *)cvm_as_obj(args[0]);
+    return d;
 }
 
 static CvmValue dict_m_get(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
@@ -556,9 +570,9 @@ static CvmValue dict_m_setdefault(CvmVM *vm, const CvmValue *args, uint32_t argc
     return def;
 }
 
-static bool dict_update_from_val(CvmVM *vm, CvmDict *d, CvmValue other) {
-    if (cvm_is_obj(other) && cvm_as_obj(other)->kind == CVM_OBJ_DICT) {
-        CvmDict *od = (CvmDict *)cvm_as_obj(other);
+bool cvm_dict_update_val(CvmVM *vm, CvmDict *d, CvmValue other) {
+    CvmDict *od = unwrap_dict_val(other);
+    if (od != NULL) {
         uint32_t n = cvm_dict_nentries(od);
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
@@ -567,6 +581,50 @@ static bool dict_update_from_val(CvmVM *vm, CvmDict *d, CvmValue other) {
             }
         }
         return true;
+    }
+    /* Mapping protocol: if other has .keys(), iterate keys and fetch other[k]. */
+    CvmValue kk = cvm_string_new(vm, "keys", 4);
+    CvmValue keys_fn = cvm_getattr(vm, other, kk);
+    cvm_decref(vm, kk);
+    if (keys_fn != CVM_UNBOUND) {
+        CvmValue keys_obj = cvm_call_value(vm, keys_fn, NULL, 0, NULL);
+        cvm_decref(vm, keys_fn);
+        if (keys_obj == CVM_UNBOUND && vm->exc_pending) return false;
+        CvmValue kit = cvm_get_iter(vm, keys_obj);
+        cvm_decref(vm, keys_obj);
+        if (kit == CVM_UNBOUND) return false;
+        CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
+        CvmValue gi_fn = cvm_getattr(vm, other, k_gi);
+        cvm_decref(vm, k_gi);
+        for (;;) {
+            bool ex = false;
+            CvmValue k = cvm_iter_next(vm, kit, &ex);
+            if (ex) break;
+            if (k == CVM_UNBOUND && vm->exc_pending) {
+                if (gi_fn != CVM_UNBOUND) cvm_decref(vm, gi_fn);
+                cvm_decref(vm, kit);
+                return false;
+            }
+            CvmValue v = CVM_UNBOUND;
+            if (gi_fn != CVM_UNBOUND) {
+                v = cvm_call_value(vm, gi_fn, &k, 1, NULL);
+            }
+            if (v == CVM_UNBOUND && vm->exc_pending) {
+                cvm_decref(vm, k);
+                if (gi_fn != CVM_UNBOUND) cvm_decref(vm, gi_fn);
+                cvm_decref(vm, kit);
+                return false;
+            }
+            cvm_dict_set(vm, d, k, v);
+            cvm_decref(vm, k);
+            cvm_decref(vm, v);
+        }
+        if (gi_fn != CVM_UNBOUND) cvm_decref(vm, gi_fn);
+        cvm_decref(vm, kit);
+        return true;
+    }
+    if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") == 0) {
+        cvm_clear_exception(vm);
     }
     CvmValue it = cvm_get_iter(vm, other);
     if (it == CVM_UNBOUND) return false;
@@ -627,7 +685,7 @@ static CvmValue dict_m_update(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         return CVM_UNBOUND;
     }
     if (argc == 2) {
-        if (!dict_update_from_val(vm, d, args[1])) {
+        if (!cvm_dict_update_val(vm, d, args[1])) {
             return CVM_UNBOUND;
         }
     }
@@ -706,6 +764,41 @@ static CvmValue dict_m_fromkeys(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return cvm_from_obj(d);
 }
 
+static CvmValue dict_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmDict *d = expect_dict_self(vm, args, argc, "__getitem__");
+    if (!d) return CVM_UNBOUND;
+    if (argc != 2) { cvm_set_exception(vm, "TypeError", "__getitem__() takes 1 argument"); return CVM_UNBOUND; }
+    CvmValue out = CVM_UNBOUND;
+    if (cvm_dict_get(d, args[1], &out)) {
+        cvm_incref(out);
+        return out;
+    }
+    cvm_set_exception(vm, "KeyError", "key not found");
+    return CVM_UNBOUND;
+}
+
+static CvmValue dict_m_setitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmDict *d = expect_dict_self(vm, args, argc, "__setitem__");
+    if (!d) return CVM_UNBOUND;
+    if (argc != 3) { cvm_set_exception(vm, "TypeError", "__setitem__() takes 2 arguments"); return CVM_UNBOUND; }
+    cvm_dict_set(vm, d, args[1], args[2]);
+    return CVM_NONE;
+}
+
+static CvmValue dict_m_delitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmDict *d = expect_dict_self(vm, args, argc, "__delitem__");
+    if (!d) return CVM_UNBOUND;
+    if (argc != 2) { cvm_set_exception(vm, "TypeError", "__delitem__() takes 1 argument"); return CVM_UNBOUND; }
+    if (!cvm_dict_del(vm, d, args[1])) {
+        cvm_set_exception(vm, "KeyError", "key not found");
+        return CVM_UNBOUND;
+    }
+    return CVM_NONE;
+}
+
 static void reg_dict_method(CvmVM *vm, const char *name, CvmNativeFn fn) {
     CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
     CvmMethodDescr *md = cvm_method_descr_new(vm, fn, nv, vm->type_dict);
@@ -724,6 +817,9 @@ void cvm_dict_register_methods(CvmVM *vm) {
     reg_dict_method(vm, "items", dict_m_items);
     reg_dict_method(vm, "copy", dict_m_copy);
     reg_dict_method(vm, "clear", dict_m_clear);
+    reg_dict_method(vm, "__getitem__", dict_m_getitem);
+    reg_dict_method(vm, "__setitem__", dict_m_setitem);
+    reg_dict_method(vm, "__delitem__", dict_m_delitem);
 
     /* fromkeys as classmethod */
     CvmValue nv = cvm_string_new(vm, "fromkeys", 8);

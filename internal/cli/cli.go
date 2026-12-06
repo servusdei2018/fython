@@ -176,6 +176,9 @@ func (c *CLI) Run() error {
 	if err := eff.Validate(); err != nil {
 		return err
 	}
+	if handled, err := runWithCVM(inv, eff); handled {
+		return err
+	}
 
 	prevOpt := compiler.DefaultOptimizeLevel()
 	compiler.SetDefaultOptimizeLevel(eff.Optimize)

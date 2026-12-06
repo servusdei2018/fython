@@ -165,6 +165,7 @@ CvmInstance *cvm_instance_new(CvmVM *vm, CvmType *type) {
         cvm_incref(cvm_from_obj(root));
     }
     inst->dict = NULL;
+    inst->base_val = CVM_UNBOUND;
     inst->inline_cap = inline_cap;
     inst->inst_flags = 0;
 
@@ -219,6 +220,10 @@ bool cvm_instance_get_slot(const CvmInstance *inst, CvmValue attr_name,
         return false;
     }
 
+    if (inst->dict != NULL) {
+        return cvm_dict_get(inst->dict, attr_name, out_val);
+    }
+
     int32_t idx = cvm_shape_lookup(inst->shape, attr_name);
     if (idx >= 0 && (uint16_t)idx < inst->slot_cap) {
         CvmValue v = inst->slots[idx];
@@ -228,14 +233,31 @@ bool cvm_instance_get_slot(const CvmInstance *inst, CvmValue attr_name,
             return true;
         }
     }
-    if (inst->dict != NULL) {
-        return cvm_dict_get(inst->dict, attr_name, out_val);
-    }
     return false;
 }
 
 bool cvm_instance_set_slot(CvmVM *vm, CvmInstance *inst, CvmValue attr_name, CvmValue val,
                            uint16_t *out_slot_idx, CvmShape **out_next_shape) {
+    {
+        char ctmp[7]; const char *cp = NULL; uint32_t cl = 0;
+        if (cvm_str_view(attr_name, ctmp, &cp, &cl) && cl == 9 && memcmp(cp, "__class__", 9) == 0) {
+            if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_TYPE) {
+                cvm_set_exception(vm, "TypeError", "__class__ must be set to a class");
+                return false;
+            }
+            CvmType *new_tp = (CvmType *)cvm_as_obj(val);
+            cvm_incref(val);
+            cvm_decref(vm, cvm_from_obj(inst->type));
+            inst->type = new_tp;
+            if (new_tp->root_shape != NULL) {
+                cvm_incref(cvm_from_obj(new_tp->root_shape));
+                if (inst->shape != NULL) cvm_decref(vm, cvm_from_obj(inst->shape));
+                inst->shape = new_tp->root_shape;
+                inst->hdr.aux = new_tp->root_shape->shape_id;
+            }
+            return true;
+        }
+    }
     if ((inst->type->tp_flags & CVM_TPFLAG_HAS_SLOTS) != 0) {
         int32_t idx = find_fixed_slot(inst->type, attr_name);
         if (idx < 0) {
@@ -337,6 +359,7 @@ CvmDict *cvm_instance_get_dict(CvmVM *vm, CvmInstance *inst) {
         }
     }
     inst->dict = d;
+    inst->hdr.aux = 0; /* invalidate inline shape PIC so attribute loads read inst->dict */
     return d;
 }
 
@@ -359,6 +382,11 @@ void cvm_instance_dealloc(CvmVM *vm, CvmInstance *inst) {
         CvmDict *d = inst->dict;
         inst->dict = NULL;
         cvm_decref(vm, cvm_from_obj(d));
+    }
+    if (inst->base_val != CVM_UNBOUND) {
+        CvmValue bv = inst->base_val;
+        inst->base_val = CVM_UNBOUND;
+        cvm_decref(vm, bv);
     }
     if (inst->shape != NULL) {
         CvmShape *s = inst->shape;

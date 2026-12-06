@@ -1,0 +1,1340 @@
+//go:build cvm && cgo
+
+package cvm
+
+/*
+#include "cvm_cgo_helpers.h"
+
+extern int cvmGoImportModule(uint64_t vm_id, CvmValue name, uint8_t level,
+                             uint8_t return_leaf, CvmDict *globals, CvmValue *out_mod);
+extern int cvmGoCompileSource(uint64_t vm_id, CvmValue source, CvmValue filename,
+                              CvmValue mode, int64_t flags, CvmValue *out_code);
+
+static inline int cvm_go_import_bridge(uint64_t vm_id, CvmValue name, uint8_t level,
+                                       uint8_t return_leaf, CvmDict *globals, CvmValue *out_mod) {
+    return cvmGoImportModule(vm_id, name, level, return_leaf, globals, out_mod);
+}
+
+static inline int cvm_go_compile_bridge(uint64_t vm_id, CvmValue source, CvmValue filename,
+                                        CvmValue mode, int64_t flags, CvmValue *out_code) {
+    return cvmGoCompileSource(vm_id, source, filename, mode, flags, out_code);
+}
+
+static inline CvmGoImportFn cvm_go_import_fn_ptr(void) {
+    return cvm_go_import_bridge;
+}
+
+static inline CvmGoCompileFn cvm_go_compile_fn_ptr(void) {
+    return cvm_go_compile_bridge;
+}
+
+static inline CvmValue cvm_dict_get_cstr(CvmVM *vm, CvmDict *d, const char *key, uint32_t klen, int *found) {
+    if (d == NULL) {
+        *found = 0;
+        return CVM_UNBOUND;
+    }
+    CvmValue kv = cvm_string_new(vm, key, klen);
+    CvmValue out = CVM_UNBOUND;
+    *found = cvm_dict_get(d, kv, &out) ? 1 : 0;
+    if (*found) {
+        cvm_incref(out);
+    }
+    cvm_decref(vm, kv);
+    return out;
+}
+
+static inline void cvm_dict_set_cstr(CvmVM *vm, CvmDict *d, const char *key, uint32_t klen, CvmValue val) {
+    CvmValue kv = cvm_string_new(vm, key, klen);
+    cvm_dict_set(vm, d, kv, val);
+    cvm_decref(vm, kv);
+}
+
+static inline void cvm_dict_del_cstr(CvmVM *vm, CvmDict *d, const char *key, uint32_t klen) {
+    CvmValue kv = cvm_string_new(vm, key, klen);
+    cvm_dict_del(vm, d, kv);
+    cvm_decref(vm, kv);
+}
+
+static inline CvmDict *cvm_mod_dict(CvmModule *m) {
+    return m->dict;
+}
+
+static inline CvmModule *cvm_val_as_module(CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_MODULE) {
+        return (CvmModule *)cvm_as_obj(v);
+    }
+    return NULL;
+}
+
+static inline CvmValue cvm_module_as_val(CvmModule *m) {
+    return cvm_from_obj(m);
+}
+
+static inline CvmValue cvm_code_as_val(CvmCodeObject *co) {
+    return cvm_from_obj(co);
+}
+
+static inline CvmValue cvm_vm_builtins_val(CvmVM *vm) {
+    return cvm_from_obj(vm->builtins);
+}
+
+static inline CvmList *cvm_val_as_list(CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_LIST) {
+        return (CvmList *)cvm_as_obj(v);
+    }
+    return NULL;
+}
+
+static inline void cvm_list_prepend(CvmVM *vm, CvmList *lst, CvmValue val) {
+    cvm_list_append(vm, lst, val);
+    if (lst->len > 1) {
+        CvmValue last = lst->items[lst->len - 1];
+        memmove(lst->items + 1, lst->items, (size_t)(lst->len - 1) * sizeof(CvmValue));
+        lst->items[0] = last;
+    }
+}
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/servusdei2018/fython/pkg/compiler"
+	"github.com/servusdei2018/fython/pkg/stdlib"
+	"github.com/servusdei2018/fython/pkg/val"
+	"github.com/servusdei2018/fython/pkg/vm"
+)
+
+// goExtensionModules lists ONLY true native/extension modules that do not exist as
+// pure-Python Lib/*.py modules in pkg/stdlib/lib/. Pure-Python stdlib modules
+// (json, collections, functools, datetime, decimal, dataclasses, typing, inspect,
+// pathlib, enum, abc, heapq, bisect, etc.) load from .fyc v14 and run natively in CvmVM.
+var goExtensionModules = map[string]bool{
+	"_ast":                       true,
+	"_bisect":                    true,
+	"_codecs":                    true,
+	"_collections":               true,
+	"_colorize":                  true,
+	"_contextvars":               true,
+	"_csv":                       true,
+	"_datetime":                  true,
+	"_decimal":                   true,
+	"_frozen_importlib":          true,
+	"_frozen_importlib_external": true,
+	"_functools":                 true,
+	"_hashlib":                   true,
+	"_heapq":                     true,
+	"_imp":                       true,
+	"_io":                        true,
+	"_locale":                    true,
+	"_multiprocessing":           true,
+	"_operator":                  true,
+	"_posixsubprocess":           true,
+	"_queue":                     true,
+	"_scproxy":                   true,
+	"_signal":                    true,
+	"_socket":                    true,
+	"_sqlite3":                   true,
+	"_sre":                       true,
+	"_ssl":                       true,
+	"_statistics":                true,
+	"_string":                    true,
+	"_struct":                    true,
+	"_thread":                    true,
+	"_tokenize":                  true,
+	"_tracemalloc":               true,
+	"_types":                     true,
+	"_typing":                    true,
+	"_weakref":                   true,
+	"_zoneinfo":                  true,
+	"array":                      true,
+	"asyncio":                    true,
+	"asyncio.base_events":        true,
+	"asyncio.coroutines":         true,
+	"asyncio.futures":            true,
+	"asyncio.subprocess":         true,
+	"atexit":                     true,
+	"binascii":                   true,
+	"encodings":                  true,
+	"encodings.aliases":          true,
+	"encodings.idna":             true,
+	"errno":                      true,
+	"faulthandler":               true,
+	"fcntl":                      true,
+	"gc":                         true,
+	"gettext":                    true,
+	"grp":                        true,
+	"io":                         true,
+	"itertools":                  true,
+	"locale":                     true,
+	"marshal":                    true,
+	"math":                       true,
+	"math.integer":               true,
+	"mmap":                       true,
+	"nt":                         true,
+	"operator":                   true,
+	"os":                         true,
+	"os.path":                    true,
+	"posix":                      true,
+	"posixpath":                  true,
+	"pwd":                        true,
+	"pyexpat":                    true,
+	"re":                         true,
+	"resource":                   true,
+	"select":                     true,
+	"site":                       true,
+	"termios":                    true,
+	"threading":                  true,
+	"time":                       true,
+	"types":                      true,
+	"unicodedata":                true,
+	"venv":                       true,
+	"weakref":                    true,
+	"zipimport":                  true,
+	"zlib":                       true,
+}
+
+var (
+	cvmStdlibFycOnce sync.Once
+	cvmStdlibFycDir  string
+)
+
+func stdlibFycPath(vfsPath string, optimize int) string {
+	cvmStdlibFycOnce.Do(func() {
+		cvmStdlibFycDir = filepath.Join(os.TempDir(), fmt.Sprintf("fython-stdlib-fyc-v%d", vm.FycVersion))
+	})
+	rel := strings.TrimSuffix(filepath.FromSlash(vfsPath), ".py")
+	if optimize > 0 {
+		return filepath.Join(cvmStdlibFycDir, fmt.Sprintf("%s.opt-%d.fyc", rel, optimize))
+	}
+	return filepath.Join(cvmStdlibFycDir, rel+".fyc")
+}
+
+func (v *VM) initImportHooks() {
+	v.cvm.go_import = C.cvm_go_import_fn_ptr()
+	v.cvm.go_compile = C.cvm_go_compile_fn_ptr()
+	v.initSysModule()
+	// Register lazy 'open' builtin bridged to Go's builtins.open on first call (0 overhead on cold startup).
+	openFn := val.NewBuiltinFuncVal("open", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		goVM, goCtx := v.ensureGoHost()
+		goOpen, ok := goVM.Builtins().Get(val.InternString("open"))
+		if !ok {
+			val.RaiseRuntimeError(ctx, "open builtin not available")
+			return val.NoneVal()
+		}
+		if goOpen.Kind() == val.KindBuiltinFunc {
+			return goOpen.AsBuiltinFunc().Fn(goCtx, val.NoneVal(), args, kwnames)
+		}
+		return val.NoneVal()
+	})
+	openProxy := v.WrapGoValue(openFn, "builtins", "open")
+	kOpen := C.CString("open")
+	C.cvm_set_builtin_c(v.cvm, kOpen, 4, openProxy)
+	C.free(unsafe.Pointer(kOpen))
+	C.cvm_decref(v.cvm, openProxy)
+}
+
+// initSysModule initializes C-native sys.path and sys.argv without instantiating the shadow Go host.
+func (v *VM) initSysModule() {
+	sysName := v.newCvmString("sys")
+	sysVal := C.cvm_import_name(v.cvm, sysName)
+	C.cvm_decref(v.cvm, sysName)
+	sysMod := C.cvm_val_as_module(sysVal)
+	if sysMod == nil {
+		C.cvm_decref(v.cvm, sysVal)
+		return
+	}
+	sysDict := C.cvm_mod_dict(sysMod)
+
+	// Populate sys.flags as a lightweight C-native object (for warnings/jinja2).
+	flagsName := v.newCvmString("flags")
+	flagsMod := C.cvm_module_new(v.cvm, flagsName)
+	flagsDict := C.cvm_mod_dict(flagsMod)
+	setFlag := func(k string, n int64) {
+		ck := C.CString(k)
+		C.cvm_dict_set_cstr(v.cvm, flagsDict, ck, C.uint32_t(len(k)), C.cvm_from_smi(C.int64_t(n)))
+		C.free(unsafe.Pointer(ck))
+	}
+	setFlag("debug", 0)
+	setFlag("inspect", 0)
+	setFlag("interactive", 0)
+	setFlag("optimize", 0)
+	setFlag("dont_write_bytecode", 0)
+	setFlag("no_user_site", 0)
+	setFlag("no_site", 0)
+	setFlag("ignore_environment", 0)
+	setFlag("verbose", 0)
+	setFlag("bytes_warning", 0)
+	setFlag("quiet", 0)
+	setFlag("hash_randomization", 1)
+	setFlag("isolated", 0)
+	setFlag("utf8_mode", 1)
+	setFlag("warn_default_encoding", 0)
+	setFlag("context_aware_warnings", 0)
+	setFlag("int_max_str_digits", 4300)
+	kDev := C.CString("dev_mode")
+	C.cvm_dict_set_cstr(v.cvm, flagsDict, kDev, 8, C.cvm_val_false())
+	C.free(unsafe.Pointer(kDev))
+	kSafe := C.CString("safe_path")
+	C.cvm_dict_set_cstr(v.cvm, flagsDict, kSafe, 9, C.cvm_val_false())
+	C.free(unsafe.Pointer(kSafe))
+	kFlags := C.CString("flags")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kFlags, 5, C.cvm_module_as_val(flagsMod))
+	C.free(unsafe.Pointer(kFlags))
+	C.cvm_decref(v.cvm, C.cvm_module_as_val(flagsMod))
+	C.cvm_decref(v.cvm, flagsName)
+
+	warnOpts := C.cvm_list_new(v.cvm, 0)
+	kWarn := C.CString("warnoptions")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kWarn, 11, C.cvm_from_obj(unsafe.Pointer(warnOpts)))
+	C.free(unsafe.Pointer(kWarn))
+	C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(warnOpts)))
+
+	fiName := v.newCvmString("float_info")
+	fiMod := C.cvm_module_new(v.cvm, fiName)
+	fiDict := C.cvm_mod_dict(fiMod)
+	setFIFloat := func(k string, f float64) {
+		ck := C.CString(k)
+		fv := C.cvm_float_new(v.cvm, C.double(f))
+		C.cvm_dict_set_cstr(v.cvm, fiDict, ck, C.uint32_t(len(k)), fv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, fv)
+	}
+	setFIInt := func(k string, n int64) {
+		ck := C.CString(k)
+		C.cvm_dict_set_cstr(v.cvm, fiDict, ck, C.uint32_t(len(k)), C.cvm_from_smi(C.int64_t(n)))
+		C.free(unsafe.Pointer(ck))
+	}
+	setFIFloat("max", 1.7976931348623157e+308)
+	setFIFloat("min", 2.2250738585072014e-308)
+	setFIFloat("epsilon", 2.220446049250313e-16)
+	setFIInt("max_exp", 1024)
+	setFIInt("max_10_exp", 308)
+	setFIInt("min_exp", -1021)
+	setFIInt("min_10_exp", -307)
+	setFIInt("dig", 15)
+	setFIInt("mant_dig", 53)
+	setFIInt("radix", 2)
+	setFIInt("rounds", 1)
+	kFI := C.CString("float_info")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kFI, 10, C.cvm_module_as_val(fiMod))
+	C.free(unsafe.Pointer(kFI))
+	C.cvm_decref(v.cvm, C.cvm_module_as_val(fiMod))
+	C.cvm_decref(v.cvm, fiName)
+
+	// Populate sys.argv from RuntimeConfig if set.
+	if v.hasRuntimeCfg && len(v.runtimeCfg.Argv) > 0 {
+		argvList := C.cvm_list_new(v.cvm, C.uint32_t(len(v.runtimeCfg.Argv)))
+		for _, a := range v.runtimeCfg.Argv {
+			av := v.newCvmString(a)
+			C.cvm_list_append(v.cvm, argvList, av)
+			C.cvm_decref(v.cvm, av)
+		}
+		kArgv := C.CString("argv")
+		C.cvm_dict_set_cstr(v.cvm, sysDict, kArgv, 4, C.cvm_from_obj(unsafe.Pointer(argvList)))
+		C.free(unsafe.Pointer(kArgv))
+		C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(argvList)))
+	}
+
+	// Populate sys.path: cwd/"" -> PYTHONPATH/FYTHONPATH -> VIRTUAL_ENV site-packages.
+	paths := v.computeInitialSysPath()
+	pathList := C.cvm_list_new(v.cvm, C.uint32_t(len(paths)+2))
+	for _, p := range paths {
+		pv := v.newCvmString(p)
+		C.cvm_list_append(v.cvm, pathList, pv)
+		C.cvm_decref(v.cvm, pv)
+	}
+	kPath := C.CString("path")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kPath, 4, C.cvm_from_obj(unsafe.Pointer(pathList)))
+	C.free(unsafe.Pointer(kPath))
+	C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(pathList)))
+
+	// Populate sys.executable and sys.prefix.
+	if exe, err := os.Executable(); err == nil {
+		ev := v.newCvmString(exe)
+		kExe := C.CString("executable")
+		C.cvm_dict_set_cstr(v.cvm, sysDict, kExe, 10, ev)
+		C.free(unsafe.Pointer(kExe))
+		C.cvm_decref(v.cvm, ev)
+	}
+	prefix := os.Getenv("VIRTUAL_ENV")
+	if prefix == "" {
+		prefix = "/usr"
+	}
+	for _, k := range []string{"prefix", "exec_prefix", "base_prefix", "base_exec_prefix"} {
+		pv := v.newCvmString(prefix)
+		ck := C.CString(k)
+		C.cvm_dict_set_cstr(v.cvm, sysDict, ck, C.uint32_t(len(k)), pv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, pv)
+	}
+
+	// Populate sys.implementation.name = "cpython" (used by packaging/rich/typing).
+	implName := v.newCvmString("implementation")
+	impl := C.cvm_module_new(v.cvm, implName)
+	C.cvm_decref(v.cvm, implName)
+	implDict := C.cvm_mod_dict(impl)
+	setStr := func(d *C.CvmDict, k, valStr string) {
+		ck := C.CString(k)
+		cv := v.newCvmString(valStr)
+		C.cvm_dict_set_cstr(v.cvm, d, ck, C.uint32_t(len(k)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
+	}
+	setStr(sysDict, "abiflags", "")
+	setStr(sysDict, "platlibdir", "lib")
+	kApi := C.CString("api_version")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kApi, 11, C.cvm_from_smi(1013))
+	C.free(unsafe.Pointer(kApi))
+	setStr(implDict, "name", "cpython")
+	setStr(implDict, "cache_tag", "fython-315")
+	setStr(implDict, "_multiarch", "x86_64-linux-gnu")
+	// Upgrade sys.version_info to a tuple subclass with .major/.minor/.micro/.releaselevel/.serial
+	const viSrc = "class _version_info(tuple):\n" +
+		"    major = property(lambda self: self[0])\n" +
+		"    minor = property(lambda self: self[1])\n" +
+		"    micro = property(lambda self: self[2])\n" +
+		"    releaselevel = property(lambda self: self[3])\n" +
+		"    serial = property(lambda self: self[4])\n" +
+		"version_info = _version_info((3, 15, 0, 'final', 0))\n"
+	if viCo, err := compiler.CompileString(viSrc); err == nil {
+		if cCode, err := v.lowerCodeObject(viCo); err == nil {
+			res := C.cvm_exec_with_globals(v.cvm, cCode, sysDict, nil)
+			if res != C.cvm_val_unbound() {
+				C.cvm_decref(v.cvm, res)
+			}
+			C.cvm_clear_exception(v.cvm)
+			C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+		}
+	}
+	kVI := C.CString("version_info")
+	var hasVI C.int
+	viVal := C.cvm_dict_get_cstr(v.cvm, sysDict, kVI, 12, &hasVI)
+	C.free(unsafe.Pointer(kVI))
+	if hasVI != 0 {
+		kVer := C.CString("version")
+		C.cvm_dict_set_cstr(v.cvm, implDict, kVer, 7, viVal)
+		C.free(unsafe.Pointer(kVer))
+		C.cvm_decref(v.cvm, viVal)
+	}
+	kImpl := C.CString("implementation")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kImpl, 14, C.cvm_module_as_val(impl))
+	C.free(unsafe.Pointer(kImpl))
+	C.cvm_decref(v.cvm, C.cvm_module_as_val(impl))
+
+	// Populate sys.hash_info (used by fractions/rich).
+	hiName := v.newCvmString("hash_info")
+	hiMod := C.cvm_module_new(v.cvm, hiName)
+	C.cvm_decref(v.cvm, hiName)
+	hiDict := C.cvm_mod_dict(hiMod)
+	setHiInt := func(k string, n int64) {
+		ck := C.CString(k)
+		cv := C.cvm_int_from_i64(v.cvm, C.int64_t(n))
+		C.cvm_dict_set_cstr(v.cvm, hiDict, ck, C.uint32_t(len(k)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
+	}
+	setHiInt("width", 64)
+	setHiInt("modulus", (1<<61)-1)
+	setHiInt("inf", 314159)
+	setHiInt("nan", 0)
+	setHiInt("imag", 1000003)
+	setHiInt("hash_bits", 64)
+	setHiInt("seed_bits", 128)
+	setHiInt("cutoff", 0)
+	setStr(hiDict, "algorithm", "siphash13")
+	kHI := C.CString("hash_info")
+	C.cvm_dict_set_cstr(v.cvm, sysDict, kHI, 9, C.cvm_module_as_val(hiMod))
+	C.free(unsafe.Pointer(kHI))
+	C.cvm_decref(v.cvm, C.cvm_module_as_val(hiMod))
+
+	C.cvm_decref(v.cvm, sysVal)
+}
+
+func (v *VM) computeInitialSysPath() []string {
+	var paths []string
+	seen := make(map[string]bool)
+	addPath := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+
+	ignoreEnv := v.hasRuntimeCfg && (v.runtimeCfg.IgnoreEnv || v.runtimeCfg.Isolated)
+	if !ignoreEnv {
+		for _, envName := range []string{"FYTHONPATH", "PYTHONPATH"} {
+			if raw := os.Getenv(envName); raw != "" {
+				for _, dir := range filepath.SplitList(raw) {
+					addPath(dir)
+				}
+			}
+		}
+	}
+
+	addPath(".")
+
+	// Discover VIRTUAL_ENV site-packages (and .pth files).
+	if !ignoreEnv {
+		if venv := os.Getenv("VIRTUAL_ENV"); venv != "" {
+			addSitePackagesFromRoot(venv, addPath)
+		}
+	}
+	return paths
+}
+
+func addSitePackagesFromRoot(root string, addPath func(string)) {
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		candidates = append(candidates, filepath.Join(root, "Lib", "site-packages"))
+	} else {
+		libDir := filepath.Join(root, "lib")
+		if entries, err := os.ReadDir(libDir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() && strings.HasPrefix(ent.Name(), "python") {
+					sp := filepath.Join(libDir, ent.Name(), "site-packages")
+					if info, err := os.Stat(sp); err == nil && info.IsDir() {
+						candidates = append(candidates, sp)
+					}
+				}
+			}
+		}
+	}
+	for _, sp := range candidates {
+		addPath(sp)
+		if entries, err := os.ReadDir(sp); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".pth") {
+					continue
+				}
+				data, err := os.ReadFile(filepath.Join(sp, ent.Name()))
+				if err != nil {
+					continue
+				}
+				for _, line := range strings.Split(string(data), "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "import ") {
+						continue
+					}
+					if !filepath.IsAbs(line) {
+						line = filepath.Join(sp, line)
+					}
+					if info, err := os.Stat(line); err == nil && info.IsDir() {
+						addPath(line)
+					}
+				}
+			}
+		}
+	}
+}
+
+// PrependSysPath inserts dir at sys.path[0].
+func (v *VM) PrependSysPath(dir string) {
+	v.drainPendingDecrefs()
+	kSys := C.CString("sys")
+	var found C.int
+	sysVal := C.cvm_dict_get_cstr(v.cvm, v.cvm.modules, kSys, 3, &found)
+	C.free(unsafe.Pointer(kSys))
+	if found == 0 {
+		return
+	}
+	defer C.cvm_decref(v.cvm, sysVal)
+	sysMod := C.cvm_val_as_module(sysVal)
+	if sysMod == nil {
+		return
+	}
+	kPath := C.CString("path")
+	pathVal := C.cvm_dict_get_cstr(v.cvm, C.cvm_mod_dict(sysMod), kPath, 4, &found)
+	C.free(unsafe.Pointer(kPath))
+	if found == 0 {
+		return
+	}
+	defer C.cvm_decref(v.cvm, pathVal)
+	if lst := C.cvm_val_as_list(pathVal); lst != nil {
+		dv := v.newCvmString(dir)
+		C.cvm_list_prepend(v.cvm, lst, dv)
+		C.cvm_decref(v.cvm, dv)
+	}
+}
+
+func (v *VM) liveSysPath() []string {
+	kSys := C.CString("sys")
+	var found C.int
+	sysVal := C.cvm_dict_get_cstr(v.cvm, v.cvm.modules, kSys, 3, &found)
+	C.free(unsafe.Pointer(kSys))
+	if found == 0 {
+		return v.computeInitialSysPath()
+	}
+	defer C.cvm_decref(v.cvm, sysVal)
+	sysMod := C.cvm_val_as_module(sysVal)
+	if sysMod == nil {
+		return v.computeInitialSysPath()
+	}
+	kPath := C.CString("path")
+	pathVal := C.cvm_dict_get_cstr(v.cvm, C.cvm_mod_dict(sysMod), kPath, 4, &found)
+	C.free(unsafe.Pointer(kPath))
+	if found == 0 {
+		return v.computeInitialSysPath()
+	}
+	defer C.cvm_decref(v.cvm, pathVal)
+	return cvmListToStrings(pathVal)
+}
+
+func cvmListToStrings(lv C.CvmValue) []string {
+	if C.cvm_val_as_list(lv) == nil {
+		return nil
+	}
+	n := uint32(C.cvm_list_len(lv))
+	out := make([]string, 0, n)
+	for i := range n {
+		item := C.cvm_list_item(lv, C.uint32_t(i))
+		if s, ok := cvmValToGo(item).(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (v *VM) resolveRelativeImportC(name string, level int, globals *C.CvmDict) (string, error) {
+	if level == 0 {
+		return name, nil
+	}
+	var basePkg string
+	if globals != nil {
+		kPkg := C.CString("__package__")
+		var found C.int
+		pkgVal := C.cvm_dict_get_cstr(v.cvm, globals, kPkg, 11, &found)
+		C.free(unsafe.Pointer(kPkg))
+		if found != 0 {
+			if s, ok := cvmValToGo(pkgVal).(string); ok && s != "" {
+				basePkg = s
+			}
+			C.cvm_decref(v.cvm, pkgVal)
+		}
+		if basePkg == "" {
+			kName := C.CString("__name__")
+			nameVal := C.cvm_dict_get_cstr(v.cvm, globals, kName, 8, &found)
+			C.free(unsafe.Pointer(kName))
+			if found != 0 {
+				if nameStr, ok := cvmValToGo(nameVal).(string); ok && nameStr != "" {
+					kPath := C.CString("__path__")
+					var hasPath C.int
+					pv := C.cvm_dict_get_cstr(v.cvm, globals, kPath, 8, &hasPath)
+					C.free(unsafe.Pointer(kPath))
+					if hasPath != 0 {
+						C.cvm_decref(v.cvm, pv)
+						basePkg = nameStr
+					} else if idx := strings.LastIndex(nameStr, "."); idx >= 0 {
+						basePkg = nameStr[:idx]
+					}
+				}
+				C.cvm_decref(v.cvm, nameVal)
+			}
+		}
+	}
+	if basePkg == "" {
+		return "", fmt.Errorf("ImportError: attempted relative import with no known parent package")
+	}
+	parts := strings.Split(basePkg, ".")
+	steps := level - 1
+	if steps >= len(parts) {
+		return "", fmt.Errorf("ImportError: attempted relative import beyond top-level package")
+	}
+	rem := append([]string(nil), parts[:len(parts)-steps]...)
+	if name != "" {
+		rem = append(rem, name)
+	}
+	if len(rem) == 0 {
+		return "", fmt.Errorf("ImportError: attempted relative import beyond top-level package")
+	}
+	return strings.Join(rem, "."), nil
+}
+
+func (v *VM) lookupCachedModule(name string) (C.CvmValue, bool) {
+	cn := C.CString(name)
+	var found C.int
+	mv := C.cvm_dict_get_cstr(v.cvm, v.cvm.modules, cn, C.uint32_t(len(name)), &found)
+	C.free(unsafe.Pointer(cn))
+	if found == 0 {
+		return C.cvm_val_unbound(), false
+	}
+	return mv, true
+}
+
+func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
+	goVM, _ := v.ensureGoHost()
+	goModVal, err := goVM.ImportModule(name, 0, true, nil)
+	if err != nil {
+		return C.cvm_val_unbound(), err
+	}
+	if !goModVal.IsModule() {
+		return v.goValToCvm(goModVal, name, name), nil
+	}
+
+	// Materialize the Go extension module's attributes into a C-native CvmModule
+	// so attribute lookups (mod.sym) hit C dict directly with 0 CGO crossings,
+	// and each Go symbol carries exact (module, symbol) telemetry tags.
+	cName := v.newCvmString(name)
+	cMod := C.cvm_module_new(v.cvm, cName)
+	cDict := C.cvm_mod_dict(cMod)
+	kName := C.CString("__name__")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kName, 8, cName)
+	C.free(unsafe.Pointer(kName))
+
+	// Register in sys.modules before populating attributes.
+	C.cvm_dict_set(v.cvm, v.cvm.modules, cName, C.cvm_module_as_val(cMod))
+	C.cvm_decref(v.cvm, cName)
+
+	goMod := goModVal.AsModule()
+	for _, item := range goMod.Dict.Items() {
+		if !item.Key.IsAnyString() {
+			continue
+		}
+		attrName := item.Key.AsString()
+		if attrName == "__builtins__" {
+			continue
+		}
+		// Let _collections._tuplegetter be a native CVM property(tuple.__getitem__) descriptor
+		// so namedtuple field access executes in native C with 0 CGO crossings.
+		if name == "_collections" && attrName == "_tuplegetter" {
+			continue
+		}
+		// Let Lib/functools.py use its native CVM _lru_cache_wrapper so @lru_cache
+		// preserves Python descriptor binding and runs with 0 CGO crossings.
+		if name == "_functools" && attrName == "_lru_cache_wrapper" {
+			continue
+		}
+		cv := v.goValToCvm(item.Value, name, attrName)
+		ck := C.CString(attrName)
+		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
+	}
+	if name == "_collections" {
+		const tgSrc = "def _tuplegetter(index, doc=None):\n" +
+			"    def _get(self):\n" +
+			"        return self[index]\n" +
+			"    return property(_get, doc=doc)\n"
+		if tgCo, err := compiler.CompileString(tgSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(tgCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
+	if name == "operator" || name == "_operator" {
+		const opSrc = "class attrgetter:\n" +
+			"    def __init__(self, attr, *attrs):\n" +
+			"        if not attrs:\n" +
+			"            self._attrs = (attr,)\n" +
+			"            self._single = True\n" +
+			"        else:\n" +
+			"            self._attrs = (attr,) + attrs\n" +
+			"            self._single = False\n" +
+			"    def __call__(self, obj):\n" +
+			"        if self._single:\n" +
+			"            for part in self._attrs[0].split('.'):\n" +
+			"                obj = getattr(obj, part)\n" +
+			"            return obj\n" +
+			"        out = []\n" +
+			"        for a in self._attrs:\n" +
+			"            cur = obj\n" +
+			"            for part in a.split('.'):\n" +
+			"                cur = getattr(cur, part)\n" +
+			"            out.append(cur)\n" +
+			"        return tuple(out)\n" +
+			"class itemgetter:\n" +
+			"    def __init__(self, item, *items):\n" +
+			"        if not items:\n" +
+			"            self._items = (item,)\n" +
+			"            self._single = True\n" +
+			"        else:\n" +
+			"            self._items = (item,) + items\n" +
+			"            self._single = False\n" +
+			"    def __call__(self, obj):\n" +
+			"        if self._single:\n" +
+			"            return obj[self._items[0]]\n" +
+			"        return tuple(obj[i] for i in self._items)\n"
+		if opCo, err := compiler.CompileString(opSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(opCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
+	if name == "types" {
+		setType := func(k string, tp *C.CvmType) {
+			if tp == nil {
+				return
+			}
+			ck := C.CString(k)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(k)), C.cvm_from_obj(unsafe.Pointer(tp)))
+			C.free(unsafe.Pointer(ck))
+		}
+		setType("FunctionType", v.cvm.type_function)
+		setType("LambdaType", v.cvm.type_function)
+		setType("MethodType", v.cvm.type_bound_method)
+		setType("ModuleType", v.cvm.type_module)
+		setType("GeneratorType", v.cvm.type_generator)
+		setType("CoroutineType", v.cvm.type_coroutine)
+		setType("AsyncGeneratorType", v.cvm.type_async_gen)
+		setType("UnionType", v.cvm.type_union)
+		setType("GenericAlias", v.cvm.type_generic_alias)
+		setType("NoneType", v.cvm.type_none)
+		setType("TracebackType", v.cvm.type_traceback)
+		setType("BuiltinFunctionType", v.cvm.type_function)
+		setType("BuiltinMethodType", v.cvm.type_function)
+		setType("WrapperDescriptorType", v.cvm.type_function)
+		setType("MethodDescriptorType", v.cvm.type_function)
+		setType("ClassMethodDescriptorType", v.cvm.type_function)
+		setType("MethodWrapperType", v.cvm.type_function)
+		setType("GetSetDescriptorType", v.cvm.type_property)
+		setType("MemberDescriptorType", v.cvm.type_property)
+		setType("CellType", v.cvm.type_cell)
+		setType("CodeType", v.cvm.type_object)
+	}
+	return C.cvm_module_as_val(cMod), nil
+}
+
+func (v *VM) loadOrCompileDiskPy(filePath string) (*vm.CodeObject, error) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	opt := 0
+	dontWrite := false
+	if v.hasRuntimeCfg {
+		opt = v.runtimeCfg.Optimize
+		dontWrite = v.runtimeCfg.DontWriteBytecode
+	}
+
+	dir := filepath.Dir(filePath)
+	base := strings.TrimSuffix(filepath.Base(filePath), ".py")
+	fycName := base + ".fyc"
+	if opt > 0 {
+		fycName = fmt.Sprintf("%s.opt-%d.fyc", base, opt)
+	}
+	fycPath := filepath.Join(dir, "__pycache__", fycName)
+
+	if co, hdr, err := vm.LoadFyc(fycPath); err == nil {
+		if vm.ValidateFyc(hdr, uint64(info.Size()), info.ModTime().UnixNano(), [32]byte{}) {
+			return co, nil
+		}
+	}
+
+	src, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	co, err := compiler.CompileSourceModeWithOptimize(src, filePath, compiler.ModeExec, opt)
+	if err != nil {
+		return nil, err
+	}
+	if !dontWrite {
+		srcHash := vm.ComputeSourceHash(src)
+		_ = vm.SaveFyc(fycPath, co, uint64(info.Size()), info.ModTime().UnixNano(), srcHash)
+	}
+	return co, nil
+}
+
+func (v *VM) loadOrCompileStdlibPy(vfsPath string) (*vm.CodeObject, error) {
+	opt := 0
+	dontWrite := false
+	if v.hasRuntimeCfg {
+		opt = v.runtimeCfg.Optimize
+		dontWrite = v.runtimeCfg.DontWriteBytecode
+	}
+	src, err := stdlib.ReadModule(vfsPath)
+	if err != nil {
+		return nil, err
+	}
+	srcHash := vm.ComputeSourceHash(src)
+	fycPath := stdlibFycPath(vfsPath, opt)
+	if co, hdr, err := vm.LoadFyc(fycPath); err == nil {
+		if vm.ValidateFyc(hdr, uint64(len(src)), 0, srcHash) {
+			return co, nil
+		}
+	}
+	co, err := compiler.CompileSourceModeWithOptimize(src, "<stdlib>/"+vfsPath, compiler.ModeExec, opt)
+	if err != nil {
+		return nil, err
+	}
+	if !dontWrite {
+		_ = vm.SaveFyc(fycPath, co, uint64(len(src)), 0, srcHash)
+	}
+	return co, nil
+}
+
+func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgDir string, isPkg bool, found bool) {
+	for _, dir := range searchPaths {
+		if dir == "" {
+			dir = "."
+		}
+		candPkgDir := filepath.Join(dir, leaf)
+		candInit := filepath.Join(candPkgDir, "__init__.py")
+		if info, err := os.Stat(candInit); err == nil && !info.IsDir() {
+			return candInit, candPkgDir, true, true
+		}
+		candPy := filepath.Join(dir, leaf+".py")
+		if info, err := os.Stat(candPy); err == nil && !info.IsDir() {
+			return candPy, "", false, true
+		}
+	}
+	return "", "", false, false
+}
+
+func (v *VM) execPurePythonModule(currName, filePath, pkgDir string, isPkg bool, co *vm.CodeObject) (C.CvmValue, error) {
+	cCode, err := v.lowerCodeObject(co)
+	if err != nil {
+		return C.cvm_val_unbound(), err
+	}
+	defer C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+
+	cName := v.newCvmString(currName)
+	cMod := C.cvm_module_new(v.cvm, cName)
+	cDict := C.cvm_mod_dict(cMod)
+
+	setStr := func(k, valStr string) {
+		ck := C.CString(k)
+		cv := v.newCvmString(valStr)
+		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(k)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
+	}
+
+	setStr("__name__", currName)
+	setStr("__file__", filePath)
+	if isPkg {
+		setStr("__package__", currName)
+		pathLst := C.cvm_list_new(v.cvm, 1)
+		if pkgDir != "" {
+			pv := v.newCvmString(pkgDir)
+			C.cvm_list_append(v.cvm, pathLst, pv)
+			C.cvm_decref(v.cvm, pv)
+		}
+		kPath := C.CString("__path__")
+		C.cvm_dict_set_cstr(v.cvm, cDict, kPath, 8, C.cvm_from_obj(unsafe.Pointer(pathLst)))
+		C.free(unsafe.Pointer(kPath))
+		C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(pathLst)))
+	} else {
+		pkg := ""
+		if idx := strings.LastIndex(currName, "."); idx >= 0 {
+			pkg = currName[:idx]
+		}
+		setStr("__package__", pkg)
+	}
+
+	kBuiltins := C.CString("__builtins__")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kBuiltins, 12, C.cvm_vm_builtins_val(v.cvm))
+	C.free(unsafe.Pointer(kBuiltins))
+
+	// Insert into sys.modules BEFORE executing top-level bytecode (handles circular imports).
+	C.cvm_dict_set(v.cvm, v.cvm.modules, cName, C.cvm_module_as_val(cMod))
+	C.cvm_decref(v.cvm, cName)
+
+	res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+	if C.cvm_vm_has_exc(v.cvm) != 0 {
+		cn := C.CString(currName)
+		C.cvm_dict_del_cstr(v.cvm, v.cvm.modules, cn, C.uint32_t(len(currName)))
+		C.free(unsafe.Pointer(cn))
+		C.cvm_decref(v.cvm, C.cvm_module_as_val(cMod))
+		return C.cvm_val_unbound(), nil
+	}
+	if res != C.cvm_val_unbound() {
+		C.cvm_decref(v.cvm, res)
+	}
+	// Re-read sys.modules[currName] in case the module replaced itself (e.g., pygments.lexers).
+	if replaced, ok := v.lookupCachedModule(currName); ok {
+		C.cvm_decref(v.cvm, C.cvm_module_as_val(cMod))
+		return replaced, nil
+	}
+	return C.cvm_module_as_val(cMod), nil
+}
+
+//export cvmGoImportModule
+func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
+	returnLeaf C.uint8_t, globals *C.CvmDict, outMod *C.CvmValue) C.int {
+
+	vmRegMu.RLock()
+	v := vmReg[uint64(vmID)]
+	vmRegMu.RUnlock()
+	if v == nil {
+		return -1
+	}
+
+	rawName, _ := cvmValToGo(name).(string)
+
+	var t0 time.Time
+	if cgoStatsEnabled {
+		t0 = time.Now()
+		defer func() {
+			v.cgoStats.record("import", rawName, "import", time.Since(t0))
+		}()
+	}
+
+	canonical, err := v.resolveRelativeImportC(rawName, int(level), globals)
+	if err != nil {
+		excType, excMsg := splitGoErr(err)
+		setCvmException(v.cvm, excType, excMsg)
+		return -1
+	}
+	if canonical == "" {
+		setCvmException(v.cvm, "ValueError", "Empty module name")
+		return -1
+	}
+
+	parts := strings.Split(canonical, ".")
+
+	// Fast check: already in sys.modules after relative resolution.
+	if existing, ok := v.lookupCachedModule(canonical); ok {
+		if returnLeaf != 0 || len(parts) == 1 {
+			*outMod = existing
+			return 0
+		}
+		C.cvm_decref(v.cvm, existing)
+		if topMod, ok := v.lookupCachedModule(parts[0]); ok {
+			*outMod = topMod
+			return 0
+		}
+	}
+
+	var parentVal C.CvmValue = C.cvm_val_unbound()
+	defer func() {
+		if parentVal != C.cvm_val_unbound() {
+			C.cvm_decref(v.cvm, parentVal)
+		}
+	}()
+
+	for i := range parts {
+		currName := strings.Join(parts[:i+1], ".")
+		leaf := parts[i]
+
+		if existing, ok := v.lookupCachedModule(currName); ok {
+			if i > 0 && parentVal != C.cvm_val_unbound() {
+				if pm := C.cvm_val_as_module(parentVal); pm != nil {
+					cl := C.CString(leaf)
+					var linked C.int
+					prev := C.cvm_dict_get_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), &linked)
+					if linked != 0 {
+						C.cvm_decref(v.cvm, prev)
+					} else {
+						C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), existing)
+					}
+					C.free(unsafe.Pointer(cl))
+				}
+			}
+			if parentVal != C.cvm_val_unbound() {
+				C.cvm_decref(v.cvm, parentVal)
+			}
+			parentVal = existing
+			continue
+		}
+
+		var loaded C.CvmValue = C.cvm_val_unbound()
+
+		// 1. Extension-only Go bridge (Guardrail 1).
+		if goExtensionModules[currName] {
+			modV, err := v.materializeGoExtensionModule(currName)
+			if err != nil {
+				excType, excMsg := splitGoErr(err)
+				setCvmException(v.cvm, excType, excMsg)
+				return -1
+			}
+			loaded = modV
+		} else {
+			// 2. Search live sys.path (or parent.__path__ for submodules) for .py / .fyc v14.
+			var searchPaths []string
+			if i == 0 {
+				searchPaths = v.liveSysPath()
+			} else if parentVal != C.cvm_val_unbound() {
+				kPath := v.newCvmString("__path__")
+				pv := C.cvm_getattr(v.cvm, parentVal, kPath)
+				C.cvm_decref(v.cvm, kPath)
+				if pv != C.cvm_val_unbound() {
+					searchPaths = cvmListToStrings(pv)
+					C.cvm_decref(v.cvm, pv)
+				} else {
+					C.cvm_clear_exception(v.cvm)
+				}
+			}
+
+			if fp, pkgDir, isPkg, found := findOnSearchPaths(searchPaths, leaf); found {
+				co, err := v.loadOrCompileDiskPy(fp)
+				if err != nil {
+					setCvmException(v.cvm, "SyntaxError", err.Error())
+					return -1
+				}
+				modV, err := v.execPurePythonModule(currName, fp, pkgDir, isPkg, co)
+				if err != nil {
+					setCvmException(v.cvm, "ImportError", err.Error())
+					return -1
+				}
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
+			} else if vfsPath, isPkg, found := stdlib.FindModule(currName); found {
+				// 3. Embedded Lib/ (pkg/stdlib, TestZeroOverlays intact).
+				co, err := v.loadOrCompileStdlibPy(vfsPath)
+				if err != nil {
+					setCvmException(v.cvm, "SyntaxError", err.Error())
+					return -1
+				}
+				modV, err := v.execPurePythonModule(currName, "<stdlib>/"+vfsPath, "", isPkg, co)
+				if err != nil {
+					setCvmException(v.cvm, "ImportError", err.Error())
+					return -1
+				}
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
+			} else if shimSrc, isShim := cvmShimModules[currName]; isShim {
+				// Pure-Python shims for extension-only classes that cannot be subclassed through a Go proxy.
+				co, err := compiler.CompileSourceModeWithOptimize([]byte(shimSrc), "<stdlib>/"+currName+".py", compiler.ModeExec, 0)
+				if err != nil {
+					setCvmException(v.cvm, "ImportError", err.Error())
+					return -1
+				}
+				modV, err := v.execPurePythonModule(currName, "<stdlib>/"+currName+".py", "", false, co)
+				if err != nil || C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
+			} else {
+				setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
+				return -1
+			}
+		}
+
+		// Link loaded submodule onto parent package.
+		if i > 0 && parentVal != C.cvm_val_unbound() {
+			if pm := C.cvm_val_as_module(parentVal); pm != nil {
+				cl := C.CString(leaf)
+				C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), loaded)
+				C.free(unsafe.Pointer(cl))
+			}
+		}
+
+		if parentVal != C.cvm_val_unbound() {
+			C.cvm_decref(v.cvm, parentVal)
+		}
+		parentVal = loaded
+	}
+
+	if returnLeaf != 0 || len(parts) == 1 {
+		*outMod = parentVal
+		parentVal = C.cvm_val_unbound() // transfer ownership
+		return 0
+	}
+	if topMod, ok := v.lookupCachedModule(parts[0]); ok {
+		if parentVal != C.cvm_val_unbound() {
+			C.cvm_decref(v.cvm, parentVal)
+		}
+		*outMod = topMod
+		return 0
+	}
+	*outMod = parentVal
+	parentVal = C.cvm_val_unbound()
+	return 0
+}
+
+//export cvmGoCompileSource
+func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
+	mode C.CvmValue, flags C.int64_t, outCode *C.CvmValue) C.int {
+
+	vmRegMu.RLock()
+	v := vmReg[uint64(vmID)]
+	vmRegMu.RUnlock()
+	if v == nil {
+		return -1
+	}
+
+	// PyCF_ONLY_AST (1024): forward to Go's builtins.compile so ast.parse / ast.literal_eval works.
+	if (int64(flags) & 1024) != 0 {
+		goVM, goCtx := v.ensureGoHost()
+		goCompile, ok := goVM.Builtins().Get(val.InternString("compile"))
+		if ok && goCompile.Kind() == val.KindBuiltinFunc {
+			goArgs := []val.Value{
+				v.cvmValToGoVal(source, nil),
+				v.cvmValToGoVal(filename, nil),
+				v.cvmValToGoVal(mode, nil),
+				val.Int64Val(int64(flags)),
+			}
+			res := goCompile.AsBuiltinFunc().Fn(goCtx, val.NoneVal(), goArgs, nil)
+			if goCtx.HasException() {
+				propagateGoCtxExcToCvm(v.cvm, goCtx)
+				return -1
+			}
+			*outCode = v.goValToCvm(res, "_ast", "compile")
+			return 0
+		}
+	}
+
+	srcStr, ok := cvmValToGo(source).(string)
+	if !ok {
+		setCvmException(v.cvm, "TypeError", "compile() arg 1 must be a string")
+		return -1
+	}
+	fnameStr, _ := cvmValToGo(filename).(string)
+	if fnameStr == "" {
+		fnameStr = "<string>"
+	}
+	modeStr, _ := cvmValToGo(mode).(string)
+	compMode := compiler.ModeExec
+	switch modeStr {
+	case "exec", "":
+		compMode = compiler.ModeExec
+	case "eval":
+		compMode = compiler.ModeEval
+	case "single":
+		compMode = compiler.ModeSingle
+	default:
+		setCvmException(v.cvm, "ValueError", "compile() mode must be 'exec', 'eval' or 'single'")
+		return -1
+	}
+
+	opt := 0
+	if v.hasRuntimeCfg {
+		opt = v.runtimeCfg.Optimize
+	}
+	co, err := compiler.CompileSourceModeWithOptimize([]byte(srcStr), fnameStr, compMode, opt)
+	if err != nil {
+		setCvmException(v.cvm, "SyntaxError", err.Error())
+		return -1
+	}
+	cCode, err := v.lowerCodeObject(co)
+	if err != nil {
+		setCvmException(v.cvm, "RuntimeError", err.Error())
+		return -1
+	}
+	*outCode = C.cvm_code_as_val(cCode)
+	return 0
+}
+
+// cvmShimModules holds minimal pure-Python modules executed natively in CvmVM.
+var cvmShimModules = map[string]string{
+	"dis":     "COMPILER_FLAG_NAMES = {1:'OPTIMIZED',2:'NEWLOCALS',4:'VARARGS',8:'VARKEYWORDS',16:'NESTED',32:'GENERATOR',64:'NOFREE',128:'COROUTINE',256:'ITERABLE_COROUTINE',512:'ASYNC_GENERATOR'}\ndef findlinestarts(code): return []\ndef get_instructions(x): return []\n",
+	"_random": cvmRandomShim,
+}
+
+// cvmRandomShim is a bit-exact MT19937 implementation of _random.Random (seed/random/getrandbits/state).
+const cvmRandomShim = `
+class Random:
+    def __init__(self, seed=None):
+        self._mt = [0] * 624
+        self._idx = 625
+        self.seed(seed)
+
+    def _init_genrand(self, s):
+        if not hasattr(self, '_mt'):
+            self._mt = [0] * 624
+            self._idx = 625
+        mt = self._mt
+        mt[0] = s & 0xffffffff
+        for i in range(1, 624):
+            mt[i] = (1812433253 * (mt[i - 1] ^ (mt[i - 1] >> 30)) + i) & 0xffffffff
+        self._idx = 624
+
+    def seed(self, a=None):
+        if a is None:
+            import time
+            a = int(time.time() * 1000003)
+        if not isinstance(a, int):
+            a = hash(a)
+        a = abs(a)
+        key = []
+        if a == 0:
+            key = [0]
+        while a:
+            key.append(a & 0xffffffff)
+            a >>= 32
+        self._init_genrand(19650218)
+        mt = self._mt
+        i = 1
+        j = 0
+        k = 624 if 624 > len(key) else len(key)
+        while k:
+            mt[i] = ((mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1664525)) + key[j] + j) & 0xffffffff
+            i += 1
+            j += 1
+            if i >= 624:
+                mt[0] = mt[623]
+                i = 1
+            if j >= len(key):
+                j = 0
+            k -= 1
+        k = 623
+        while k:
+            mt[i] = ((mt[i] ^ ((mt[i - 1] ^ (mt[i - 1] >> 30)) * 1566083941)) - i) & 0xffffffff
+            i += 1
+            if i >= 624:
+                mt[0] = mt[623]
+                i = 1
+            k -= 1
+        mt[0] = 0x80000000
+        self._idx = 624
+
+    def _genrand(self):
+        mt = self._mt
+        if self._idx >= 624:
+            for kk in range(624):
+                y = (mt[kk] & 0x80000000) | (mt[(kk + 1) % 624] & 0x7fffffff)
+                v = mt[(kk + 397) % 624] ^ (y >> 1)
+                if y & 1:
+                    v ^= 0x9908b0df
+                mt[kk] = v
+            self._idx = 0
+        y = mt[self._idx]
+        self._idx += 1
+        y ^= y >> 11
+        y ^= (y << 7) & 0x9d2c5680
+        y ^= (y << 15) & 0xefc60000
+        y ^= y >> 18
+        return y & 0xffffffff
+
+    def random(self):
+        a = self._genrand() >> 5
+        b = self._genrand() >> 6
+        return (a * 67108864.0 + b) * (1.0 / 9007199254740992.0)
+
+    def getrandbits(self, k):
+        if k < 0:
+            raise ValueError("number of bits must be non-negative")
+        if k == 0:
+            return 0
+        if k <= 32:
+            return self._genrand() >> (32 - k)
+        words = (k - 1) // 32 + 1
+        r = 0
+        for i in range(words):
+            w = self._genrand()
+            if k < 32:
+                w >>= 32 - k
+            r |= w << (32 * i)
+            k -= 32
+        return r
+
+    def getstate(self):
+        return tuple(self._mt) + (self._idx,)
+
+    def setstate(self, state):
+        self._mt = list(state[:624])
+        self._idx = state[624]
+`

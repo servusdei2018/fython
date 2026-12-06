@@ -1124,6 +1124,70 @@ static CvmValue set_m_isdisjoint(CvmVM *vm, const CvmValue *args, uint32_t argc,
     return cvm_from_bool(disj);
 }
 
+static CvmValue set_m_difference_update(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmSet *s = expect_set_any(vm, args, argc, true);
+    if (!s) return CVM_UNBOUND;
+    for (uint32_t i = 1; i < argc; i++) {
+        CvmValue it = cvm_get_iter(vm, args[i]);
+        if (it == CVM_UNBOUND) return CVM_UNBOUND;
+        for (;;) {
+            bool ex = false;
+            CvmValue item = cvm_iter_next(vm, it, &ex);
+            if (ex) break;
+            if (item == CVM_UNBOUND) { cvm_decref(vm, it); return CVM_UNBOUND; }
+            cvm_set_discard(vm, s, item);
+            cvm_decref(vm, item);
+        }
+        cvm_decref(vm, it);
+    }
+    return CVM_NONE;
+}
+
+static CvmValue set_m_intersection_update(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmSet *s = expect_set_any(vm, args, argc, true);
+    if (!s) return CVM_UNBOUND;
+    for (uint32_t i = 1; i < argc; i++) {
+        bool owned = false;
+        CvmSet *other = materialize_set(vm, args[i], &owned);
+        if (!other) return CVM_UNBOUND;
+        CvmList *to_del = cvm_list_new(vm, 8);
+        for (uint32_t j = 0; j < s->cap; j++) {
+            if (s->entries[j].state == 1 && !cvm_set_contains(other, s->entries[j].key)) {
+                cvm_list_append(vm, to_del, s->entries[j].key);
+            }
+        }
+        if (owned) cvm_decref(vm, cvm_from_obj(other));
+        for (uint32_t j = 0; j < to_del->len; j++) {
+            cvm_set_discard(vm, s, to_del->items[j]);
+        }
+        cvm_decref(vm, cvm_from_obj(to_del));
+    }
+    return CVM_NONE;
+}
+
+static CvmValue set_m_symdiff_update(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmSet *s = expect_set_any(vm, args, argc, true);
+    if (!s || argc != 2) return CVM_UNBOUND;
+    bool owned = false;
+    CvmSet *other = materialize_set(vm, args[1], &owned);
+    if (!other) return CVM_UNBOUND;
+    for (uint32_t j = 0; j < other->cap; j++) {
+        if (other->entries[j].state == 1) {
+            CvmValue k = other->entries[j].key;
+            if (cvm_set_contains(s, k)) {
+                cvm_set_discard(vm, s, k);
+            } else {
+                cvm_set_add(vm, s, k);
+            }
+        }
+    }
+    if (owned) cvm_decref(vm, cvm_from_obj(other));
+    return CVM_NONE;
+}
+
 static void reg_type_method(CvmVM *vm, CvmType *t, const char *name, CvmNativeFn fn) {
     CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
     CvmMethodDescr *md = cvm_method_descr_new(vm, fn, nv, t);
@@ -1161,7 +1225,10 @@ void cvm_seq_register_methods(CvmVM *vm) {
     reg_type_method(vm, vm->type_set, "union", set_m_union);
     reg_type_method(vm, vm->type_set, "intersection", set_m_intersection);
     reg_type_method(vm, vm->type_set, "difference", set_m_difference);
+    reg_type_method(vm, vm->type_set, "difference_update", set_m_difference_update);
+    reg_type_method(vm, vm->type_set, "intersection_update", set_m_intersection_update);
     reg_type_method(vm, vm->type_set, "symmetric_difference", set_m_symdiff);
+    reg_type_method(vm, vm->type_set, "symmetric_difference_update", set_m_symdiff_update);
     reg_type_method(vm, vm->type_set, "issubset", set_m_issubset);
     reg_type_method(vm, vm->type_set, "issuperset", set_m_issuperset);
     reg_type_method(vm, vm->type_set, "isdisjoint", set_m_isdisjoint);

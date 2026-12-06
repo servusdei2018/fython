@@ -1,0 +1,418 @@
+//go:build cvm && cgo
+
+#include "cvm_val.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool is_c_native_module(const CvmVM *vm, const char *name, uint32_t len) {
+    return (len == 3 && memcmp(name, "sys", 3) == 0) ||
+           (vm->go_import == NULL && len == 4 && memcmp(name, "time", 4) == 0) ||
+           (len == 8 && memcmp(name, "builtins", 8) == 0);
+}
+
+static CvmModule *ensure_builtins_module(CvmVM *vm) {
+    CvmValue nv = cvm_string_new(vm, "builtins", 8);
+    CvmValue existing = CVM_UNBOUND;
+    if (cvm_dict_get(vm->modules, nv, &existing) && cvm_is_obj(existing) &&
+        cvm_as_obj(existing)->kind == CVM_OBJ_MODULE) {
+        cvm_incref(existing);
+        cvm_decref(vm, nv);
+        return (CvmModule *)cvm_as_obj(existing);
+    }
+    CvmModule *m = cvm_module_new(vm, nv);
+    /* Point builtins.__dict__ directly at vm->builtins so mutations stay in sync. */
+    if (m->dict != NULL) {
+        cvm_decref(vm, cvm_from_obj(m->dict));
+    }
+    cvm_incref(cvm_from_obj(vm->builtins));
+    m->dict = vm->builtins;
+    cvm_dict_set(vm, vm->modules, nv, cvm_from_obj(m));
+    cvm_decref(vm, nv);
+    return m;
+}
+
+/* C-native sys.modules fast path: 0 CGO crossings on cache hits. */
+CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals) {
+    char tmp[7];
+    const char *p = NULL;
+    uint32_t l = 0;
+    if (!cvm_str_view(name, tmp, &p, &l)) {
+        cvm_set_exception(vm, "ImportError", "module name must be str");
+        return CVM_UNBOUND;
+    }
+
+    if (level == 0 && l > 0) {
+        /* 1. Fast path: exact match in vm->modules (0 CGO crossings). */
+        CvmValue cached = CVM_UNBOUND;
+        if (cvm_dict_get(vm->modules, name, &cached)) {
+            if (return_leaf) {
+                cvm_incref(cached);
+                return cached;
+            }
+            const char *dot = (const char *)memchr(p, '.', l);
+            if (dot == NULL) {
+                cvm_incref(cached);
+                return cached;
+            }
+            uint32_t top_len = (uint32_t)(dot - p);
+            CvmValue top_key = cvm_string_new(vm, p, top_len);
+            CvmValue top_mod = CVM_UNBOUND;
+            bool ok = cvm_dict_get(vm->modules, top_key, &top_mod);
+            cvm_decref(vm, top_key);
+            if (ok) {
+                cvm_incref(top_mod);
+                return top_mod;
+            }
+            cvm_incref(cached);
+            return cached;
+        }
+
+        /* 2. Built-in C-native modules (sys, time, builtins). */
+        if (is_c_native_module(vm, p, l)) {
+            if (l == 8 && memcmp(p, "builtins", 8) == 0) {
+                return cvm_from_obj(ensure_builtins_module(vm));
+            }
+            return cvm_import_name(vm, name);
+        }
+    }
+
+    /* 3. Cache miss: delegate to Go import loader (sys.path, .venv, embedded Lib/, .fyc v14, Go extensions). */
+    if (vm->go_import != NULL) {
+        CvmValue out = CVM_UNBOUND;
+        int rc = vm->go_import(vm->vm_id, name, level, return_leaf ? 1U : 0U, globals, &out);
+        if (rc != 0) {
+            if (!vm->exc_pending) {
+                cvm_set_exception(vm, "ModuleNotFoundError", "No module named");
+            }
+            return CVM_UNBOUND;
+        }
+        return out;
+    }
+
+    return cvm_import_name(vm, name);
+}
+
+CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *globals) {
+    CvmValue v = cvm_getattr(vm, mod, sym);
+    if (v != CVM_UNBOUND || !vm->exc_pending) {
+        return v;
+    }
+    if (strcmp(vm->exc_type, "AttributeError") != 0) {
+        return CVM_UNBOUND;
+    }
+    cvm_clear_exception(vm);
+
+    /* Fallback: if mod is a package (has __name__), try importing submodule "<pkg>.<sym>". */
+    CvmValue k_name = cvm_string_new(vm, "__name__", 8);
+    CvmValue mod_name = cvm_getattr(vm, mod, k_name);
+    cvm_decref(vm, k_name);
+    if (mod_name == CVM_UNBOUND) {
+        cvm_clear_exception(vm);
+        cvm_set_exception(vm, "ImportError", "cannot import name");
+        return CVM_UNBOUND;
+    }
+
+    char t1[7], t2[7];
+    const char *p1 = NULL, *p2 = NULL;
+    uint32_t l1 = 0, l2 = 0;
+    if (cvm_str_view(mod_name, t1, &p1, &l1) && cvm_str_view(sym, t2, &p2, &l2)) {
+        uint32_t full_len = l1 + 1U + l2;
+        char *buf = (char *)malloc((size_t)full_len + 1U);
+        if (!buf) abort();
+        memcpy(buf, p1, l1);
+        buf[l1] = '.';
+        memcpy(buf + l1 + 1U, p2, l2);
+        buf[full_len] = '\0';
+        CvmValue full_name = cvm_string_new(vm, buf, full_len);
+        free(buf);
+        cvm_decref(vm, mod_name);
+
+        CvmValue sub = cvm_import_name_ex(vm, full_name, 0, true, globals);
+        cvm_decref(vm, full_name);
+        if (sub != CVM_UNBOUND) {
+            return sub;
+        }
+        if (vm->exc_pending && strcmp(vm->exc_type, "ModuleNotFoundError") == 0) {
+            cvm_clear_exception(vm);
+            cvm_set_exception(vm, "ImportError", "cannot import name");
+        }
+        return CVM_UNBOUND;
+    }
+    cvm_decref(vm, mod_name);
+    cvm_set_exception(vm, "ImportError", "cannot import name");
+    return CVM_UNBOUND;
+}
+
+bool cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals) {
+    if (globals == NULL) {
+        globals = vm->globals;
+    }
+    /* Check __all__ first. */
+    CvmValue k_all = cvm_string_new(vm, "__all__", 7);
+    CvmValue all_val = cvm_getattr(vm, mod, k_all);
+    cvm_decref(vm, k_all);
+    if (all_val != CVM_UNBOUND) {
+        CvmValue it = cvm_get_iter(vm, all_val);
+        cvm_decref(vm, all_val);
+        if (it == CVM_UNBOUND) return false;
+        for (;;) {
+            bool ex = false;
+            CvmValue name = cvm_iter_next(vm, it, &ex);
+            if (ex) break;
+            if (name == CVM_UNBOUND && vm->exc_pending) {
+                cvm_decref(vm, it);
+                return false;
+            }
+            CvmValue val = cvm_getattr(vm, mod, name);
+            if (val == CVM_UNBOUND && vm->exc_pending) {
+                cvm_decref(vm, name);
+                cvm_decref(vm, it);
+                return false;
+            }
+            cvm_dict_set(vm, globals, name, val);
+            cvm_decref(vm, val);
+            cvm_decref(vm, name);
+        }
+        cvm_decref(vm, it);
+        return true;
+    }
+    if (vm->exc_pending) {
+        if (strcmp(vm->exc_type, "AttributeError") != 0) {
+            return false;
+        }
+        cvm_clear_exception(vm);
+    }
+
+    /* Otherwise copy all public (non-'_') attributes from module __dict__. */
+    if (cvm_is_obj(mod) && cvm_as_obj(mod)->kind == CVM_OBJ_MODULE) {
+        CvmDict *md = ((CvmModule *)cvm_as_obj(mod))->dict;
+        uint32_t n = cvm_dict_nentries(md);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(md, i, &k, &v)) continue;
+            char tmp[7];
+            const char *p = NULL;
+            uint32_t l = 0;
+            if (cvm_str_view(k, tmp, &p, &l) && l > 0 && p[0] == '_') {
+                continue;
+            }
+            cvm_dict_set(vm, globals, k, v);
+        }
+        return true;
+    }
+
+    /* Fallback for Go proxy modules: read __dict__. */
+    CvmValue k_dict = cvm_string_new(vm, "__dict__", 8);
+    CvmValue md_val = cvm_getattr(vm, mod, k_dict);
+    cvm_decref(vm, k_dict);
+    if (md_val == CVM_UNBOUND) return false;
+    if (cvm_is_obj(md_val) && cvm_as_obj(md_val)->kind == CVM_OBJ_DICT) {
+        CvmDict *md = (CvmDict *)cvm_as_obj(md_val);
+        uint32_t n = cvm_dict_nentries(md);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(md, i, &k, &v)) continue;
+            char tmp[7];
+            const char *p = NULL;
+            uint32_t l = 0;
+            if (cvm_str_view(k, tmp, &p, &l) && l > 0 && p[0] == '_') {
+                continue;
+            }
+            cvm_dict_set(vm, globals, k, v);
+        }
+    }
+    cvm_decref(vm, md_val);
+    return true;
+}
+
+/* --- Builtins: compile, exec, eval, __import__ --- */
+
+static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc < 3) {
+        cvm_set_exception(vm, "TypeError", "compile() requires at least 3 arguments");
+        return CVM_UNBOUND;
+    }
+    if (vm->go_compile == NULL) {
+        cvm_set_exception(vm, "RuntimeError", "compiler bridge not initialized");
+        return CVM_UNBOUND;
+    }
+    int64_t flags = 0;
+    if (argc >= 4) {
+        cvm_val_as_i64(args[3], &flags);
+    } else if (kw != NULL) {
+        CvmValue kf = cvm_string_new(vm, "flags", 5);
+        CvmValue fv = CVM_UNBOUND;
+        if (cvm_dict_get(kw, kf, &fv)) {
+            cvm_val_as_i64(fv, &flags);
+        }
+        cvm_decref(vm, kf);
+    }
+    CvmValue out = CVM_UNBOUND;
+    int rc = vm->go_compile(vm->vm_id, args[0], args[1], args[2], flags, &out);
+    if (rc != 0) {
+        if (!vm->exc_pending) {
+            cvm_set_exception(vm, "SyntaxError", "compile failed");
+        }
+        return CVM_UNBOUND;
+    }
+    return out;
+}
+
+static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, bool is_eval) {
+    if (argc < 1 || argc > 3) {
+        cvm_set_exception(vm, "TypeError", is_eval ? "eval() takes 1 to 3 arguments" : "exec() takes 1 to 3 arguments");
+        return CVM_UNBOUND;
+    }
+    CvmCodeObject *co = NULL;
+    bool owns_co = false;
+    if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_CODE) {
+        co = (CvmCodeObject *)cvm_as_obj(args[0]);
+    } else {
+        if (vm->go_compile == NULL) {
+            cvm_set_exception(vm, "RuntimeError", "compiler bridge not initialized");
+            return CVM_UNBOUND;
+        }
+        CvmValue fname = cvm_string_new(vm, "<string>", 8);
+        CvmValue mode = cvm_string_new(vm, is_eval ? "eval" : "exec", 4);
+        CvmValue code_v = CVM_UNBOUND;
+        int rc = vm->go_compile(vm->vm_id, args[0], fname, mode, 0, &code_v);
+        cvm_decref(vm, fname);
+        cvm_decref(vm, mode);
+        if (rc != 0 || code_v == CVM_UNBOUND) {
+            if (!vm->exc_pending) cvm_set_exception(vm, "SyntaxError", "compile failed");
+            return CVM_UNBOUND;
+        }
+        co = (CvmCodeObject *)cvm_as_obj(code_v);
+        owns_co = true;
+    }
+
+    CvmDict *g = (vm->fp > 0 && vm->frames[vm->fp - 1].globals != NULL)
+                     ? vm->frames[vm->fp - 1].globals
+                     : vm->globals;
+    CvmDict *l = NULL;
+    if (argc >= 2 && args[1] != CVM_NONE) {
+        if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT) {
+            g = (CvmDict *)cvm_as_obj(args[1]);
+            l = g;
+        } else {
+            if (owns_co) cvm_decref(vm, cvm_from_obj(co));
+            cvm_set_exception(vm, "TypeError", "globals must be a dict");
+            return CVM_UNBOUND;
+        }
+    }
+    if (argc >= 3 && args[2] != CVM_NONE) {
+        if (cvm_is_obj(args[2]) && cvm_as_obj(args[2])->kind == CVM_OBJ_DICT) {
+            l = (CvmDict *)cvm_as_obj(args[2]);
+        } else {
+            if (owns_co) cvm_decref(vm, cvm_from_obj(co));
+            cvm_set_exception(vm, "TypeError", "locals must be a dict");
+            return CVM_UNBOUND;
+        }
+    }
+
+    CvmValue res = cvm_exec_with_globals(vm, co, g, l);
+    if (owns_co) {
+        cvm_decref(vm, cvm_from_obj(co));
+    }
+    if (res == CVM_UNBOUND && vm->exc_pending) {
+        return CVM_UNBOUND;
+    }
+    if (!is_eval) {
+        cvm_decref(vm, res);
+        return CVM_NONE;
+    }
+    return res;
+}
+
+static CvmValue bi_exec(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    return bi_exec_or_eval(vm, args, argc, false);
+}
+
+static CvmValue bi_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    return bi_exec_or_eval(vm, args, argc, true);
+}
+
+static CvmValue bi_dunder_import(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "__import__() missing required argument 'name'");
+        return CVM_UNBOUND;
+    }
+    CvmValue name = args[0];
+    CvmDict *g = (vm->fp > 0 && vm->frames[vm->fp - 1].globals != NULL)
+                     ? vm->frames[vm->fp - 1].globals
+                     : vm->globals;
+    if (argc >= 2 && cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT) {
+        g = (CvmDict *)cvm_as_obj(args[1]);
+    }
+    bool has_fromlist = false;
+    if (argc >= 4 && args[3] != CVM_NONE && cvm_val_truthy(args[3])) {
+        has_fromlist = true;
+    }
+    uint8_t level = 0;
+    if (argc >= 5) {
+        int64_t lv = 0;
+        if (cvm_val_as_i64(args[4], &lv) && lv >= 0 && lv < 128) {
+            level = (uint8_t)lv;
+        }
+    }
+    if (kw != NULL) {
+        CvmValue k_fl = cvm_string_new(vm, "fromlist", 8);
+        CvmValue fl = CVM_UNBOUND;
+        if (cvm_dict_get(kw, k_fl, &fl) && fl != CVM_NONE && cvm_val_truthy(fl)) {
+            has_fromlist = true;
+        }
+        cvm_decref(vm, k_fl);
+        CvmValue k_lv = cvm_string_new(vm, "level", 5);
+        CvmValue lv_v = CVM_UNBOUND;
+        if (cvm_dict_get(kw, k_lv, &lv_v)) {
+            int64_t lv = 0;
+            if (cvm_val_as_i64(lv_v, &lv) && lv >= 0 && lv < 128) {
+                level = (uint8_t)lv;
+            }
+        }
+        cvm_decref(vm, k_lv);
+    }
+    return cvm_import_name_ex(vm, name, level, has_fromlist, g);
+}
+
+static CvmValue bi_build_lazy_import(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 3) {
+        cvm_set_exception(vm, "TypeError", "__build_lazy_import__ requires 3 arguments");
+        return CVM_UNBOUND;
+    }
+    int64_t lv = 0;
+    cvm_val_as_i64(args[2], &lv);
+    uint8_t level = (lv >= 0 && lv < 128) ? (uint8_t)lv : 0U;
+    char tmp[7]; const char *sp = NULL; uint32_t sl = 0;
+    bool has_sym = cvm_str_view(args[1], tmp, &sp, &sl) && sl > 0;
+    CvmDict *g = (vm->fp > 0 && vm->frames[vm->fp - 1].globals != NULL)
+                     ? vm->frames[vm->fp - 1].globals
+                     : vm->globals;
+    CvmValue mod = cvm_import_name_ex(vm, args[0], level, has_sym, g);
+    if (mod == CVM_UNBOUND && vm->exc_pending) return CVM_UNBOUND;
+    if (!has_sym) return mod;
+    CvmValue sym = cvm_import_from_ex(vm, mod, args[1], g);
+    cvm_decref(vm, mod);
+    return sym;
+}
+
+static void reg_mod_bi(CvmVM *vm, const char *name, CvmNativeFn fn) {
+    CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmBuiltinFn *b = cvm_builtin_fn_new(vm, fn, nv);
+    cvm_dict_set(vm, vm->builtins, nv, cvm_from_obj(b));
+    cvm_decref(vm, cvm_from_obj(b));
+    cvm_decref(vm, nv);
+}
+
+void cvm_module_register_builtins(CvmVM *vm) {
+    reg_mod_bi(vm, "compile", bi_compile);
+    reg_mod_bi(vm, "exec", bi_exec);
+    reg_mod_bi(vm, "eval", bi_eval);
+    reg_mod_bi(vm, "__import__", bi_dunder_import);
+    reg_mod_bi(vm, "__build_lazy_import__", bi_build_lazy_import);
+}

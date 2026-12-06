@@ -71,6 +71,9 @@ typedef enum : uint8_t {
     CVM_OBJ_METHOD_DESCR = 8,
     CVM_OBJ_BIGINT       = 9,
     CVM_OBJ_RANGE        = 10,
+    CVM_OBJ_BYTES        = 11,
+    CVM_OBJ_BYTEARRAY    = 12,
+    CVM_OBJ_MEMORYVIEW   = 13,
     /* Cycle-capable containers (preceded by 16 B CvmGCHead) */
     CVM_OBJ_TUPLE        = 16,
     CVM_OBJ_LIST         = 17,
@@ -93,6 +96,8 @@ typedef enum : uint8_t {
     CVM_OBJ_ITER         = 34,
     CVM_OBJ_EXC          = 35,
     CVM_OBJ_TRACEBACK    = 36,
+    CVM_OBJ_COROUTINE    = 37,
+    CVM_OBJ_ASYNC_GEN    = 38,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -178,6 +183,30 @@ typedef struct CvmRange {
     int64_t      stop;
     int64_t      step;
 } CvmRange;
+
+typedef struct CvmBytes {
+    CvmObjHeader hdr;
+    uint32_t     hash;
+    uint32_t     len;
+    uint8_t      data[]; /* NUL-terminated */
+} CvmBytes;
+
+typedef struct CvmByteArray {
+    CvmObjHeader hdr;
+    uint32_t     len;
+    uint32_t     cap;
+    uint8_t     *data;
+} CvmByteArray;
+
+typedef struct CvmMemoryView {
+    CvmObjHeader hdr;
+    CvmValue     owner;
+    uint8_t     *ptr;
+    int64_t      len;
+    int64_t      stride;
+    uint8_t      readonly;
+    uint8_t      released;
+} CvmMemoryView;
 
 typedef struct CvmExcEntry {
     int32_t start_ip;
@@ -378,6 +407,7 @@ enum : uint32_t {
     CVM_TPFLAG_IS_EXC          = 1U << 4,
     CVM_TPFLAG_CUSTOM_SETATTR  = 1U << 5,
     CVM_TPFLAG_CUSTOM_DELATTR  = 1U << 6,
+    CVM_TPFLAG_BUILTIN_SUBCLASS = 1U << 7,
 };
 
 enum : uint16_t {
@@ -472,6 +502,7 @@ typedef enum : uint8_t {
     CVM_ITER_REVERSED   = 9,
     CVM_ITER_MAP        = 10,
     CVM_ITER_FILTER     = 11,
+    CVM_ITER_BYTES      = 12,
 } CvmIterKind;
 
 struct CvmIter {
@@ -500,6 +531,8 @@ typedef struct CvmFunc {
     CvmDict       *kwdefaults;
     CvmTuple      *closure;
     CvmTuple      *direct_captures;
+    CvmDict       *attrs; /* lazy function __dict__ for decorators/wraps */
+    CvmValue       globals_obj; /* optional dict-subclass globals (e.g. annotationlib _StringifierDict) */
 } CvmFunc;
 
 struct CvmException {
@@ -589,6 +622,7 @@ struct CvmInstance {
     CvmShape    *shape;
     CvmValue    *slots;
     CvmDict     *dict;       /* lazy __dict__ */
+    CvmValue     base_val;   /* underlying builtin value for builtin subclasses (CVM_UNBOUND if none) */
     uint16_t     slot_cap;
     uint16_t     inline_cap; /* 0..CVM_INSTANCE_MAX_INLINE_SLOTS */
     uint32_t     inst_flags;
@@ -636,8 +670,8 @@ typedef struct CvmModule {
 enum {
     CVM_SLAB_NUM_CLASSES = 10,
     CVM_GC_NUM_GENS      = 3,
-    CVM_MAX_FRAMES       = 128,
-    CVM_STACK_CAP        = 8192,
+    CVM_MAX_FRAMES       = 512,
+    CVM_STACK_CAP        = 32768,
 };
 
 typedef struct CvmSlabChunk {
@@ -670,7 +704,9 @@ typedef struct CvmCallFrame {
     CvmValue            *locals;
     const CvmValue      *consts;
     CvmDict             *globals;
-    CvmDict             *locals_dict; /* non-NULL during class body execution */
+    CvmDict             *locals_dict;    /* non-NULL during class body execution */
+    CvmValue             locals_mapping; /* non-UNBOUND if class namespace is a custom dict subclass */
+    CvmValue             globals_obj;    /* non-UNBOUND if globals is a custom dict subclass */
     CvmValue            *ret_slot;
     CvmValue            *cells;
     CvmGenerator        *active_gen;
@@ -680,15 +716,62 @@ typedef struct CvmCallFrame {
     uint8_t              cells_owned;
 } CvmCallFrame;
 
-/* Go callback invoked by C when calling a CvmGoProxy. Returns 0 on success, -1 on exception. */
+/* Go callback invoked by C when calling a legacy GoCallable proxy. Returns 0 on success, -1 on exception. */
 typedef int (*CvmGoInvokeFn)(uint64_t vm_id, uint64_t handle_id,
                              const CvmValue *args, uint32_t argc, CvmValue *out_res);
+
+/* Protocol operations forwarded across the C -> Go boundary for CVM_OBJ_GO_PROXY. */
+typedef enum : uint8_t {
+    CVM_PROXY_GETATTR    = 1,
+    CVM_PROXY_SETATTR    = 2,
+    CVM_PROXY_DELATTR    = 3,
+    CVM_PROXY_CALL       = 4,
+    CVM_PROXY_ITER       = 5,
+    CVM_PROXY_ITERNEXT   = 6,
+    CVM_PROXY_GETITEM    = 7,
+    CVM_PROXY_SETITEM    = 8,
+    CVM_PROXY_DELITEM    = 9,
+    CVM_PROXY_LEN        = 10,
+    CVM_PROXY_BOOL       = 11,
+    CVM_PROXY_RICHCMP    = 12,
+    CVM_PROXY_REPR       = 13,
+    CVM_PROXY_STR        = 14,
+    CVM_PROXY_CONTAINS   = 15,
+    CVM_PROXY_ISINSTANCE = 16,
+    CVM_PROXY_HASH       = 17,
+    CVM_PROXY_BINARY_OP  = 18,
+} CvmProxyOp;
+
+/* Return codes for CvmGoProxyOpFn:
+ *   0 = success (*out_res is owned CvmValue)
+ *   1 = iterator exhausted (for CVM_PROXY_ITERNEXT) or NotImplemented (for binary/richcmp)
+ *  -1 = exception pending on vm
+ */
+typedef int (*CvmGoProxyOpFn)(uint64_t vm_id, uint64_t handle_id, uint8_t op,
+                              uint8_t sub_op, CvmValue arg1, CvmValue arg2,
+                              const CvmValue *args, uint32_t argc, CvmDict *kwargs,
+                              CvmValue *out_res);
+
+typedef int (*CvmGoImportFn)(uint64_t vm_id, CvmValue name, uint8_t level,
+                             uint8_t return_leaf, CvmDict *globals, CvmValue *out_mod);
+
+typedef int (*CvmGoCompileFn)(uint64_t vm_id, CvmValue source, CvmValue filename,
+                              CvmValue mode, int64_t flags, CvmValue *out_code);
+
+/* Proxy flags stored in CvmGoProxy.proxy_flags */
+enum : uint32_t {
+    CVM_PROXY_FLAG_LEGACY_FN = 0U,
+    CVM_PROXY_FLAG_VAL       = 1U << 0,
+};
 
 struct CvmVM {
     CvmSlabAlloc       alloc;
     CvmGCState         gc;
     uint64_t           vm_id;
     CvmGoInvokeFn      go_invoke;
+    CvmGoProxyOpFn     go_proxy_op;
+    CvmGoImportFn      go_import;
+    CvmGoCompileFn     go_compile;
     CvmDict           *globals;
     CvmDict           *builtins;
     volatile uint32_t  eval_breaker;
@@ -722,6 +805,18 @@ struct CvmVM {
     CvmType           *type_dict_view;
     CvmType           *type_iter;
     CvmType           *type_module;
+    CvmType           *type_bytes;
+    CvmType           *type_bytearray;
+    CvmType           *type_memoryview;
+    CvmType           *type_coroutine;
+    CvmType           *type_async_gen;
+    CvmType           *type_property;
+    CvmType           *type_staticmethod;
+    CvmType           *type_classmethod;
+    CvmType           *type_union;
+    CvmType           *type_generic_alias;
+    CvmType           *type_bound_method;
+    CvmType           *type_cell;
 
     /* Loaded module cache (sys, time, etc.) */
     CvmDict           *modules;
@@ -748,6 +843,25 @@ struct CvmVM {
     CvmType           *type_os_error;
     CvmType           *type_generator_exit;
     CvmType           *type_traceback;
+    CvmType           *type_import_error;
+    CvmType           *type_module_not_found_error;
+    CvmType           *type_syntax_error;
+    CvmType           *type_system_exit;
+    CvmType           *type_keyboard_interrupt;
+    CvmType           *type_eof_error;
+    CvmType           *type_memory_error;
+    CvmType           *type_unicode_error;
+    CvmType           *type_unicode_decode_error;
+    CvmType           *type_unicode_encode_error;
+    CvmType           *type_file_not_found_error;
+    CvmType           *type_permission_error;
+    CvmType           *type_timeout_error;
+    CvmType           *type_stop_async_iteration;
+    CvmType           *type_warning;
+    CvmType           *type_deprecation_warning;
+    CvmType           *type_user_warning;
+    CvmType           *type_runtime_warning;
+    CvmType           *type_future_warning;
 
     /* Pooled generator frame_buf freelist */
     CvmGenBufNode     *gen_buf_pool;
@@ -879,6 +993,7 @@ bool         cvm_dict_equal(CvmDict *a, CvmDict *b);
 void         cvm_dict_dealloc(CvmVM *vm, CvmDict *d);
 uint32_t     cvm_dict_nentries(const CvmDict *d);
 bool         cvm_dict_entry_at_idx(const CvmDict *d, uint32_t idx, CvmValue *out_k, CvmValue *out_v);
+bool         cvm_dict_update_val(CvmVM *vm, CvmDict *d, CvmValue other);
 CvmDictView *cvm_dict_view_new(CvmVM *vm, CvmDict *d, uint16_t kind);
 void         cvm_dict_register_methods(CvmVM *vm);
 
@@ -948,6 +1063,27 @@ uint32_t     cvm_frozenset_hash(CvmSet *s);
 void         cvm_set_dealloc(CvmVM *vm, CvmSet *s);
 void         cvm_seq_register_methods(CvmVM *vm);
 
+/* Bytes, ByteArray & Zero-Copy MemoryView API (cvm_bytes.c) */
+CvmBytes      *cvm_bytes_new(CvmVM *vm, const uint8_t *data, uint32_t len);
+CvmByteArray  *cvm_bytearray_new(CvmVM *vm, const uint8_t *data, uint32_t len);
+CvmMemoryView *cvm_memoryview_new(CvmVM *vm, CvmValue owner);
+CvmMemoryView *cvm_memoryview_slice(CvmVM *vm, CvmMemoryView *mv, CvmValue start, CvmValue stop, CvmValue step);
+CvmValue       cvm_bytes_concat(CvmVM *vm, const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen, bool as_ba);
+CvmValue       cvm_bytes_repeat(CvmVM *vm, const uint8_t *a, uint32_t alen, int64_t n, bool as_ba);
+CvmValue       cvm_bytes_slice(CvmVM *vm, const uint8_t *a, uint32_t alen, CvmValue start, CvmValue stop, CvmValue step, bool as_ba);
+CvmValue       cvm_bytes_decode_val(CvmVM *vm, const uint8_t *data, uint32_t len, const char *encoding);
+bool           cvm_bytes_view(CvmValue v, const uint8_t **out_ptr, uint32_t *out_len);
+uint32_t       cvm_bytes_hash(CvmBytes *b);
+int            cvm_bytes_cmp(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen);
+void           cvm_bytes_dealloc(CvmVM *vm, CvmObjHeader *h);
+void           cvm_bytes_register_methods(CvmVM *vm);
+
+/* Coroutine & Async Generator API (cvm_async.c) */
+CvmGenerator  *cvm_coro_new(CvmVM *vm, CvmFunc *fn, const CvmValue *bound_locals,
+                            CvmValue *cells, uint16_t num_cells, bool is_async_gen);
+CvmValue       cvm_coro_run_sync(CvmVM *vm, CvmGenerator *coro);
+void           cvm_async_register_methods(CvmVM *vm);
+
 /* Native Iterators, Builtins & Stdlib Modules API (cvm_builtins.c) */
 CvmRange    *cvm_range_new(CvmVM *vm, int64_t start, int64_t stop, int64_t step);
 int64_t      cvm_range_len(const CvmRange *r);
@@ -957,6 +1093,11 @@ int64_t      cvm_val_len(CvmVM *vm, CvmValue obj);
 bool         cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err);
 CvmValue     cvm_import_name(CvmVM *vm, CvmValue name);
 CvmValue     cvm_import_from(CvmVM *vm, CvmValue mod, CvmValue sym);
+CvmValue     cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals);
+CvmValue     cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *globals);
+bool         cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals);
+void         cvm_module_register_builtins(CvmVM *vm);
+CvmValue     cvm_exec_with_globals(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmDict *locals_dict);
 void         cvm_builtins_init(CvmVM *vm);
 void         cvm_builtins_destroy(CvmVM *vm);
 
@@ -1013,6 +1154,7 @@ CvmValue         cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint
 /* Re-entrant VM call helpers (cvm_vm.c) */
 CvmValue         cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
 CvmValue         cvm_call_func_sync(CvmVM *vm, CvmFunc *fn, const CvmValue *args, uint32_t argc, CvmDict *locals_dict);
+CvmValue         cvm_call_func_sync_ns(CvmVM *vm, CvmFunc *fn, CvmDict *locals_dict, CvmValue locals_mapping);
 
 uint32_t  cvm_val_hash(CvmValue v);
 bool      cvm_val_equal(CvmValue a, CvmValue b);
@@ -1092,12 +1234,39 @@ CvmValue      cvm_gen_resume_dispatch(CvmVM *vm, CvmGenerator *gen, CvmValue sen
 CVM_COLD_HELPER bool cvm_bind_args(CvmVM *vm, CvmFunc *fn, const CvmValue *pos_args, uint32_t npos,
                                    CvmDict *kwargs, CvmValue *out_locals);
 
-/* FFI & Exception API */
+/* FFI, Go-Proxy Bridge & Exception API */
 CvmValue cvm_go_proxy_new(CvmVM *vm, uint64_t handle_id, uint32_t proxy_flags);
 void     cvm_push_dead_go_handle(CvmVM *vm, uint64_t handle_id);
 uint32_t cvm_drain_dead_go_handles(CvmVM *vm, uint64_t *out, uint32_t cap);
 void     cvm_set_exception(CvmVM *vm, const char *exc_type, const char *msg);
 void     cvm_clear_exception(CvmVM *vm);
+void     cvm_vm_set_bridge_hooks(CvmVM *vm, CvmGoProxyOpFn proxy_op,
+                                 CvmGoImportFn import_fn, CvmGoCompileFn compile_fn);
+
+/* Go-Proxy Protocol Forwarding API (cvm_bridge.c) */
+CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue name);
+CVM_COLD_HELPER bool     cvm_proxy_setattr(CvmVM *vm, CvmGoProxy *p, CvmValue name, CvmValue val);
+CVM_COLD_HELPER bool     cvm_proxy_delattr(CvmVM *vm, CvmGoProxy *p, CvmValue name);
+CVM_COLD_HELPER CvmValue cvm_proxy_call(CvmVM *vm, CvmGoProxy *p, const CvmValue *args,
+                                        uint32_t argc, CvmDict *kwargs);
+CVM_COLD_HELPER CvmValue cvm_proxy_iter(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER CvmValue cvm_proxy_iternext(CvmVM *vm, CvmGoProxy *p, bool *exhausted);
+CVM_COLD_HELPER CvmValue cvm_proxy_getitem(CvmVM *vm, CvmGoProxy *p, CvmValue key);
+CVM_COLD_HELPER bool     cvm_proxy_setitem(CvmVM *vm, CvmGoProxy *p, CvmValue key, CvmValue val);
+CVM_COLD_HELPER bool     cvm_proxy_delitem(CvmVM *vm, CvmGoProxy *p, CvmValue key);
+CVM_COLD_HELPER int64_t  cvm_proxy_len(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER bool     cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
+                                           uint8_t cmp_op, bool a_is_proxy);
+CVM_COLD_HELPER CvmValue cvm_proxy_repr(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER CvmValue cvm_proxy_str(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER bool     cvm_proxy_contains(CvmVM *vm, CvmGoProxy *p, CvmValue item, bool *err);
+CVM_COLD_HELPER int      cvm_proxy_isinstance(CvmVM *vm, CvmValue obj, CvmValue cls);
+CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER CvmValue cvm_proxy_binary_op(CvmVM *vm, CvmValue a, CvmValue b,
+                                             uint8_t bin_op, bool a_is_proxy);
+CvmValue cvm_call_value_from_go(CvmVM *vm, CvmValue callable, const CvmValue *args,
+                                uint32_t argc, CvmDict *kwargs);
 
 /* VM lifecycle */
 void     cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke);

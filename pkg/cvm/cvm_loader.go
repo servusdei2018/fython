@@ -10,6 +10,10 @@ static void cvm_tuple_set_item(CvmTuple *t, uint16_t idx, CvmValue v) {
     cvm_incref(v);
     t->items[idx] = v;
 }
+
+static CvmValue cvm_bytes_new_from_ptr(CvmVM *vm, const void *ptr, uint32_t len) {
+    return cvm_from_obj(cvm_bytes_new(vm, (const uint8_t *)ptr, len));
+}
 */
 import "C"
 
@@ -159,6 +163,8 @@ var (
 	_ [vm.OP_IMPORT_NAME - C.CVM_OP_IMPORT_NAME]byte
 	_ [C.CVM_OP_IMPORT_FROM - vm.OP_IMPORT_FROM]byte
 	_ [vm.OP_IMPORT_FROM - C.CVM_OP_IMPORT_FROM]byte
+	_ [C.CVM_OP_IMPORT_STAR - vm.OP_IMPORT_STAR]byte
+	_ [vm.OP_IMPORT_STAR - C.CVM_OP_IMPORT_STAR]byte
 	_ [C.CVM_OP_FORMAT_VALUE - vm.OP_FORMAT_VALUE]byte
 	_ [vm.OP_FORMAT_VALUE - C.CVM_OP_FORMAT_VALUE]byte
 	_ [C.CVM_OP_BUILD_STRING - vm.OP_BUILD_STRING]byte
@@ -189,6 +195,8 @@ var (
 	_ [vm.OP_LIST_TO_TUPLE - C.CVM_OP_LIST_TO_TUPLE]byte
 	_ [C.CVM_OP_LIST_TO_SET - vm.OP_LIST_TO_SET]byte
 	_ [vm.OP_LIST_TO_SET - C.CVM_OP_LIST_TO_SET]byte
+	_ [C.CVM_OP_BUILD_TEMPLATE - vm.OP_BUILD_TEMPLATE]byte
+	_ [vm.OP_BUILD_TEMPLATE - C.CVM_OP_BUILD_TEMPLATE]byte
 	_ [C.CVM_OP_UNARY_POSITIVE - vm.OP_UNARY_POSITIVE]byte
 	_ [vm.OP_UNARY_POSITIVE - C.CVM_OP_UNARY_POSITIVE]byte
 	_ [C.CVM_OP_BINARY_SLICE - vm.OP_BINARY_SLICE]byte
@@ -257,6 +265,28 @@ var (
 	_ [vm.OP_CALL_TYPE_INIT - C.CVM_OP_CALL_TYPE_INIT]byte
 	_ [C.CVM_OP_CALL_FUNCTION_EX - vm.OP_CALL_FUNCTION_EX]byte
 	_ [vm.OP_CALL_FUNCTION_EX - C.CVM_OP_CALL_FUNCTION_EX]byte
+	_ [C.CVM_OP_GET_AWAITABLE - vm.OP_GET_AWAITABLE]byte
+	_ [vm.OP_GET_AWAITABLE - C.CVM_OP_GET_AWAITABLE]byte
+	_ [C.CVM_OP_AWAIT - vm.OP_AWAIT]byte
+	_ [vm.OP_AWAIT - C.CVM_OP_AWAIT]byte
+	_ [C.CVM_OP_MATCH_SEQUENCE - vm.OP_MATCH_SEQUENCE]byte
+	_ [vm.OP_MATCH_SEQUENCE - C.CVM_OP_MATCH_SEQUENCE]byte
+	_ [C.CVM_OP_MATCH_MAPPING - vm.OP_MATCH_MAPPING]byte
+	_ [vm.OP_MATCH_MAPPING - C.CVM_OP_MATCH_MAPPING]byte
+	_ [C.CVM_OP_MATCH_KEYS - vm.OP_MATCH_KEYS]byte
+	_ [vm.OP_MATCH_KEYS - C.CVM_OP_MATCH_KEYS]byte
+	_ [C.CVM_OP_MATCH_CLASS - vm.OP_MATCH_CLASS]byte
+	_ [vm.OP_MATCH_CLASS - C.CVM_OP_MATCH_CLASS]byte
+	_ [C.CVM_OP_BINARY_MATMUL - vm.OP_BINARY_MATMUL]byte
+	_ [vm.OP_BINARY_MATMUL - C.CVM_OP_BINARY_MATMUL]byte
+	_ [C.CVM_OP_CHECK_EXC_MATCH_STAR - vm.OP_CHECK_EXC_MATCH_STAR]byte
+	_ [vm.OP_CHECK_EXC_MATCH_STAR - C.CVM_OP_CHECK_EXC_MATCH_STAR]byte
+	_ [C.CVM_OP_PRINT_EXPR - vm.OP_PRINT_EXPR]byte
+	_ [vm.OP_PRINT_EXPR - C.CVM_OP_PRINT_EXPR]byte
+	_ [C.CVM_OP_GET_AITER - vm.OP_GET_AITER]byte
+	_ [vm.OP_GET_AITER - C.CVM_OP_GET_AITER]byte
+	_ [C.CVM_OP_GET_ANEXT - vm.OP_GET_ANEXT]byte
+	_ [vm.OP_GET_ANEXT - C.CVM_OP_GET_ANEXT]byte
 
 	_ [C.CVM_CMP_LT - vm.CMP_LT]byte
 	_ [vm.CMP_LT - C.CVM_CMP_LT]byte
@@ -478,6 +508,32 @@ func (v *VM) lowerConstVal(c val.Value) (C.CvmValue, error) {
 		return C.cvm_float_new(v.cvm, C.double(c.AsFloat64())), nil
 	case val.KindInlineStr, val.KindString:
 		return v.newCvmString(c.AsString()), nil
+	case val.KindBytes:
+		bs := c.AsBytes().Data
+		var ptr unsafe.Pointer
+		if len(bs) > 0 {
+			ptr = unsafe.Pointer(&bs[0])
+		}
+		return C.cvm_bytes_new_from_ptr(v.cvm, ptr, C.uint32_t(len(bs))), nil
+	case val.KindSet:
+		gs := c.AsSet()
+		cs := C.cvm_set_new(v.cvm, C.uint32_t(gs.Len()+4), C.bool(c.IsFrozenSet()))
+		var convErr error
+		gs.ForEach(func(item val.Value) bool {
+			cv, err := v.lowerConstVal(item)
+			if err != nil {
+				convErr = err
+				return false
+			}
+			C.cvm_set_add(v.cvm, cs, cv)
+			C.cvm_decref(v.cvm, cv)
+			return true
+		})
+		if convErr != nil {
+			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cs)))
+			return 0, convErr
+		}
+		return C.cvm_from_obj(unsafe.Pointer(cs)), nil
 	case val.KindNotImplemented:
 		return C.CvmValue(C.CVM_NOT_IMPL), nil
 	case val.KindEllipsis:

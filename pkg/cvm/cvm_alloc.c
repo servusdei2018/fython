@@ -74,6 +74,15 @@ CVM_COLD_HELPER void *cvm_slab_refill_cls(CvmSlabAlloc *a, uint8_t cls) {
 }
 
 void *cvm_raw_alloc(CvmSlabAlloc *a, size_t total_bytes, uint8_t *out_cls) {
+#ifdef CVM_ASAN_MALLOC
+    (void)slab_class_for_size;
+    *out_cls = CVM_CLS_MALLOC;
+    void *p = malloc(total_bytes);
+    if (p == NULL) abort();
+    a->live_objects++;
+    a->live_bytes += total_bytes;
+    return p;
+#else
     uint8_t cls = slab_class_for_size(total_bytes);
     *out_cls = cls;
     if (CVM_LIKELY(cls < CVM_SLAB_NUM_CLASSES)) {
@@ -93,6 +102,7 @@ void *cvm_raw_alloc(CvmSlabAlloc *a, size_t total_bytes, uint8_t *out_cls) {
     a->live_objects++;
     a->live_bytes += total_bytes;
     return p;
+#endif
 }
 
 void cvm_raw_free(CvmSlabAlloc *a, void *ptr, uint8_t cls, size_t total_bytes) {
@@ -122,6 +132,9 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_BIGINT:
         return sizeof(CvmBigInt) + (size_t)((const CvmBigInt *)h)->len * sizeof(uint32_t);
     case CVM_OBJ_RANGE:        return sizeof(CvmRange);
+    case CVM_OBJ_BYTES:        return sizeof(CvmBytes) + (size_t)((const CvmBytes *)h)->len + 1U;
+    case CVM_OBJ_BYTEARRAY:    return sizeof(CvmByteArray);
+    case CVM_OBJ_MEMORYVIEW:   return sizeof(CvmMemoryView);
     case CVM_OBJ_TUPLE:        return gc_pad + sizeof(CvmTuple) + (size_t)h->aux * sizeof(CvmValue);
     case CVM_OBJ_LIST:         return gc_pad + sizeof(CvmList);
     case CVM_OBJ_DICT:         return gc_pad + sizeof(CvmDict);
@@ -131,7 +144,9 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_SLICE:        return gc_pad + sizeof(CvmSlice);
     case CVM_OBJ_ITER:         return gc_pad + sizeof(CvmIter);
     case CVM_OBJ_FUNC:         return gc_pad + sizeof(CvmFunc);
-    case CVM_OBJ_GEN:          return gc_pad + sizeof(CvmGenerator);
+    case CVM_OBJ_GEN:
+    case CVM_OBJ_COROUTINE:
+    case CVM_OBJ_ASYNC_GEN:    return gc_pad + sizeof(CvmGenerator);
     case CVM_OBJ_CELL:         return gc_pad + sizeof(CvmCell);
     case CVM_OBJ_TYPE:         return gc_pad + sizeof(CvmType);
     case CVM_OBJ_INSTANCE:
@@ -164,6 +179,11 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     case CVM_OBJ_STRING:
     case CVM_OBJ_BIGINT:
     case CVM_OBJ_RANGE:
+    case CVM_OBJ_BYTES:
+        break;
+    case CVM_OBJ_BYTEARRAY:
+    case CVM_OBJ_MEMORYVIEW:
+        cvm_bytes_dealloc(vm, h);
         break;
     case CVM_OBJ_CODE:
         cvm_code_dealloc(vm, (CvmCodeObject *)h);
@@ -248,10 +268,18 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         if (fn->direct_captures != NULL) {
             cvm_decref(vm, cvm_from_obj(fn->direct_captures));
         }
+        if (fn->attrs != NULL) {
+            cvm_decref(vm, cvm_from_obj(fn->attrs));
+        }
+        if (fn->globals_obj != CVM_UNBOUND) {
+            cvm_decref(vm, fn->globals_obj);
+        }
         cvm_decref(vm, fn->name);
         break;
     }
     case CVM_OBJ_GEN:
+    case CVM_OBJ_COROUTINE:
+    case CVM_OBJ_ASYNC_GEN:
         cvm_gen_dealloc(vm, (CvmGenerator *)h);
         break;
     case CVM_OBJ_CELL: {
@@ -376,6 +404,12 @@ bool cvm_val_as_i64(CvmValue v, int64_t *out) {
         }
         if (h->kind == CVM_OBJ_BIGINT) {
             return cvm_bigint_to_i64((const CvmBigInt *)h, out);
+        }
+        if (h->kind == CVM_OBJ_INSTANCE) {
+            const CvmInstance *inst = (const CvmInstance *)h;
+            if (inst->base_val != CVM_UNBOUND) {
+                return cvm_val_as_i64(inst->base_val, out);
+            }
         }
     }
     return false;
@@ -525,6 +559,15 @@ uint32_t cvm_val_hash(CvmValue v) {
     if (h->kind == CVM_OBJ_STRING) {
         return ((const CvmString *)h)->hash;
     }
+    if (h->kind == CVM_OBJ_BYTES) {
+        return cvm_bytes_hash((CvmBytes *)h);
+    }
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        const CvmInstance *inst = (const CvmInstance *)h;
+        if (inst->base_val != CVM_UNBOUND) {
+            return cvm_val_hash(inst->base_val);
+        }
+    }
     if (h->kind == CVM_OBJ_INT64) {
         uint64_t x = (uint64_t)((const CvmInt64 *)h)->val;
         x ^= x >> 33;
@@ -586,6 +629,17 @@ bool cvm_val_equal(CvmValue a, CvmValue b) {
         if (ha->kind == CVM_OBJ_FLOAT && hb->kind == CVM_OBJ_FLOAT) {
             return ((const CvmFloat *)ha)->val == ((const CvmFloat *)hb)->val;
         }
+        const uint8_t *ba = NULL, *bb = NULL;
+        uint32_t bla = 0, blb = 0;
+        if (cvm_bytes_view(a, &ba, &bla) && cvm_bytes_view(b, &bb, &blb)) {
+            return bla == blb && (bla == 0 || memcmp(ba, bb, bla) == 0);
+        }
+        if (ha->kind == CVM_OBJ_INSTANCE && ((const CvmInstance *)ha)->base_val != CVM_UNBOUND) {
+            return cvm_val_equal(((const CvmInstance *)ha)->base_val, b);
+        }
+        if (hb->kind == CVM_OBJ_INSTANCE && ((const CvmInstance *)hb)->base_val != CVM_UNBOUND) {
+            return cvm_val_equal(a, ((const CvmInstance *)hb)->base_val);
+        }
         if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t1 = (const CvmTuple *)ha;
             const CvmTuple *t2 = (const CvmTuple *)hb;
@@ -633,7 +687,15 @@ bool cvm_val_truthy(CvmValue v) {
     case CVM_OBJ_INT64:     return ((const CvmInt64 *)h)->val != 0;
     case CVM_OBJ_BIGINT:    return ((const CvmBigInt *)h)->len != 0;
     case CVM_OBJ_FLOAT:     return ((const CvmFloat *)h)->val != 0.0;
-    case CVM_OBJ_STRING:    return ((const CvmString *)h)->len != 0;
+    case CVM_OBJ_STRING:     return ((const CvmString *)h)->len != 0;
+    case CVM_OBJ_BYTES:      return ((const CvmBytes *)h)->len != 0;
+    case CVM_OBJ_BYTEARRAY:  return ((const CvmByteArray *)h)->len != 0;
+    case CVM_OBJ_MEMORYVIEW: return ((const CvmMemoryView *)h)->len != 0;
+    case CVM_OBJ_INSTANCE:
+        if (((const CvmInstance *)h)->base_val != CVM_UNBOUND) {
+            return cvm_val_truthy(((const CvmInstance *)h)->base_val);
+        }
+        return true;
     case CVM_OBJ_TUPLE:     return h->aux != 0;
     case CVM_OBJ_LIST:      return ((const CvmList *)h)->len != 0;
     case CVM_OBJ_DICT:      return ((const CvmDict *)h)->count != 0;
@@ -676,6 +738,8 @@ CvmFunc *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmVa
     fn->kwdefaults = kwdefaults;
     fn->closure = closure;
     fn->direct_captures = direct_captures;
+    fn->attrs = NULL;
+    fn->globals_obj = CVM_UNBOUND;
     if (code != NULL) cvm_incref(cvm_from_obj(code));
     if (globals != NULL) cvm_incref(cvm_from_obj(globals));
     if (defaults != NULL) cvm_incref(cvm_from_obj(defaults));

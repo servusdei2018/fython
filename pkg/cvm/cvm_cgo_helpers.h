@@ -1,0 +1,178 @@
+#ifndef CVM_CGO_HELPERS_H
+#define CVM_CGO_HELPERS_H
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "cvm_vm.h"
+
+static inline uint64_t cvm_current_tid(void) {
+    return (uint64_t)(uintptr_t)pthread_self();
+}
+
+static inline CvmValue cvm_val_none(void)     { return CVM_NONE; }
+static inline CvmValue cvm_val_false(void)    { return CVM_FALSE; }
+static inline CvmValue cvm_val_true(void)     { return CVM_TRUE; }
+static inline CvmValue cvm_val_not_impl(void) { return CVM_NOT_IMPL; }
+static inline CvmValue cvm_val_ellipsis(void) { return CVM_ELLIPSIS; }
+static inline CvmValue cvm_val_unbound(void)  { return CVM_UNBOUND; }
+
+static inline int cvm_val_kind_go(CvmValue v) {
+    if (cvm_is_smi(v))  return 100;
+    if (cvm_is_sstr(v)) return 101;
+    if (cvm_is_imm(v)) {
+        if (v == CVM_NONE)     return 102;
+        if (v == CVM_FALSE)    return 103;
+        if (v == CVM_TRUE)     return 104;
+        if (v == CVM_NOT_IMPL) return 105;
+        if (v == CVM_ELLIPSIS) return 106;
+        return 107;
+    }
+    return (int)cvm_as_obj(v)->kind;
+}
+
+static inline double cvm_float_val(CvmValue v) {
+    return ((const CvmFloat *)cvm_as_obj(v))->val;
+}
+
+static inline uint32_t cvm_str_extract(CvmValue v, char *buf, uint32_t cap) {
+    if (cvm_is_sstr(v)) {
+        char tmp[7];
+        cvm_sstr_bytes(v, tmp);
+        uint32_t n = cvm_sstr_len(v);
+        if (n > cap) n = cap;
+        if (n > 0) memcpy(buf, tmp, n);
+        return n;
+    }
+    const CvmString *ps = (const CvmString *)cvm_as_obj(v);
+    uint32_t n = ps->len;
+    if (n > cap) n = cap;
+    if (n > 0) memcpy(buf, ps->data, n);
+    return ps->len;
+}
+
+static inline uint32_t cvm_tuple_len(CvmValue v) {
+    return (uint32_t)cvm_as_obj(v)->aux;
+}
+
+static inline CvmValue cvm_tuple_item(CvmValue v, uint32_t idx) {
+    return ((const CvmTuple *)cvm_as_obj(v))->items[idx];
+}
+
+static inline uint32_t cvm_list_len(CvmValue v) {
+    return ((const CvmList *)cvm_as_obj(v))->len;
+}
+
+static inline CvmValue cvm_list_item(CvmValue v, uint32_t idx) {
+    return ((const CvmList *)cvm_as_obj(v))->items[idx];
+}
+
+static inline uint32_t cvm_dict_cap(CvmValue v) {
+    return cvm_dict_nentries((const CvmDict *)cvm_as_obj(v));
+}
+
+static inline int cvm_dict_entry_at(CvmValue v, uint32_t idx, CvmValue *out_k, CvmValue *out_v) {
+    return cvm_dict_entry_at_idx((const CvmDict *)cvm_as_obj(v), idx, out_k, out_v) ? 1 : 0;
+}
+
+static inline int cvm_bigint_extract_i64(CvmValue v, int64_t *out) {
+    return cvm_bigint_to_i64((const CvmBigInt *)cvm_as_obj(v), out) ? 1 : 0;
+}
+
+static inline uint32_t cvm_bigint_limbs_len(CvmValue v) {
+    return ((const CvmBigInt *)cvm_as_obj(v))->len;
+}
+
+static inline uint32_t cvm_bigint_limb_at(CvmValue v, uint32_t idx) {
+    return ((const CvmBigInt *)cvm_as_obj(v))->limbs[idx];
+}
+
+static inline int cvm_bigint_is_neg(CvmValue v) {
+    return ((const CvmBigInt *)cvm_as_obj(v))->hdr.aux != 0 ? 1 : 0;
+}
+
+static inline CvmValue cvm_arg_at(const CvmValue *args, uint32_t idx) {
+    return args[idx];
+}
+
+static inline void cvm_set_global_c(CvmVM *vm, const char *name, uint32_t name_len, CvmValue val) {
+    CvmValue k = cvm_string_new(vm, name, name_len);
+    cvm_dict_set(vm, vm->globals, k, val);
+    cvm_decref(vm, k);
+}
+
+static inline void cvm_set_builtin_c(CvmVM *vm, const char *name, uint32_t name_len, CvmValue val) {
+    CvmValue k = cvm_string_new(vm, name, name_len);
+    cvm_dict_set(vm, vm->builtins, k, val);
+    cvm_decref(vm, k);
+}
+
+static inline CvmValue cvm_get_global_c(CvmVM *vm, const char *name, uint32_t name_len, int *found) {
+    CvmValue k = cvm_string_new(vm, name, name_len);
+    CvmValue out = CVM_UNBOUND;
+    *found = cvm_dict_get(vm->globals, k, &out) ? 1 : 0;
+    if (*found) {
+        cvm_incref(out);
+    }
+    cvm_decref(vm, k);
+    return out;
+}
+
+static inline int cvm_vm_has_exc(const CvmVM *vm) {
+    return vm->exc_pending ? 1 : 0;
+}
+
+static inline void cvm_exc_top_frame(const CvmVM *vm, char *buf, uint32_t cap) {
+    if (cap == 0) return;
+    buf[0] = '\0';
+    if (vm->exc_val == CVM_UNBOUND || !cvm_is_obj(vm->exc_val) ||
+        cvm_as_obj(vm->exc_val)->kind != CVM_OBJ_EXC) {
+        return;
+    }
+    const CvmException *exc = (const CvmException *)cvm_as_obj(vm->exc_val);
+    CvmValue tbv = exc->tb;
+    /* Walk to deepest frame (closest to raise site). */
+    const CvmTraceback *last = NULL;
+    int guard = 0;
+    while (cvm_is_obj(tbv) && cvm_as_obj(tbv)->kind == CVM_OBJ_TRACEBACK && guard++ < 64) {
+        last = (const CvmTraceback *)cvm_as_obj(tbv);
+        tbv = last->tb_next;
+    }
+    if (last == NULL) return;
+    char ft[7], nt[7];
+    const char *fp = "?"; uint32_t fl = 1;
+    const char *np = "?"; uint32_t nl = 1;
+    cvm_str_view(last->tb_filename, ft, &fp, &fl);
+    cvm_str_view(last->tb_funcname, nt, &np, &nl);
+    snprintf(buf, cap, " at %.*s:%u in %.*s",
+             (int)(fl < 80 ? fl : 80), fp, last->tb_lineno, (int)(nl < 48 ? nl : 48), np);
+}
+
+static inline CvmValue cvm_iter_drain_to_list(CvmVM *vm, CvmValue iterable) {
+    CvmValue it = cvm_get_iter(vm, iterable);
+    if (it == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmList *lst = cvm_list_new(vm, 8);
+    for (;;) {
+        bool exhausted = false;
+        CvmValue item = cvm_iter_next(vm, it, &exhausted);
+        if (exhausted) break;
+        if (item == CVM_UNBOUND) {
+            cvm_decref(vm, it);
+            cvm_decref(vm, cvm_from_obj(lst));
+            return CVM_UNBOUND;
+        }
+        cvm_list_append(vm, lst, item);
+        cvm_decref(vm, item);
+    }
+    cvm_decref(vm, it);
+    return cvm_from_obj(lst);
+}
+
+static inline CvmValue cvm_instance_base_val(CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
+        return ((const CvmInstance *)cvm_as_obj(v))->base_val;
+    }
+    return CVM_UNBOUND;
+}
+
+#endif /* CVM_CGO_HELPERS_H */
