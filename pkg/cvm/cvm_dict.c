@@ -41,6 +41,23 @@ CvmDictKeys *cvm_dict_keys_new(uint32_t min_size) {
     return dk;
 }
 
+static inline bool dict_key_equal(CvmValue a, CvmValue b) {
+    if (a == b) {
+        return true;
+    }
+    if (cvm_is_obj(a) && cvm_is_obj(b)) {
+        const CvmObjHeader *ha = cvm_as_obj(a);
+        const CvmObjHeader *hb = cvm_as_obj(b);
+        if (ha->kind == CVM_OBJ_STRING && hb->kind == CVM_OBJ_STRING) {
+            const CvmString *sa = (const CvmString *)ha;
+            const CvmString *sb = (const CvmString *)hb;
+            return sa->len == sb->len && sa->hash == sb->hash &&
+                   (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0);
+        }
+    }
+    return cvm_val_equal(a, b);
+}
+
 static int32_t dk_lookup_index(const CvmDictKeys *dk, CvmValue key, uint32_t hash) {
     uint32_t mask = dk->dk_size - 1U;
     uint32_t i = hash & mask;
@@ -52,7 +69,7 @@ static int32_t dk_lookup_index(const CvmDictKeys *dk, CvmValue key, uint32_t has
         }
         if (ix >= 0) {
             const CvmDictKeyEntry *ep = &dk->dk_entries[ix];
-            if (ep->key != CVM_UNBOUND && ep->hash == hash && cvm_val_equal(ep->key, key)) {
+            if (ep->key != CVM_UNBOUND && ep->hash == hash && dict_key_equal(ep->key, key)) {
                 return ix;
             }
         }
@@ -310,7 +327,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
             if (first_dummy < 0) first_dummy = (int64_t)i;
         } else {
             CvmDictKeyEntry *ep = &dk->dk_entries[ix];
-            if (ep->key != CVM_UNBOUND && ep->hash == h && cvm_val_equal(ep->key, key)) {
+            if (ep->key != CVM_UNBOUND && ep->hash == h && dict_key_equal(ep->key, key)) {
                 CvmValue old = ep->val;
                 cvm_incref(val);
                 ep->val = val;
@@ -352,7 +369,7 @@ bool cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key) {
         }
         if (ix >= 0) {
             CvmDictKeyEntry *ep = &dk->dk_entries[ix];
-            if (ep->key != CVM_UNBOUND && ep->hash == h && cvm_val_equal(ep->key, key)) {
+            if (ep->key != CVM_UNBOUND && ep->hash == h && dict_key_equal(ep->key, key)) {
                 CvmValue ok = ep->key;
                 CvmValue ov = ep->val;
                 ep->key = CVM_UNBOUND;

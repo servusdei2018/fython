@@ -44,6 +44,12 @@ void cvm_gc_init(CvmVM *vm) {
     static const uint32_t kThresholds[CVM_GC_NUM_GENS] = { 700, 10, 10 };
     vm->gc.collecting = false;
     vm->gc.enabled = false; /* enabled by cvm_vm_init once fully built */
+    vm->gc.pending0 = 0;
+    vm->gc.pending1 = 0;
+    vm->gc.pending2 = 0;
+    vm->gc.long_lived_pending = 0;
+    vm->gc.long_lived_total = 0;
+    vm->gc.full_collections = 0;
     for (uint32_t g = 0; g < CVM_GC_NUM_GENS; g++) {
         gc_list_init(&vm->gc.gens[g].head, g);
         vm->gc.gens[g].count = 0;
@@ -61,7 +67,9 @@ void cvm_gc_track(CvmVM *vm, CvmObjHeader *h) {
     vm->gc.gens[0].count++;
     /* Throttled automatic collection (CPython-style generational counters):
      * gen0 every threshold[0] tracked allocations, gen1 every threshold[1]
-     * gen0 collections, gen2 every threshold[2] gen1 collections. */
+     * gen0 collections, gen2 every threshold[2] gen1 collections - but the
+     * oldest generation additionally requires >25% growth of the long-lived
+     * set since the last full pass, so a steady-state heap stops thrashing. */
     if (vm->gc.enabled && !vm->gc.collecting) {
         if (++vm->gc.pending0 >= vm->gc.gens[0].threshold) {
             vm->gc.pending0 = 0;
@@ -69,7 +77,11 @@ void cvm_gc_track(CvmVM *vm, CvmObjHeader *h) {
             if (++vm->gc.pending1 >= vm->gc.gens[1].threshold) {
                 vm->gc.pending1 = 0;
                 collect_generation(vm, 1);
-                if (++vm->gc.pending2 >= vm->gc.gens[2].threshold) {
+                if (vm->gc.pending2 < vm->gc.gens[2].threshold) {
+                    vm->gc.pending2++;
+                }
+                if (vm->gc.pending2 >= vm->gc.gens[2].threshold &&
+                    vm->gc.long_lived_pending > vm->gc.long_lived_total / 4) {
                     vm->gc.pending2 = 0;
                     collect_generation(vm, 2);
                 }
@@ -733,6 +745,7 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
     /* Partition reachable (promote to target_gen) vs. unreachable. */
     uint32_t target_gen = (max_gen + 1 < CVM_GC_NUM_GENS) ? (max_gen + 1) : (CVM_GC_NUM_GENS - 1);
     uint32_t unreach_cnt = 0;
+    uint32_t promoted_to_oldest = 0;
     for (uint32_t i = 0; i < n; i++) {
         if (reachable[i]) {
             CvmGCHead *node = cvm_obj_to_gc(objs[i]);
@@ -742,11 +755,15 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
                 if (vm->gc.gens[old_gen].count > 0) vm->gc.gens[old_gen].count--;
                 gc_list_append(&vm->gc.gens[target_gen].head, node, target_gen);
                 vm->gc.gens[target_gen].count++;
+                if (target_gen == CVM_GC_NUM_GENS - 1) {
+                    promoted_to_oldest++;
+                }
             }
         } else {
             unreach_cnt++;
         }
     }
+    vm->gc.long_lived_pending += promoted_to_oldest;
 
     /*
      * Safe three-pass teardown of unreachable cycle members:
@@ -788,6 +805,12 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
     free(reachable);
     free(gc_refs);
     free(objs);
+
+    if (max_gen == CVM_GC_NUM_GENS - 1) {
+        vm->gc.long_lived_total = vm->gc.gens[CVM_GC_NUM_GENS - 1].count;
+        vm->gc.long_lived_pending = 0;
+        vm->gc.full_collections++;
+    }
 
     vm->gc.collecting = false;
     return (uint64_t)unreach_cnt;

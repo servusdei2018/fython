@@ -79,6 +79,19 @@ bool cvm_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint32_t *out_l
 }
 
 int cvm_str_cmp(CvmValue a, CvmValue b) {
+    if (cvm_is_sstr(a) && cvm_is_sstr(b)) {
+        uint32_t la = cvm_sstr_len(a);
+        uint32_t lb = cvm_sstr_len(b);
+        uint32_t minl = la < lb ? la : lb;
+        for (uint32_t i = 0; i < minl; i++) {
+            uint8_t ca = (uint8_t)((a >> (16U + 8U * i)) & 0xFFU);
+            uint8_t cb = (uint8_t)((b >> (16U + 8U * i)) & 0xFFU);
+            if (ca != cb) {
+                return ca < cb ? -1 : 1;
+            }
+        }
+        return (la > lb) - (la < lb);
+    }
     char ta[7], tb[7];
     const char *pa = NULL, *pb = NULL;
     uint32_t la = 0, lb = 0;
@@ -161,7 +174,7 @@ CvmValue cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx) {
             cvm_set_exception(vm, "IndexError", "string index out of range");
             return CVM_UNBOUND;
         }
-        return cvm_string_new(vm, ps + idx, 1);
+        return cvm_from_sstr(ps + idx, 1);
     }
     int64_t n = (int64_t)utf8_cp_count(ps, ls);
     int64_t i = idx;
@@ -193,14 +206,14 @@ CvmValue cvm_str_slice(CvmVM *vm, CvmValue s, CvmValue start_v, CvmValue stop_v,
     }
     if (ascii) {
         if (step == 1) {
-            return cvm_string_new(vm, ps + start, (uint32_t)slicelen);
+            return cvm_string_new_ascii(vm, ps + start, (uint32_t)slicelen);
         }
         char *buf = (char *)malloc((size_t)slicelen + 1);
         if (!buf) abort();
         for (int64_t i = 0, cur = start; i < slicelen; i++, cur += step) {
             buf[i] = ps[cur];
         }
-        CvmValue res = cvm_string_new(vm, buf, (uint32_t)slicelen);
+        CvmValue res = cvm_string_new_ascii(vm, buf, (uint32_t)slicelen);
         free(buf);
         return res;
     }
@@ -1175,6 +1188,9 @@ static CvmValue str_strip_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, b
             end--;
         }
     }
+    if (str_val_is_ascii(args[0])) {
+        return cvm_string_new_ascii(vm, ps + start, end - start);
+    }
     return cvm_string_new(vm, ps + start, end - start);
 }
 
@@ -1350,8 +1366,9 @@ static CvmValue str_m_lower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     char *buf = (char *)malloc((size_t)ls + 1);
     if (!buf) abort();
+    bool ascii = str_val_is_ascii(args[0]);
     for (uint32_t i = 0; i < ls; i++) buf[i] = (char)tolower((unsigned char)ps[i]);
-    CvmValue res = cvm_string_new(vm, buf, ls);
+    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
     free(buf);
     return res;
 }
@@ -1362,8 +1379,9 @@ static CvmValue str_m_upper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     char *buf = (char *)malloc((size_t)ls + 1);
     if (!buf) abort();
+    bool ascii = str_val_is_ascii(args[0]);
     for (uint32_t i = 0; i < ls; i++) buf[i] = (char)toupper((unsigned char)ps[i]);
-    CvmValue res = cvm_string_new(vm, buf, ls);
+    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
     free(buf);
     return res;
 }

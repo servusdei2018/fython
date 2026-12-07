@@ -437,6 +437,7 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 		for i, item := range items {
 			C.cvm_tuple_put_steal(t, C.uint16_t(i), v.goValToCvm(item, modName, symName))
 		}
+		C.cvm_tuple_finalize_gc(v.cvm, t)
 		return C.cvm_from_obj(unsafe.Pointer(t))
 	case val.KindList:
 		items := pv.AsList().Items

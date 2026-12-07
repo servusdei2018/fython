@@ -110,6 +110,9 @@ enum : uint8_t {
     CVM_FLAG_GC_TRACKED     = 1U << 0,
     CVM_FLAG_GC_UNREACHABLE = 1U << 1,
     CVM_FLAG_INTERNED       = 1U << 2,
+    /* Tuple owns references to heap objects in its items: inline fast-release
+     * paths may only skip the generic deallocator when this is clear. */
+    CVM_FLAG_HAS_OBJ_ITEMS  = 1U << 3,
     CVM_FLAG_MASK           = 0x0FU,
     CVM_CLS_SHIFT           = 4U,
     CVM_CLS_MALLOC          = 0x0FU,
@@ -599,6 +602,7 @@ typedef enum : uint8_t {
     CVM_ITER_FILTER     = 11,
     CVM_ITER_BYTES      = 12,
     CVM_ITER_SEQPROTO   = 13,
+    CVM_ITER_ISLICE     = 14,
 } CvmIterKind;
 
 struct CvmIter {
@@ -798,6 +802,14 @@ typedef struct CvmGCState {
     uint32_t pending0;
     uint32_t pending1;
     uint32_t pending2;
+    /* Long-lived growth gate for the oldest generation (CPython-style):
+     * long_lived_pending counts objects promoted gen1 -> gen2 since the last
+     * full collection; long_lived_total is the live oldest-generation size
+     * at that collection. A gen2 pass only runs when the oldest generation
+     * has grown by more than 25%. */
+    uint64_t long_lived_pending;
+    uint64_t long_lived_total;
+    uint32_t full_collections; /* completed gen2 passes (diagnostics) */
 } CvmGCState;
 
 typedef struct CvmCallFrame {
@@ -815,7 +827,7 @@ typedef struct CvmCallFrame {
     uint16_t             callee_num_locals;
     uint16_t             num_cells;
     uint8_t              stop_on_return;
-    uint8_t              cells_owned;
+    uint8_t              cells_owned;   /* 0 = borrowed, 1 = malloc-owned, 2 = inline in value stack */
 } CvmCallFrame;
 
 /* Go callback invoked by C when calling a legacy GoCallable proxy. Returns 0 on success, -1 on exception. */
@@ -1077,6 +1089,8 @@ CvmValue  cvm_int_from_i64(CvmVM *vm, int64_t n);
 bool      cvm_val_as_i64(CvmValue v, int64_t *out);
 CvmValue  cvm_float_new(CvmVM *vm, double d);
 CvmValue  cvm_string_new(CvmVM *vm, const char *s, uint32_t len);
+/* Caller guarantees every byte is ASCII; skips the ASCII scan. */
+CvmValue  cvm_string_new_ascii(CvmVM *vm, const char *s, uint32_t len);
 CvmValue  cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b);
 /* Heap-string allocation with uninitialized data buffer (len must be > 6);
  * caller fills *out_data[0..len) then calls cvm_string_finalize. */
@@ -1084,6 +1098,11 @@ CvmValue  cvm_string_alloc_uninit(CvmVM *vm, uint32_t len, char **out_data);
 void      cvm_string_finalize(CvmValue v);
 
 CvmTuple    *cvm_tuple_new(CvmVM *vm, uint16_t len);
+/* Untrack a tuple once fully populated if every item is a non-GC leaf
+ * (immediates or CvmFloat/CvmBigInt/CvmString/CvmBytes). Such a tuple can
+ * never participate in a reference cycle, so the cycle collector may skip it. */
+void         cvm_tuple_finalize_gc(CvmVM *vm, CvmTuple *t);
+bool         cvm_value_is_gc_leaf(CvmValue v);
 CvmList     *cvm_list_new(CvmVM *vm, uint32_t cap);
 void         cvm_list_append(CvmVM *vm, CvmList *lst, CvmValue v);
 
@@ -1200,6 +1219,9 @@ CvmRange    *cvm_range_new(CvmVM *vm, int64_t start, int64_t stop, int64_t step)
 int64_t      cvm_range_len(const CvmRange *r);
 CvmValue     cvm_get_iter(CvmVM *vm, CvmValue obj);
 CvmValue     cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted);
+CvmValue     cvm_islice_new(CvmVM *vm, CvmValue iterable, int64_t start, int64_t stop, int64_t step);
+void         cvm_itertools_install(CvmVM *vm, CvmValue module);
+void         cvm_thread_install(CvmVM *vm, CvmValue module);
 int64_t      cvm_val_len(CvmVM *vm, CvmValue obj);
 bool         cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err);
 CvmValue     cvm_import_name(CvmVM *vm, CvmValue name);

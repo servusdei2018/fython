@@ -178,6 +178,33 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     uint8_t cls = cvm_hdr_size_cls(h);
     void *raw_ptr = cvm_kind_is_gc(h->kind) ? (void *)cvm_obj_to_gc(h) : (void *)h;
 
+    /* Fast release for the dominant leaf kinds and for tuples (whose items
+     * are released uniformly; untracked atomic tuples skip the GC entirely). */
+    switch ((CvmObjKind)h->kind) {
+    case CVM_OBJ_INT64:
+    case CVM_OBJ_FLOAT:
+    case CVM_OBJ_STRING:
+    case CVM_OBJ_BIGINT:
+    case CVM_OBJ_RANGE:
+    case CVM_OBJ_BYTES:
+        cvm_raw_free(&vm->alloc, raw_ptr, cls, total_bytes);
+        return;
+    case CVM_OBJ_TUPLE: {
+        CvmTuple *t = (CvmTuple *)h;
+        uint16_t n = h->aux;
+        for (uint16_t i = 0; i < n; i++) {
+            CvmValue item = t->items[i];
+            if (cvm_is_obj(item)) {
+                cvm_decref(vm, item);
+            }
+        }
+        cvm_raw_free(&vm->alloc, raw_ptr, cls, total_bytes);
+        return;
+    }
+    default:
+        break;
+    }
+
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_INT64:
     case CVM_OBJ_FLOAT:
@@ -407,12 +434,15 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
 /* --- Constructors & Core Object Operations --- */
 
 /* Fast 64-bit bit-mix string hash (cached on heap CvmString at creation;
- * SSTR values mix their tagged bits directly in cvm_val_hash). */
-static uint32_t fnv1a_bytes(const char *s, uint32_t len) {
+ * SSTR values mix their tagged bits directly in cvm_val_hash). Also reports
+ * whether every byte is ASCII in the same pass over the data. */
+static uint32_t fnv1a_bytes_ex(const char *s, uint32_t len, bool *ascii_out) {
     uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t)len;
+    bool ascii = true;
     while (len >= 8) {
         uint64_t w;
         memcpy(&w, s, 8);
+        if (ascii && (w & 0x8080808080808080ULL) != 0) ascii = false;
         h ^= w;
         h *= 0xbf58476d1ce4e5b9ULL;
         h ^= h >> 27;
@@ -423,13 +453,20 @@ static uint32_t fnv1a_bytes(const char *s, uint32_t len) {
         uint64_t w = 0;
         for (uint32_t i = 0; i < len; i++) {
             w |= (uint64_t)(uint8_t)s[i] << (8U * i);
+            if (((uint8_t)s[i] & 0x80U) != 0) ascii = false;
         }
         h ^= w;
         h *= 0xbf58476d1ce4e5b9ULL;
         h ^= h >> 27;
     }
     h ^= h >> 33;
+    *ascii_out = ascii;
     return (uint32_t)h;
+}
+
+static uint32_t fnv1a_bytes(const char *s, uint32_t len) {
+    bool ascii = true;
+    return fnv1a_bytes_ex(s, len, &ascii);
 }
 
 static bool is_ascii_bytes(const char *s, uint32_t len) {
@@ -496,16 +533,34 @@ CvmValue cvm_string_new(CvmVM *vm, const char *s, uint32_t len) {
     if (len <= 6 && is_ascii_bytes(s, len)) {
         return cvm_from_sstr(s, (uint8_t)len);
     }
+    bool ascii = true;
+    uint32_t h = fnv1a_bytes_ex(s, len, &ascii);
+    size_t total = sizeof(CvmString) + (size_t)len + 1U;
+    uint8_t cls = 0;
+    CvmString *ps = (CvmString *)cvm_raw_alloc(&vm->alloc, total, &cls);
+    cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
+    ps->hash = h;
+    ps->len = len;
+    ps->ascii = ascii ? 1 : 0;
+    if (len > 0) {
+        memcpy(ps->data, s, len);
+    }
+    ps->data[len] = '\0';
+    return cvm_from_obj(ps);
+}
+
+CvmValue cvm_string_new_ascii(CvmVM *vm, const char *s, uint32_t len) {
+    if (len <= 6) {
+        return cvm_from_sstr(s, (uint8_t)len);
+    }
     size_t total = sizeof(CvmString) + (size_t)len + 1U;
     uint8_t cls = 0;
     CvmString *ps = (CvmString *)cvm_raw_alloc(&vm->alloc, total, &cls);
     cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
     ps->hash = fnv1a_bytes(s, len);
     ps->len = len;
-    ps->ascii = is_ascii_bytes(s, len) ? 1 : 0;
-    if (len > 0) {
-        memcpy(ps->data, s, len);
-    }
+    ps->ascii = 1;
+    memcpy(ps->data, s, len);
     ps->data[len] = '\0';
     return cvm_from_obj(ps);
 }
@@ -526,8 +581,9 @@ CvmValue cvm_string_alloc_uninit(CvmVM *vm, uint32_t len, char **out_data) {
 void cvm_string_finalize(CvmValue v) {
     CvmString *ps = (CvmString *)cvm_as_obj(v);
     ps->data[ps->len] = '\0';
-    ps->hash = fnv1a_bytes(ps->data, ps->len);
-    ps->ascii = is_ascii_bytes(ps->data, ps->len) ? 1 : 0;
+    bool ascii = true;
+    ps->hash = fnv1a_bytes_ex(ps->data, ps->len, &ascii);
+    ps->ascii = ascii ? 1 : 0;
 }
 
 static bool extract_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint32_t *out_len) {
@@ -587,8 +643,47 @@ CvmTuple *cvm_tuple_new(CvmVM *vm, uint16_t len) {
     for (uint16_t i = 0; i < len; i++) {
         t->items[i] = CVM_NONE;
     }
-    cvm_gc_track(vm, &t->hdr);
+    /* An empty tuple is trivially atomic: it can never close a cycle. */
+    if (len > 0) {
+        cvm_gc_track(vm, &t->hdr);
+    }
     return t;
+}
+
+bool cvm_value_is_gc_leaf(CvmValue v) {
+    if (!cvm_is_obj(v)) {
+        return true; /* SMI / singleton / inline short string */
+    }
+    switch ((CvmObjKind)cvm_as_obj(v)->kind) {
+    case CVM_OBJ_FLOAT:
+    case CVM_OBJ_BIGINT:
+    case CVM_OBJ_STRING:
+    case CVM_OBJ_BYTES:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void cvm_tuple_finalize_gc(CvmVM *vm, CvmTuple *t) {
+    if ((t->hdr.flags & CVM_FLAG_GC_TRACKED) == 0) {
+        return;
+    }
+    uint16_t n = t->hdr.aux;
+    bool has_obj = false;
+    for (uint16_t i = 0; i < n; i++) {
+        CvmValue item = t->items[i];
+        if (cvm_is_obj(item)) {
+            if (!cvm_value_is_gc_leaf(item)) {
+                return; /* may participate in a cycle: keep as a GC candidate */
+            }
+            has_obj = true;
+        }
+    }
+    if (has_obj) {
+        t->hdr.flags |= CVM_FLAG_HAS_OBJ_ITEMS;
+    }
+    cvm_gc_untrack(vm, &t->hdr);
 }
 
 CvmList *cvm_list_new(CvmVM *vm, uint32_t cap) {

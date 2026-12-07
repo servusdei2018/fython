@@ -550,6 +550,7 @@ func (v *VM) lowerConstVal(c val.Value) (C.CvmValue, error) {
 			C.cvm_tuple_set_item(t, C.uint16_t(i), cv)
 			C.cvm_decref(v.cvm, cv)
 		}
+		C.cvm_tuple_finalize_gc(v.cvm, t)
 		return C.cvm_from_obj(unsafe.Pointer(t)), nil
 	case val.KindCode:
 		sub := (*vm.CodeObject)(unsafe.Pointer(c.HeaderPtr()))

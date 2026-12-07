@@ -561,6 +561,7 @@ CvmValue cvm_tuple_concat(CvmVM *vm, CvmTuple *a, CvmTuple *b) {
         cvm_incref(b->items[i]);
         res->items[la + i] = b->items[i];
     }
+    cvm_tuple_finalize_gc(vm, res);
     return cvm_from_obj(res);
 }
 
@@ -578,6 +579,7 @@ CvmValue cvm_tuple_repeat(CvmVM *vm, CvmTuple *a, int64_t n) {
             res->items[pos++] = a->items[i];
         }
     }
+    cvm_tuple_finalize_gc(vm, res);
     return cvm_from_obj(res);
 }
 
@@ -592,6 +594,7 @@ CvmValue cvm_tuple_slice(CvmVM *vm, CvmTuple *a, CvmValue start_v, CvmValue stop
         cvm_incref(item);
         res->items[i] = item;
     }
+    cvm_tuple_finalize_gc(vm, res);
     return cvm_from_obj(res);
 }
 

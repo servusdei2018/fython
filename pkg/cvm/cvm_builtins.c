@@ -211,6 +211,31 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
         it->index = cur + it->step;
         return cvm_bigint_from_i64(vm, cur);
     }
+    case CVM_ITER_ISLICE: {
+        /* index = source position, extra = next yield position (SMI),
+         * stop = stop position, step = step. */
+        int64_t next_yield = cvm_as_smi(it->extra);
+        while (it->index < it->stop) {
+            bool ex = false;
+            CvmValue v = cvm_iter_next(vm, it->target, &ex);
+            if (ex) {
+                it->index = it->stop;
+                *exhausted = true;
+                return CVM_UNBOUND;
+            }
+            if (v == CVM_UNBOUND) {
+                return CVM_UNBOUND; /* propagate error */
+            }
+            int64_t cur = it->index++;
+            if (cur >= next_yield) {
+                it->extra = cvm_from_smi(next_yield + it->step);
+                return v;
+            }
+            cvm_decref(vm, v);
+        }
+        *exhausted = true;
+        return CVM_UNBOUND;
+    }
     case CVM_ITER_BYTES: {
         const uint8_t *bp = NULL; uint32_t blen = 0;
         if (cvm_is_obj(it->target) && cvm_as_obj(it->target)->kind == CVM_OBJ_MEMORYVIEW) {
@@ -1335,6 +1360,240 @@ static CvmValue bi_filter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
     return cvm_from_obj(f);
 }
 
+/* --- Native itertools.islice over CVM iterators --- */
+
+CvmValue cvm_islice_new(CvmVM *vm, CvmValue iterable, int64_t start, int64_t stop, int64_t step) {
+    if (start < 0 || stop < 0 || step <= 0) {
+        cvm_set_exception(vm, "ValueError",
+                          "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.");
+        return CVM_UNBOUND;
+    }
+    CvmValue it = cvm_get_iter(vm, iterable);
+    if (it == CVM_UNBOUND) {
+        return CVM_UNBOUND;
+    }
+    CvmIter *isl = iter_alloc(vm, CVM_ITER_ISLICE, 0, it, cvm_from_smi(start), 0, stop, step);
+    cvm_decref(vm, it);
+    return cvm_from_obj(isl);
+}
+
+static bool islice_arg(CvmVM *vm, CvmValue v, int64_t dflt, const char *what, int64_t *out) {
+    if (v == CVM_NONE) {
+        *out = dflt;
+        return true;
+    }
+    if (!cvm_val_as_i64(v, out) || *out < 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf),
+                 "%s must be None or an integer: 0 <= x <= sys.maxsize.", what);
+        cvm_set_exception(vm, "ValueError", buf);
+        return false;
+    }
+    return true;
+}
+
+static CvmValue bi_islice(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    if (kwargs != NULL && kwargs->count > 0) {
+        cvm_set_exception(vm, "TypeError", "islice() takes no keyword arguments");
+        return CVM_UNBOUND;
+    }
+    if (argc < 2 || argc > 4) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "islice expected %s %d arguments, got %u",
+                 argc < 2 ? "at least" : "at most", argc < 2 ? 2 : 4, argc);
+        cvm_set_exception(vm, "TypeError", buf);
+        return CVM_UNBOUND;
+    }
+    int64_t start = 0, stop = INT64_MAX, step = 1;
+    if (argc == 2) {
+        if (!islice_arg(vm, args[1], INT64_MAX, "Stop argument for islice()", &stop)) return CVM_UNBOUND;
+    } else {
+        if (!islice_arg(vm, args[1], 0, "Indices for islice()", &start)) return CVM_UNBOUND;
+        if (!islice_arg(vm, args[2], INT64_MAX, "Stop argument for islice()", &stop)) return CVM_UNBOUND;
+        if (argc == 4) {
+            CvmValue sv = args[3];
+            if (sv == CVM_NONE) {
+                step = 1;
+            } else if (!cvm_val_as_i64(sv, &step) || step <= 0) {
+                cvm_set_exception(vm, "ValueError",
+                                  "Step for islice() must be a positive integer or None.");
+                return CVM_UNBOUND;
+            }
+        }
+    }
+    return cvm_islice_new(vm, args[0], start, stop, step);
+}
+
+static CvmDict *module_dict_of(CvmValue module) {
+    if (cvm_is_obj(module) && cvm_as_obj(module)->kind == CVM_OBJ_MODULE) {
+        return ((CvmModule *)cvm_as_obj(module))->dict;
+    }
+    return NULL;
+}
+
+static void module_set_str(CvmVM *vm, CvmValue module, const char *name, CvmValue val) {
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmDict *d = module_dict_of(module);
+    if (d != NULL) {
+        cvm_dict_set(vm, d, k, val);
+    } else {
+        cvm_setattr(vm, module, k, val);
+    }
+    cvm_decref(vm, k);
+}
+
+void cvm_itertools_install(CvmVM *vm, CvmValue module) {
+    CvmValue name = cvm_string_new(vm, "islice", 6);
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, bi_islice, name);
+    module_set_str(vm, module, "islice", cvm_from_obj(bf));
+    cvm_decref(vm, cvm_from_obj(bf));
+    cvm_decref(vm, name);
+}
+
+/* --- Native _thread.RLock --- */
+
+/* Recursion count lives in instance slot 0 (single-threaded CVM: ownership is
+ * implicit, so acquire always succeeds and only the recursion depth matters). */
+static int64_t rlock_count(CvmValue self) {
+    if (!cvm_is_obj(self) || cvm_as_obj(self)->kind != CVM_OBJ_INSTANCE) return 0;
+    const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(self);
+    if (inst->slots == NULL || inst->slot_cap == 0) return 0;
+    CvmValue c = inst->slots[0];
+    return cvm_is_smi(c) ? cvm_as_smi(c) : 0;
+}
+
+static void rlock_set_count(CvmValue self, int64_t n) {
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(self);
+    inst->slots[0] = cvm_from_smi(n);
+}
+
+static CvmValue rlock_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw;
+    CvmType *t = (CvmType *)cvm_as_obj(cls);
+    CvmInstance *inst = cvm_instance_new(vm, t);
+    inst->slots[0] = cvm_from_smi(0);
+    return cvm_from_obj(inst);
+}
+
+static CvmValue rlock_m_acquire(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    if (argc < 1) return CVM_FALSE;
+    rlock_set_count(args[0], rlock_count(args[0]) + 1);
+    return CVM_TRUE;
+}
+
+static CvmValue rlock_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) return CVM_NONE;
+    int64_t n = rlock_count(args[0]);
+    if (n <= 0) {
+        cvm_set_exception(vm, "RuntimeError", "cannot release un-acquired lock");
+        return CVM_UNBOUND;
+    }
+    rlock_set_count(args[0], n - 1);
+    return CVM_NONE;
+}
+
+static CvmValue rlock_m_enter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    if (argc < 1) return CVM_UNBOUND;
+    rlock_set_count(args[0], rlock_count(args[0]) + 1);
+    cvm_incref(args[0]);
+    return args[0];
+}
+
+static CvmValue rlock_m_exit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    if (argc < 1) return CVM_FALSE;
+    int64_t n = rlock_count(args[0]);
+    if (n > 0) rlock_set_count(args[0], n - 1);
+    return CVM_FALSE;
+}
+
+static CvmValue rlock_m_locked(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    return cvm_from_bool(argc >= 1 && rlock_count(args[0]) > 0);
+}
+
+static CvmValue rlock_m_save(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    int64_t n = (argc >= 1) ? rlock_count(args[0]) : 0;
+    if (argc >= 1) rlock_set_count(args[0], 0);
+    CvmTuple *t = cvm_tuple_new(vm, 2);
+    t->items[0] = cvm_from_smi(n);
+    t->items[1] = cvm_from_smi(0);
+    cvm_tuple_finalize_gc(vm, t);
+    return cvm_from_obj(t);
+}
+
+static CvmValue rlock_m_restore(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    if (argc >= 2) {
+        CvmValue st = args[1];
+        if (cvm_is_obj(st) && cvm_as_obj(st)->kind == CVM_OBJ_TUPLE) {
+            const CvmTuple *t = (const CvmTuple *)cvm_as_obj(st);
+            if (t->hdr.aux >= 1 && cvm_is_smi(t->items[0])) {
+                rlock_set_count(args[0], cvm_as_smi(t->items[0]));
+            }
+        } else if (cvm_is_smi(st)) {
+            rlock_set_count(args[0], cvm_as_smi(st));
+        }
+    }
+    return CVM_NONE;
+}
+
+static CvmValue rlock_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    return cvm_from_smi(argc >= 1 ? rlock_count(args[0]) : 0);
+}
+
+static CvmValue rlock_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    int64_t n = (argc >= 1) ? rlock_count(args[0]) : 0;
+    char buf[80];
+    snprintf(buf, sizeof(buf), "<%s _thread.RLock object count=%lld>",
+             n > 0 ? "locked" : "unlocked", (long long)n);
+    return cvm_string_new(vm, buf, (uint32_t)strlen(buf));
+}
+
+static void rlock_reg(CvmVM *vm, CvmType *tp, const char *name, CvmNativeFn fn) {
+    CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmMethodDescr *md = cvm_method_descr_new(vm, fn, nv, tp);
+    cvm_dict_set(vm, tp->dict, nv, cvm_from_obj(md));
+    cvm_decref(vm, cvm_from_obj(md));
+    cvm_decref(vm, nv);
+}
+
+static CvmType *rlock_make_type(CvmVM *vm) {
+    CvmValue nv = cvm_string_new(vm, "RLock", 5);
+    CvmTuple *bases = cvm_tuple_new(vm, 1);
+    cvm_incref(cvm_from_obj(vm->type_object));
+    bases->items[0] = cvm_from_obj(vm->type_object);
+    CvmType *t = cvm_type_new(vm, nv, bases, NULL, vm->type_type, 0);
+    cvm_decref(vm, nv);
+    cvm_decref(vm, cvm_from_obj(bases));
+    if (t == NULL) return NULL;
+    t->tp_call = rlock_ctor;
+    rlock_reg(vm, t, "acquire", rlock_m_acquire);
+    rlock_reg(vm, t, "release", rlock_m_release);
+    rlock_reg(vm, t, "__enter__", rlock_m_enter);
+    rlock_reg(vm, t, "__exit__", rlock_m_exit);
+    rlock_reg(vm, t, "locked", rlock_m_locked);
+    rlock_reg(vm, t, "_is_owned", rlock_m_locked);
+    rlock_reg(vm, t, "_release_save", rlock_m_save);
+    rlock_reg(vm, t, "_acquire_restore", rlock_m_restore);
+    rlock_reg(vm, t, "_recursion_count", rlock_m_count);
+    rlock_reg(vm, t, "__repr__", rlock_m_repr);
+    return t;
+}
+
+void cvm_thread_install(CvmVM *vm, CvmValue module) {
+    CvmType *t = rlock_make_type(vm);
+    if (t == NULL) return;
+    module_set_str(vm, module, "RLock", cvm_from_obj(t));
+    cvm_decref(vm, cvm_from_obj(t));
+}
+
 /* --- Builtin Type Constructors (tp_call) --- */
 
 static CvmValue ctor_bool(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -1511,6 +1770,7 @@ static CvmValue ctor_tuple(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32
         cvm_incref(tmp->items[i]);
         t->items[i] = tmp->items[i];
     }
+    cvm_tuple_finalize_gc(vm, t);
     cvm_decref(vm, cvm_from_obj(tmp));
     return cvm_from_obj(t);
 }
@@ -1817,6 +2077,7 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
         vi->items[2] = cvm_from_smi(0);
         vi->items[3] = cvm_string_new(vm, "final", 5);
         vi->items[4] = cvm_from_smi(0);
+        cvm_tuple_finalize_gc(vm, vi);
         mod_set_cstr(vm, m->dict, "version_info", cvm_from_obj(vi));
         cvm_decref(vm, cvm_from_obj(vi));
 

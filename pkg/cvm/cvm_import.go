@@ -1110,6 +1110,24 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			loaded = C.cvm_json_module_new(v.cvm)
 		} else if currName == "_sre" {
 			loaded = C.cvm_sre_module_new(v.cvm)
+		} else if currName == "itertools" {
+			modV, err := v.materializeGoExtensionModule(currName)
+			if err != nil {
+				excType, excMsg := splitGoErr(err)
+				setCvmException(v.cvm, excType, excMsg)
+				return -1
+			}
+			C.cvm_itertools_install(v.cvm, modV)
+			loaded = modV
+		} else if currName == "_thread" || currName == "threading" {
+			modV, err := v.materializeGoExtensionModule(currName)
+			if err != nil {
+				excType, excMsg := splitGoErr(err)
+				setCvmException(v.cvm, excType, excMsg)
+				return -1
+			}
+			C.cvm_thread_install(v.cvm, modV)
+			loaded = modV
 		} else if goExtensionModules[currName] {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {

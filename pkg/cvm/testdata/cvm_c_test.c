@@ -538,6 +538,123 @@ static void test_generator_frame_pool_and_cleanup(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_atomic_tuple_untracking(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* All-leaf tuple: SMI + inline string + heap string. */
+    CvmValue hs = cvm_string_new(vm, "hello world", 11);
+    CvmTuple *t = cvm_tuple_new(vm, 3);
+    t->items[0] = cvm_from_smi(7);
+    t->items[1] = cvm_from_sstr("ab", 2);
+    t->items[2] = hs; /* steals */
+    cvm_tuple_finalize_gc(vm, t);
+    assert((t->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    cvm_decref(vm, cvm_from_obj(t));
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* Empty tuple is born untracked. */
+    CvmTuple *e = cvm_tuple_new(vm, 0);
+    assert((e->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    cvm_decref(vm, cvm_from_obj(e));
+
+    /* A tuple holding a container stays a GC candidate even after finalize. */
+    CvmList *l = cvm_list_new(vm, 1);
+    CvmTuple *m = cvm_tuple_new(vm, 1);
+    m->items[0] = cvm_from_obj(l);
+    cvm_tuple_finalize_gc(vm, m);
+    assert((m->hdr.flags & CVM_FLAG_GC_TRACKED) != 0);
+    cvm_decref(vm, cvm_from_obj(m));
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* An untracked tuple that owns heap-object items is flagged so inline
+     * fast-release paths cannot skip their decrefs. */
+    CvmValue hs2 = cvm_string_new(vm, "owned heap string", 17);
+    CvmTuple *o = cvm_tuple_new(vm, 1);
+    o->items[0] = hs2;
+    cvm_tuple_finalize_gc(vm, o);
+    assert((o->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    assert((o->hdr.flags & CVM_FLAG_HAS_OBJ_ITEMS) != 0);
+    cvm_decref(vm, cvm_from_obj(o));
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* Immediate-only tuples carry no owned object refs. */
+    CvmTuple *im = cvm_tuple_new(vm, 2);
+    im->items[0] = cvm_from_smi(1);
+    im->items[1] = cvm_from_sstr("xy", 2);
+    cvm_tuple_finalize_gc(vm, im);
+    assert((im->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    assert((im->hdr.flags & CVM_FLAG_HAS_OBJ_ITEMS) == 0);
+    cvm_decref(vm, cvm_from_obj(im));
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_finalized_tuple_cycle(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* t = ([],); t[0].append(t) - the tuple must remain a GC candidate. */
+    CvmList *inner = cvm_list_new(vm, 2);
+    CvmTuple *t = cvm_tuple_new(vm, 1);
+    t->items[0] = cvm_from_obj(inner);
+    cvm_tuple_finalize_gc(vm, t);
+    assert((t->hdr.flags & CVM_FLAG_GC_TRACKED) != 0);
+    cvm_list_append(vm, inner, cvm_from_obj(t));
+    cvm_decref(vm, cvm_from_obj(t));
+
+    assert(cvm_live_objects(vm) > base_live);
+    uint64_t freed = cvm_gc_collect(vm);
+    assert(freed == 2);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_long_lived_growth_gate(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Stable long-lived heap, then a full pass establishes the baseline. */
+    enum { N = 2000, GROUP = 700, ROUNDS = 50 };
+    CvmList *keep[N];
+    for (int i = 0; i < N; i++) {
+        keep[i] = cvm_list_new(vm, 0);
+    }
+    cvm_gc_collect(vm);
+    uint32_t baseline_full = vm->gc.full_collections;
+    assert(vm->gc.long_lived_total >= N);
+
+    /* Short-lived churn: each group is alive for exactly one gen0 pass
+     * (promoted to gen1) and released before the next gen1 pass, so the
+     * oldest generation does not grow. */
+    for (int r = 0; r < ROUNDS; r++) {
+        CvmList *churn[GROUP];
+        for (int i = 0; i < GROUP; i++) {
+            churn[i] = cvm_list_new(vm, 0);
+        }
+        for (int i = 0; i < GROUP; i++) {
+            cvm_decref(vm, cvm_from_obj(churn[i]));
+        }
+    }
+    assert(vm->gc.full_collections == baseline_full);
+
+    /* A real long-lived growth burst (>25% of the oldest generation)
+     * re-enables the full pass. 70K kept allocations drive ten gen1
+     * promotions, enough for the pending2 counter to reach its threshold. */
+    uint32_t grow_n = 70000;
+    CvmList **grow = (CvmList **)malloc((size_t)grow_n * sizeof(CvmList *));
+    assert(grow != NULL);
+    for (uint32_t i = 0; i < grow_n; i++) {
+        grow[i] = cvm_list_new(vm, 0);
+    }
+    assert(vm->gc.full_collections > baseline_full);
+    for (uint32_t i = 0; i < grow_n; i++) {
+        cvm_decref(vm, cvm_from_obj(grow[i]));
+    }
+    free(grow);
+
+    for (int i = 0; i < N; i++) {
+        cvm_decref(vm, cvm_from_obj(keep[i]));
+    }
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 static void test_throttled_gc_cycles(CvmVM *vm) {
     uint64_t base_live = cvm_live_objects(vm);
 
@@ -575,6 +692,9 @@ int main(void) {
     test_set_and_frozenset_cycles_and_hash(&vm);
     test_cell_closure_cycles(&vm);
     test_generator_frame_pool_and_cleanup(&vm);
+    test_atomic_tuple_untracking(&vm);
+    test_finalized_tuple_cycle(&vm);
+    test_long_lived_growth_gate(&vm);
     test_throttled_gc_cycles(&vm);
 
     cvm_vm_destroy(&vm);
