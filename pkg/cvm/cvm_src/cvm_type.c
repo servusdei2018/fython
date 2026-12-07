@@ -677,6 +677,11 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
     case CVM_OBJ_SRE_SCANNER:  return (vm->type_sre_scanner != NULL) ? vm->type_sre_scanner : vm->type_object;
     case CVM_OBJ_JSON_SCANNER: return (vm->type_json_scanner != NULL) ? vm->type_json_scanner : vm->type_object;
     case CVM_OBJ_JSON_ENCODER: return (vm->type_json_encoder != NULL) ? vm->type_json_encoder : vm->type_object;
+    case CVM_OBJ_PARTIAL: {
+        CvmType *pt = ((const CvmPartial *)h)->type;
+        return (pt != NULL) ? pt : ((vm->type_partial != NULL) ? vm->type_partial : vm->type_object);
+    }
+    case CVM_OBJ_LRU_CACHE: return (vm->type_lru_cache != NULL) ? vm->type_lru_cache : vm->type_object;
     case CVM_OBJ_SLICE:     return vm->type_slice;
     case CVM_OBJ_ITER:      return vm->type_iter;
     case CVM_OBJ_MODULE:    return vm->type_module;
@@ -743,6 +748,8 @@ static bool descr_get(CvmVM *vm, CvmValue descr, CvmValue obj, CvmType *obj_type
     CvmObjHeader *h = cvm_as_obj(descr);
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_FUNC:
+    case CVM_OBJ_PARTIAL:
+    case CVM_OBJ_LRU_CACHE:
         if (obj == CVM_UNBOUND) {
             cvm_incref(descr);
             *out = descr;
@@ -1140,6 +1147,54 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
             }
         }
 
+        if (h->kind == CVM_OBJ_PARTIAL) {
+            CvmPartial *p = (CvmPartial *)h;
+            if (val_eq_cstr(name, "func")) {
+                cvm_incref(p->func);
+                return p->func;
+            }
+            if (val_eq_cstr(name, "args")) {
+                cvm_incref(cvm_from_obj(p->args));
+                return cvm_from_obj(p->args);
+            }
+            if (val_eq_cstr(name, "keywords")) {
+                cvm_incref(cvm_from_obj(p->keywords));
+                return cvm_from_obj(p->keywords);
+            }
+            if (val_eq_cstr(name, "__dict__")) {
+                if (p->attrs == NULL) p->attrs = cvm_dict_new(vm, 4);
+                cvm_incref(cvm_from_obj(p->attrs));
+                return cvm_from_obj(p->attrs);
+            }
+            if (p->attrs != NULL) {
+                CvmValue v = CVM_UNBOUND;
+                if (cvm_dict_get(p->attrs, name, &v)) {
+                    cvm_incref(v);
+                    return v;
+                }
+            }
+        }
+
+        if (h->kind == CVM_OBJ_LRU_CACHE) {
+            CvmLRUCache *c = (CvmLRUCache *)h;
+            if (val_eq_cstr(name, "__dict__")) {
+                if (c->attrs == NULL) c->attrs = cvm_dict_new(vm, 8);
+                cvm_incref(cvm_from_obj(c->attrs));
+                return cvm_from_obj(c->attrs);
+            }
+            if (c->attrs != NULL) {
+                CvmValue v = CVM_UNBOUND;
+                if (cvm_dict_get(c->attrs, name, &v)) {
+                    cvm_incref(v);
+                    return v;
+                }
+            }
+            if (val_eq_cstr(name, "__wrapped__")) {
+                cvm_incref(c->user_func);
+                return c->user_func;
+            }
+        }
+
         if (h->kind == CVM_OBJ_FUNC) {
             CvmFunc *fn = (CvmFunc *)h;
             if (fn->attrs != NULL) {
@@ -1515,6 +1570,46 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
         return true;
     }
 
+    if (h->kind == CVM_OBJ_PARTIAL) {
+        CvmPartial *p = (CvmPartial *)h;
+        if (val_eq_cstr(name, "func") || val_eq_cstr(name, "args") || val_eq_cstr(name, "keywords")) {
+            cvm_set_exception(vm, "AttributeError", "readonly attribute");
+            return false;
+        }
+        if (val_eq_cstr(name, "__dict__")) {
+            if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_DICT) {
+                cvm_set_exception(vm, "TypeError", "__dict__ must be set to a dictionary");
+                return false;
+            }
+            CvmDict *old = p->attrs;
+            cvm_incref(val);
+            p->attrs = (CvmDict *)cvm_as_obj(val);
+            if (old != NULL) cvm_decref(vm, cvm_from_obj(old));
+            return true;
+        }
+        if (p->attrs == NULL) p->attrs = cvm_dict_new(vm, 4);
+        cvm_dict_set(vm, p->attrs, name, val);
+        return true;
+    }
+
+    if (h->kind == CVM_OBJ_LRU_CACHE) {
+        CvmLRUCache *c = (CvmLRUCache *)h;
+        if (val_eq_cstr(name, "__dict__")) {
+            if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_DICT) {
+                cvm_set_exception(vm, "TypeError", "__dict__ must be set to a dictionary");
+                return false;
+            }
+            CvmDict *old = c->attrs;
+            cvm_incref(val);
+            c->attrs = (CvmDict *)cvm_as_obj(val);
+            if (old != NULL) cvm_decref(vm, cvm_from_obj(old));
+            return true;
+        }
+        if (c->attrs == NULL) c->attrs = cvm_dict_new(vm, 8);
+        cvm_dict_set(vm, c->attrs, name, val);
+        return true;
+    }
+
     if (h->kind == CVM_OBJ_FUNC) {
         CvmFunc *fn = (CvmFunc *)h;
         if (val_eq_cstr(name, "__name__")) {
@@ -1570,6 +1665,24 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
     if (h->kind == CVM_OBJ_MODULE) {
         CvmModule *m = (CvmModule *)h;
         cvm_dict_set(vm, m->dict, name, val);
+        return true;
+    }
+
+    if (h->kind == CVM_OBJ_PARTIAL) {
+        CvmPartial *p = (CvmPartial *)h;
+        if (p->attrs == NULL || !cvm_dict_del(vm, p->attrs, name)) {
+            cvm_set_exception(vm, "AttributeError", "partial object has no such attribute");
+            return false;
+        }
+        return true;
+    }
+
+    if (h->kind == CVM_OBJ_LRU_CACHE) {
+        CvmLRUCache *c = (CvmLRUCache *)h;
+        if (c->attrs == NULL || !cvm_dict_del(vm, c->attrs, name)) {
+            cvm_set_exception(vm, "AttributeError", "_lru_cache_wrapper object has no such attribute");
+            return false;
+        }
         return true;
     }
 
@@ -1664,6 +1777,24 @@ bool cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name) {
         CvmModule *m = (CvmModule *)h;
         if (!cvm_dict_del(vm, m->dict, name)) {
             cvm_set_exception(vm, "AttributeError", "module has no such attribute");
+            return false;
+        }
+        return true;
+    }
+
+    if (h->kind == CVM_OBJ_PARTIAL) {
+        CvmPartial *p = (CvmPartial *)h;
+        if (p->attrs == NULL || !cvm_dict_del(vm, p->attrs, name)) {
+            cvm_set_exception(vm, "AttributeError", "partial object has no such attribute");
+            return false;
+        }
+        return true;
+    }
+
+    if (h->kind == CVM_OBJ_LRU_CACHE) {
+        CvmLRUCache *c = (CvmLRUCache *)h;
+        if (c->attrs == NULL || !cvm_dict_del(vm, c->attrs, name)) {
+            cvm_set_exception(vm, "AttributeError", "_lru_cache_wrapper object has no such attribute");
             return false;
         }
         return true;
@@ -3736,6 +3867,19 @@ void cvm_types_destroy(CvmVM *vm) {
     RELEASE_TYPE_SLOT(vm, type_exception);
     RELEASE_TYPE_SLOT(vm, type_base_exception);
 
+    if (vm->placeholder_singleton != 0 && vm->placeholder_singleton != CVM_UNBOUND) {
+        CvmValue ps = vm->placeholder_singleton;
+        vm->placeholder_singleton = CVM_UNBOUND;
+        cvm_decref(vm, ps);
+    }
+    if (vm->lru_kwd_mark != 0 && vm->lru_kwd_mark != CVM_UNBOUND) {
+        CvmValue km = vm->lru_kwd_mark;
+        vm->lru_kwd_mark = CVM_UNBOUND;
+        cvm_decref(vm, km);
+    }
+    RELEASE_TYPE_SLOT(vm, type_placeholder);
+    RELEASE_TYPE_SLOT(vm, type_lru_cache);
+    RELEASE_TYPE_SLOT(vm, type_partial);
     RELEASE_TYPE_SLOT(vm, type_datetime);
     RELEASE_TYPE_SLOT(vm, type_time);
     RELEASE_TYPE_SLOT(vm, type_date);

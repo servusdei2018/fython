@@ -723,7 +723,9 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_SRE_PATTERN:
     case CVM_OBJ_SRE_SCANNER:
     case CVM_OBJ_JSON_SCANNER:
-    case CVM_OBJ_JSON_ENCODER: {
+    case CVM_OBJ_JSON_ENCODER:
+    case CVM_OBJ_PARTIAL:
+    case CVM_OBJ_LRU_CACHE: {
         CvmType *tp = cvm_val_type(vm, v);
         if (tp != NULL) {
             CvmValue k_repr = cvm_string_new(vm, "__repr__", 8);

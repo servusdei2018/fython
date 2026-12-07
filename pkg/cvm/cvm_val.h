@@ -103,6 +103,8 @@ typedef enum : uint8_t {
     CVM_OBJ_JSON_SCANNER = 41,
     CVM_OBJ_JSON_ENCODER = 42,
     CVM_OBJ_SRE_SCANNER  = 43,
+    CVM_OBJ_PARTIAL      = 44,
+    CVM_OBJ_LRU_CACHE    = 45,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -462,6 +464,47 @@ typedef struct CvmJsonEncoder {
     bool         allow_nan;
     bool         check_circular;
 } CvmJsonEncoder;
+
+/* Forward declarations for structs referenced by _functools types */
+typedef struct CvmTuple CvmTuple;
+typedef struct CvmDict CvmDict;
+
+/* Native _functools.partial callable object (GC-tracked). */
+typedef struct CvmPartial {
+    CvmObjHeader hdr;
+    CvmType     *type;
+    CvmValue     func;
+    CvmTuple    *args;
+    CvmDict     *keywords;
+    CvmDict     *attrs;
+    uint32_t     phcount;
+} CvmPartial;
+
+/* Doubly-linked LRU ring node for bounded CvmLRUCache. */
+typedef struct CvmLRUNode {
+    struct CvmLRUNode *prev;
+    struct CvmLRUNode *next;
+    CvmValue           key;
+    CvmValue           result;
+    uint32_t           hash;
+} CvmLRUNode;
+
+/* Native _functools._lru_cache_wrapper callable object (GC-tracked). */
+typedef struct CvmLRUCache {
+    CvmObjHeader  hdr;
+    CvmValue      user_func;
+    CvmValue      cache_info_type;
+    CvmDict      *cache;      /* Used for unbounded (maxsize < 0) caches */
+    CvmDict      *attrs;      /* Writable __dict__ for update_wrapper / user attrs */
+    CvmLRUNode    root;       /* Circular doubly-linked ring sentinel (maxsize > 0) */
+    CvmLRUNode  **buckets;    /* Open-addressing hash table with backward-shift deletion */
+    uint32_t      bucket_cap; /* Power of 2, or 0 when unallocated */
+    uint32_t      currsize;   /* Active entries in bounded cache */
+    int64_t       maxsize;    /* -1 = None (unbounded), 0 = disabled, > 0 = bounded */
+    uint64_t      hits;
+    uint64_t      misses;
+    bool          typed;
+} CvmLRUCache;
 
 /* Descriptor & protocol function pointers on CvmType */
 typedef CvmValue (*CvmDescrGetFn)(CvmVM *vm, CvmValue descr, CvmValue obj, CvmType *obj_type);
@@ -944,6 +987,11 @@ struct CvmVM {
     CvmType           *type_sre_scanner;
     CvmType           *type_json_scanner;
     CvmType           *type_json_encoder;
+    CvmType           *type_partial;
+    CvmType           *type_lru_cache;
+    CvmType           *type_placeholder;
+    CvmValue           placeholder_singleton;
+    CvmValue           lru_kwd_mark;
     CvmType           *type_tzinfo;
     CvmType           *type_timezone;
     CvmType           *type_timedelta;
@@ -1446,6 +1494,14 @@ CVM_COLD_HELPER CvmValue cvm_proxy_binary_op(CvmVM *vm, CvmValue a, CvmValue b,
                                              uint8_t bin_op, bool a_is_proxy);
 CvmValue cvm_call_value_from_go(CvmVM *vm, CvmValue callable, const CvmValue *args,
                                 uint32_t argc, CvmDict *kwargs);
+
+/* Native _functools module API (cvm_functools.c) */
+CvmValue cvm_functools_module_new(CvmVM *vm);
+CvmValue cvm_partial_call(CvmVM *vm, CvmPartial *p, const CvmValue *args, uint32_t argc,
+                          CvmDict *kwargs);
+CvmValue cvm_lru_cache_call(CvmVM *vm, CvmLRUCache *c, const CvmValue *args, uint32_t argc,
+                            CvmDict *kwargs);
+void     cvm_lru_cache_detach_and_clear(CvmVM *vm, CvmLRUCache *c);
 
 /* VM lifecycle */
 void     cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke);

@@ -1176,7 +1176,8 @@ static CvmValue bi_callable(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     if (!cvm_is_obj(args[0])) return CVM_FALSE;
     uint8_t k = cvm_as_obj(args[0])->kind;
     if (k == CVM_OBJ_FUNC || k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_METHOD_DESCR ||
-        k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE || k == CVM_OBJ_GO_PROXY) {
+        k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE || k == CVM_OBJ_GO_PROXY ||
+        k == CVM_OBJ_PARTIAL || k == CVM_OBJ_LRU_CACHE) {
         return CVM_TRUE;
     }
     if (k == CVM_OBJ_INSTANCE) {
@@ -1214,6 +1215,18 @@ static CvmValue bi_vars(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
             CvmDict *d = ((CvmModule *)h)->dict;
             cvm_incref(cvm_from_obj(d));
             return cvm_from_obj(d);
+        }
+        if (h->kind == CVM_OBJ_PARTIAL) {
+            CvmPartial *p = (CvmPartial *)h;
+            if (p->attrs == NULL) p->attrs = cvm_dict_new(vm, 4);
+            cvm_incref(cvm_from_obj(p->attrs));
+            return cvm_from_obj(p->attrs);
+        }
+        if (h->kind == CVM_OBJ_LRU_CACHE) {
+            CvmLRUCache *c = (CvmLRUCache *)h;
+            if (c->attrs == NULL) c->attrs = cvm_dict_new(vm, 8);
+            cvm_incref(cvm_from_obj(c->attrs));
+            return cvm_from_obj(c->attrs);
         }
     }
     cvm_set_exception(vm, "TypeError", "vars() argument must have __dict__ attribute");

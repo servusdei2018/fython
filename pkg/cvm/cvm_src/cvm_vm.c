@@ -2598,6 +2598,10 @@ CvmValue cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint
         return cvm_json_scanner_call(vm, (CvmJsonScanner *)h, args, argc);
     case CVM_OBJ_JSON_ENCODER:
         return cvm_json_encoder_call(vm, (CvmJsonEncoder *)h, args, argc);
+    case CVM_OBJ_PARTIAL:
+        return cvm_partial_call(vm, (CvmPartial *)h, args, argc, kwargs);
+    case CVM_OBJ_LRU_CACHE:
+        return cvm_lru_cache_call(vm, (CvmLRUCache *)h, args, argc, kwargs);
     case CVM_OBJ_INSTANCE: {
         CvmInstance *inst = (CvmInstance *)h;
         CvmValue k = cvm_string_new(vm, "__call__", 8);
@@ -2763,6 +2767,8 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                              cvm_as_obj(cls_attr)->kind != CVM_OBJ_METHOD_DESCR &&
                              cvm_as_obj(cls_attr)->kind != CVM_OBJ_CLASSMETHOD &&
                              cvm_as_obj(cls_attr)->kind != CVM_OBJ_STATICMETHOD &&
+                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_PARTIAL &&
+                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_LRU_CACHE &&
                              cvm_as_obj(cls_attr)->kind != CVM_OBJ_INSTANCE))) {
                     e->kind = CVM_IC_CLASS_ATTR;
                     e->type_ver = tp->type_version;
@@ -2875,7 +2881,8 @@ CVM_COLD_HELPER static bool cvm_load_method_slow(CvmVM *vm, CvmValue *sp, CvmVal
                 CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
                 if (cls_attr != CVM_UNBOUND && cvm_is_obj(cls_attr)) {
                     CvmObjKind k = (CvmObjKind)cvm_as_obj(cls_attr)->kind;
-                    if (k == CVM_OBJ_FUNC || k == CVM_OBJ_METHOD_DESCR) {
+                    if (k == CVM_OBJ_FUNC || k == CVM_OBJ_METHOD_DESCR ||
+                        k == CVM_OBJ_PARTIAL || k == CVM_OBJ_LRU_CACHE) {
                         cvm_incref(cls_attr);
                         *out_recv = obj; /* transfers ownership of obj */
                         *out_meth = cls_attr;
@@ -2923,6 +2930,10 @@ CVM_COLD_HELPER static CvmValue cvm_call_slow(CvmVM *vm, CvmValue *sp, CvmValue 
             for (uint32_t i = 0; i < argc; i++) bargs[i + 1U] = args[i];
             res = cvm_call_value(vm, bm->func, bargs, argc + 1U, NULL);
             if (bargs != bstack) free(bargs);
+        } else if (ch->kind == CVM_OBJ_PARTIAL) {
+            res = cvm_partial_call(vm, (CvmPartial *)ch, args, argc, NULL);
+        } else if (ch->kind == CVM_OBJ_LRU_CACHE) {
+            res = cvm_lru_cache_call(vm, (CvmLRUCache *)ch, args, argc, NULL);
         } else {
             res = cvm_call_value(vm, callee, args, argc, NULL);
         }

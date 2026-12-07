@@ -634,7 +634,8 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		}
 		return v.wrapCvmCallableForGo(cv)
 	case C.CVM_OBJ_FUNC, C.CVM_OBJ_BOUND_METHOD, C.CVM_OBJ_BUILTIN_FN,
-		C.CVM_OBJ_METHOD_DESCR, C.CVM_OBJ_TYPE:
+		C.CVM_OBJ_METHOD_DESCR, C.CVM_OBJ_TYPE,
+		C.CVM_OBJ_PARTIAL, C.CVM_OBJ_LRU_CACHE:
 		return v.wrapCvmCallableForGo(cv)
 	default:
 		return val.NoneVal()

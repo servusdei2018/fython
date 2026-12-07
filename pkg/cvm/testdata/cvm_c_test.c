@@ -676,6 +676,96 @@ static void test_throttled_gc_cycles(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static CvmValue test_lru_echo_fn(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc == 1 && cvm_is_smi(args[0])) {
+        return cvm_from_smi(cvm_as_smi(args[0]) * 2);
+    }
+    CvmList *lst = cvm_list_new(vm, 1);
+    if (argc >= 1) cvm_list_append(vm, lst, args[0]);
+    return cvm_from_obj(lst);
+}
+
+static CvmValue test_lru_cacheinfo_fn(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    CvmTuple *t = cvm_tuple_new(vm, (uint16_t)argc);
+    for (uint32_t i = 0; i < argc; i++) {
+        cvm_incref(args[i]);
+        t->items[i] = args[i];
+    }
+    return cvm_from_obj(t);
+}
+
+static void test_functools_partial_and_lru_cycles(CvmVM *vm) {
+    /* Ensure _functools types are initialized before recording base_live. */
+    CvmValue mod = cvm_functools_module_new(vm);
+    cvm_decref(vm, mod);
+    cvm_gc_collect(vm);
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* 1. CvmPartial self-referential cycle via bound arg list and __dict__. */
+    CvmValue fname = cvm_string_new_ascii(vm, "echo", 4);
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, test_lru_echo_fn, fname);
+    cvm_decref(vm, fname);
+
+    CvmList *holder = cvm_list_new(vm, 1);
+    CvmValue p_args[2] = { cvm_from_obj(bf), cvm_from_obj(holder) };
+    CvmValue p_val = cvm_type_call(vm, vm->type_partial, p_args, 2, NULL);
+    assert(p_val != CVM_UNBOUND);
+    cvm_list_append(vm, holder, p_val);
+    CvmValue k_self = cvm_string_new_ascii(vm, "self_ref", 8);
+    assert(cvm_setattr(vm, p_val, k_self, p_val));
+    cvm_decref(vm, k_self);
+    cvm_decref(vm, cvm_from_obj(holder));
+    cvm_decref(vm, p_val);
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live + 1U); /* only bf remains */
+
+    /* 2. CvmLRUCache bounded eviction + steady-state backward-shift + clear + self-cycle. */
+    CvmValue ciname = cvm_string_new_ascii(vm, "CI", 2);
+    CvmBuiltinFn *ci_fn = cvm_builtin_fn_new(vm, test_lru_cacheinfo_fn, ciname);
+    cvm_decref(vm, ciname);
+
+    CvmValue lru_args[4] = { cvm_from_obj(bf), cvm_from_smi(2), CVM_FALSE, cvm_from_obj(ci_fn) };
+    CvmValue lru_val = cvm_type_call(vm, vm->type_lru_cache, lru_args, 4, NULL);
+    assert(lru_val != CVM_UNBOUND);
+    CvmLRUCache *lru = (CvmLRUCache *)cvm_as_obj(lru_val);
+
+    /* Exercise 30 distinct keys with maxsize=2 to stress eviction & backward-shift deletion. */
+    for (int64_t i = 0; i < 30; i++) {
+        CvmValue a = cvm_from_smi(i);
+        CvmValue r = cvm_lru_cache_call(vm, lru, &a, 1, NULL);
+        assert(r == cvm_from_smi(i * 2));
+        CvmValue r2 = cvm_lru_cache_call(vm, lru, &a, 1, NULL);
+        assert(r2 == cvm_from_smi(i * 2));
+    }
+    assert(lru->currsize == 2U);
+    assert(lru->hits == 30U);
+    assert(lru->misses == 30U);
+
+    /* Clear cache and verify empty. */
+    cvm_lru_cache_detach_and_clear(vm, lru);
+    assert(lru->currsize == 0U);
+
+    /* Create a self-referential cycle: cached result list holds lru_val, plus lru->attrs holds lru_val. */
+    CvmValue key_s = cvm_string_new_ascii(vm, "cyc", 3);
+    CvmValue r_cyc = cvm_lru_cache_call(vm, lru, &key_s, 1, NULL);
+    assert(cvm_is_obj(r_cyc) && cvm_as_obj(r_cyc)->kind == CVM_OBJ_LIST);
+    cvm_list_append(vm, (CvmList *)cvm_as_obj(r_cyc), lru_val);
+    cvm_decref(vm, r_cyc);
+    cvm_decref(vm, key_s);
+
+    CvmValue k_loop = cvm_string_new_ascii(vm, "loop", 4);
+    assert(cvm_setattr(vm, lru_val, k_loop, lru_val));
+    cvm_decref(vm, k_loop);
+
+    cvm_decref(vm, lru_val);
+    cvm_decref(vm, cvm_from_obj(ci_fn));
+    cvm_decref(vm, cvm_from_obj(bf));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -696,6 +786,7 @@ int main(void) {
     test_finalized_tuple_cycle(&vm);
     test_long_lived_growth_gate(&vm);
     test_throttled_gc_cycles(&vm);
+    test_functools_partial_and_lru_cycles(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

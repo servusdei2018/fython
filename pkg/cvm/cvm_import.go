@@ -1158,6 +1158,8 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			C.free(unsafe.Pointer(cmn))
 		} else if currName == "_datetime" {
 			loaded = C.cvm_datetime_module_new(v.cvm)
+		} else if currName == "_functools" {
+			loaded = C.cvm_functools_module_new(v.cvm)
 		} else if currName == "itertools" {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {

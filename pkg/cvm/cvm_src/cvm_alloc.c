@@ -163,6 +163,8 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_SRE_SCANNER:  return gc_pad + sizeof(CvmSreScanner);
     case CVM_OBJ_JSON_SCANNER: return gc_pad + sizeof(CvmJsonScanner);
     case CVM_OBJ_JSON_ENCODER: return gc_pad + sizeof(CvmJsonEncoder);
+    case CVM_OBJ_PARTIAL:      return gc_pad + sizeof(CvmPartial);
+    case CVM_OBJ_LRU_CACHE:    return gc_pad + sizeof(CvmLRUCache);
     case CVM_OBJ_EXC:          return gc_pad + sizeof(CvmException);
     case CVM_OBJ_TRACEBACK:    return gc_pad + sizeof(CvmTraceback);
     default:                   return gc_pad + sizeof(CvmObjHeader);
@@ -303,6 +305,42 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
             if (vals[i] != CVM_UNBOUND) cvm_decref(vm, vals[i]);
         }
+        break;
+    }
+    case CVM_OBJ_PARTIAL: {
+        CvmPartial *p = (CvmPartial *)h;
+        CvmType *tp = p->type;
+        CvmValue fn = p->func;
+        CvmTuple *args = p->args;
+        CvmDict *kw = p->keywords;
+        CvmDict *attrs = p->attrs;
+        p->type = NULL;
+        p->func = CVM_UNBOUND;
+        p->args = NULL;
+        p->keywords = NULL;
+        p->attrs = NULL;
+        if (tp != NULL) cvm_decref(vm, cvm_from_obj(tp));
+        if (fn != CVM_UNBOUND) cvm_decref(vm, fn);
+        if (args != NULL) cvm_decref(vm, cvm_from_obj(args));
+        if (kw != NULL) cvm_decref(vm, cvm_from_obj(kw));
+        if (attrs != NULL) cvm_decref(vm, cvm_from_obj(attrs));
+        break;
+    }
+    case CVM_OBJ_LRU_CACHE: {
+        CvmLRUCache *c = (CvmLRUCache *)h;
+        cvm_lru_cache_detach_and_clear(vm, c);
+        CvmValue uf = c->user_func;
+        CvmValue ci = c->cache_info_type;
+        CvmDict *cache = c->cache;
+        CvmDict *attrs = c->attrs;
+        c->user_func = CVM_UNBOUND;
+        c->cache_info_type = CVM_UNBOUND;
+        c->cache = NULL;
+        c->attrs = NULL;
+        if (uf != CVM_UNBOUND) cvm_decref(vm, uf);
+        if (ci != CVM_UNBOUND) cvm_decref(vm, ci);
+        if (cache != NULL) cvm_decref(vm, cvm_from_obj(cache));
+        if (attrs != NULL) cvm_decref(vm, cvm_from_obj(attrs));
         break;
     }
     case CVM_OBJ_SHAPE:

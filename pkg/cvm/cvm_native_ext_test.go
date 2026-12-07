@@ -266,3 +266,165 @@ RESULT = '\n'.join([
 		t.Fatalf("lazy/mutation mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
+
+func TestNativeFunctoolsDifferential(t *testing.T) {
+	script := `
+import functools, _functools
+from functools import partial, reduce, lru_cache, Placeholder
+
+lines = []
+
+# --- partial ---
+def combine(a, b, c=10, d=20):
+    return (a, b, c, d)
+
+p1 = partial(combine, 1, c=30)
+p2 = partial(p1, 2, c=40, d=50)
+lines.append(repr(p1(9)))
+lines.append(repr(p1(9, c=99)))
+lines.append(repr(p2()))
+lines.append(repr(p2(d=60)))
+lines.append(repr(p2.func is combine))
+lines.append(repr(p2.args))
+lines.append(repr(sorted(p2.keywords.items())))
+lines.append(repr(partial(int, '10', base=16)))
+lines.append(repr(partial(int, '10', 16)()))
+lines.append(repr(callable(p1)))
+
+# partial __dict__, __reduce__, __setstate__
+p1.tag = "hello"
+lines.append(repr(p1.tag))
+lines.append(repr(p1.__dict__))
+red = p1.__reduce__()
+lines.append(repr((red[0] is partial, red[1][0] is combine, red[2][1], sorted(red[2][2].items()), red[2][3])))
+p_clone = partial(int)
+p_clone.__setstate__((combine, (7, 8), {'d': 77}, {'k': 1}))
+lines.append(repr(p_clone()))
+lines.append(repr(p_clone.k))
+
+# partial Placeholder
+pp = partial(pow, Placeholder, 2)
+lines.append(repr(pp(5)))
+lines.append(repr(partial(int, Placeholder, 16)))
+
+# partial descriptor behavior on class attribute (CPython 3.15.2 parity)
+def g(*a):
+    return tuple(type(x).__name__ if isinstance(x, A) else x for x in a)
+
+class A:
+    f = partial(g, 1)
+
+lines.append(repr(A().f(2)))
+
+# partial error on non-callable
+try:
+    partial(123)
+    lines.append("no-err")
+except TypeError as e:
+    lines.append(str(e))
+
+# --- reduce ---
+lines.append(repr(reduce(lambda x, y: x + y, [1, 2, 3, 4])))
+lines.append(repr(reduce(lambda x, y: x + y, (i for i in range(5)), 10)))
+lines.append(repr(reduce(lambda x, y: x + y, [], 42)))
+try:
+    reduce(lambda x, y: x + y, [])
+    lines.append("no-err")
+except TypeError as e:
+    lines.append(str(e))
+
+# --- lru_cache ---
+# 1. maxsize=2 bounded LRU eviction
+calls = []
+@lru_cache(maxsize=2)
+def sq(x):
+    calls.append(x)
+    return x * x
+
+lines.append(repr((sq(2), sq(3), sq(2), sq(4), sq(3))))
+lines.append(repr(calls))
+lines.append(repr(sq.cache_info()))
+lines.append(repr(sq.cache_parameters()))
+lines.append(repr(sq.__wrapped__(5)))
+sq.cache_clear()
+lines.append(repr(sq.cache_info()))
+
+# 2. numeric parity when typed=False (1 == 1.0 == True) + tuple non-collision
+@lru_cache(maxsize=8, typed=False)
+def ident(*a):
+    return a
+
+lines.append(repr((ident(1), ident(1.0), ident(True))))
+lines.append(repr(ident.cache_info()))
+lines.append(repr((ident((1, 2)), ident(1, 2))))
+lines.append(repr(ident.cache_info()))
+
+# 3. typed=True distinguishes 1 vs 1.0
+@lru_cache(maxsize=8, typed=True)
+def ident_typed(x):
+    return (x, type(x).__name__)
+
+lines.append(repr((ident_typed(1), ident_typed(1.0), ident_typed(1))))
+lines.append(repr(ident_typed.cache_info()))
+
+# 4. maxsize=None (unbounded) & maxsize=0 (disabled)
+@lru_cache(maxsize=None)
+def add_kw(a, b=1):
+    return a + b
+
+lines.append(repr((add_kw(1, b=2), add_kw(1, b=2), add_kw(a=1, b=2))))
+lines.append(repr(add_kw.cache_info()))
+
+@lru_cache(maxsize=0)
+def nocache(x):
+    return x + 1
+
+lines.append(repr((nocache(1), nocache(1))))
+lines.append(repr(nocache.cache_info()))
+
+# 5. Re-entrant recursive @lru_cache (fib + mid-call cache_clear)
+@lru_cache(maxsize=16)
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+lines.append(repr(fib(10)))
+lines.append(repr(fib.cache_info()))
+
+@lru_cache(maxsize=4)
+def self_clear(n):
+    if n == 2:
+        self_clear.cache_clear()
+    return n * 10
+
+lines.append(repr((self_clear(1), self_clear(2), self_clear(1))))
+lines.append(repr(self_clear.cache_info()))
+
+# 6. Method decoration (__get__ descriptor)
+class Calc:
+    def __init__(self, base):
+        self.base = base
+    @lru_cache(maxsize=4)
+    def mul(self, x):
+        return self.base * x
+
+c = Calc(3)
+lines.append(repr((c.mul(4), c.mul(4), c.mul(x=5), c.mul(x=5))))
+lines.append(repr(Calc.mul.cache_info()))
+
+# 7. Unhashable argument TypeError
+try:
+    sq([1, 2])
+    lines.append("no-err")
+except TypeError:
+    lines.append("unhashable-TypeError")
+
+RESULT = '\n'.join(lines)
+`
+	want := runCPython(t, script+"\nprint(RESULT)")
+	got := runCVMResult(t, script)
+	if got != want {
+		t.Fatalf("functools mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}

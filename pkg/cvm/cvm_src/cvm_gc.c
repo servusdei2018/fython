@@ -333,6 +333,29 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         }
         break;
     }
+    case CVM_OBJ_PARTIAL: {
+        CvmPartial *p = (CvmPartial *)h;
+        if (p->type != NULL) visit(cvm_from_obj(p->type), ctx);
+        if (p->func != CVM_UNBOUND) visit(p->func, ctx);
+        if (p->args != NULL) visit(cvm_from_obj(p->args), ctx);
+        if (p->keywords != NULL) visit(cvm_from_obj(p->keywords), ctx);
+        if (p->attrs != NULL) visit(cvm_from_obj(p->attrs), ctx);
+        break;
+    }
+    case CVM_OBJ_LRU_CACHE: {
+        CvmLRUCache *c = (CvmLRUCache *)h;
+        if (c->user_func != CVM_UNBOUND) visit(c->user_func, ctx);
+        if (c->cache_info_type != CVM_UNBOUND) visit(c->cache_info_type, ctx);
+        if (c->cache != NULL) visit(cvm_from_obj(c->cache), ctx);
+        if (c->attrs != NULL) visit(cvm_from_obj(c->attrs), ctx);
+        if (c->root.next != NULL) {
+            for (CvmLRUNode *n = c->root.next; n != &c->root; n = n->next) {
+                if (n->key != CVM_UNBOUND) visit(n->key, ctx);
+                if (n->result != CVM_UNBOUND) visit(n->result, ctx);
+            }
+        }
+        break;
+    }
     default:
         break;
     }
@@ -594,6 +617,42 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
             if (*vals[i] != CVM_UNBOUND) cvm_decref(vm, *vals[i]);
             *vals[i] = CVM_UNBOUND;
         }
+        break;
+    }
+    case CVM_OBJ_PARTIAL: {
+        CvmPartial *p = (CvmPartial *)h;
+        CvmType *tp = p->type;
+        CvmValue fn = p->func;
+        CvmTuple *args = p->args;
+        CvmDict *kw = p->keywords;
+        CvmDict *attrs = p->attrs;
+        p->type = NULL;
+        p->func = CVM_UNBOUND;
+        p->args = NULL;
+        p->keywords = NULL;
+        p->attrs = NULL;
+        if (tp != NULL) cvm_decref(vm, cvm_from_obj(tp));
+        if (fn != CVM_UNBOUND) cvm_decref(vm, fn);
+        if (args != NULL) cvm_decref(vm, cvm_from_obj(args));
+        if (kw != NULL) cvm_decref(vm, cvm_from_obj(kw));
+        if (attrs != NULL) cvm_decref(vm, cvm_from_obj(attrs));
+        break;
+    }
+    case CVM_OBJ_LRU_CACHE: {
+        CvmLRUCache *c = (CvmLRUCache *)h;
+        cvm_lru_cache_detach_and_clear(vm, c);
+        CvmValue uf = c->user_func;
+        CvmValue ci = c->cache_info_type;
+        CvmDict *cache = c->cache;
+        CvmDict *attrs = c->attrs;
+        c->user_func = CVM_UNBOUND;
+        c->cache_info_type = CVM_UNBOUND;
+        c->cache = NULL;
+        c->attrs = NULL;
+        if (uf != CVM_UNBOUND) cvm_decref(vm, uf);
+        if (ci != CVM_UNBOUND) cvm_decref(vm, ci);
+        if (cache != NULL) cvm_decref(vm, cvm_from_obj(cache));
+        if (attrs != NULL) cvm_decref(vm, cvm_from_obj(attrs));
         break;
     }
     default:
