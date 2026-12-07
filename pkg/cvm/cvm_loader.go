@@ -5,20 +5,13 @@ package cvm
 /*
 #include <stdlib.h>
 #include "cvm_vm.h"
-
-static void cvm_tuple_set_item(CvmTuple *t, uint16_t idx, CvmValue v) {
-    cvm_incref(v);
-    t->items[idx] = v;
-}
-
-static CvmValue cvm_bytes_new_from_ptr(CvmVM *vm, const void *ptr, uint32_t len) {
-    return cvm_from_obj(cvm_bytes_new(vm, (const uint8_t *)ptr, len));
-}
 */
 import "C"
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
@@ -302,17 +295,112 @@ var (
 	_ [vm.CMP_GTE - C.CVM_CMP_GTE]byte
 )
 
-func (v *VM) lowerCodeObject(co *vm.CodeObject) (*C.CvmCodeObject, error) {
+const (
+	flatTagNone      byte = 0
+	flatTagFalse     byte = 1
+	flatTagTrue      byte = 2
+	flatTagNotImpl   byte = 3
+	flatTagEllipsis  byte = 4
+	flatTagInt64     byte = 5
+	flatTagBigInt    byte = 6
+	flatTagFloat64   byte = 7
+	flatTagString    byte = 8
+	flatTagBytes     byte = 9
+	flatTagTuple     byte = 10
+	flatTagSet       byte = 11
+	flatTagFrozenSet byte = 12
+	flatTagCode      byte = 13
+)
+
+func appendFlatStr(dst []byte, s string) []byte {
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(s)))
+	return append(dst, s...)
+}
+
+func appendFlatVal(dst []byte, c val.Value) ([]byte, error) {
+	switch c.Kind() {
+	case val.KindNone:
+		return append(dst, flatTagNone), nil
+	case val.KindBool:
+		if c.AsBool() {
+			return append(dst, flatTagTrue), nil
+		}
+		return append(dst, flatTagFalse), nil
+	case val.KindNotImplemented:
+		return append(dst, flatTagNotImpl), nil
+	case val.KindEllipsis:
+		return append(dst, flatTagEllipsis), nil
+	case val.KindInt64:
+		dst = append(dst, flatTagInt64)
+		return binary.LittleEndian.AppendUint64(dst, uint64(c.AsInt64())), nil
+	case val.KindBigInt:
+		bi := c.AsBigInt()
+		if bi.Val.IsInt64() {
+			dst = append(dst, flatTagInt64)
+			return binary.LittleEndian.AppendUint64(dst, uint64(bi.Val.Int64())), nil
+		}
+		dst = append(dst, flatTagBigInt)
+		return appendFlatStr(dst, bi.Val.String()), nil
+	case val.KindFloat64:
+		dst = append(dst, flatTagFloat64)
+		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(c.AsFloat64())), nil
+	case val.KindInlineStr, val.KindString:
+		dst = append(dst, flatTagString)
+		return appendFlatStr(dst, c.AsString()), nil
+	case val.KindBytes:
+		bs := c.AsBytes().Data
+		dst = append(dst, flatTagBytes)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(bs)))
+		return append(dst, bs...), nil
+	case val.KindTuple:
+		elems := c.AsTuple().Items
+		dst = append(dst, flatTagTuple)
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(elems)))
+		var err error
+		for _, elem := range elems {
+			dst, err = appendFlatVal(dst, elem)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return dst, nil
+	case val.KindSet:
+		gs := c.AsSet()
+		if c.IsFrozenSet() {
+			dst = append(dst, flatTagFrozenSet)
+		} else {
+			dst = append(dst, flatTagSet)
+		}
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(gs.Len()))
+		var convErr error
+		gs.ForEach(func(item val.Value) bool {
+			var err error
+			dst, err = appendFlatVal(dst, item)
+			if err != nil {
+				convErr = err
+				return false
+			}
+			return true
+		})
+		if convErr != nil {
+			return nil, convErr
+		}
+		return dst, nil
+	case val.KindCode:
+		sub := (*vm.CodeObject)(unsafe.Pointer(c.HeaderPtr()))
+		dst = append(dst, flatTagCode)
+		return appendFlatCode(dst, sub)
+	default:
+		return nil, fmt.Errorf("unsupported constant kind %v", c.Kind())
+	}
+}
+
+func appendFlatCode(dst []byte, co *vm.CodeObject) ([]byte, error) {
 	if co == nil {
 		return nil, fmt.Errorf("nil CodeObject")
 	}
-
 	co.InitCellParamIndices()
 	code := co.Active()
-	var codePtr *C.uint32_t
-	if len(code) > 0 {
-		codePtr = (*C.uint32_t)(unsafe.Pointer(&code[0]))
-	}
 
 	flags := co.Flags
 	if co.IsGenerator {
@@ -351,215 +439,102 @@ func (v *VM) lowerCodeObject(co *vm.CodeObject) (*C.CvmCodeObject, error) {
 		}
 	}
 
-	nameVal := v.newCvmString(co.Name)
 	maxStack := co.MaxStackSize
 	if maxStack < 16 {
 		maxStack = 16
 	}
 
-	cCode := C.cvm_code_new(
-		v.cvm,
-		codePtr,
-		C.uint32_t(len(code)),
-		C.uint32_t(len(co.Consts)),
-		C.uint32_t(len(co.VarNames)),
-		C.uint32_t(len(co.ExceptionTable)),
-		C.uint32_t(len(co.LineSpans)),
-		C.uint16_t(co.NumLocals),
-		C.uint16_t(co.NumParams),
-		C.uint16_t(maxStack),
-		C.uint16_t(co.FirstLineNo),
-		C.uint32_t(flags),
-		nameVal,
-	)
-	C.cvm_decref(v.cvm, nameVal)
+	dst = appendFlatStr(dst, co.Name)
+	dst = appendFlatStr(dst, co.FileName)
+	dst = appendFlatStr(dst, co.QualName)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(code)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.Consts)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.VarNames)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.ExceptionTable)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.LineSpans)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.ParamNames)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.CellVars)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.FreeVars)))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(co.CellParamIndices)))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.NumLocals))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.NumParams))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(maxStack))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.FirstLineNo))
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(flags))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.PosOnlyArgCount))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.KWOnlyArgCount))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(posParamCount))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.DirectCaptureBase))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(co.DirectCaptureCount))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(int16(varArgsIdx)))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(int16(varKWIdx)))
 
-	fileVal := v.newCvmString(co.FileName)
-	qualVal := v.newCvmString(co.QualName)
-	C.cvm_code_set_metadata(
-		v.cvm,
-		cCode,
-		fileVal,
-		qualVal,
-		C.uint16_t(co.PosOnlyArgCount),
-		C.uint16_t(co.KWOnlyArgCount),
-		C.uint16_t(posParamCount),
-		C.uint16_t(co.DirectCaptureBase),
-		C.uint16_t(co.DirectCaptureCount),
-		C.int16_t(varArgsIdx),
-		C.int16_t(varKWIdx),
-		C.uint32_t(len(co.ParamNames)),
-		C.uint32_t(len(co.CellVars)),
-		C.uint32_t(len(co.FreeVars)),
-		C.uint32_t(len(co.CellParamIndices)),
-	)
-	C.cvm_decref(v.cvm, fileVal)
-	C.cvm_decref(v.cvm, qualVal)
-
-	for i, pn := range co.ParamNames {
-		cv, err := v.lowerConstVal(pn)
-		if err != nil {
-			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
-			return nil, fmt.Errorf("paramname[%d]: %w", i, err)
-		}
-		C.cvm_code_set_param_name(v.cvm, cCode, C.uint32_t(i), cv)
-		C.cvm_decref(v.cvm, cv)
+	for _, ins := range code {
+		dst = binary.LittleEndian.AppendUint32(dst, ins)
 	}
-
-	for i, cvName := range co.CellVars {
-		cv, err := v.lowerConstVal(cvName)
-		if err != nil {
-			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
-			return nil, fmt.Errorf("cellvar[%d]: %w", i, err)
-		}
-		C.cvm_code_set_cellvar(v.cvm, cCode, C.uint32_t(i), cv)
-		C.cvm_decref(v.cvm, cv)
-	}
-
-	for i, fvName := range co.FreeVars {
-		cv, err := v.lowerConstVal(fvName)
-		if err != nil {
-			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
-			return nil, fmt.Errorf("freevar[%d]: %w", i, err)
-		}
-		C.cvm_code_set_freevar(v.cvm, cCode, C.uint32_t(i), cv)
-		C.cvm_decref(v.cvm, cv)
-	}
-
-	for i, idx := range co.CellParamIndices {
-		C.cvm_code_set_cell_param_index(cCode, C.uint32_t(i), C.int32_t(idx))
-	}
-
-	for i, c := range co.Consts {
-		cv, err := v.lowerConstVal(c)
-		if err != nil {
-			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
-			return nil, fmt.Errorf("const[%d]: %w", i, err)
-		}
-		C.cvm_code_set_const(v.cvm, cCode, C.uint32_t(i), cv)
-		C.cvm_decref(v.cvm, cv)
-	}
-
-	for i, vn := range co.VarNames {
-		cv, err := v.lowerConstVal(vn)
-		if err != nil {
-			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cCode)))
-			return nil, fmt.Errorf("varname[%d]: %w", i, err)
-		}
-		C.cvm_code_set_varname(v.cvm, cCode, C.uint32_t(i), cv)
-		C.cvm_decref(v.cvm, cv)
-	}
-
-	for i, ex := range co.ExceptionTable {
-		pushLasti := C.uint8_t(0)
+	for _, ex := range co.ExceptionTable {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(int32(ex.StartIP)))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(int32(ex.EndIP)))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(int32(ex.TargetIP)))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(int32(ex.TargetStackDepth)))
 		if ex.PushLasti {
-			pushLasti = 1
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
 		}
-		C.cvm_code_set_exc(
-			cCode,
-			C.uint32_t(i),
-			C.int32_t(ex.StartIP),
-			C.int32_t(ex.EndIP),
-			C.int32_t(ex.TargetIP),
-			C.int32_t(ex.TargetStackDepth),
-			pushLasti,
-		)
+	}
+	for _, ls := range co.LineSpans {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(ls.StartIP))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(ls.EndIP))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(ls.Line))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(ls.Col))
+	}
+	for _, idx := range co.CellParamIndices {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(int32(idx)))
 	}
 
-	for i, ls := range co.LineSpans {
-		C.cvm_code_set_line(
-			cCode,
-			C.uint32_t(i),
-			C.uint32_t(ls.StartIP),
-			C.uint32_t(ls.EndIP),
-			C.uint32_t(ls.Line),
-			C.uint32_t(ls.Col),
-		)
+	var err error
+	for _, pn := range co.ParamNames {
+		if dst, err = appendFlatVal(dst, pn); err != nil {
+			return nil, err
+		}
 	}
-
-	return cCode, nil
+	for _, cv := range co.CellVars {
+		if dst, err = appendFlatVal(dst, cv); err != nil {
+			return nil, err
+		}
+	}
+	for _, fv := range co.FreeVars {
+		if dst, err = appendFlatVal(dst, fv); err != nil {
+			return nil, err
+		}
+	}
+	for _, vn := range co.VarNames {
+		if dst, err = appendFlatVal(dst, vn); err != nil {
+			return nil, err
+		}
+	}
+	for _, c := range co.Consts {
+		if dst, err = appendFlatVal(dst, c); err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
 }
 
-func (v *VM) lowerConstVal(c val.Value) (C.CvmValue, error) {
-	switch c.Kind() {
-	case val.KindNone:
-		return C.CvmValue(C.CVM_NONE), nil
-	case val.KindBool:
-		if c.AsBool() {
-			return C.CvmValue(C.CVM_TRUE), nil
-		}
-		return C.CvmValue(C.CVM_FALSE), nil
-	case val.KindInt64:
-		return C.cvm_int_from_i64(v.cvm, C.int64_t(c.AsInt64())), nil
-	case val.KindBigInt:
-		bi := c.AsBigInt()
-		if bi.Val.IsInt64() {
-			return C.cvm_bigint_from_i64(v.cvm, C.int64_t(bi.Val.Int64())), nil
-		}
-		s := bi.Val.String()
-		cs := C.CString(s)
-		cv := C.cvm_bigint_from_str(v.cvm, cs, C.uint32_t(len(s)), 10)
-		C.free(unsafe.Pointer(cs))
-		if cv == C.CVM_UNBOUND {
-			return 0, fmt.Errorf("failed to lower BigInt constant")
-		}
-		return cv, nil
-	case val.KindFloat64:
-		return C.cvm_float_new(v.cvm, C.double(c.AsFloat64())), nil
-	case val.KindInlineStr, val.KindString:
-		return v.newCvmString(c.AsString()), nil
-	case val.KindBytes:
-		bs := c.AsBytes().Data
-		var ptr unsafe.Pointer
-		if len(bs) > 0 {
-			ptr = unsafe.Pointer(&bs[0])
-		}
-		return C.cvm_bytes_new_from_ptr(v.cvm, ptr, C.uint32_t(len(bs))), nil
-	case val.KindSet:
-		gs := c.AsSet()
-		cs := C.cvm_set_new(v.cvm, C.uint32_t(gs.Len()+4), C.bool(c.IsFrozenSet()))
-		var convErr error
-		gs.ForEach(func(item val.Value) bool {
-			cv, err := v.lowerConstVal(item)
-			if err != nil {
-				convErr = err
-				return false
-			}
-			C.cvm_set_add(v.cvm, cs, cv)
-			C.cvm_decref(v.cvm, cv)
-			return true
-		})
-		if convErr != nil {
-			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(cs)))
-			return 0, convErr
-		}
-		return C.cvm_from_obj(unsafe.Pointer(cs)), nil
-	case val.KindNotImplemented:
-		return C.CvmValue(C.CVM_NOT_IMPL), nil
-	case val.KindEllipsis:
-		return C.CvmValue(C.CVM_ELLIPSIS), nil
-	case val.KindTuple:
-		elems := c.AsTuple().Items
-		t := C.cvm_tuple_new(v.cvm, C.uint16_t(len(elems)))
-		for i, elem := range elems {
-			cv, err := v.lowerConstVal(elem)
-			if err != nil {
-				C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(t)))
-				return 0, err
-			}
-			C.cvm_tuple_set_item(t, C.uint16_t(i), cv)
-			C.cvm_decref(v.cvm, cv)
-		}
-		C.cvm_tuple_finalize_gc(v.cvm, t)
-		return C.cvm_from_obj(unsafe.Pointer(t)), nil
-	case val.KindCode:
-		sub := (*vm.CodeObject)(unsafe.Pointer(c.HeaderPtr()))
-		cSub, err := v.lowerCodeObject(sub)
-		if err != nil {
-			return 0, err
-		}
-		return C.cvm_from_obj(unsafe.Pointer(cSub)), nil
-	default:
-		return 0, fmt.Errorf("unsupported constant kind %v", c.Kind())
+func (v *VM) lowerCodeObject(co *vm.CodeObject) (*C.CvmCodeObject, error) {
+	if co == nil {
+		return nil, fmt.Errorf("nil CodeObject")
 	}
+	buf := make([]byte, 0, 4096)
+	var err error
+	buf, err = appendFlatCode(buf, co)
+	if err != nil {
+		return nil, err
+	}
+	cCode := C.cvm_lower_code_flat(v.cvm, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	if cCode == nil {
+		return nil, fmt.Errorf("cvm_lower_code_flat failed for %s", co.Name)
+	}
+	return cCode, nil
 }

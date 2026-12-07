@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,6 +188,22 @@ bool cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals) {
     /* Otherwise copy all public (non-'_') attributes from module __dict__. */
     if (cvm_is_obj(mod) && cvm_as_obj(mod)->kind == CVM_OBJ_MODULE) {
         CvmDict *md = ((CvmModule *)cvm_as_obj(mod))->dict;
+        /* If this is a lazy Go extension module, materialize its full dict once. */
+        CvmValue k_mat = cvm_string_new_ascii(vm, "_fython_lazy_materialize", 24);
+        CvmValue mat_fn = CVM_UNBOUND;
+        bool has_mat = cvm_dict_get_str(md, k_mat, &mat_fn);
+        if (has_mat && mat_fn != CVM_UNBOUND) {
+            cvm_incref(mat_fn);
+            cvm_dict_del(vm, md, k_mat);
+            CvmValue r = cvm_call_value(vm, mat_fn, NULL, 0, NULL);
+            cvm_decref(vm, mat_fn);
+            if (r == CVM_UNBOUND && vm->exc_pending) {
+                cvm_decref(vm, k_mat);
+                return false;
+            }
+            if (r != CVM_UNBOUND) cvm_decref(vm, r);
+        }
+        cvm_decref(vm, k_mat);
         uint32_t n = cvm_dict_nentries(md);
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;

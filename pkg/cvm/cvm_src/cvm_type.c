@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -341,12 +341,20 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     bool custom_getattr = false;
     bool custom_setattr = false;
     bool custom_delattr = false;
+    bool custom_new = false;
+    bool builtin_base = false;
+    CvmValue init_fn = CVM_UNBOUND;
 
     if (t->mro != NULL) {
         uint16_t n = t->mro->hdr.aux;
         for (uint16_t i = 0; i < n; i++) {
             CvmType *c = (CvmType *)cvm_as_obj(t->mro->items[i]);
-            if (c == vm->type_object || c->dict == NULL) continue;
+            if (c == vm->type_object) continue;
+            if (c == vm->type_str || c == vm->type_int || c == vm->type_tuple ||
+                c == vm->type_bytes || c == vm->type_list || c == vm->type_dict) {
+                builtin_base = true;
+            }
+            if (c->dict == NULL) continue;
             CvmValue tmp;
             if (!custom_getattr &&
                 (dict_get_cstr(vm, c->dict, "__getattribute__", &tmp) ||
@@ -358,6 +366,12 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
             }
             if (!custom_delattr && dict_get_cstr(vm, c->dict, "__delattr__", &tmp)) {
                 custom_delattr = true;
+            }
+            if (!custom_new && dict_get_cstr(vm, c->dict, "__new__", &tmp)) {
+                custom_new = true;
+            }
+            if (init_fn == CVM_UNBOUND && dict_get_cstr(vm, c->dict, "__init__", &tmp)) {
+                init_fn = tmp;
             }
         }
     }
@@ -377,6 +391,12 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     } else {
         t->tp_flags &= ~CVM_TPFLAG_CUSTOM_DELATTR;
     }
+    if (!custom_new && !builtin_base && (t->tp_flags & CVM_TPFLAG_IS_EXC) == 0) {
+        t->tp_flags |= CVM_TPFLAG_DEFAULT_NEW;
+    } else {
+        t->tp_flags &= ~CVM_TPFLAG_DEFAULT_NEW;
+    }
+    t->cached_init_fn = init_fn;
 }
 
 void cvm_type_modified(CvmVM *vm, CvmType *t) {
@@ -435,6 +455,7 @@ void cvm_type_dealloc(CvmVM *vm, CvmType *t) {
     t->subclasses = NULL;
     t->subclasses_len = 0;
     t->subclasses_cap = 0;
+    t->cached_init_fn = CVM_UNBOUND;
 }
 
 static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
@@ -686,7 +707,7 @@ CvmValue cvm_type_lookup_mro(const CvmType *t, CvmValue name) {
         const CvmType *c = (const CvmType *)cvm_as_obj(t->mro->items[i]);
         if (c->dict != NULL) {
             CvmValue found = CVM_UNBOUND;
-            if (cvm_dict_get(c->dict, name, &found)) {
+            if (cvm_dict_get_str(c->dict, name, &found)) {
                 return found;
             }
         }
@@ -1014,7 +1035,7 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                 return m->name;
             }
             CvmValue v = CVM_UNBOUND;
-            if (cvm_dict_get(m->dict, name, &v)) {
+            if (cvm_dict_get_str(m->dict, name, &v)) {
                 cvm_incref(v);
                 return v;
             }
@@ -1029,6 +1050,14 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                     CvmValue ga_args[1] = { name };
                     CvmValue ga_res = cvm_call_value(vm, ga_fn, ga_args, 1, NULL);
                     cvm_decref(vm, ga_fn);
+                    if (ga_res != CVM_UNBOUND && !vm->exc_pending) {
+                        CvmValue cached = CVM_UNBOUND;
+                        if (cvm_dict_get_str(m->dict, name, &cached)) {
+                            cvm_incref(cached);
+                            cvm_decref(vm, ga_res);
+                            return cached;
+                        }
+                    }
                     return ga_res;
                 }
             }
@@ -1785,6 +1814,37 @@ CvmValue cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t arg
 
 static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args,
                                      uint32_t argc, CvmDict *kwargs) {
+    /* Fast path: plain user class with default object.__new__ (no custom __new__,
+     * not an exception or builtin subclass). Avoids MRO lookup and malloc/free
+     * for small argument lists. */
+    if (CVM_LIKELY((t->tp_flags & CVM_TPFLAG_DEFAULT_NEW) != 0)) {
+        CvmValue obj = cvm_from_obj(cvm_instance_new(vm, t));
+        CvmValue init_fn = t->cached_init_fn;
+        if (init_fn != CVM_UNBOUND) {
+            CvmValue stack_args[16];
+            CvmValue *init_args = (argc < 15U) ? stack_args
+                                               : (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
+            if (!init_args) abort();
+            init_args[0] = obj;
+            for (uint32_t i = 0; i < argc; i++) {
+                init_args[i + 1U] = args[i];
+            }
+            CvmValue res = cvm_call_value(vm, init_fn, init_args, argc + 1U, kwargs);
+            if (init_args != stack_args) free(init_args);
+            if (res == CVM_UNBOUND && vm->exc_pending) {
+                cvm_decref(vm, obj);
+                return CVM_UNBOUND;
+            }
+            if (res != CVM_NONE) {
+                cvm_decref(vm, res);
+                cvm_decref(vm, obj);
+                cvm_set_exception(vm, "TypeError", "__init__() should return None");
+                return CVM_UNBOUND;
+            }
+            cvm_decref(vm, res);
+        }
+        return obj;
+    }
 
     if ((t->tp_flags & CVM_TPFLAG_IS_EXC) != 0 && (t->tp_flags & CVM_TPFLAG_HEAPTYPE) == 0) {
         CvmTuple *arg_tup = cvm_tuple_new(vm, (uint16_t)argc);
@@ -1801,7 +1861,9 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     CvmValue obj = CVM_UNBOUND;
     CvmValue new_fn = lookup_mro_cstr(vm, t, "__new__");
     if (new_fn != CVM_UNBOUND) {
-        CvmValue *new_args = (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
+        CvmValue new_stack[16];
+        CvmValue *new_args = (argc < 15U) ? new_stack
+                                          : (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
         if (!new_args) abort();
         new_args[0] = cvm_from_obj(t);
         for (uint32_t i = 0; i < argc; i++) {
@@ -1812,7 +1874,7 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
             new_fn = ((CvmStaticMethod *)cvm_as_obj(new_fn))->callable;
         }
         obj = cvm_call_value(vm, new_fn, new_args, argc + 1U, kwargs);
-        free(new_args);
+        if (new_args != new_stack) free(new_args);
         if (obj == CVM_UNBOUND && vm->exc_pending) {
             return CVM_UNBOUND;
         }
@@ -1864,16 +1926,18 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     /* 2. __init__ if obj is an instance of t */
     CvmType *obj_type = cvm_val_type(vm, obj);
     if (cvm_type_is_subclass(obj_type, t)) {
-        CvmValue init_fn = lookup_mro_cstr(vm, obj_type, "__init__");
+        CvmValue init_fn = obj_type->cached_init_fn;
         if (init_fn != CVM_UNBOUND) {
-            CvmValue *init_args = (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
+            CvmValue init_stack[16];
+            CvmValue *init_args = (argc < 15U) ? init_stack
+                                               : (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
             if (!init_args) abort();
             init_args[0] = obj;
             for (uint32_t i = 0; i < argc; i++) {
                 init_args[i + 1U] = args[i];
             }
             CvmValue res = cvm_call_value(vm, init_fn, init_args, argc + 1U, kwargs);
-            free(init_args);
+            if (init_args != init_stack) free(init_args);
             if (res == CVM_UNBOUND && vm->exc_pending) {
                 cvm_decref(vm, obj);
                 return CVM_UNBOUND;
@@ -3672,6 +3736,12 @@ void cvm_types_destroy(CvmVM *vm) {
     RELEASE_TYPE_SLOT(vm, type_exception);
     RELEASE_TYPE_SLOT(vm, type_base_exception);
 
+    RELEASE_TYPE_SLOT(vm, type_datetime);
+    RELEASE_TYPE_SLOT(vm, type_time);
+    RELEASE_TYPE_SLOT(vm, type_date);
+    RELEASE_TYPE_SLOT(vm, type_timezone);
+    RELEASE_TYPE_SLOT(vm, type_tzinfo);
+    RELEASE_TYPE_SLOT(vm, type_timedelta);
     RELEASE_TYPE_SLOT(vm, type_json_encoder);
     RELEASE_TYPE_SLOT(vm, type_json_scanner);
     RELEASE_TYPE_SLOT(vm, type_sre_scanner);

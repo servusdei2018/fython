@@ -5,7 +5,7 @@
  * scanner+encoder operating directly on CvmString bytes (0 CGO crossings).
  * Lib/json (decoder.py/encoder.py) runs on top of this module in CVM. */
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1283,7 +1283,13 @@ CvmValue cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *a
     }
     CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
     free(b.data);
-    return res;
+    /* Return a 1-element list [res] matching CPython's _json.Encoder.__call__ contract,
+     * so Lib/json/encoder.py skips list(chunks) char-by-char iteration and str.join
+     * returns res directly with 0 copy. */
+    CvmList *lst = cvm_list_new(vm, 1);
+    cvm_list_append(vm, lst, res);
+    cvm_decref(vm, res);
+    return cvm_from_obj(lst);
 }
 
 static CvmValue json_fn_make_encoder(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {

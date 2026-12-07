@@ -1,7 +1,7 @@
 //go:build cvm && cgo
 
-#include "cvm_opcodes.h"
-#include "cvm_val.h"
+#include "../cvm_opcodes.h"
+#include "../cvm_val.h"
 
 #include <stdlib.h>
 

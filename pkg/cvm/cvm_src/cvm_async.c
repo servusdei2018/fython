@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdlib.h>
 #include <string.h>

@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdlib.h>
 
@@ -89,9 +89,14 @@ void cvm_vm_destroy(CvmVM *vm) {
     cvm_types_destroy(vm);
     while (cvm_gc_collect(vm) > 0) {}
     cvm_gen_pool_destroy(vm);
+    cvm_str_cp_index_destroy(vm);
     free(vm->dead_go_handles);
     vm->dead_go_handles = NULL;
     vm->dead_go_len = 0;
     vm->dead_go_cap = 0;
     cvm_slab_destroy(&vm->alloc);
+#ifdef CVM_PGO_GEN
+    extern int __llvm_profile_write_file(void);
+    __llvm_profile_write_file();
+#endif
 }

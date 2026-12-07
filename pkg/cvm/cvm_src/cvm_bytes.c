@@ -1,13 +1,13 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static uint32_t fnv1a_bytes(const uint8_t *data, uint32_t len) {
+static uint32_t fnv1a_raw_bytes(const uint8_t *data, uint32_t len) {
     uint32_t h = 2166136261U;
     for (uint32_t i = 0; i < len; i++) {
         h ^= (uint32_t)data[i];
@@ -159,7 +159,7 @@ bool cvm_bytes_view(CvmValue v, const uint8_t **out_ptr, uint32_t *out_len) {
 
 uint32_t cvm_bytes_hash(CvmBytes *b) {
     if (b->hash == 0U) {
-        b->hash = fnv1a_bytes(b->data, b->len);
+        b->hash = fnv1a_raw_bytes(b->data, b->len);
     }
     return b->hash;
 }

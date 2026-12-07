@@ -97,6 +97,8 @@ static inline void cvm_list_prepend(CvmVM *vm, CvmList *lst, CvmValue val) {
 import "C"
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -668,6 +670,18 @@ func (v *VM) lookupCachedModule(name string) (C.CvmValue, bool) {
 	return mv, true
 }
 
+func diskFallbackFycPath(filePath string, optimize int) string {
+	cvmStdlibFycOnce.Do(func() {
+		cvmStdlibFycDir = filepath.Join(os.TempDir(), fmt.Sprintf("fython-stdlib-fyc-v%d", vm.FycVersion))
+	})
+	sum := sha256.Sum256([]byte(filePath))
+	key := hex.EncodeToString(sum[:12])
+	if optimize > 0 {
+		return filepath.Join(cvmStdlibFycDir, "sys", fmt.Sprintf("%s.opt-%d.fyc", key, optimize))
+	}
+	return filepath.Join(cvmStdlibFycDir, "sys", key+".fyc")
+}
+
 func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	goVM, _ := v.ensureGoHost()
 	goModVal, err := goVM.ImportModule(name, 0, true, nil)
@@ -678,9 +692,10 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 		return v.goValToCvm(goModVal, name, name), nil
 	}
 
-	// Materialize the Go extension module's attributes into a C-native CvmModule
-	// so attribute lookups (mod.sym) hit C dict directly with 0 CGO crossings,
-	// and each Go symbol carries exact (module, symbol) telemetry tags.
+	// Create a C-native CvmModule and populate attributes lazily via PEP 562 __getattr__
+	// so importing 30+ Go-hosted stdlib modules does not eagerly wrap hundreds of unused
+	// symbols across CGO. Once an attribute is accessed, it is cached directly in m->dict
+	// so all subsequent lookups hit pure C with 0 CGO crossings.
 	cName := v.newCvmString(name)
 	cMod := C.cvm_module_new(v.cvm, cName)
 	cDict := C.cvm_mod_dict(cMod)
@@ -688,35 +703,97 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	C.cvm_dict_set_cstr(v.cvm, cDict, kName, 8, cName)
 	C.free(unsafe.Pointer(kName))
 
-	// Register in sys.modules before populating attributes.
+	// Register in sys.modules before populating hooks.
 	C.cvm_dict_set(v.cvm, v.cvm.modules, cName, C.cvm_module_as_val(cMod))
 	C.cvm_decref(v.cvm, cName)
 
 	goMod := goModVal.AsModule()
-	for _, item := range goMod.Dict.Items() {
-		if !item.Key.IsAnyString() {
-			continue
-		}
-		attrName := item.Key.AsString()
+	skipAttr := func(attrName string) bool {
 		if attrName == "__builtins__" {
-			continue
+			return true
 		}
-		// Let _collections._tuplegetter be a native CVM property(tuple.__getitem__) descriptor
-		// so namedtuple field access executes in native C with 0 CGO crossings.
 		if name == "_collections" && attrName == "_tuplegetter" {
-			continue
+			return true
 		}
-		// Let Lib/functools.py use its native CVM _lru_cache_wrapper so @lru_cache
-		// preserves Python descriptor binding and runs with 0 CGO crossings.
 		if name == "_functools" && attrName == "_lru_cache_wrapper" {
-			continue
+			return true
 		}
-		cv := v.goValToCvm(item.Value, name, attrName)
+		return false
+	}
+
+	// Copy __all__ / __path__ / __package__ / __file__ eagerly if present so import machinery
+	// sees package metadata without extra lookups.
+	for _, meta := range []string{"__path__", "__package__", "__file__", "__spec__"} {
+		if mv, ok := goMod.Dict.Get(val.InternString(meta)); ok {
+			cv := v.goValToCvm(mv, name, meta)
+			ck := C.CString(meta)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(meta)), cv)
+			C.free(unsafe.Pointer(ck))
+			C.cvm_decref(v.cvm, cv)
+		}
+	}
+
+	// PEP 562 __getattr__(attr): resolve from goMod.Dict, cache in cDict, and return.
+	getattrFn := val.NewBuiltinFuncVal("__getattr__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 1 || !args[0].IsAnyString() {
+			val.RaiseTypeError(ctx, "__getattr__ expects attribute name str")
+			return val.NoneVal()
+		}
+		attrName := args[0].AsString()
+		if skipAttr(attrName) {
+			val.RaiseAttributeErrorMsg(ctx, fmt.Sprintf("module '%s' has no attribute '%s'", name, attrName))
+			return val.NoneVal()
+		}
+		gv, ok := goMod.Dict.Get(val.InternString(attrName))
+		if !ok {
+			val.RaiseAttributeErrorMsg(ctx, fmt.Sprintf("module '%s' has no attribute '%s'", name, attrName))
+			return val.NoneVal()
+		}
+		// Cache into cDict with exact (name, attrName) tags; cvm_getattr returns the cached entry.
+		cv := v.goValToCvm(gv, name, attrName)
 		ck := C.CString(attrName)
 		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
 		C.free(unsafe.Pointer(ck))
 		C.cvm_decref(v.cvm, cv)
-	}
+		return val.NoneVal()
+	})
+	gaProxy := v.goValToCvm(getattrFn, name, "__getattr__")
+	kGA := C.CString("__getattr__")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kGA, 11, gaProxy)
+	C.free(unsafe.Pointer(kGA))
+	C.cvm_decref(v.cvm, gaProxy)
+
+	// Materialize all attributes on demand for `from <mod> import *`.
+	materializeAllFn := val.NewBuiltinFuncVal("_fython_lazy_materialize", func(_ *val.ExecContext, _ val.Value, _ []val.Value, _ []val.Value) val.Value {
+		for _, item := range goMod.Dict.Items() {
+			if !item.Key.IsAnyString() {
+				continue
+			}
+			attrName := item.Key.AsString()
+			if skipAttr(attrName) {
+				continue
+			}
+			ck := C.CString(attrName)
+			var exists C.int
+			existing := C.cvm_dict_get_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), &exists)
+			if exists != 0 {
+				C.cvm_decref(v.cvm, existing)
+				C.free(unsafe.Pointer(ck))
+				continue
+			}
+			cv := v.goValToCvm(item.Value, name, attrName)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+			C.free(unsafe.Pointer(ck))
+			C.cvm_decref(v.cvm, cv)
+		}
+		return val.NoneVal()
+	})
+	matProxy := v.goValToCvm(materializeAllFn, name, "_fython_lazy_materialize")
+	kMat := C.CString("_fython_lazy_materialize")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kMat, 24, matProxy)
+	C.free(unsafe.Pointer(kMat))
+	C.cvm_decref(v.cvm, matProxy)
+
 	if name == "_collections" {
 		const tgSrc = "def _tuplegetter(index, doc=None):\n" +
 			"    def _get(self):\n" +
@@ -724,50 +801,6 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			"    return property(_get, doc=doc)\n"
 		if tgCo, err := compiler.CompileString(tgSrc); err == nil {
 			if cCode, err := v.lowerCodeObject(tgCo); err == nil {
-				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
-				if res != C.cvm_val_unbound() {
-					C.cvm_decref(v.cvm, res)
-				}
-				C.cvm_clear_exception(v.cvm)
-				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
-			}
-		}
-	}
-	if name == "operator" || name == "_operator" {
-		const opSrc = "class attrgetter:\n" +
-			"    def __init__(self, attr, *attrs):\n" +
-			"        if not attrs:\n" +
-			"            self._attrs = (attr,)\n" +
-			"            self._single = True\n" +
-			"        else:\n" +
-			"            self._attrs = (attr,) + attrs\n" +
-			"            self._single = False\n" +
-			"    def __call__(self, obj):\n" +
-			"        if self._single:\n" +
-			"            for part in self._attrs[0].split('.'):\n" +
-			"                obj = getattr(obj, part)\n" +
-			"            return obj\n" +
-			"        out = []\n" +
-			"        for a in self._attrs:\n" +
-			"            cur = obj\n" +
-			"            for part in a.split('.'):\n" +
-			"                cur = getattr(cur, part)\n" +
-			"            out.append(cur)\n" +
-			"        return tuple(out)\n" +
-			"class itemgetter:\n" +
-			"    def __init__(self, item, *items):\n" +
-			"        if not items:\n" +
-			"            self._items = (item,)\n" +
-			"            self._single = True\n" +
-			"        else:\n" +
-			"            self._items = (item,) + items\n" +
-			"            self._single = False\n" +
-			"    def __call__(self, obj):\n" +
-			"        if self._single:\n" +
-			"            return obj[self._items[0]]\n" +
-			"        return tuple(obj[i] for i in self._items)\n"
-		if opCo, err := compiler.CompileString(opSrc); err == nil {
-			if cCode, err := v.lowerCodeObject(opCo); err == nil {
 				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
 				if res != C.cvm_val_unbound() {
 					C.cvm_decref(v.cvm, res)
@@ -830,8 +863,14 @@ func (v *VM) loadOrCompileDiskPy(filePath string) (*vm.CodeObject, error) {
 		fycName = fmt.Sprintf("%s.opt-%d.fyc", base, opt)
 	}
 	fycPath := filepath.Join(dir, "__pycache__", fycName)
+	fallbackFyc := diskFallbackFycPath(filePath, opt)
 
 	if co, hdr, err := vm.LoadFyc(fycPath); err == nil {
+		if vm.ValidateFyc(hdr, uint64(info.Size()), info.ModTime().UnixNano(), [32]byte{}) {
+			return co, nil
+		}
+	}
+	if co, hdr, err := vm.LoadFyc(fallbackFyc); err == nil {
 		if vm.ValidateFyc(hdr, uint64(info.Size()), info.ModTime().UnixNano(), [32]byte{}) {
 			return co, nil
 		}
@@ -847,7 +886,10 @@ func (v *VM) loadOrCompileDiskPy(filePath string) (*vm.CodeObject, error) {
 	}
 	if !dontWrite {
 		srcHash := vm.ComputeSourceHash(src)
-		_ = vm.SaveFyc(fycPath, co, uint64(info.Size()), info.ModTime().UnixNano(), srcHash)
+		if err := vm.SaveFyc(fycPath, co, uint64(info.Size()), info.ModTime().UnixNano(), srcHash); err != nil {
+			_ = os.MkdirAll(filepath.Dir(fallbackFyc), 0o755)
+			_ = vm.SaveFyc(fallbackFyc, co, uint64(info.Size()), info.ModTime().UnixNano(), srcHash)
+		}
 	}
 	return co, nil
 }
@@ -1110,6 +1152,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			loaded = C.cvm_json_module_new(v.cvm)
 		} else if currName == "_sre" {
 			loaded = C.cvm_sre_module_new(v.cvm)
+		} else if currName == "_operator" || currName == "operator" {
+			cmn := C.CString(currName)
+			loaded = C.cvm_operator_module_new(v.cvm, cmn)
+			C.free(unsafe.Pointer(cmn))
+		} else if currName == "_datetime" {
+			loaded = C.cvm_datetime_module_new(v.cvm)
 		} else if currName == "itertools" {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {

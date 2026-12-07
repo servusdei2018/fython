@@ -1,7 +1,7 @@
 //go:build cvm && cgo
 
 #define _GNU_SOURCE
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -169,27 +169,46 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     }
 }
 
+static inline void cvm_slab_free_fast(CvmSlabAlloc *a, void *raw_ptr, uint8_t cls,
+                                      const CvmObjHeader *h) {
+    if (CVM_LIKELY(cls < CVM_SLAB_NUM_CLASSES)) {
+        *(void **)raw_ptr = a->freelist[cls];
+        a->freelist[cls] = raw_ptr;
+        a->live_objects--;
+        a->live_bytes -= kSlabSizes[cls];
+        return;
+    }
+    size_t total_bytes = cvm_obj_total_bytes(h);
+    a->live_objects--;
+    a->live_bytes -= total_bytes;
+    free(raw_ptr);
+}
+
 CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
+    uint8_t kind = h->kind;
+    uint8_t cls = cvm_hdr_size_cls(h);
+
+    /* Fast release for non-GC leaf objects: skips GC untrack check and
+     * avoids the cvm_obj_total_bytes switch for slab-allocated objects. */
+    if (CVM_LIKELY(kind == CVM_OBJ_STRING)) {
+        if (CVM_UNLIKELY((h->flags & CVM_FLAG_HAS_CP_INDEX) != 0)) {
+            cvm_str_cp_index_remove(vm, (const CvmString *)h);
+        }
+        cvm_slab_free_fast(&vm->alloc, (void *)h, cls, h);
+        return;
+    }
+    if (kind == CVM_OBJ_INT64 || kind == CVM_OBJ_FLOAT ||
+        kind == CVM_OBJ_BIGINT || kind == CVM_OBJ_RANGE || kind == CVM_OBJ_BYTES) {
+        cvm_slab_free_fast(&vm->alloc, (void *)h, cls, h);
+        return;
+    }
+
     if ((h->flags & CVM_FLAG_GC_TRACKED) != 0) {
         cvm_gc_untrack(vm, h);
     }
+    void *raw_ptr = cvm_kind_is_gc(kind) ? (void *)cvm_obj_to_gc(h) : (void *)h;
 
-    size_t total_bytes = cvm_obj_total_bytes(h);
-    uint8_t cls = cvm_hdr_size_cls(h);
-    void *raw_ptr = cvm_kind_is_gc(h->kind) ? (void *)cvm_obj_to_gc(h) : (void *)h;
-
-    /* Fast release for the dominant leaf kinds and for tuples (whose items
-     * are released uniformly; untracked atomic tuples skip the GC entirely). */
-    switch ((CvmObjKind)h->kind) {
-    case CVM_OBJ_INT64:
-    case CVM_OBJ_FLOAT:
-    case CVM_OBJ_STRING:
-    case CVM_OBJ_BIGINT:
-    case CVM_OBJ_RANGE:
-    case CVM_OBJ_BYTES:
-        cvm_raw_free(&vm->alloc, raw_ptr, cls, total_bytes);
-        return;
-    case CVM_OBJ_TUPLE: {
+    if (kind == CVM_OBJ_TUPLE) {
         CvmTuple *t = (CvmTuple *)h;
         uint16_t n = h->aux;
         for (uint16_t i = 0; i < n; i++) {
@@ -198,12 +217,28 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
                 cvm_decref(vm, item);
             }
         }
-        cvm_raw_free(&vm->alloc, raw_ptr, cls, total_bytes);
+        cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
         return;
     }
-    default:
-        break;
+    if (kind == CVM_OBJ_LIST) {
+        CvmList *lst = (CvmList *)h;
+        uint32_t n = lst->len;
+        CvmValue *items = lst->items;
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue item = items[i];
+            if (cvm_is_obj(item)) {
+                cvm_decref(vm, item);
+            }
+        }
+        free(items);
+        lst->items = NULL;
+        lst->len = 0;
+        lst->cap = 0;
+        cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
+        return;
     }
+
+    size_t total_bytes = (cls >= CVM_SLAB_NUM_CLASSES) ? cvm_obj_total_bytes(h) : 0;
 
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_INT64:
@@ -541,6 +576,7 @@ CvmValue cvm_string_new(CvmVM *vm, const char *s, uint32_t len) {
     cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
     ps->hash = h;
     ps->len = len;
+    ps->cp_len = ascii ? len : UINT32_MAX;
     ps->ascii = ascii ? 1 : 0;
     if (len > 0) {
         memcpy(ps->data, s, len);
@@ -559,6 +595,7 @@ CvmValue cvm_string_new_ascii(CvmVM *vm, const char *s, uint32_t len) {
     cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
     ps->hash = fnv1a_bytes(s, len);
     ps->len = len;
+    ps->cp_len = len;
     ps->ascii = 1;
     memcpy(ps->data, s, len);
     ps->data[len] = '\0';
@@ -572,6 +609,7 @@ CvmValue cvm_string_alloc_uninit(CvmVM *vm, uint32_t len, char **out_data) {
     cvm_hdr_init(&ps->hdr, CVM_OBJ_STRING, 0, cls, 0);
     ps->hash = 0;
     ps->len = len;
+    ps->cp_len = len; /* recomputed in finalize */
     ps->ascii = 1; /* recomputed in finalize */
     ps->data[len] = '\0';
     *out_data = ps->data;
@@ -583,6 +621,7 @@ void cvm_string_finalize(CvmValue v) {
     ps->data[ps->len] = '\0';
     bool ascii = true;
     ps->hash = fnv1a_bytes_ex(ps->data, ps->len, &ascii);
+    ps->cp_len = ascii ? ps->len : UINT32_MAX;
     ps->ascii = ascii ? 1 : 0;
 }
 
@@ -627,7 +666,9 @@ CvmValue cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b) {
     if (lb > 0) memcpy(ps->data + la, pb, lb);
     ps->data[total] = '\0';
     ps->len = total;
-    ps->ascii = (is_ascii_bytes(pa, la) && is_ascii_bytes(pb, lb)) ? 1 : 0;
+    bool ascii = (is_ascii_bytes(pa, la) && is_ascii_bytes(pb, lb));
+    ps->cp_len = ascii ? total : UINT32_MAX;
+    ps->ascii = ascii ? 1 : 0;
     ps->hash = fnv1a_bytes(ps->data, total);
     return cvm_from_obj(ps);
 }

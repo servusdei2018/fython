@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdlib.h>
 
@@ -62,20 +62,44 @@ static int32_t dk_lookup_index(const CvmDictKeys *dk, CvmValue key, uint32_t has
     uint32_t mask = dk->dk_size - 1U;
     uint32_t i = hash & mask;
     uint32_t perturb = hash;
+    const int32_t *indices = dk->dk_indices;
+    const CvmDictKeyEntry *entries = dk->dk_entries;
     for (;;) {
-        int32_t ix = dk->dk_indices[i];
+        int32_t ix = indices[i];
         if (ix == DKIX_EMPTY) {
             return DKIX_EMPTY;
         }
         if (ix >= 0) {
-            const CvmDictKeyEntry *ep = &dk->dk_entries[ix];
-            if (ep->key != CVM_UNBOUND && ep->hash == hash && dict_key_equal(ep->key, key)) {
+            const CvmDictKeyEntry *ep = &entries[ix];
+            CvmValue ek = ep->key;
+            /* Fast path: interned / identical key pointer or inline-string bit match */
+            if (CVM_LIKELY(ek == key)) {
+                return ix;
+            }
+            if (ek != CVM_UNBOUND && ep->hash == hash && dict_key_equal(ek, key)) {
                 return ix;
             }
         }
         perturb >>= 5;
         i = (i * 5U + perturb + 1U) & mask;
     }
+}
+
+static inline uint32_t dict_str_hash_fast(CvmValue key) {
+    if (cvm_is_obj(key)) {
+        const CvmObjHeader *h = cvm_as_obj(key);
+        if (CVM_LIKELY(h->kind == CVM_OBJ_STRING)) {
+            return ((const CvmString *)h)->hash;
+        }
+    }
+    if (cvm_is_sstr(key)) {
+        uint64_t x = (uint64_t)key;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return (uint32_t)x;
+    }
+    return cvm_val_hash(key);
 }
 
 static uint32_t dk_find_empty_slot(const CvmDictKeys *dk, uint32_t hash) {
@@ -242,7 +266,7 @@ bool cvm_dict_get(CvmDict *d, CvmValue key, CvmValue *out_val) {
     if (d == NULL || d->count == 0 || d->keys == NULL) {
         return false;
     }
-    uint32_t h = cvm_val_hash(key);
+    uint32_t h = dict_str_hash_fast(key);
     int32_t ix = dk_lookup_index(d->keys, key, h);
     if (ix < 0) {
         return false;
@@ -253,6 +277,56 @@ bool cvm_dict_get(CvmDict *d, CvmValue key, CvmValue *out_val) {
     }
     *out_val = v;
     return true;
+}
+
+bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
+    if (CVM_UNLIKELY(d == NULL || d->count == 0 || d->keys == NULL)) {
+        return false;
+    }
+    uint32_t h = dict_str_hash_fast(key);
+    const CvmDictKeys *dk = d->keys;
+    uint32_t mask = dk->dk_size - 1U;
+    uint32_t i = h & mask;
+    uint32_t perturb = h;
+    const int32_t *indices = dk->dk_indices;
+    const CvmDictKeyEntry *entries = dk->dk_entries;
+    const CvmString *ks = (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING)
+                              ? (const CvmString *)cvm_as_obj(key)
+                              : NULL;
+    for (;;) {
+        int32_t ix = indices[i];
+        if (ix == DKIX_EMPTY) {
+            return false;
+        }
+        if (ix >= 0) {
+            const CvmDictKeyEntry *ep = &entries[ix];
+            CvmValue ek = ep->key;
+            if (CVM_LIKELY(ek == key)) {
+                CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                if (v == CVM_UNBOUND) return false;
+                *out_val = v;
+                return true;
+            }
+            if (ep->hash == h && ek != CVM_UNBOUND) {
+                if (ks != NULL && cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
+                    const CvmString *es = (const CvmString *)cvm_as_obj(ek);
+                    if (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0)) {
+                        CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                        if (v == CVM_UNBOUND) return false;
+                        *out_val = v;
+                        return true;
+                    }
+                } else if (dict_key_equal(ek, key)) {
+                    CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                    if (v == CVM_UNBOUND) return false;
+                    *out_val = v;
+                    return true;
+                }
+            }
+        }
+        perturb >>= 5;
+        i = (i * 5U + perturb + 1U) & mask;
+    }
 }
 
 void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {

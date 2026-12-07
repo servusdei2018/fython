@@ -1,7 +1,7 @@
 //go:build cvm && cgo
 
 #define _GNU_SOURCE
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdio.h>
 #include <stdlib.h>

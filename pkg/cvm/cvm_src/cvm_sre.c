@@ -6,7 +6,7 @@
  * backtracking engine. Pattern/Match/Scanner are C-native object kinds;
  * Lib/re runs on top with 0 CGO crossings. */
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdio.h>
 #include <stdlib.h>

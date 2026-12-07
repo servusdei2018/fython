@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -162,6 +162,166 @@ static uint32_t utf8_clen_at(const char *ps, uint32_t ls, uint32_t bi) {
     return clen;
 }
 
+enum {
+    CVM_STR_CP_STRIDE = 64,
+    CVM_STR_CP_SHIFT  = 6,
+};
+
+#define CVM_STR_CP_TOMBSTONE ((const CvmString *)(uintptr_t)1)
+
+static inline uint32_t str_cp_ptr_hash(const CvmString *s) {
+    uintptr_t p = (uintptr_t)s >> 4;
+    p ^= p >> 16;
+    p *= 0x45d9f3bU;
+    p ^= p >> 16;
+    return (uint32_t)p;
+}
+
+static void str_cp_index_grow(CvmVM *vm) {
+    uint32_t new_cap = (vm->str_cp_cap == 0) ? 32U : (vm->str_cp_cap * 2U);
+    CvmStrCpEntry *ne = (CvmStrCpEntry *)calloc(new_cap, sizeof(CvmStrCpEntry));
+    if (ne == NULL) abort();
+    uint32_t mask = new_cap - 1U;
+    for (uint32_t i = 0; i < vm->str_cp_cap; i++) {
+        const CvmString *k = vm->str_cp_entries[i].str;
+        if (k != NULL && k != CVM_STR_CP_TOMBSTONE) {
+            uint32_t slot = str_cp_ptr_hash(k) & mask;
+            while (ne[slot].str != NULL) {
+                slot = (slot + 1U) & mask;
+            }
+            ne[slot] = vm->str_cp_entries[i];
+        }
+    }
+    free(vm->str_cp_entries);
+    vm->str_cp_entries = ne;
+    vm->str_cp_cap = new_cap;
+}
+
+static const uint32_t *str_cp_index_lookup(const CvmVM *vm, const CvmString *s, uint32_t *out_count) {
+    if (vm->str_cp_cap == 0) return NULL;
+    uint32_t mask = vm->str_cp_cap - 1U;
+    uint32_t slot = str_cp_ptr_hash(s) & mask;
+    for (;;) {
+        const CvmStrCpEntry *e = &vm->str_cp_entries[slot];
+        if (e->str == NULL) return NULL;
+        if (e->str == s) {
+            *out_count = e->count;
+            return e->offsets;
+        }
+        slot = (slot + 1U) & mask;
+    }
+}
+
+static void str_cp_index_insert(CvmVM *vm, const CvmString *s, uint32_t *offsets, uint32_t count) {
+    if (vm->str_cp_cap == 0 || (vm->str_cp_len + 1U) * 3U >= vm->str_cp_cap * 2U) {
+        str_cp_index_grow(vm);
+    }
+    uint32_t mask = vm->str_cp_cap - 1U;
+    uint32_t slot = str_cp_ptr_hash(s) & mask;
+    uint32_t first_tomb = UINT32_MAX;
+    for (;;) {
+        CvmStrCpEntry *e = &vm->str_cp_entries[slot];
+        if (e->str == NULL) {
+            uint32_t dst = (first_tomb != UINT32_MAX) ? first_tomb : slot;
+            vm->str_cp_entries[dst].str = s;
+            vm->str_cp_entries[dst].offsets = offsets;
+            vm->str_cp_entries[dst].count = count;
+            vm->str_cp_len++;
+            return;
+        }
+        if (e->str == CVM_STR_CP_TOMBSTONE) {
+            if (first_tomb == UINT32_MAX) first_tomb = slot;
+        } else if (e->str == s) {
+            free(e->offsets);
+            e->offsets = offsets;
+            e->count = count;
+            return;
+        }
+        slot = (slot + 1U) & mask;
+    }
+}
+
+void cvm_str_cp_index_remove(CvmVM *vm, const CvmString *s) {
+    if (vm->str_cp_cap == 0) return;
+    uint32_t mask = vm->str_cp_cap - 1U;
+    uint32_t slot = str_cp_ptr_hash(s) & mask;
+    for (;;) {
+        CvmStrCpEntry *e = &vm->str_cp_entries[slot];
+        if (e->str == NULL) return;
+        if (e->str == s) {
+            free(e->offsets);
+            e->offsets = NULL;
+            e->count = 0;
+            e->str = CVM_STR_CP_TOMBSTONE;
+            vm->str_cp_len--;
+            return;
+        }
+        slot = (slot + 1U) & mask;
+    }
+}
+
+void cvm_str_cp_index_destroy(CvmVM *vm) {
+    if (vm->str_cp_entries != NULL) {
+        for (uint32_t i = 0; i < vm->str_cp_cap; i++) {
+            const CvmString *k = vm->str_cp_entries[i].str;
+            if (k != NULL && k != CVM_STR_CP_TOMBSTONE) {
+                free(vm->str_cp_entries[i].offsets);
+            }
+        }
+        free(vm->str_cp_entries);
+        vm->str_cp_entries = NULL;
+    }
+    vm->str_cp_cap = 0;
+    vm->str_cp_len = 0;
+}
+
+static const uint32_t *str_ensure_cp_index(CvmVM *vm, CvmString *st, uint32_t *out_count) {
+    if ((st->hdr.flags & CVM_FLAG_HAS_CP_INDEX) != 0) {
+        return str_cp_index_lookup(vm, st, out_count);
+    }
+    const char *ps = st->data;
+    uint32_t ls = st->len;
+    uint32_t cp = 0;
+    uint32_t bi = 0;
+    if (ls <= CVM_STR_CP_STRIDE) {
+        while (bi < ls) {
+            bi += utf8_clen_at(ps, ls, bi);
+            cp++;
+        }
+        st->cp_len = cp;
+        *out_count = 0;
+        return NULL;
+    }
+    /* Upper bound on number of checkpoints: (ls / 64) + 1 */
+    uint32_t max_chk = (ls >> CVM_STR_CP_SHIFT) + 1U;
+    uint32_t *offsets = (uint32_t *)malloc((size_t)max_chk * sizeof(uint32_t));
+    if (offsets == NULL) abort();
+    uint32_t nchk = 0;
+    while (bi < ls) {
+        if ((cp & (CVM_STR_CP_STRIDE - 1U)) == 0) {
+            offsets[nchk++] = bi;
+        }
+        bi += utf8_clen_at(ps, ls, bi);
+        cp++;
+    }
+    st->cp_len = cp;
+    str_cp_index_insert(vm, st, offsets, nchk);
+    st->hdr.flags |= CVM_FLAG_HAS_CP_INDEX;
+    *out_count = nchk;
+    return offsets;
+}
+
+static CvmString *str_unwrap_heap(CvmValue s) {
+    if (!cvm_is_obj(s)) return NULL;
+    CvmObjHeader *h = cvm_as_obj(s);
+    if (h->kind == CVM_OBJ_STRING) return (CvmString *)h;
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *inst = (CvmInstance *)h;
+        if (inst->base_val != CVM_UNBOUND) return str_unwrap_heap(inst->base_val);
+    }
+    return NULL;
+}
+
 CvmValue cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx) {
     char ts[7];
     const char *ps = NULL;
@@ -176,7 +336,16 @@ CvmValue cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx) {
         }
         return cvm_from_sstr(ps + idx, 1);
     }
-    int64_t n = (int64_t)utf8_cp_count(ps, ls);
+    CvmString *st = str_unwrap_heap(s);
+    uint32_t nchk = 0;
+    const uint32_t *offsets = NULL;
+    int64_t n = 0;
+    if (st != NULL) {
+        offsets = str_ensure_cp_index(vm, st, &nchk);
+        n = (int64_t)st->cp_len;
+    } else {
+        n = (int64_t)utf8_cp_count(ps, ls);
+    }
     int64_t i = idx;
     if (i < 0) i += n;
     if (i < 0 || i >= n) {
@@ -184,8 +353,17 @@ CvmValue cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx) {
         return CVM_UNBOUND;
     }
     uint32_t bi = 0;
-    for (int64_t cp = 0; cp < i; cp++) {
+    int64_t cp = 0;
+    if (offsets != NULL) {
+        uint32_t chk = (uint32_t)(i >> CVM_STR_CP_SHIFT);
+        if (chk < nchk) {
+            bi = offsets[chk];
+            cp = (int64_t)chk << CVM_STR_CP_SHIFT;
+        }
+    }
+    while (cp < i) {
         bi += utf8_clen_at(ps, ls, bi);
+        cp++;
     }
     return cvm_string_new(vm, ps + bi, utf8_clen_at(ps, ls, bi));
 }
@@ -927,6 +1105,17 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
             }
         }
         if (items != NULL) {
+            if (nitems == 0) {
+                return cvm_from_sstr("", 0);
+            }
+            if (nitems == 1) {
+                CvmValue only = items[0];
+                if (cvm_is_sstr(only) ||
+                    (cvm_is_obj(only) && cvm_as_obj(only)->kind == CVM_OBJ_STRING)) {
+                    cvm_incref(only);
+                    return only;
+                }
+            }
             uint64_t total = 0;
             bool ok = true;
             for (uint32_t i = 0; i < nitems; i++) {
@@ -1275,9 +1464,58 @@ static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     int64_t count = -1;
     if (argc >= 4) cvm_val_as_i64(args[3], &count);
 
+    if (count == 0) {
+        cvm_incref(args[0]);
+        return args[0];
+    }
+
+    if (lo > 0) {
+        /* Fast no-match check before allocating StrBuf: covers Jinja2 HTML escape
+         * chains where 4-5 .replace() calls find nothing in most strings. */
+        int64_t first = -1;
+        if (lo == 1) {
+            const void *hit = (ls > 0) ? memchr(ps, (unsigned char)po[0], ls) : NULL;
+            if (hit == NULL) {
+                cvm_incref(args[0]);
+                return args[0];
+            }
+            first = (int64_t)((const char *)hit - ps);
+        } else {
+            first = bytes_find(ps, ls, po, lo, 0, ls);
+            if (first < 0) {
+                cvm_incref(args[0]);
+                return args[0];
+            }
+        }
+        StrBuf sb;
+        sb_init(&sb, ls + (ln > lo ? (ln - lo) * 2U : 0U) + 16U);
+        sb_append(&sb, ps, (size_t)first);
+        sb_append(&sb, pn, ln);
+        uint32_t pos = (uint32_t)first + lo;
+        int64_t reps = 1;
+        while (pos <= ls && (count < 0 || reps < count)) {
+            int64_t f = -1;
+            if (lo == 1) {
+                if (pos < ls) {
+                    const void *hit = memchr(ps + pos, (unsigned char)po[0], ls - pos);
+                    if (hit != NULL) f = (int64_t)((const char *)hit - ps);
+                }
+            } else {
+                f = bytes_find(ps, ls, po, lo, pos, ls);
+            }
+            if (f < 0) break;
+            sb_append(&sb, ps + pos, (size_t)(f - (int64_t)pos));
+            sb_append(&sb, pn, ln);
+            pos = (uint32_t)f + lo;
+            reps++;
+        }
+        sb_append(&sb, ps + pos, ls - pos);
+        return sb_finish(vm, &sb);
+    }
+
     StrBuf sb;
     sb_init(&sb, ls + 16);
-    if (lo == 0) {
+    {
         int64_t reps = 0;
         for (uint32_t i = 0; i <= ls; i++) {
             if (count < 0 || reps < count) {
@@ -1288,19 +1526,6 @@ static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         }
         return sb_finish(vm, &sb);
     }
-
-    uint32_t pos = 0;
-    int64_t reps = 0;
-    while (pos <= ls && (count < 0 || reps < count)) {
-        int64_t f = bytes_find(ps, ls, po, lo, pos, ls);
-        if (f < 0) break;
-        sb_append(&sb, ps + pos, (size_t)(f - (int64_t)pos));
-        sb_append(&sb, pn, ln);
-        pos = (uint32_t)f + lo;
-        reps++;
-    }
-    sb_append(&sb, ps + pos, ls - pos);
-    return sb_finish(vm, &sb);
 }
 
 static CvmValue str_m_find(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {

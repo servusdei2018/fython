@@ -110,9 +110,10 @@ enum : uint8_t {
     CVM_FLAG_GC_TRACKED     = 1U << 0,
     CVM_FLAG_GC_UNREACHABLE = 1U << 1,
     CVM_FLAG_INTERNED       = 1U << 2,
-    /* Tuple owns references to heap objects in its items: inline fast-release
-     * paths may only skip the generic deallocator when this is clear. */
+    /* Bit 3: on CVM_OBJ_TUPLE, indicates the tuple owns references to heap objects;
+     * on CVM_OBJ_STRING, indicates a VM-side non-ASCII codepoint checkpoint entry exists. */
     CVM_FLAG_HAS_OBJ_ITEMS  = 1U << 3,
+    CVM_FLAG_HAS_CP_INDEX   = 1U << 3,
     CVM_FLAG_MASK           = 0x0FU,
     CVM_CLS_SHIFT           = 4U,
     CVM_CLS_MALLOC          = 0x0FU,
@@ -176,10 +177,20 @@ typedef struct CvmString {
     CvmObjHeader hdr;
     uint32_t     hash;
     uint32_t     len;
-    uint8_t      ascii; /* cached: all bytes < 0x80 (codepoint index == byte index) */
+    uint32_t     cp_len; /* cached codepoint count; UINT32_MAX until computed for non-ASCII */
+    uint8_t      ascii;  /* cached: all bytes < 0x80 (codepoint index == byte index) */
     uint8_t      pad[3];
     char         data[]; /* NUL-terminated UTF-8 bytes */
 } CvmString;
+
+static_assert(sizeof(CvmString) == 24, "CvmString header must be 24 bytes");
+
+/* VM-side checkpoint table entry for non-ASCII strings > 64 bytes (byte offset every 64 codepoints). */
+typedef struct CvmStrCpEntry {
+    const CvmString *str;      /* NULL = empty, (const CvmString *)(uintptr_t)1 = tombstone */
+    uint32_t        *offsets;  /* heap-allocated array of byte offsets */
+    uint32_t         count;    /* number of checkpoints */
+} CvmStrCpEntry;
 
 typedef struct CvmBigInt {
     CvmObjHeader hdr; /* hdr.aux = sign (0 = positive, 1 = negative) */
@@ -506,6 +517,7 @@ enum : uint32_t {
     CVM_TPFLAG_CUSTOM_SETATTR  = 1U << 5,
     CVM_TPFLAG_CUSTOM_DELATTR  = 1U << 6,
     CVM_TPFLAG_BUILTIN_SUBCLASS = 1U << 7,
+    CVM_TPFLAG_DEFAULT_NEW     = 1U << 8,
 };
 
 enum : uint16_t {
@@ -711,6 +723,9 @@ struct CvmType {
     CvmCallFn      tp_call;
     CvmIterFn      tp_iter;
     CvmIterNextFn  tp_iternext;
+
+    /* Borrowed __init__ cached by type_refresh_flags / cvm_type_modified (never owned). */
+    CvmValue       cached_init_fn;
     CvmRichCmpFn   tp_richcompare;
     CvmHashFn      tp_hash;
     CvmReprFn      tp_repr;
@@ -929,6 +944,12 @@ struct CvmVM {
     CvmType           *type_sre_scanner;
     CvmType           *type_json_scanner;
     CvmType           *type_json_encoder;
+    CvmType           *type_tzinfo;
+    CvmType           *type_timezone;
+    CvmType           *type_timedelta;
+    CvmType           *type_date;
+    CvmType           *type_time;
+    CvmType           *type_datetime;
     CvmType           *type_property;
     CvmType           *type_staticmethod;
     CvmType           *type_classmethod;
@@ -985,6 +1006,11 @@ struct CvmVM {
     /* Pooled generator frame_buf freelist */
     CvmGenBufNode     *gen_buf_pool;
     uint32_t           gen_buf_pool_len;
+
+    /* VM-side non-ASCII string codepoint checkpoint side-table (gated by CVM_FLAG_HAS_CP_INDEX) */
+    CvmStrCpEntry     *str_cp_entries;
+    uint32_t           str_cp_cap;
+    uint32_t           str_cp_len;
 
     /* Growable deferred Go-handle release queue (drained by Go on boundary return). */
     uint64_t          *dead_go_handles;
@@ -1096,6 +1122,8 @@ CvmValue  cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b);
  * caller fills *out_data[0..len) then calls cvm_string_finalize. */
 CvmValue  cvm_string_alloc_uninit(CvmVM *vm, uint32_t len, char **out_data);
 void      cvm_string_finalize(CvmValue v);
+void      cvm_str_cp_index_remove(CvmVM *vm, const CvmString *s);
+void      cvm_str_cp_index_destroy(CvmVM *vm);
 
 CvmTuple    *cvm_tuple_new(CvmVM *vm, uint16_t len);
 /* Untrack a tuple once fully populated if every item is a non-GC leaf
@@ -1115,6 +1143,7 @@ CvmDict     *cvm_dict_new(CvmVM *vm, uint32_t cap);
 CvmDict     *cvm_dict_new_split(CvmVM *vm, CvmDictKeys *keys, const CvmValue *vals);
 void         cvm_dict_combine(CvmVM *vm, CvmDict *d);
 bool         cvm_dict_get(CvmDict *d, CvmValue key, CvmValue *out_val);
+bool         cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val);
 void         cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val);
 bool         cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key);
 void         cvm_dict_clear(CvmVM *vm, CvmDict *d);
@@ -1275,9 +1304,18 @@ CvmStaticMethod *cvm_staticmethod_new(CvmVM *vm, CvmValue callable);
 CvmClassMethod  *cvm_classmethod_new(CvmVM *vm, CvmValue callable);
 CvmSuper        *cvm_super_new(CvmVM *vm, CvmType *this_class, CvmValue obj, CvmType *obj_type);
 CvmModule       *cvm_module_new(CvmVM *vm, CvmValue name);
-/* Native _json / _sre extension modules (cvm_json.c / cvm_sre.c). */
+/* Native _json / _sre / _operator / _datetime extension modules. */
 CvmValue         cvm_json_module_new(CvmVM *vm);
 CvmValue         cvm_sre_module_new(CvmVM *vm);
+CvmValue         cvm_operator_module_new(CvmVM *vm, const char *mod_name);
+CvmValue         cvm_datetime_module_new(CvmVM *vm);
+CvmValue         cvm_vm_compare(CvmVM *vm, CvmValue a, CvmValue b, uint8_t cmp_op);
+CvmValue         cvm_vm_binop(CvmVM *vm, uint8_t opcode, CvmValue a, CvmValue b);
+CvmValue         cvm_vm_unary(CvmVM *vm, uint8_t opcode, CvmValue a);
+bool             cvm_vm_truthy(CvmVM *vm, CvmValue v);
+CvmValue         cvm_vm_subscr_get(CvmVM *vm, CvmValue cont, CvmValue key);
+bool             cvm_vm_subscr_set(CvmVM *vm, CvmValue cont, CvmValue key, CvmValue val);
+bool             cvm_vm_subscr_del(CvmVM *vm, CvmValue cont, CvmValue key);
 CvmValue         cvm_sre_pattern_getattr(CvmVM *vm, CvmSrePattern *p, CvmValue name);
 CvmValue         cvm_sre_match_getattr(CvmVM *vm, CvmSreMatch *m, CvmValue name);
 CvmValue         cvm_json_scanner_call(CvmVM *vm, CvmJsonScanner *sc, const CvmValue *args, uint32_t argc);
@@ -1334,6 +1372,7 @@ void cvm_code_set_freevar(CvmVM *vm, CvmCodeObject *co, uint32_t idx, CvmValue v
 void cvm_code_set_cell_param_index(CvmCodeObject *co, uint32_t idx, int32_t param_idx);
 void cvm_code_finalize_flags(CvmCodeObject *co);
 void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co);
+CvmCodeObject *cvm_lower_code_flat(CvmVM *vm, const uint8_t *buf, size_t len);
 
 /* Exception, Traceback & Tier A Fast Path API (cvm_exc.c) */
 CvmException *cvm_exception_new(CvmVM *vm, CvmType *exc_type, CvmTuple *args);

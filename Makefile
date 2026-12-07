@@ -1,4 +1,4 @@
-.PHONY: all build build-cvm pgo-profile build-pgo test lint format clean shim test-extensions loop-metrics loop-metrics-bin loop-metrics-pgo
+.PHONY: all build build-cvm build-cvm-pgo pgo-profile build-pgo test lint format clean shim test-extensions loop-metrics loop-metrics-bin loop-metrics-pgo
 
 export GOTOOLCHAIN ?= go1.27.0
 
@@ -25,6 +25,19 @@ build:
 build-cvm:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=1 CC=clang CGO_CFLAGS="-march=native" GOTOOLCHAIN=go1.27.0 go build -tags cvm -o $(BIN_DIR)/fython-cvm $(SRC)
+
+build-cvm-pgo:
+	@mkdir -p $(BIN_DIR) /tmp/fython-cvm-pgo
+	@rm -f /tmp/fython-cvm-pgo/*.profraw /tmp/fython-cvm-pgo/cvm.profdata
+	CGO_ENABLED=1 CC=clang CGO_CFLAGS="-march=native -fprofile-instr-generate -DCVM_PGO_GEN" CGO_LDFLAGS="-fprofile-instr-generate" GOTOOLCHAIN=go1.27.0 go build -tags cvm -o /tmp/fython-cvm-pgo/fython-cvm-gen $(SRC)
+	@SITE_PKGS=$$(echo benchmarks/.venv/lib/python*/site-packages); \
+	for s in benchmarks/bench_jinja.py benchmarks/bench_web_asgi.py benchmarks/bench_etl_validation.py benchmarks/bench_rich_lex.py benchmarks/bench_packaging_resolve.py benchmarks/bench_nqueens.py benchmarks/bench_binary.py; do \
+		PYTHONPATH="$$SITE_PKGS" LLVM_PROFILE_FILE="/tmp/fython-cvm-pgo/cvm-%p-%m.profraw" /tmp/fython-cvm-pgo/fython-cvm-gen "$$s" > /dev/null; \
+	done; \
+	PYTHONPATH="$$SITE_PKGS" LLVM_PROFILE_FILE="/tmp/fython-cvm-pgo/cvm-%p-%m.profraw" /tmp/fython-cvm-pgo/fython-cvm-gen -c "import jinja2, rich, packaging"
+	llvm-profdata merge -output=/tmp/fython-cvm-pgo/cvm.profdata /tmp/fython-cvm-pgo/*.profraw
+	CGO_ENABLED=1 CC=clang CGO_CFLAGS="-march=native -fprofile-instr-use=/tmp/fython-cvm-pgo/cvm.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date" GOTOOLCHAIN=go1.27.0 go build -tags cvm -o $(BIN_DIR)/fython-cvm-pgo $(SRC)
+	@rm -rf /tmp/fython-cvm-pgo
 
 pgo-profile: build
 	python3 benchmarks/gen_pgo.py --binary $(BINARY) --output $(PGO_PROFILE)

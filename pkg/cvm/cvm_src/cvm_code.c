@@ -1,6 +1,6 @@
 //go:build cvm && cgo
 
-#include "cvm_val.h"
+#include "../cvm_val.h"
 
 #include <stdlib.h>
 
@@ -247,4 +247,252 @@ void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co) {
     co->global_ic = NULL;
     co->tier_a_attr = NULL;
     co->const_key_pic = NULL;
+}
+
+/* ---------------- Flat binary CodeObject tree deserializer ---------------- */
+
+typedef struct FlatReader {
+    const uint8_t *p;
+    const uint8_t *end;
+    bool           err;
+} FlatReader;
+
+static inline bool flat_read_bytes(FlatReader *r, void *dst, size_t n) {
+    if ((size_t)(r->end - r->p) < n) { r->err = true; return false; }
+    if (n > 0) memcpy(dst, r->p, n);
+    r->p += n;
+    return true;
+}
+
+static inline uint8_t flat_u8(FlatReader *r) {
+    uint8_t v = 0; flat_read_bytes(r, &v, 1); return v;
+}
+static inline uint16_t flat_u16(FlatReader *r) {
+    uint16_t v = 0; flat_read_bytes(r, &v, 2); return v;
+}
+static inline int16_t flat_i16(FlatReader *r) {
+    int16_t v = 0; flat_read_bytes(r, &v, 2); return v;
+}
+static inline uint32_t flat_u32(FlatReader *r) {
+    uint32_t v = 0; flat_read_bytes(r, &v, 4); return v;
+}
+static inline int32_t flat_i32(FlatReader *r) {
+    int32_t v = 0; flat_read_bytes(r, &v, 4); return v;
+}
+static inline int64_t flat_i64(FlatReader *r) {
+    int64_t v = 0; flat_read_bytes(r, &v, 8); return v;
+}
+static inline double flat_f64(FlatReader *r) {
+    double v = 0.0; flat_read_bytes(r, &v, 8); return v;
+}
+
+static CvmValue flat_read_str(CvmVM *vm, FlatReader *r) {
+    uint32_t n = flat_u32(r);
+    if (r->err || (size_t)(r->end - r->p) < n) { r->err = true; return CVM_UNBOUND; }
+    const char *s = (const char *)r->p;
+    r->p += n;
+    return cvm_string_new(vm, s, n);
+}
+
+static CvmCodeObject *flat_read_code(CvmVM *vm, FlatReader *r);
+
+enum : uint8_t {
+    FLAT_TAG_NONE      = 0,
+    FLAT_TAG_FALSE     = 1,
+    FLAT_TAG_TRUE      = 2,
+    FLAT_TAG_NOT_IMPL  = 3,
+    FLAT_TAG_ELLIPSIS  = 4,
+    FLAT_TAG_INT64     = 5,
+    FLAT_TAG_BIGINT    = 6,
+    FLAT_TAG_FLOAT64   = 7,
+    FLAT_TAG_STRING    = 8,
+    FLAT_TAG_BYTES     = 9,
+    FLAT_TAG_TUPLE     = 10,
+    FLAT_TAG_SET       = 11,
+    FLAT_TAG_FROZENSET = 12,
+    FLAT_TAG_CODE      = 13,
+};
+
+static CvmValue flat_read_val(CvmVM *vm, FlatReader *r) {
+    uint8_t tag = flat_u8(r);
+    if (r->err) return CVM_UNBOUND;
+    switch (tag) {
+    case FLAT_TAG_NONE:     return CVM_NONE;
+    case FLAT_TAG_FALSE:    return CVM_FALSE;
+    case FLAT_TAG_TRUE:     return CVM_TRUE;
+    case FLAT_TAG_NOT_IMPL: return CVM_NOT_IMPL;
+    case FLAT_TAG_ELLIPSIS: return CVM_ELLIPSIS;
+    case FLAT_TAG_INT64:    return cvm_int_from_i64(vm, flat_i64(r));
+    case FLAT_TAG_BIGINT: {
+        uint32_t n = flat_u32(r);
+        if (r->err || (size_t)(r->end - r->p) < n) { r->err = true; return CVM_UNBOUND; }
+        const char *s = (const char *)r->p;
+        r->p += n;
+        CvmValue v = cvm_bigint_from_str(vm, s, n, 10);
+        if (v == CVM_UNBOUND) r->err = true;
+        return v;
+    }
+    case FLAT_TAG_FLOAT64:  return cvm_float_new(vm, flat_f64(r));
+    case FLAT_TAG_STRING:   return flat_read_str(vm, r);
+    case FLAT_TAG_BYTES: {
+        uint32_t n = flat_u32(r);
+        if (r->err || (size_t)(r->end - r->p) < n) { r->err = true; return CVM_UNBOUND; }
+        const uint8_t *bs = r->p;
+        r->p += n;
+        return cvm_from_obj(cvm_bytes_new(vm, bs, n));
+    }
+    case FLAT_TAG_TUPLE: {
+        uint16_t n = flat_u16(r);
+        if (r->err) return CVM_UNBOUND;
+        CvmTuple *t = cvm_tuple_new(vm, n);
+        for (uint16_t i = 0; i < n; i++) {
+            CvmValue elem = flat_read_val(vm, r);
+            if (r->err) {
+                cvm_decref(vm, cvm_from_obj(t));
+                return CVM_UNBOUND;
+            }
+            t->items[i] = elem;
+        }
+        cvm_tuple_finalize_gc(vm, t);
+        return cvm_from_obj(t);
+    }
+    case FLAT_TAG_SET:
+    case FLAT_TAG_FROZENSET: {
+        uint32_t n = flat_u32(r);
+        if (r->err) return CVM_UNBOUND;
+        CvmSet *s = cvm_set_new(vm, n + 4U, tag == FLAT_TAG_FROZENSET);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue elem = flat_read_val(vm, r);
+            if (r->err) {
+                cvm_decref(vm, cvm_from_obj(s));
+                return CVM_UNBOUND;
+            }
+            cvm_set_add(vm, s, elem);
+            cvm_decref(vm, elem);
+        }
+        return cvm_from_obj(s);
+    }
+    case FLAT_TAG_CODE: {
+        CvmCodeObject *sub = flat_read_code(vm, r);
+        if (sub == NULL) return CVM_UNBOUND;
+        return cvm_from_obj(sub);
+    }
+    default:
+        r->err = true;
+        return CVM_UNBOUND;
+    }
+}
+
+static CvmCodeObject *flat_read_code(CvmVM *vm, FlatReader *r) {
+    CvmValue name = flat_read_str(vm, r);
+    CvmValue file = flat_read_str(vm, r);
+    CvmValue qual = flat_read_str(vm, r);
+    uint32_t code_len = flat_u32(r);
+    uint32_t consts_len = flat_u32(r);
+    uint32_t varnames_len = flat_u32(r);
+    uint32_t exc_len = flat_u32(r);
+    uint32_t line_len = flat_u32(r);
+    uint32_t param_names_len = flat_u32(r);
+    uint32_t cellvars_len = flat_u32(r);
+    uint32_t freevars_len = flat_u32(r);
+    uint32_t cell_param_len = flat_u32(r);
+    uint16_t num_locals = flat_u16(r);
+    uint16_t num_params = flat_u16(r);
+    uint16_t max_stack = flat_u16(r);
+    uint16_t first_lineno = flat_u16(r);
+    uint32_t co_flags = flat_u32(r);
+    uint16_t posonly = flat_u16(r);
+    uint16_t kwonly = flat_u16(r);
+    uint16_t pos_param_cnt = flat_u16(r);
+    uint16_t dc_base = flat_u16(r);
+    uint16_t dc_cnt = flat_u16(r);
+    int16_t varargs_idx = flat_i16(r);
+    int16_t varkw_idx = flat_i16(r);
+
+    size_t code_bytes = (size_t)code_len * sizeof(uint32_t);
+    if (r->err || (size_t)(r->end - r->p) < code_bytes) {
+        r->err = true;
+        if (name != CVM_UNBOUND) cvm_decref(vm, name);
+        if (file != CVM_UNBOUND) cvm_decref(vm, file);
+        if (qual != CVM_UNBOUND) cvm_decref(vm, qual);
+        return NULL;
+    }
+    const uint32_t *code_ptr = (code_len > 0) ? (const uint32_t *)r->p : NULL;
+    r->p += code_bytes;
+
+    CvmCodeObject *co = cvm_code_new(vm, code_ptr, code_len, consts_len, varnames_len,
+                                     exc_len, line_len, num_locals, num_params,
+                                     max_stack, first_lineno, co_flags, name);
+    cvm_code_set_metadata(vm, co, file, qual, posonly, kwonly, pos_param_cnt,
+                          dc_base, dc_cnt, varargs_idx, varkw_idx,
+                          param_names_len, cellvars_len, freevars_len, cell_param_len);
+    cvm_decref(vm, name);
+    cvm_decref(vm, file);
+    cvm_decref(vm, qual);
+
+    for (uint32_t i = 0; i < exc_len; i++) {
+        int32_t sip = flat_i32(r);
+        int32_t eip = flat_i32(r);
+        int32_t tip = flat_i32(r);
+        int32_t tsd = flat_i32(r);
+        uint8_t pl = flat_u8(r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->exc_table[i].start_ip = sip;
+        co->exc_table[i].end_ip = eip;
+        co->exc_table[i].target_ip = tip;
+        co->exc_table[i].target_stack_depth = tsd;
+        co->exc_table[i].push_lasti = pl;
+    }
+    for (uint32_t i = 0; i < line_len; i++) {
+        uint32_t sip = flat_u32(r);
+        uint32_t eip = flat_u32(r);
+        uint32_t ln = flat_u32(r);
+        uint32_t col = flat_u32(r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->line_table[i].start_ip = sip;
+        co->line_table[i].end_ip = eip;
+        co->line_table[i].line = ln;
+        co->line_table[i].col = col;
+    }
+    for (uint32_t i = 0; i < cell_param_len; i++) {
+        int32_t idx = flat_i32(r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->cell_param_indices[i] = idx;
+    }
+    for (uint32_t i = 0; i < param_names_len; i++) {
+        CvmValue v = flat_read_val(vm, r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->param_names[i] = v;
+    }
+    for (uint32_t i = 0; i < cellvars_len; i++) {
+        CvmValue v = flat_read_val(vm, r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->cellvars[i] = v;
+    }
+    for (uint32_t i = 0; i < freevars_len; i++) {
+        CvmValue v = flat_read_val(vm, r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->freevars[i] = v;
+    }
+    for (uint32_t i = 0; i < varnames_len; i++) {
+        CvmValue v = flat_read_val(vm, r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->varnames[i] = v;
+    }
+    for (uint32_t i = 0; i < consts_len; i++) {
+        CvmValue v = flat_read_val(vm, r);
+        if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        co->consts[i] = v;
+    }
+    return co;
+}
+
+CvmCodeObject *cvm_lower_code_flat(CvmVM *vm, const uint8_t *buf, size_t len) {
+    FlatReader r = { .p = buf, .end = buf + len, .err = false };
+    CvmCodeObject *co = flat_read_code(vm, &r);
+    if (r.err && co != NULL) {
+        cvm_decref(vm, cvm_from_obj(co));
+        return NULL;
+    }
+    return co;
 }
