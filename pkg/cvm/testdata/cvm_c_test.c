@@ -824,6 +824,235 @@ static void test_native_ast_literal_parser(CvmVM *vm) {
     }
 }
 
+static uint32_t mk_abx(uint8_t op, uint8_t a, uint16_t bx) {
+    return ((uint32_t)op << 24) | ((uint32_t)a << 16) | (uint32_t)bx;
+}
+
+static void test_peephole_fusion_boundaries(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Case 1: Jump target and exc_table boundary block interior fusion. */
+    uint32_t bc1[] = {
+        mk_abx(CVM_OP_JUMP, 0, 2),          /* 0: jump to PC 2 */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),     /* 1 */
+        mk_abx(CVM_OP_LOAD_CONST, 0, 0),    /* 2: jump target! must not fuse 1+2 */
+        mk_abx(CVM_OP_POP_TOP, 0, 0),       /* 3 */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),     /* 4: exc start */
+        mk_abx(CVM_OP_LOAD_CONST, 0, 0),    /* 5: exc end! must not fuse 4+5 */
+        mk_abx(CVM_OP_RETURN, 0, 0),        /* 6: exc target */
+    };
+    CvmValue nm = cvm_string_new(vm, "fuse_bounds", 11);
+    CvmCodeObject *co1 = cvm_code_new(vm, bc1, 7, 1, 1, 1, 0, 1, 0, 4, 1, 0, nm);
+    cvm_code_set_const(vm, co1, 0, cvm_from_smi(42));
+    cvm_code_set_exc(co1, 0, 4, 5, 6, 0, 0);
+    cvm_code_fuse_peephole(co1);
+    assert(cvm_decode_op(co1->code[1]) == CVM_OP_LOAD_FAST);
+    assert(cvm_decode_op(co1->code[2]) == CVM_OP_LOAD_CONST);
+    assert(cvm_decode_op(co1->code[4]) == CVM_OP_LOAD_FAST);
+    assert(cvm_decode_op(co1->code[5]) == CVM_OP_LOAD_CONST);
+    cvm_decref(vm, cvm_from_obj(co1));
+
+    /* Case 2: Fused FOR_ITER_UNPACK2 + CMP_CONST_JUMP_IF_FALSE execution parity. */
+    /* Sum second elements of [(1, 10), (2, 20), (3, 30)] where first != 2 -> 40. */
+    uint32_t bc2[] = {
+        mk_abx(CVM_OP_LOAD_CONST, 0, 0),                /* 0: acc = 0 */
+        mk_abx(CVM_OP_STORE_FAST, 0, 0),                /* 1 */
+        mk_abx(CVM_OP_LOAD_CONST, 0, 1),                /* 2: pairs tuple */
+        mk_abx(CVM_OP_GET_ITER, 0, 0),                  /* 3 */
+        mk_abx(CVM_OP_FOR_ITER, 0, 16),                 /* 4: loop header -> fuses 4+5 */
+        mk_abx(CVM_OP_UNPACK_SEQUENCE, 0, 2),           /* 5 */
+        mk_abx(CVM_OP_STORE_FAST, 0, 1),                /* 6: k */
+        mk_abx(CVM_OP_STORE_FAST, 0, 2),                /* 7: v */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 1),                 /* 8: k */
+        mk_abx(CVM_OP_LOAD_CONST, 0, 2),                /* 9: 2 -> fuses 9+10+11 */
+        mk_abx(CVM_OP_COMPARE_OP, CVM_CMP_NEQ, 0),      /* 10 */
+        mk_abx(CVM_OP_JUMP_IF_FALSE, 0, 4),             /* 11 -> backward? no, jump to 15 */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),                 /* 12: acc */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 2),                 /* 13: v */
+        mk_abx(CVM_OP_BINARY_ADD, 0, 0),                /* 14 */
+        mk_abx(CVM_OP_STORE_FAST, 0, 0),                /* 15 */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),                 /* 16: exit: return acc */
+        mk_abx(CVM_OP_RETURN, 0, 0),                    /* 17 */
+    };
+    /* Adjust jump at PC 11 to forward target 16? Wait: PC 15 is STORE_FAST; add JUMP 4 at 16, exit at 17. */
+    uint32_t bc3[] = {
+        mk_abx(CVM_OP_LOAD_CONST, 0, 0),                /* 0: acc = 0 */
+        mk_abx(CVM_OP_STORE_FAST, 0, 0),                /* 1 */
+        mk_abx(CVM_OP_LOAD_CONST, 0, 1),                /* 2: pairs tuple */
+        mk_abx(CVM_OP_GET_ITER, 0, 0),                  /* 3 */
+        mk_abx(CVM_OP_FOR_ITER, 0, 17),                 /* 4: fuses 4+5 -> FOR_ITER_UNPACK2 */
+        mk_abx(CVM_OP_UNPACK_SEQUENCE, 0, 2),           /* 5 */
+        mk_abx(CVM_OP_STORE_FAST, 0, 1),                /* 6: k */
+        mk_abx(CVM_OP_STORE_FAST, 0, 2),                /* 7: v */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 1),                 /* 8: k */
+        mk_abx(CVM_OP_LOAD_CONST, 0, 2),                /* 9: fuses 9+10+11 -> CMP_CONST_JUMP_IF_FALSE */
+        mk_abx(CVM_OP_COMPARE_OP, CVM_CMP_NEQ, 0),      /* 10 */
+        mk_abx(CVM_OP_JUMP_IF_FALSE, 0, 16),            /* 11: forward to 16 (rel = 7) */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),                 /* 12: acc */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 2),                 /* 13: v */
+        mk_abx(CVM_OP_BINARY_ADD, 0, 0),                /* 14 */
+        mk_abx(CVM_OP_STORE_FAST, 0, 0),                /* 15 */
+        mk_abx(CVM_OP_JUMP, 0, 4),                      /* 16 */
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),                 /* 17: return acc */
+        mk_abx(CVM_OP_RETURN, 0, 0),                    /* 18 */
+    };
+    (void)bc2;
+    CvmCodeObject *co3 = cvm_code_new(vm, bc3, 19, 3, 3, 0, 0, 3, 0, 8, 1, 0, nm);
+    CvmTuple *p0 = cvm_tuple_new(vm, 2); p0->items[0] = cvm_from_smi(1); p0->items[1] = cvm_from_smi(10); cvm_tuple_finalize_gc(vm, p0);
+    CvmTuple *p1 = cvm_tuple_new(vm, 2); p1->items[0] = cvm_from_smi(2); p1->items[1] = cvm_from_smi(20); cvm_tuple_finalize_gc(vm, p1);
+    CvmTuple *p2 = cvm_tuple_new(vm, 2); p2->items[0] = cvm_from_smi(3); p2->items[1] = cvm_from_smi(30); cvm_tuple_finalize_gc(vm, p2);
+    CvmTuple *pairs = cvm_tuple_new(vm, 3);
+    pairs->items[0] = cvm_from_obj(p0);
+    pairs->items[1] = cvm_from_obj(p1);
+    pairs->items[2] = cvm_from_obj(p2);
+    cvm_code_set_const(vm, co3, 0, cvm_from_smi(0));
+    cvm_code_set_const(vm, co3, 1, cvm_from_obj(pairs));
+    cvm_code_set_const(vm, co3, 2, cvm_from_smi(2));
+    cvm_decref(vm, cvm_from_obj(pairs));
+
+    cvm_code_fuse_peephole(co3);
+    assert(cvm_decode_op(co3->code[4]) == CVM_OP_FOR_ITER_UNPACK2);
+    assert(cvm_decode_op(co3->code[5]) == CVM_OP_NOP);
+    assert(cvm_decode_op(co3->code[9]) == CVM_OP_CMP_CONST_JUMP_IF_FALSE);
+    assert(cvm_decode_op(co3->code[10]) == CVM_OP_NOP);
+    assert(cvm_decode_op(co3->code[11]) == CVM_OP_NOP);
+    assert(cvm_decode_op(co3->code[17]) == CVM_OP_RETURN_FAST);
+
+    CvmValue res = cvm_exec_with_globals(vm, co3, vm->globals, NULL);
+    assert(!vm->exc_pending);
+    assert(cvm_is_smi(res) && cvm_as_smi(res) == 40);
+    cvm_decref(vm, res);
+    cvm_decref(vm, cvm_from_obj(co3));
+    cvm_decref(vm, nm);
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_quickening_property_and_builtin_deopt(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Build a simple getter: def fget(self): return 77 */
+    CvmValue gnm = cvm_string_new(vm, "fget", 4);
+    uint32_t gcode[] = { mk_abx(CVM_OP_RETURN_CONST, 0, 0) };
+    CvmCodeObject *gco = cvm_code_new(vm, gcode, 1, 1, 1, 0, 0, 1, 1, 2, 1, 0, gnm);
+    cvm_code_set_const(vm, gco, 0, cvm_from_smi(77));
+    CvmFunc *gfn = cvm_func_new(vm, gco, vm->globals, gnm);
+    CvmProperty *prop = cvm_property_new(vm, cvm_from_obj(gfn), CVM_NONE, CVM_NONE, CVM_NONE);
+
+    CvmDict *cdict = cvm_dict_new(vm, 4);
+    CvmValue attr_name = cvm_string_new(vm, "val", 3);
+    cvm_dict_set(vm, cdict, attr_name, cvm_from_obj(prop));
+    CvmTuple *bases = cvm_tuple_new(vm, 1);
+    bases->items[0] = cvm_from_obj(vm->type_object);
+    cvm_incref(bases->items[0]);
+    CvmValue tnm = cvm_string_new(vm, "QProp", 5);
+    CvmType *tp = cvm_type_new(vm, tnm, bases, cdict, vm->type_type,
+                               CVM_TPFLAG_HEAPTYPE | CVM_TPFLAG_BASETYPE | CVM_TPFLAG_DEFAULT_GETATTR);
+    CvmInstance *inst = cvm_instance_new(vm, tp);
+
+    /* Driver: def read_val(obj): return obj.val (LOAD_FAST_ATTR + NOP + RETURN) */
+    uint32_t rcode[] = {
+        mk_abx(CVM_OP_LOAD_FAST_ATTR, 0, 0),
+        mk_abx(CVM_OP_NOP, 0, 0),
+        mk_abx(CVM_OP_RETURN, 0, 0),
+    };
+    CvmCodeObject *rco = cvm_code_new(vm, rcode, 3, 1, 1, 0, 0, 1, 1, 4, 1, 0, tnm);
+    cvm_code_set_const(vm, rco, 0, attr_name);
+    CvmFunc *rfn = cvm_func_new(vm, rco, vm->globals, tnm);
+    CvmValue arg = cvm_from_obj(inst);
+
+    /* Call 1 populates attr_pic with CVM_IC_PROPERTY; Call 2 quickens to CVM_OP_LOAD_FAST_ATTR_PROP. */
+    CvmValue v1 = cvm_call_value(vm, cvm_from_obj(rfn), &arg, 1, NULL);
+    assert(cvm_is_smi(v1) && cvm_as_smi(v1) == 77);
+    CvmValue v2 = cvm_call_value(vm, cvm_from_obj(rfn), &arg, 1, NULL);
+    assert(cvm_is_smi(v2) && cvm_as_smi(v2) == 77);
+    assert(cvm_decode_op(rco->code[0]) == CVM_OP_LOAD_FAST_ATTR_PROP);
+    /* Call 3 hits the quickened handler directly. */
+    CvmValue v3 = cvm_call_value(vm, cvm_from_obj(rfn), &arg, 1, NULL);
+    assert(cvm_is_smi(v3) && cvm_as_smi(v3) == 77);
+
+    /* Monkey-patch QProp.val = 99 and bump type_version -> must deopt cleanly! */
+    cvm_dict_set(vm, tp->dict, attr_name, cvm_from_smi(99));
+    cvm_type_modified(vm, tp);
+    CvmValue v4 = cvm_call_value(vm, cvm_from_obj(rfn), &arg, 1, NULL);
+    assert(cvm_is_smi(v4) && cvm_as_smi(v4) == 99);
+    assert(cvm_decode_op(rco->code[0]) == CVM_OP_LOAD_FAST_ATTR);
+
+    /* Test CALL_METHOD_PIC quickening to CVM_OP_CALL_METHOD_PIC_BUILTIN and deopt on receiver change. */
+    uint32_t mcode[] = {
+        mk_abx(CVM_OP_LOAD_FAST, 0, 0),
+        mk_abx(CVM_OP_CALL_METHOD_PIC, 0, 0),
+        mk_abx(CVM_OP_RETURN, 0, 0),
+    };
+    CvmValue mnm = cvm_string_new(vm, "upper", 5);
+    CvmCodeObject *mco = cvm_code_new(vm, mcode, 3, 1, 1, 0, 0, 1, 1, 4, 1, 0, mnm);
+    cvm_code_set_const(vm, mco, 0, mnm);
+    CvmFunc *mfn = cvm_func_new(vm, mco, vm->globals, mnm);
+    CvmValue s_in = cvm_string_new(vm, "abc", 3);
+    CvmValue s1 = cvm_call_value(vm, cvm_from_obj(mfn), &s_in, 1, NULL);
+    CvmValue s2 = cvm_call_value(vm, cvm_from_obj(mfn), &s_in, 1, NULL);
+    assert(cvm_decode_op(mco->code[1]) == CVM_OP_CALL_METHOD_PIC_BUILTIN);
+    CvmValue s3 = cvm_call_value(vm, cvm_from_obj(mfn), &s_in, 1, NULL);
+    CvmValue expected = cvm_string_new(vm, "ABC", 3);
+    assert(cvm_val_equal(s1, expected) && cvm_val_equal(s2, expected) && cvm_val_equal(s3, expected));
+    cvm_decref(vm, s1); cvm_decref(vm, s2); cvm_decref(vm, s3); cvm_decref(vm, expected);
+    /* Deopt when receiver changes to bytes. */
+    CvmValue b_in = cvm_from_obj(cvm_bytes_new(vm, (const uint8_t *)"xyz", 3));
+    CvmValue b1 = cvm_call_value(vm, cvm_from_obj(mfn), &b_in, 1, NULL);
+    assert(!vm->exc_pending && cvm_is_obj(b1) && cvm_as_obj(b1)->kind == CVM_OBJ_BYTES);
+    assert(cvm_decode_op(mco->code[1]) == CVM_OP_CALL_METHOD_PIC);
+    cvm_decref(vm, b1);
+    cvm_decref(vm, b_in);
+    cvm_decref(vm, s_in);
+    cvm_decref(vm, cvm_from_obj(mfn));
+    cvm_decref(vm, cvm_from_obj(mco));
+    cvm_decref(vm, mnm);
+
+    cvm_decref(vm, cvm_from_obj(rfn));
+    cvm_decref(vm, cvm_from_obj(rco));
+    cvm_decref(vm, cvm_from_obj(inst));
+    cvm_decref(vm, cvm_from_obj(tp));
+    cvm_decref(vm, tnm);
+    cvm_decref(vm, cvm_from_obj(bases));
+    cvm_decref(vm, cvm_from_obj(cdict));
+    cvm_decref(vm, attr_name);
+    cvm_decref(vm, cvm_from_obj(prop));
+    cvm_decref(vm, cvm_from_obj(gfn));
+    cvm_decref(vm, cvm_from_obj(gco));
+    cvm_decref(vm, gnm);
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+static void test_immortal_singletons_and_const_leaves(CvmVM *vm) {
+    /* Builtin types and VM singletons must have CVM_OBJ_IMMORTAL set. */
+    assert((vm->type_str->hdr.refcnt & CVM_OBJ_IMMORTAL) != 0);
+    assert((vm->type_dict->hdr.refcnt & CVM_OBJ_IMMORTAL) != 0);
+    assert((vm->type_object->hdr.refcnt & CVM_OBJ_IMMORTAL) != 0);
+    assert(cvm_is_obj(vm->str___contains__));
+    assert((cvm_as_obj(vm->str___contains__)->refcnt & CVM_OBJ_IMMORTAL) != 0);
+
+    uint32_t rc_before = vm->type_str->hdr.refcnt;
+    cvm_incref(cvm_from_obj(vm->type_str));
+    cvm_decref(vm, cvm_from_obj(vm->type_str));
+    cvm_decref(vm, cvm_from_obj(vm->type_str));
+    assert(vm->type_str->hdr.refcnt == rc_before);
+
+    /* Immortalize a heap string and leaf tuple; cvm_vm_destroy must free them to live_objects==0. */
+    CvmValue s = cvm_string_new(vm, "immortal_test_const_str", 23);
+    cvm_as_obj(s)->flags |= CVM_FLAG_INTERNED;
+    cvm_immortalize(vm, cvm_as_obj(s));
+    assert((cvm_as_obj(s)->refcnt & CVM_OBJ_IMMORTAL) != 0);
+    CvmTuple *t = cvm_tuple_new(vm, 2);
+    t->items[0] = s;
+    t->items[1] = cvm_from_smi(123);
+    cvm_immortalize(vm, &t->hdr);
+    assert((t->hdr.refcnt & CVM_OBJ_IMMORTAL) != 0);
+    /* Calling decref on immortal objects is a no-op; vm->immortals owns final teardown. */
+    cvm_decref(vm, cvm_from_obj(t));
+    cvm_decref(vm, s);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -846,6 +1075,9 @@ int main(void) {
     test_throttled_gc_cycles(&vm);
     test_functools_partial_and_lru_cycles(&vm);
     test_native_ast_literal_parser(&vm);
+    test_peephole_fusion_boundaries(&vm);
+    test_quickening_property_and_builtin_deopt(&vm);
+    test_immortal_singletons_and_const_leaves(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

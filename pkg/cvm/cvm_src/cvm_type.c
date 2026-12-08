@@ -4013,3 +4013,79 @@ void cvm_types_destroy(CvmVM *vm) {
 }
 
 #undef RELEASE_TYPE_SLOT
+
+static void immortalize_type_and_methods(CvmVM *vm, CvmType *t) {
+    if (t == NULL) {
+        return;
+    }
+    cvm_immortalize(vm, &t->hdr);
+    if (t->dict != NULL) {
+        uint32_t n = cvm_dict_nentries(t->dict);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (cvm_dict_entry_at_idx(t->dict, i, &k, &v) && cvm_is_obj(v)) {
+                uint8_t kind = cvm_as_obj(v)->kind;
+                if (kind == CVM_OBJ_METHOD_DESCR || kind == CVM_OBJ_BUILTIN_FN) {
+                    cvm_immortalize(vm, cvm_as_obj(v));
+                }
+            }
+        }
+    }
+}
+
+void cvm_immortalize_vm_singletons(CvmVM *vm) {
+    CvmType *types[] = {
+        vm->type_object, vm->type_type, vm->type_int, vm->type_bool,
+        vm->type_float, vm->type_str, vm->type_tuple, vm->type_list,
+        vm->type_dict, vm->type_set, vm->type_frozenset, vm->type_function,
+        vm->type_generator, vm->type_none, vm->type_range, vm->type_slice,
+        vm->type_dict_view, vm->type_iter, vm->type_module, vm->type_bytes,
+        vm->type_bytearray, vm->type_memoryview, vm->type_coroutine, vm->type_async_gen,
+        vm->type_sre_pattern, vm->type_sre_match, vm->type_sre_scanner,
+        vm->type_json_scanner, vm->type_json_encoder, vm->type_partial,
+        vm->type_lru_cache, vm->type_placeholder,
+        vm->type_tzinfo, vm->type_timezone, vm->type_timedelta,
+        vm->type_date, vm->type_time, vm->type_datetime,
+        vm->type_property, vm->type_staticmethod, vm->type_classmethod,
+        vm->type_union, vm->type_generic_alias, vm->type_bound_method, vm->type_cell,
+        vm->type_base_exception, vm->type_exception, vm->type_lookup_error,
+        vm->type_index_error, vm->type_key_error, vm->type_arithmetic_error,
+        vm->type_zero_division_error, vm->type_overflow_error, vm->type_attribute_error,
+        vm->type_type_error, vm->type_value_error, vm->type_name_error,
+        vm->type_unbound_local_error, vm->type_stop_iteration, vm->type_runtime_error,
+        vm->type_recursion_error, vm->type_not_implemented_error, vm->type_assertion_error,
+        vm->type_os_error, vm->type_generator_exit, vm->type_traceback,
+        vm->type_import_error, vm->type_module_not_found_error, vm->type_syntax_error,
+        vm->type_system_exit, vm->type_keyboard_interrupt, vm->type_eof_error,
+        vm->type_memory_error, vm->type_unicode_error, vm->type_unicode_decode_error,
+        vm->type_unicode_encode_error, vm->type_file_not_found_error,
+        vm->type_permission_error, vm->type_timeout_error,
+        vm->type_stop_async_iteration, vm->type_warning, vm->type_deprecation_warning,
+        vm->type_user_warning, vm->type_runtime_warning, vm->type_future_warning,
+    };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        immortalize_type_and_methods(vm, types[i]);
+    }
+    if (vm->builtins != NULL) {
+        uint32_t n = cvm_dict_nentries(vm->builtins);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (cvm_dict_entry_at_idx(vm->builtins, i, &k, &v) && cvm_is_obj(v)) {
+                uint8_t kind = cvm_as_obj(v)->kind;
+                if (kind == CVM_OBJ_BUILTIN_FN || kind == CVM_OBJ_TYPE) {
+                    cvm_immortalize(vm, cvm_as_obj(v));
+                }
+            }
+        }
+    }
+    if (cvm_is_obj(vm->placeholder_singleton)) {
+        cvm_immortalize(vm, cvm_as_obj(vm->placeholder_singleton));
+    }
+    if (cvm_is_obj(vm->lru_kwd_mark)) {
+        cvm_immortalize(vm, cvm_as_obj(vm->lru_kwd_mark));
+    }
+    if (cvm_is_obj(vm->str___contains__)) {
+        cvm_as_obj(vm->str___contains__)->flags |= CVM_FLAG_INTERNED;
+        cvm_immortalize(vm, cvm_as_obj(vm->str___contains__));
+    }
+}

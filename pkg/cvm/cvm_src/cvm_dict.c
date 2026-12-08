@@ -173,7 +173,7 @@ CvmDict *cvm_dict_new(CvmVM *vm, uint32_t cap) {
     CvmDict *d = (CvmDict *)cvm_gc_to_obj(gc);
     cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, 0, cls, 0);
     d->count = 0;
-    d->version = 1;
+    d->version = cvm_next_dict_version(vm);
     uint32_t min_size = (cap > 0) ? ((cap * 3U) / 2U + 1U) : 8U;
     d->keys = cvm_dict_keys_new(min_size);
     d->values = NULL;
@@ -189,7 +189,7 @@ CvmDict *cvm_dict_new_split(CvmVM *vm, CvmDictKeys *keys, const CvmValue *vals) 
     gc->gc_prev_gen = 0;
     CvmDict *d = (CvmDict *)cvm_gc_to_obj(gc);
     cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, 0, cls, 0);
-    d->version = 1;
+    d->version = cvm_next_dict_version(vm);
     d->keys = keys;
     cvm_dict_keys_incref(keys);
     uint32_t n = keys->dk_nentries;
@@ -382,7 +382,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
             } else {
                 cvm_decref(vm, old);
             }
-            d->version++;
+            d->version = cvm_next_dict_version(vm);
             return;
         }
         /* Key mismatch in split table -> automatic fallback to combined mode. */
@@ -414,7 +414,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
                 dk->dk_entries[eidx].key = key;
                 dk->dk_entries[eidx].val = val;
                 d->count++;
-                d->version++;
+                d->version = cvm_next_dict_version(vm);
                 return;
             }
             uint32_t dst_slot = (first_dummy >= 0) ? (uint32_t)first_dummy : i;
@@ -428,7 +428,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
             dk->dk_entries[eidx].key = key;
             dk->dk_entries[eidx].val = val;
             d->count++;
-            d->version++;
+            d->version = cvm_next_dict_version(vm);
             return;
         }
         if (ix == DKIX_DUMMY) {
@@ -442,7 +442,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
                 if (old != CVM_UNBOUND) {
                     cvm_decref(vm, old);
                 }
-                d->version++;
+                d->version = cvm_next_dict_version(vm);
                 return;
             }
         }
@@ -484,7 +484,7 @@ bool cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key) {
                 ep->val = CVM_UNBOUND;
                 dk->dk_indices[i] = DKIX_DUMMY;
                 d->count--;
-                d->version++;
+                d->version = cvm_next_dict_version(vm);
                 cvm_decref(vm, ok);
                 if (ov != CVM_UNBOUND) {
                     cvm_decref(vm, ov);
@@ -513,7 +513,7 @@ void cvm_dict_clear(CvmVM *vm, CvmDict *d) {
     CvmDictKeys *old_dk = d->keys;
     d->keys = cvm_dict_keys_new(8);
     d->count = 0;
-    d->version++;
+    d->version = cvm_next_dict_version(vm);
     if (old_dk != NULL) {
         cvm_dict_keys_decref(vm, old_dk);
     }

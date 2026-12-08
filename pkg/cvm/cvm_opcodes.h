@@ -138,6 +138,11 @@ typedef enum : uint8_t {
     CVM_OP_GET_ANEXT                = 171,
     CVM_OP_CALL_METHOD_KW           = 178,
     CVM_OP_CALL_METHOD_EX           = 179,
+
+    /* CVM-private fused & quickened opcodes (200..255; never serialized to .fyc) */
+    CVM_OP_FOR_ITER_UNPACK2         = 200,
+    CVM_OP_LOAD_FAST_ATTR_PROP      = 201,
+    CVM_OP_CALL_METHOD_PIC_BUILTIN  = 202,
 } CvmOpcode;
 
 typedef enum : uint8_t {

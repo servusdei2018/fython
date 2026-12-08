@@ -15,11 +15,14 @@ static inline void *memcpy(void *dst, const void *src, size_t n) { return __buil
 #if defined(__clang__) && !defined(__SANITIZE_ADDRESS__)
 #if !__has_feature(address_sanitizer)
 #define CVM_COLD_HELPER __attribute__((noinline, cold)) [[clang::preserve_most]]
+#define CVM_PRESERVE_MOST __attribute__((noinline)) [[clang::preserve_most]]
 #else
 #define CVM_COLD_HELPER __attribute__((noinline, cold))
+#define CVM_PRESERVE_MOST __attribute__((noinline))
 #endif
 #else
 #define CVM_COLD_HELPER __attribute__((noinline, cold))
+#define CVM_PRESERVE_MOST __attribute__((noinline))
 #endif
 
 #define CVM_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -302,6 +305,8 @@ typedef enum : uint8_t {
     CVM_IC_GLOBAL          = 6,
     CVM_IC_MODULE_ATTR     = 7,
     CVM_IC_TYPE_ATTR       = 8,
+    CVM_IC_DICT_ATTR       = 9,
+    CVM_IC_BUILTIN_ATTR    = 10,
 } CvmICKind;
 
 /*
@@ -332,6 +337,8 @@ typedef enum : uint8_t {
     CVM_METHOD_IC_MODULE_FN     = 3,
     CVM_METHOD_IC_SUPER         = 4,
     CVM_METHOD_IC_DICT_FUNC     = 5,
+    CVM_METHOD_IC_SUPER_DESCR   = 6,
+    CVM_METHOD_IC_SUPER_CALLABLE = 7,
 } CvmMethodICKind;
 
 typedef struct CvmMethodPICEntry {
@@ -1063,6 +1070,7 @@ struct CvmVM {
 
     /* Loaded module cache (sys, time, etc.) */
     CvmDict           *modules;
+    uint32_t           next_dict_version;
 
     /* Exception hierarchy */
     CvmType           *type_base_exception;
@@ -1119,6 +1127,11 @@ struct CvmVM {
     uint64_t          *dead_go_handles;
     uint32_t           dead_go_len;
     uint32_t           dead_go_cap;
+
+    /* VM-owned immortal object teardown registry (freed cleanly in cvm_vm_destroy). */
+    CvmObjHeader     **immortals;
+    uint32_t           immortals_len;
+    uint32_t           immortals_cap;
 
     /* Exception state */
     bool               exc_pending;
@@ -1184,11 +1197,22 @@ static inline void cvm_sstr_bytes(CvmValue v, char out[7]) {
     out[len] = '\0';
 }
 
+static inline uint32_t cvm_next_dict_version(CvmVM *vm) {
+    uint32_t v = ++vm->next_dict_version;
+    if (CVM_UNLIKELY(v == 0U)) {
+        v = ++vm->next_dict_version;
+    }
+    return v;
+}
+
 /* Allocator & Refcounting API */
 void cvm_slab_init(CvmSlabAlloc *a);
 void cvm_slab_destroy(CvmSlabAlloc *a);
 CVM_COLD_HELPER void *cvm_slab_refill_cls(CvmSlabAlloc *a, uint8_t cls);
 CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h);
+void cvm_immortalize(CvmVM *vm, CvmObjHeader *h);
+void cvm_immortalize_vm_singletons(CvmVM *vm);
+void cvm_immortals_destroy(CvmVM *vm);
 
 static inline void cvm_incref(CvmValue v) {
     if (cvm_is_obj(v)) {
@@ -1474,6 +1498,7 @@ void cvm_code_set_cellvar(CvmVM *vm, CvmCodeObject *co, uint32_t idx, CvmValue v
 void cvm_code_set_freevar(CvmVM *vm, CvmCodeObject *co, uint32_t idx, CvmValue v);
 void cvm_code_set_cell_param_index(CvmCodeObject *co, uint32_t idx, int32_t param_idx);
 void cvm_code_finalize_flags(CvmCodeObject *co);
+void cvm_code_fuse_peephole(CvmCodeObject *co);
 void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co);
 CvmCodeObject *cvm_lower_code_flat(CvmVM *vm, const uint8_t *buf, size_t len);
 

@@ -1047,3 +1047,110 @@ CvmFunc *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmVa
 CvmFunc *cvm_func_new(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmValue name) {
     return cvm_func_new_ex(vm, code, globals, name, NULL, NULL, NULL, NULL);
 }
+
+enum {
+    CVM_MAX_IMMORTALS = 65536,
+};
+
+void cvm_immortalize(CvmVM *vm, CvmObjHeader *h) {
+    if (vm == NULL || h == NULL || (h->refcnt & CVM_OBJ_IMMORTAL) != 0) {
+        return;
+    }
+    if (vm->immortals_len >= CVM_MAX_IMMORTALS) {
+        return;
+    }
+    if (vm->immortals_len == vm->immortals_cap) {
+        uint32_t new_cap = (vm->immortals_cap == 0) ? 256U : (vm->immortals_cap * 2U);
+        if (new_cap > CVM_MAX_IMMORTALS) {
+            new_cap = CVM_MAX_IMMORTALS;
+        }
+        CvmObjHeader **nb = (CvmObjHeader **)realloc(vm->immortals,
+                                                     (size_t)new_cap * sizeof(CvmObjHeader *));
+        if (nb == NULL) {
+            abort();
+        }
+        vm->immortals = nb;
+        vm->immortals_cap = new_cap;
+    }
+    h->refcnt |= CVM_OBJ_IMMORTAL;
+    if (cvm_kind_is_gc(h->kind) && (h->flags & CVM_FLAG_GC_TRACKED) != 0) {
+        cvm_gc_untrack(vm, h);
+    }
+    vm->immortals[vm->immortals_len++] = h;
+}
+
+void cvm_immortals_destroy(CvmVM *vm) {
+    if (vm == NULL || vm->immortals == NULL) {
+        return;
+    }
+    uint32_t n = vm->immortals_len;
+
+    /* Pass 1: release all outgoing references while every immortal object
+     * remains allocated with CVM_OBJ_IMMORTAL set (so cross-decrefs between
+     * immortal siblings are safe no-ops while mortal children are freed). */
+    for (uint32_t i = 0; i < n; i++) {
+        CvmObjHeader *h = vm->immortals[i];
+        switch ((CvmObjKind)h->kind) {
+        case CVM_OBJ_TYPE:
+            cvm_type_dealloc(vm, (CvmType *)h);
+            break;
+        case CVM_OBJ_INSTANCE:
+            cvm_instance_dealloc(vm, (CvmInstance *)h);
+            break;
+        case CVM_OBJ_TUPLE: {
+            CvmTuple *t = (CvmTuple *)h;
+            uint16_t len = h->aux;
+            for (uint16_t j = 0; j < len; j++) {
+                CvmValue v = t->items[j];
+                t->items[j] = CVM_NONE;
+                if (cvm_is_obj(v)) {
+                    cvm_decref(vm, v);
+                }
+            }
+            break;
+        }
+        case CVM_OBJ_BUILTIN_FN: {
+            CvmBuiltinFn *bf = (CvmBuiltinFn *)h;
+            CvmValue nm = bf->name;
+            bf->name = CVM_NONE;
+            cvm_decref(vm, nm);
+            break;
+        }
+        case CVM_OBJ_METHOD_DESCR: {
+            CvmMethodDescr *md = (CvmMethodDescr *)h;
+            CvmValue nm = md->name;
+            md->name = CVM_NONE;
+            cvm_decref(vm, nm);
+            break;
+        }
+        case CVM_OBJ_MODULE: {
+            CvmModule *m = (CvmModule *)h;
+            if (m->dict != NULL) {
+                CvmDict *d = m->dict;
+                m->dict = NULL;
+                cvm_decref(vm, cvm_from_obj(d));
+            }
+            CvmValue nm = m->name;
+            m->name = CVM_NONE;
+            cvm_decref(vm, nm);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    while (cvm_gc_collect(vm) > 0) {}
+
+    /* Pass 2: unmark and free every immortal object itself. */
+    for (uint32_t i = 0; i < n; i++) {
+        CvmObjHeader *h = vm->immortals[i];
+        h->refcnt = 1U;
+        cvm_decref(vm, cvm_from_obj(h));
+    }
+
+    free(vm->immortals);
+    vm->immortals = NULL;
+    vm->immortals_len = 0;
+    vm->immortals_cap = 0;
+}

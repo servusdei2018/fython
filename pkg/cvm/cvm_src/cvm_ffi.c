@@ -72,6 +72,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     vm->builtins = cvm_dict_new(vm, 64);
     cvm_types_init(vm);
     cvm_builtins_init(vm);
+    cvm_immortalize_vm_singletons(vm);
     vm->gc.enabled = true;
 }
 
@@ -88,6 +89,7 @@ void cvm_vm_destroy(CvmVM *vm) {
     cvm_builtins_destroy(vm);
     cvm_types_destroy(vm);
     while (cvm_gc_collect(vm) > 0) {}
+    cvm_immortals_destroy(vm);
     cvm_gen_pool_destroy(vm);
     cvm_str_cp_index_destroy(vm);
     free(vm->dead_go_handles);

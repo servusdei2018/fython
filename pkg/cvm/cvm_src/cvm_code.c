@@ -383,6 +383,40 @@ static CvmValue flat_read_val(CvmVM *vm, FlatReader *r) {
     }
 }
 
+static bool cvm_immortalize_const_leaf(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v)) {
+        return true;
+    }
+    CvmObjHeader *h = cvm_as_obj(v);
+    if ((h->refcnt & CVM_OBJ_IMMORTAL) != 0) {
+        return true;
+    }
+    switch ((CvmObjKind)h->kind) {
+    case CVM_OBJ_STRING:
+        h->flags |= CVM_FLAG_INTERNED;
+        cvm_immortalize(vm, h);
+        return (h->refcnt & CVM_OBJ_IMMORTAL) != 0;
+    case CVM_OBJ_INT64:
+    case CVM_OBJ_FLOAT:
+    case CVM_OBJ_BYTES:
+        cvm_immortalize(vm, h);
+        return (h->refcnt & CVM_OBJ_IMMORTAL) != 0;
+    case CVM_OBJ_TUPLE: {
+        CvmTuple *t = (CvmTuple *)h;
+        uint16_t n = h->aux;
+        for (uint16_t i = 0; i < n; i++) {
+            if (!cvm_immortalize_const_leaf(vm, t->items[i])) {
+                return false;
+            }
+        }
+        cvm_immortalize(vm, h);
+        return (h->refcnt & CVM_OBJ_IMMORTAL) != 0;
+    }
+    default:
+        return false;
+    }
+}
+
 static CvmCodeObject *flat_read_code(CvmVM *vm, FlatReader *r) {
     CvmValue name = flat_read_str(vm, r);
     CvmValue file = flat_read_str(vm, r);
@@ -483,8 +517,302 @@ static CvmCodeObject *flat_read_code(CvmVM *vm, FlatReader *r) {
         CvmValue v = flat_read_val(vm, r);
         if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
         co->consts[i] = v;
+        cvm_immortalize_const_leaf(vm, v);
     }
+    cvm_code_fuse_peephole(co);
     return co;
+}
+
+static inline uint32_t cvm_encode_abx(uint8_t op, uint8_t a, uint16_t bx) {
+    return ((uint32_t)op << 24) | ((uint32_t)a << 16) | (uint32_t)bx;
+}
+
+static inline uint32_t cvm_encode_abc(uint8_t op, uint8_t a, uint8_t b, uint8_t c) {
+    return ((uint32_t)op << 24) | ((uint32_t)a << 16) | ((uint32_t)b << 8) | (uint32_t)c;
+}
+
+void cvm_code_fuse_peephole(CvmCodeObject *co) {
+    if (co == NULL || co->code == NULL || co->code_len < 2U) {
+        return;
+    }
+    uint32_t len = co->code_len;
+    uint32_t *code = co->code;
+
+    uint8_t stack_buf[256];
+    uint8_t *is_target = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)calloc(len, 1);
+    if (is_target == NULL) {
+        return;
+    }
+    if (is_target == stack_buf) {
+        memset(is_target, 0, len);
+    }
+
+    /* Mark every jump target PC. */
+    for (uint32_t pc = 0; pc < len; pc++) {
+        uint32_t inst = code[pc];
+        uint8_t op = cvm_decode_op(inst);
+        switch (op) {
+        case CVM_OP_JUMP:
+        case CVM_OP_JUMP_IF_FALSE:
+        case CVM_OP_JUMP_IF_TRUE:
+        case CVM_OP_JUMP_IF_FALSE_OR_POP:
+        case CVM_OP_JUMP_IF_TRUE_OR_POP:
+        case CVM_OP_FOR_ITER:
+        case CVM_OP_FOR_ITER_GEN:
+        case CVM_OP_FOR_ITER_RANGE:
+        case CVM_OP_FOR_ITER_UNPACK2:
+        case CVM_OP_COMPARE_JUMP_IF_FALSE:
+        case CVM_OP_COMPARE_JUMP_IF_TRUE: {
+            uint32_t tgt = (uint32_t)cvm_decode_argBx(inst);
+            if (tgt < len) {
+                is_target[tgt] = 1U;
+            }
+            break;
+        }
+        case CVM_OP_CMP_CONST_JUMP_IF_FALSE:
+        case CVM_OP_CMP_CONST_JUMP_IF_TRUE: {
+            uint32_t tgt = pc + (uint32_t)cvm_decode_argC(inst);
+            if (tgt < len) {
+                is_target[tgt] = 1U;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    /* Mark every exception-table boundary (start, end, target). */
+    for (uint32_t i = 0; i < co->exc_len; i++) {
+        int32_t s = co->exc_table[i].start_ip;
+        int32_t e = co->exc_table[i].end_ip;
+        int32_t t = co->exc_table[i].target_ip;
+        if (s >= 0 && (uint32_t)s < len) is_target[(uint32_t)s] = 1U;
+        if (e >= 0 && (uint32_t)e < len) is_target[(uint32_t)e] = 1U;
+        if (t >= 0 && (uint32_t)t < len) is_target[(uint32_t)t] = 1U;
+    }
+
+    /* Mark source line-number transitions so traceback lines stay exact. */
+    uint32_t prev_line = 0U;
+    for (uint32_t i = 0; i < co->line_len; i++) {
+        uint32_t sip = co->line_table[i].start_ip;
+        uint32_t ln = co->line_table[i].line;
+        if (i > 0 && ln != prev_line && sip < len) {
+            is_target[sip] = 1U;
+        }
+        prev_line = ln;
+    }
+
+    const uint32_t nop_inst = (uint32_t)CVM_OP_NOP << 24;
+
+    /* Pass 1: 3-instruction fusions (in-place + 2 trailing OP_NOPs). */
+    for (uint32_t pc = 0; pc + 2U < len; pc++) {
+        if (is_target[pc + 1U] || is_target[pc + 2U]) {
+            continue;
+        }
+        uint32_t i0 = code[pc];
+        uint32_t i1 = code[pc + 1U];
+        uint32_t i2 = code[pc + 2U];
+        uint8_t op0 = cvm_decode_op(i0);
+        uint8_t op1 = cvm_decode_op(i1);
+        uint8_t op2 = cvm_decode_op(i2);
+
+        /* LOAD_CONST + COMPARE_OP + JUMP_IF_FALSE/TRUE -> CMP_CONST_JUMP_IF_FALSE/TRUE */
+        if (op0 == CVM_OP_LOAD_CONST && op1 == CVM_OP_COMPARE_OP &&
+            (op2 == CVM_OP_JUMP_IF_FALSE || op2 == CVM_OP_JUMP_IF_TRUE)) {
+            uint16_t cidx = cvm_decode_argBx(i0);
+            uint8_t cmp_op = cvm_decode_argA(i1);
+            uint32_t tgt = (uint32_t)cvm_decode_argBx(i2);
+            if (cidx <= 255U && tgt > pc && (tgt - pc) <= 255U) {
+                uint8_t fused_op = (op2 == CVM_OP_JUMP_IF_FALSE)
+                                       ? CVM_OP_CMP_CONST_JUMP_IF_FALSE
+                                       : CVM_OP_CMP_CONST_JUMP_IF_TRUE;
+                code[pc] = cvm_encode_abc(fused_op, cmp_op, (uint8_t)cidx, (uint8_t)(tgt - pc));
+                code[pc + 1U] = nop_inst;
+                code[pc + 2U] = nop_inst;
+                pc += 2U;
+                continue;
+            }
+        }
+
+        /* LOAD_FAST + LOAD_CONST + BINARY_SUBSCR -> SUBSCR_FAST_CONST */
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_LOAD_CONST && op2 == CVM_OP_BINARY_SUBSCR) {
+            uint16_t r1 = cvm_decode_argBx(i0);
+            uint16_t cidx = cvm_decode_argBx(i1);
+            if (r1 <= 255U && cidx <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_SUBSCR_FAST_CONST, 0U, (uint8_t)r1, (uint8_t)cidx);
+                code[pc + 1U] = nop_inst;
+                code[pc + 2U] = nop_inst;
+                pc += 2U;
+                continue;
+            }
+        }
+
+        /* LOAD_FAST + LOAD_FAST + BINARY_SUBSCR -> SUBSCR_FAST_FAST */
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_LOAD_FAST && op2 == CVM_OP_BINARY_SUBSCR) {
+            uint16_t r1 = cvm_decode_argBx(i0);
+            uint16_t r2 = cvm_decode_argBx(i1);
+            if (r1 <= 255U && r2 <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_SUBSCR_FAST_FAST, 0U, (uint8_t)r1, (uint8_t)r2);
+                code[pc + 1U] = nop_inst;
+                code[pc + 2U] = nop_inst;
+                pc += 2U;
+                continue;
+            }
+        }
+
+        /* LOAD_FAST + LOAD_FAST + COMPARE_OP -> COMPARE_FAST_FAST
+         * (Only when COMPARE_OP is not followed by JUMP_IF_FALSE/TRUE that fuses better.) */
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_LOAD_FAST && op2 == CVM_OP_COMPARE_OP) {
+            bool followed_by_jump = (pc + 3U < len && !is_target[pc + 3U] &&
+                                     (cvm_decode_op(code[pc + 3U]) == CVM_OP_JUMP_IF_FALSE ||
+                                      cvm_decode_op(code[pc + 3U]) == CVM_OP_JUMP_IF_TRUE));
+            uint16_t r1 = cvm_decode_argBx(i0);
+            uint16_t r2 = cvm_decode_argBx(i1);
+            if (!followed_by_jump && r1 <= 255U && r2 <= 255U) {
+                uint8_t cmp_op = cvm_decode_argA(i2);
+                code[pc] = cvm_encode_abc(CVM_OP_COMPARE_FAST_FAST, cmp_op, (uint8_t)r1, (uint8_t)r2);
+                code[pc + 1U] = nop_inst;
+                code[pc + 2U] = nop_inst;
+                pc += 2U;
+                continue;
+            }
+        }
+
+        /* UNPACK_SEQUENCE(2) + STORE_FAST + STORE_FAST -> UNPACK_2_FAST
+         * (Skip when preceded by FOR_ITER so Pass 2 can form FOR_ITER_UNPACK2.) */
+        if (op0 == CVM_OP_UNPACK_SEQUENCE && cvm_decode_argBx(i0) == 2U &&
+            op1 == CVM_OP_STORE_FAST && op2 == CVM_OP_STORE_FAST) {
+            bool preceded_by_for = (pc > 0 && !is_target[pc] &&
+                                    cvm_decode_op(code[pc - 1U]) == CVM_OP_FOR_ITER);
+            uint16_t r0 = cvm_decode_argBx(i1);
+            uint16_t r1 = cvm_decode_argBx(i2);
+            if (!preceded_by_for && r0 <= 255U && r1 <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_UNPACK_2_FAST, (uint8_t)r0, (uint8_t)r1, 0U);
+                code[pc + 1U] = nop_inst;
+                code[pc + 2U] = nop_inst;
+                pc += 2U;
+                continue;
+            }
+        }
+    }
+
+    /* Pass 2: 2-instruction fusions (in-place + 1 trailing OP_NOP). */
+    for (uint32_t pc = 0; pc + 1U < len; pc++) {
+        if (is_target[pc + 1U]) {
+            continue;
+        }
+        uint32_t i0 = code[pc];
+        uint32_t i1 = code[pc + 1U];
+        uint8_t op0 = cvm_decode_op(i0);
+        uint8_t op1 = cvm_decode_op(i1);
+
+        /* FOR_ITER + UNPACK_SEQUENCE(2) -> CVM_OP_FOR_ITER_UNPACK2 */
+        if (op0 == CVM_OP_FOR_ITER && op1 == CVM_OP_UNPACK_SEQUENCE &&
+            cvm_decode_argBx(i1) == 2U) {
+            code[pc] = cvm_encode_abx(CVM_OP_FOR_ITER_UNPACK2, 0U, cvm_decode_argBx(i0));
+            code[pc + 1U] = nop_inst;
+            pc += 1U;
+            continue;
+        }
+
+        /* COMPARE_OP + JUMP_IF_FALSE/TRUE -> COMPARE_JUMP_IF_FALSE/TRUE */
+        if (op0 == CVM_OP_COMPARE_OP &&
+            (op1 == CVM_OP_JUMP_IF_FALSE || op1 == CVM_OP_JUMP_IF_TRUE)) {
+            uint8_t fused_op = (op1 == CVM_OP_JUMP_IF_FALSE)
+                                   ? CVM_OP_COMPARE_JUMP_IF_FALSE
+                                   : CVM_OP_COMPARE_JUMP_IF_TRUE;
+            code[pc] = cvm_encode_abx(fused_op, cvm_decode_argA(i0), cvm_decode_argBx(i1));
+            code[pc + 1U] = nop_inst;
+            pc += 1U;
+            continue;
+        }
+
+        /* LOAD_GLOBAL + LOAD_FAST -> LOAD_GLOBAL_FAST */
+        if (op0 == CVM_OP_LOAD_GLOBAL && op1 == CVM_OP_LOAD_FAST) {
+            uint16_t gidx = cvm_decode_argBx(i0);
+            uint16_t reg = cvm_decode_argBx(i1);
+            if (gidx <= 255U && reg <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_LOAD_GLOBAL_FAST, 0U, (uint8_t)gidx, (uint8_t)reg);
+                code[pc + 1U] = nop_inst;
+                pc += 1U;
+                continue;
+            }
+        }
+
+        /* LOAD_FAST + LOAD_CONST -> LOAD_FAST_CONST */
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_LOAD_CONST) {
+            uint16_t r1 = cvm_decode_argBx(i0);
+            uint16_t cidx = cvm_decode_argBx(i1);
+            if (r1 <= 255U && cidx <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_LOAD_FAST_CONST, 0U, (uint8_t)r1, (uint8_t)cidx);
+                code[pc + 1U] = nop_inst;
+                pc += 1U;
+                continue;
+            }
+        }
+
+        /* LOAD_FAST + LOAD_FAST -> LOAD_FAST_2 */
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_LOAD_FAST) {
+            uint16_t r1 = cvm_decode_argBx(i0);
+            uint16_t r2 = cvm_decode_argBx(i1);
+            if (r1 <= 255U && r2 <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_LOAD_FAST_2, 0U, (uint8_t)r1, (uint8_t)r2);
+                code[pc + 1U] = nop_inst;
+                pc += 1U;
+                continue;
+            }
+        }
+
+        /* STORE_FAST + LOAD_FAST -> STORE_LOAD_FAST */
+        if (op0 == CVM_OP_STORE_FAST && op1 == CVM_OP_LOAD_FAST) {
+            uint16_t dst = cvm_decode_argBx(i0);
+            uint16_t src = cvm_decode_argBx(i1);
+            if (dst <= 255U && src <= 255U) {
+                code[pc] = cvm_encode_abc(CVM_OP_STORE_LOAD_FAST, 0U, (uint8_t)dst, (uint8_t)src);
+                code[pc + 1U] = nop_inst;
+                pc += 1U;
+                continue;
+            }
+        }
+
+        /* POP_TOP + LOAD_FAST -> POP_LOAD_FAST */
+        if (op0 == CVM_OP_POP_TOP && op1 == CVM_OP_LOAD_FAST) {
+            code[pc] = cvm_encode_abx(CVM_OP_POP_LOAD_FAST, 0U, cvm_decode_argBx(i1));
+            code[pc + 1U] = nop_inst;
+            pc += 1U;
+            continue;
+        }
+
+        /* LOAD_FAST + STORE_ATTR -> STORE_FAST_ATTR */
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_STORE_ATTR) {
+            uint16_t reg = cvm_decode_argBx(i0);
+            if (reg <= 255U) {
+                code[pc] = cvm_encode_abx(CVM_OP_STORE_FAST_ATTR, (uint8_t)reg, cvm_decode_argBx(i1));
+                code[pc + 1U] = nop_inst;
+                pc += 1U;
+                continue;
+            }
+        }
+
+        /* LOAD_CONST + RETURN -> RETURN_CONST; LOAD_FAST + RETURN -> RETURN_FAST */
+        if (op0 == CVM_OP_LOAD_CONST && op1 == CVM_OP_RETURN) {
+            code[pc] = cvm_encode_abx(CVM_OP_RETURN_CONST, 0U, cvm_decode_argBx(i0));
+            code[pc + 1U] = nop_inst;
+            pc += 1U;
+            continue;
+        }
+        if (op0 == CVM_OP_LOAD_FAST && op1 == CVM_OP_RETURN) {
+            code[pc] = cvm_encode_abx(CVM_OP_RETURN_FAST, 0U, cvm_decode_argBx(i0));
+            code[pc + 1U] = nop_inst;
+            pc += 1U;
+            continue;
+        }
+    }
+
+    if (is_target != stack_buf) {
+        free(is_target);
+    }
 }
 
 CvmCodeObject *cvm_lower_code_flat(CvmVM *vm, const uint8_t *buf, size_t len) {
