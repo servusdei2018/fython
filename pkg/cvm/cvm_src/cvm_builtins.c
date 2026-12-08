@@ -48,7 +48,9 @@ static CvmIter *iter_alloc(CvmVM *vm, CvmIterKind kind, uint8_t sub_kind,
     it->step = step;
     cvm_incref(target);
     cvm_incref(extra);
-    cvm_gc_track(vm, &it->hdr);
+    if (kind != CVM_ITER_RANGE && kind != CVM_ITER_STR && kind != CVM_ITER_BYTES) {
+        cvm_gc_track(vm, &it->hdr);
+    }
     return it;
 }
 
@@ -651,7 +653,10 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
         }
         if (cvm_is_obj(container) && cvm_as_obj(container)->kind == CVM_OBJ_INSTANCE) {
             const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(container);
-            CvmValue cf = cvm_type_lookup_mro(inst->type, vm->str___contains__);
+            CvmValue cf = inst->type->cached_contains_fn;
+            if (cf == CVM_NONE) {
+                cf = cvm_type_lookup_mro(inst->type, vm->str___contains__);
+            }
             if (cf != CVM_UNBOUND) {
                 CvmValue cargs[2] = { container, item };
                 CvmValue cr = cvm_call_value(vm, cf, cargs, 2, NULL);

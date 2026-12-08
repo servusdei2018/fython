@@ -41,7 +41,7 @@ static void gc_list_remove(CvmGCHead *node) {
 static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen);
 
 void cvm_gc_init(CvmVM *vm) {
-    static const uint32_t kThresholds[CVM_GC_NUM_GENS] = { 700, 10, 10 };
+    static const uint32_t kThresholds[CVM_GC_NUM_GENS] = { 2500, 10, 10 };
     vm->gc.collecting = false;
     vm->gc.enabled = false; /* enabled by cvm_vm_init once fully built */
     vm->gc.pending0 = 0;
@@ -91,7 +91,8 @@ void cvm_gc_track(CvmVM *vm, CvmObjHeader *h) {
 }
 
 void cvm_gc_untrack(CvmVM *vm, CvmObjHeader *h) {
-    if ((h->flags & CVM_FLAG_GC_TRACKED) == 0) {
+    if ((h->flags & CVM_FLAG_GC_TRACKED) == 0 ||
+        (h->flags & CVM_FLAG_GC_UNREACHABLE) != 0) {
         return;
     }
     CvmGCHead *node = cvm_obj_to_gc(h);
@@ -660,77 +661,31 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
     }
 }
 
-/* Open-addressing pointer -> candidate index map for O(N) trial deletion. */
-typedef struct PtrMapEntry {
-    CvmObjHeader *key;
-    uint32_t      idx;
-} PtrMapEntry;
-
-typedef struct PtrMap {
-    PtrMapEntry *slots;
-    uint32_t     mask;
-} PtrMap;
-
-static uint32_t ptr_hash(const void *p) {
-    uintptr_t x = (uintptr_t)p >> 3;
-    x ^= x >> 17;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 31;
-    return (uint32_t)x;
-}
-
-static void ptr_map_put(PtrMap *m, CvmObjHeader *key, uint32_t idx) {
-    uint32_t slot = ptr_hash(key) & m->mask;
-    while (m->slots[slot].key != NULL) {
-        slot = (slot + 1) & m->mask;
-    }
-    m->slots[slot].key = key;
-    m->slots[slot].idx = idx;
-}
-
-static int64_t ptr_map_find(const PtrMap *m, CvmObjHeader *key) {
-    uint32_t slot = ptr_hash(key) & m->mask;
-    while (m->slots[slot].key != NULL) {
-        if (m->slots[slot].key == key) {
-            return (int64_t)m->slots[slot].idx;
-        }
-        slot = (slot + 1) & m->mask;
-    }
-    return -1;
-}
-
-typedef struct SubtractCtx {
-    const PtrMap *map;
-    int64_t      *gc_refs;
-} SubtractCtx;
-
 static void visit_subtract(CvmValue child, void *ctx) {
-    if (!cvm_is_obj(child)) {
+    (void)ctx;
+    if (!cvm_is_obj(child) || child == 0) {
         return;
     }
-    SubtractCtx *s = (SubtractCtx *)ctx;
-    int64_t j = ptr_map_find(s->map, cvm_as_obj(child));
-    if (j >= 0) {
-        s->gc_refs[j]--;
+    CvmObjHeader *ch = cvm_as_obj(child);
+    if ((ch->flags & CVM_FLAG_GC_UNREACHABLE) != 0) {
+        cvm_obj_to_gc(ch)->gc_refs--;
     }
 }
 
 typedef struct MarkCtx {
-    const PtrMap *map;
-    uint8_t      *reachable;
-    uint32_t     *queue;
-    uint32_t     *qtail;
+    CvmObjHeader **queue;
+    uint32_t      *qtail;
 } MarkCtx;
 
 static void visit_mark_reachable(CvmValue child, void *ctx) {
-    if (!cvm_is_obj(child)) {
+    if (!cvm_is_obj(child) || child == 0) {
         return;
     }
-    MarkCtx *mc = (MarkCtx *)ctx;
-    int64_t j = ptr_map_find(mc->map, cvm_as_obj(child));
-    if (j >= 0 && mc->reachable[j] == 0) {
-        mc->reachable[j] = 1;
-        mc->queue[(*mc->qtail)++] = (uint32_t)j;
+    CvmObjHeader *ch = cvm_as_obj(child);
+    if ((ch->flags & CVM_FLAG_GC_UNREACHABLE) != 0) {
+        ch->flags &= (uint8_t)~CVM_FLAG_GC_UNREACHABLE;
+        MarkCtx *mc = (MarkCtx *)ctx;
+        mc->queue[(*mc->qtail)++] = ch;
     }
 }
 
@@ -754,115 +709,95 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
     }
 
     CvmObjHeader **objs = (CvmObjHeader **)malloc((size_t)total * sizeof(CvmObjHeader *));
-    int64_t *gc_refs = (int64_t *)malloc((size_t)total * sizeof(int64_t));
-    uint8_t *reachable = (uint8_t *)calloc(total, sizeof(uint8_t));
-    uint32_t *queue = (uint32_t *)malloc((size_t)total * sizeof(uint32_t));
-    uint32_t map_cap = 16;
-    while (map_cap < total * 2) {
-        map_cap <<= 1;
-    }
-    PtrMap pmap = {
-        .slots = (PtrMapEntry *)calloc(map_cap, sizeof(PtrMapEntry)),
-        .mask = map_cap - 1,
-    };
-    if (!objs || !gc_refs || !reachable || !queue || !pmap.slots) {
+    CvmObjHeader **queue = (CvmObjHeader **)malloc((size_t)total * sizeof(CvmObjHeader *));
+    if (!objs || !queue) {
         abort();
     }
 
+    /* Detach candidate generations [0 .. max_gen], mark CVM_FLAG_GC_UNREACHABLE,
+     * and store initial gc_refs directly in CvmGCHead (aliasing gc_prev_gen). */
     uint32_t n = 0;
     for (uint32_t g = 0; g <= max_gen; g++) {
         CvmGCHead *head = &vm->gc.gens[g].head;
-        for (CvmGCHead *node = head->gc_next; node != head; node = node->gc_next) {
+        for (CvmGCHead *node = head->gc_next; node != head; ) {
+            CvmGCHead *next = node->gc_next;
             CvmObjHeader *h = cvm_gc_to_obj(node);
-            objs[n] = h;
-            gc_refs[n] = (int64_t)(h->refcnt & ~CVM_OBJ_IMMORTAL);
-            ptr_map_put(&pmap, h, n);
-            n++;
+            objs[n++] = h;
+            h->flags |= CVM_FLAG_GC_UNREACHABLE;
+            node->gc_next = NULL;
+            node->gc_refs = (int64_t)(h->refcnt & ~CVM_OBJ_IMMORTAL);
+            node = next;
         }
+        gc_list_init(head, g);
+        vm->gc.gens[g].count = 0;
     }
 
-    /* Trial deletion: subtract internal references within the candidate set. */
-    SubtractCtx sctx = { .map = &pmap, .gc_refs = gc_refs };
+    /* Trial deletion: subtract internal references within the candidate set in O(1). */
     for (uint32_t i = 0; i < n; i++) {
-        tp_traverse(objs[i], visit_subtract, &sctx);
+        tp_traverse(objs[i], visit_subtract, NULL);
     }
 
     /* Mark roots (gc_refs > 0 or immortal) and transitive closure as reachable. */
     uint32_t qhead = 0, qtail = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (gc_refs[i] > 0 || (objs[i]->refcnt & CVM_OBJ_IMMORTAL) != 0) {
-            reachable[i] = 1;
-            queue[qtail++] = i;
+        CvmObjHeader *h = objs[i];
+        if (cvm_obj_to_gc(h)->gc_refs > 0 || (h->refcnt & CVM_OBJ_IMMORTAL) != 0) {
+            h->flags &= (uint8_t)~CVM_FLAG_GC_UNREACHABLE;
+            queue[qtail++] = h;
         }
     }
-    MarkCtx mctx = { .map = &pmap, .reachable = reachable, .queue = queue, .qtail = &qtail };
+    MarkCtx mctx = { .queue = queue, .qtail = &qtail };
     while (qhead < qtail) {
-        uint32_t cur = queue[qhead++];
-        tp_traverse(objs[cur], visit_mark_reachable, &mctx);
+        tp_traverse(queue[qhead++], visit_mark_reachable, &mctx);
     }
 
-    /* Partition reachable (promote to target_gen) vs. unreachable. */
+    /* Partition BEFORE any tp_clear:
+     *   - Re-link ALL survivors into target_gen (restoring gc_prev_gen).
+     *   - Clear CVM_FLAG_GC_UNREACHABLE and CVM_FLAG_GC_TRACKED on ALL unreachable
+     *     objects, zero their GC links, and pin their refcounts.
+     * This guarantees no recursive dealloc/untrack during tp_clear ever reads
+     * gc_refs as a gc_prev_gen pointer. */
     uint32_t target_gen = (max_gen + 1 < CVM_GC_NUM_GENS) ? (max_gen + 1) : (CVM_GC_NUM_GENS - 1);
+    bool count_promoted = (target_gen == CVM_GC_NUM_GENS - 1 && max_gen < CVM_GC_NUM_GENS - 1);
     uint32_t unreach_cnt = 0;
     uint32_t promoted_to_oldest = 0;
+    CvmGCHead *target_head = &vm->gc.gens[target_gen].head;
     for (uint32_t i = 0; i < n; i++) {
-        if (reachable[i]) {
-            CvmGCHead *node = cvm_obj_to_gc(objs[i]);
-            uint32_t old_gen = gc_gen(node);
-            if (old_gen != target_gen) {
-                gc_list_remove(node);
-                if (vm->gc.gens[old_gen].count > 0) vm->gc.gens[old_gen].count--;
-                gc_list_append(&vm->gc.gens[target_gen].head, node, target_gen);
-                vm->gc.gens[target_gen].count++;
-                if (target_gen == CVM_GC_NUM_GENS - 1) {
-                    promoted_to_oldest++;
-                }
+        CvmObjHeader *h = objs[i];
+        CvmGCHead *node = cvm_obj_to_gc(h);
+        if ((h->flags & CVM_FLAG_GC_UNREACHABLE) == 0) {
+            gc_list_append(target_head, node, target_gen);
+            vm->gc.gens[target_gen].count++;
+            if (count_promoted) {
+                promoted_to_oldest++;
             }
         } else {
-            unreach_cnt++;
+            h->flags &= (uint8_t)~(CVM_FLAG_GC_UNREACHABLE | CVM_FLAG_GC_TRACKED);
+            node->gc_next = NULL;
+            node->gc_prev_gen = 0;
+            h->refcnt++; /* pin */
+            queue[unreach_cnt++] = h;
         }
     }
     vm->gc.long_lived_pending += promoted_to_oldest;
 
-    /*
-     * Safe three-pass teardown of unreachable cycle members:
-     *   Pass 1: untrack & pin refcounts so no peer can be freed mid-clear.
-     *   Pass 2: invoke tp_clear on every unreachable object to break cycles.
-     *   Pass 3: unpin via cvm_decref to cleanly deallocate every cycle member.
-     */
+    /* Safe teardown of unreachable cycle members (all pinned and untracked). */
     if (unreach_cnt > 0) {
-        CvmObjHeader **unreach = (CvmObjHeader **)malloc((size_t)unreach_cnt * sizeof(CvmObjHeader *));
-        if (unreach == NULL) {
-            abort();
-        }
-        uint32_t u = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            if (!reachable[i]) {
-                CvmObjHeader *h = objs[i];
-                cvm_gc_untrack(vm, h);
-                h->refcnt++; /* pin */
-                unreach[u++] = h;
-            }
-        }
         /* Pre-pass: unregister unreachable CvmType subclasses before any bases tuple is cleared. */
         for (uint32_t i = 0; i < unreach_cnt; i++) {
-            if (unreach[i]->kind == CVM_OBJ_TYPE) {
-                cvm_type_unregister_from_bases((CvmType *)unreach[i]);
+            if (queue[i]->kind == CVM_OBJ_TYPE) {
+                cvm_type_unregister_from_bases((CvmType *)queue[i]);
             }
         }
         for (uint32_t i = 0; i < unreach_cnt; i++) {
-            tp_clear(vm, unreach[i]);
+            tp_clear(vm, queue[i]);
         }
         for (uint32_t i = 0; i < unreach_cnt; i++) {
-            cvm_decref(vm, cvm_from_obj(unreach[i]));
+            cvm_decref(vm, cvm_from_obj(queue[i]));
         }
-        free(unreach);
     }
 
-    free(pmap.slots);
     free(queue);
-    free(reachable);
-    free(gc_refs);
     free(objs);
 
     if (max_gen == CVM_GC_NUM_GENS - 1) {

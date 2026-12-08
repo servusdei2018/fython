@@ -250,6 +250,21 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
         return;
     }
+    if (kind == CVM_OBJ_ITER) {
+        CvmIter *it = (CvmIter *)h;
+        if (cvm_is_obj(it->target)) cvm_decref(vm, it->target);
+        if (cvm_is_obj(it->extra)) cvm_decref(vm, it->extra);
+        cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
+        return;
+    }
+    if (kind == CVM_OBJ_SRE_MATCH) {
+        CvmSreMatch *m = (CvmSreMatch *)h;
+        free(m->spans);
+        if (cvm_is_obj(m->pattern)) cvm_decref(vm, m->pattern);
+        if (cvm_is_obj(m->string)) cvm_decref(vm, m->string);
+        cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
+        return;
+    }
 
     size_t total_bytes = (cls >= CVM_SLAB_NUM_CLASSES) ? cvm_obj_total_bytes(h) : 0;
 

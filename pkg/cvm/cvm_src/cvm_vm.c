@@ -221,6 +221,55 @@ CVM_COLD_HELPER static void cvm_handle_eval_breaker(CvmVM *vm) {
 
 /* --- Generic CvmInstance Binary Dunder Fallback (CVM_COLD_HELPER) --- */
 
+static inline CvmValue cvm_type_cached_richcmp(const CvmType *t, uint8_t cmp_op,
+                                               bool reflected) {
+    switch ((CvmCompareOp)cmp_op) {
+    case CVM_CMP_LT:  return reflected ? t->cached_gt_fn : t->cached_lt_fn;
+    case CVM_CMP_LTE: return reflected ? t->cached_ge_fn : t->cached_le_fn;
+    case CVM_CMP_GT:  return reflected ? t->cached_lt_fn : t->cached_gt_fn;
+    case CVM_CMP_GTE: return reflected ? t->cached_le_fn : t->cached_ge_fn;
+    case CVM_CMP_EQ:  return t->cached_eq_fn;
+    case CVM_CMP_NEQ: return t->cached_ne_fn;
+    default:          return CVM_NONE;
+    }
+}
+
+CVM_COLD_HELPER static CvmValue cvm_instance_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
+                                                     uint8_t cmp_op, const char *dunder,
+                                                     const char *rdunder) {
+    if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *ia = (CvmInstance *)cvm_as_obj(a);
+        CvmValue fn = cvm_type_cached_richcmp(ia->type, cmp_op, false);
+        if (fn == CVM_NONE) {
+            CvmValue k = cvm_string_new(vm, dunder, (uint32_t)strlen(dunder));
+            fn = cvm_type_lookup_mro(ia->type, k);
+            cvm_decref(vm, k);
+        }
+        if (fn != CVM_UNBOUND) {
+            CvmValue args[2] = { a, b };
+            CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
+            if (r != CVM_NOT_IMPL) return r;
+            cvm_decref(vm, r);
+        }
+    }
+    if (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *ib = (CvmInstance *)cvm_as_obj(b);
+        CvmValue fn = cvm_type_cached_richcmp(ib->type, cmp_op, true);
+        if (fn == CVM_NONE) {
+            CvmValue k = cvm_string_new(vm, rdunder, (uint32_t)strlen(rdunder));
+            fn = cvm_type_lookup_mro(ib->type, k);
+            cvm_decref(vm, k);
+        }
+        if (fn != CVM_UNBOUND) {
+            CvmValue args[2] = { b, a };
+            CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
+            if (r != CVM_NOT_IMPL) return r;
+            cvm_decref(vm, r);
+        }
+    }
+    return CVM_NOT_IMPL;
+}
+
 CVM_COLD_HELPER static CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmValue b,
                                                    const char *dunder, const char *rdunder) {
     if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) {
@@ -1127,7 +1176,7 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
         if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
             (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
             const char *dunder = (cmp_op == CVM_CMP_EQ) ? "__eq__" : "__ne__";
-            CvmValue dr = cvm_instance_binop(vm, a, b, dunder, dunder);
+            CvmValue dr = cvm_instance_richcmp(vm, a, b, cmp_op, dunder, dunder);
             if (dr != CVM_NOT_IMPL) {
                 cvm_decref(vm, a);
                 cvm_decref(vm, b);
@@ -1185,7 +1234,7 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
                     default: break;
                     }
                     if (dn != NULL) {
-                        CvmValue dr = cvm_instance_binop(vm, a, b, dn, rdn);
+                        CvmValue dr = cvm_instance_richcmp(vm, a, b, cmp_op, dn, rdn);
                         if (dr != CVM_NOT_IMPL) {
                             cvm_decref(vm, a);
                             cvm_decref(vm, b);
@@ -1220,7 +1269,7 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
             default: break;
             }
             if (dn != NULL) {
-                CvmValue dr = cvm_instance_binop(vm, a, b, dn, rdn);
+                CvmValue dr = cvm_instance_richcmp(vm, a, b, cmp_op, dn, rdn);
                 if (dr != CVM_NOT_IMPL) {
                     cvm_decref(vm, a);
                     cvm_decref(vm, b);
@@ -1470,9 +1519,12 @@ CVM_COLD_HELPER static CvmValue cvm_subscr_slow(CvmVM *vm, CvmValue cont, CvmVal
             }
         } else if (h->kind == CVM_OBJ_INSTANCE) {
             CvmInstance *inst = (CvmInstance *)h;
-            CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
-            CvmValue fn = cvm_type_lookup_mro(inst->type, k_gi);
-            cvm_decref(vm, k_gi);
+            CvmValue fn = inst->type->cached_getitem_fn;
+            if (fn == CVM_NONE) {
+                CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
+                fn = cvm_type_lookup_mro(inst->type, k_gi);
+                cvm_decref(vm, k_gi);
+            }
             if (fn != CVM_UNBOUND) {
                 CvmValue args[2] = { cont, key };
                 CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
@@ -1966,13 +2018,14 @@ CVM_COLD_HELPER bool cvm_bind_args(CvmVM *vm, CvmFunc *fn, const CvmValue *pos_a
     int16_t varargs_idx = co->varargs_idx;
     int16_t varkw_idx = co->varkw_idx;
 
-    /* Lightweight positional-with-defaults path: no keywords, no varargs or
-     * varkw, no keyword-only parameters. Avoids the general bound-mask machinery. */
+    /* Lightweight no-kwargs path: handles both plain/defaults-only and
+     * kwonly-with-defaults (when no kwargs are passed) without bound-mask overhead. */
     uint16_t ndef = (fn->defaults != NULL) ? fn->defaults->hdr.aux : 0;
     uint16_t required = (pos_total >= ndef) ? (uint16_t)(pos_total - ndef) : 0;
     if ((kwargs == NULL || kwargs->count == 0) &&
-        varargs_idx < 0 && varkw_idx < 0 && co->kwonly_argcount == 0 &&
-        npos >= required && npos <= pos_total) {
+        varargs_idx < 0 && varkw_idx < 0 &&
+        npos >= required && npos <= pos_total &&
+        (co->kwonly_argcount == 0 || fn->kwdefaults != NULL)) {
         for (uint16_t i = 0; i < nloc; i++) {
             out_locals[i] = CVM_UNBOUND;
         }
@@ -1984,6 +2037,30 @@ CVM_COLD_HELPER bool cvm_bind_args(CvmVM *vm, CvmFunc *fn, const CvmValue *pos_a
             CvmValue d = fn->defaults->items[i - required];
             cvm_incref(d);
             out_locals[i] = d;
+        }
+        if (co->kwonly_argcount > 0) {
+            bool kw_ok = true;
+            for (uint32_t p = pos_total; p < co->param_names_len; p++) {
+                if (is_bare_star_param(co->param_names[p])) continue;
+                CvmValue dv = CVM_UNBOUND;
+                if (cvm_dict_get_str(fn->kwdefaults, co->param_names[p], &dv)) {
+                    cvm_incref(dv);
+                    out_locals[p] = dv;
+                } else {
+                    kw_ok = false;
+                    break;
+                }
+            }
+            if (!kw_ok) {
+                for (uint16_t i = 0; i < nloc; i++) {
+                    if (out_locals[i] != CVM_UNBOUND) {
+                        cvm_decref(vm, out_locals[i]);
+                        out_locals[i] = CVM_UNBOUND;
+                    }
+                }
+                cvm_set_exception(vm, "TypeError", "missing required keyword-only argument");
+                return false;
+            }
         }
         if (co->direct_capture_count > 0 && fn->direct_captures != NULL) {
             uint16_t ndc = co->direct_capture_count;
@@ -2218,13 +2295,23 @@ static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, u
         return CVM_UNBOUND;
     }
 
-    if (target->fast_call_ok && fn->defaults == NULL && fn->kwdefaults == NULL &&
-        (kwargs == NULL || kwargs->count == 0) && argc == target->num_params) {
+    uint32_t fn_ndef = (fn->defaults != NULL) ? fn->defaults->hdr.aux : 0U;
+    if (target->fast_call_ok && fn->kwdefaults == NULL &&
+        (kwargs == NULL || kwargs->count == 0) &&
+        argc <= target->num_params && argc + fn_ndef >= target->num_params) {
         for (uint32_t i = 0; i < argc; i++) {
             cvm_incref(args[i]);
             base[i] = args[i];
         }
-        for (uint16_t i = (uint16_t)argc; i < target->num_locals; i++) {
+        if (argc < target->num_params) {
+            uint32_t req = target->num_params - fn_ndef;
+            for (uint32_t i = argc; i < target->num_params; i++) {
+                CvmValue dv = fn->defaults->items[i - req];
+                cvm_incref(dv);
+                base[i] = dv;
+            }
+        }
+        for (uint16_t i = target->num_params; i < target->num_locals; i++) {
             base[i] = CVM_UNBOUND;
         }
     } else if (!cvm_bind_args(vm, fn, args, argc, kwargs, base)) {
@@ -2582,12 +2669,14 @@ CvmValue cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint
         return ((CvmMethodDescr *)h)->fn(vm, args, argc, kwargs);
     case CVM_OBJ_BOUND_METHOD: {
         CvmBoundMethod *bm = (CvmBoundMethod *)h;
-        CvmValue *bargs = (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
+        CvmValue bstack[16];
+        CvmValue *bargs = (argc < 15U) ? bstack
+                                       : (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
         if (!bargs) abort();
         bargs[0] = bm->self;
         for (uint32_t i = 0; i < argc; i++) bargs[i + 1U] = args[i];
         CvmValue r = cvm_call_value(vm, bm->func, bargs, argc + 1U, kwargs);
-        free(bargs);
+        if (bargs != bstack) free(bargs);
         return r;
     }
     case CVM_OBJ_STATICMETHOD:
@@ -2683,6 +2772,48 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
             vm->sp_cursor = prev_sp;
             vm->active_locals = prev_loc;
             return mv;
+        }
+    }
+
+    /* Fast path: CvmType attribute lookup (cls.attr) cached in attr_pic */
+    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_TYPE) {
+        CvmType *tp = (CvmType *)cvm_as_obj(obj);
+        if (tp->metaclass == NULL || tp->metaclass == vm->type_type) {
+            bool is_computed = false;
+            char stmp[7]; const char *sp_s = NULL; uint32_t sl_s = 0;
+            if (cvm_str_view(name, stmp, &sp_s, &sl_s)) {
+                if ((sl_s == 8 && (memcmp(sp_s, "__name__", 8) == 0 ||
+                                   memcmp(sp_s, "__dict__", 8) == 0)) ||
+                    (sl_s == 9 && (memcmp(sp_s, "__bases__", 9) == 0 ||
+                                   memcmp(sp_s, "__class__", 9) == 0)) ||
+                    (sl_s == 7 && memcmp(sp_s, "__mro__", 7) == 0) ||
+                    (sl_s == 12 && memcmp(sp_s, "__annotate__", 12) == 0) ||
+                    (sl_s == 15 && memcmp(sp_s, "__annotations__", 15) == 0)) {
+                    is_computed = true;
+                }
+            }
+            if (!is_computed) {
+                CvmValue found = cvm_type_lookup_mro(tp, name);
+                if (found != CVM_UNBOUND &&
+                    (!cvm_is_obj(found) ||
+                     (cvm_as_obj(found)->kind != CVM_OBJ_PROPERTY &&
+                      cvm_as_obj(found)->kind != CVM_OBJ_CLASSMETHOD &&
+                      cvm_as_obj(found)->kind != CVM_OBJ_STATICMETHOD &&
+                      cvm_as_obj(found)->kind != CVM_OBJ_INSTANCE))) {
+                    CvmAttrPICEntry *pics = ensure_attr_pic(co);
+                    if (pics != NULL && pc < co->code_len) {
+                        pics[pc].kind = CVM_IC_TYPE_ATTR;
+                        pics[pc].type_ver = tp->type_version;
+                        pics[pc].dict_ver = 0U;
+                        pics[pc].cached_val = found; /* borrowed, guarded by tp->type_version */
+                    }
+                    cvm_incref(found);
+                    if (decref_obj) cvm_decref(vm, obj);
+                    vm->sp_cursor = prev_sp;
+                    vm->active_locals = prev_loc;
+                    return found;
+                }
+            }
         }
     }
 
@@ -2984,25 +3115,6 @@ static inline uint16_t cvm_builtin_method_recv_key(CvmValue receiver) {
     return 0U;
 }
 
-CVM_COLD_HELPER static CvmValue cvm_call_builtin_descr_fast(CvmVM *vm, CvmValue *sp,
-                                                            CvmValue *locals,
-                                                            CvmValue *new_base, uint8_t argc,
-                                                            CvmNativeFn fn) {
-    CvmValue *prev_sp = vm->sp_cursor;
-    CvmValue *prev_loc = vm->active_locals;
-    vm->sp_cursor = sp;
-    vm->active_locals = locals;
-
-    CvmValue res = fn(vm, new_base, (uint32_t)argc + 1U, NULL);
-    for (uint32_t i = 0; i <= (uint32_t)argc; i++) {
-        cvm_decref(vm, new_base[i]);
-    }
-
-    vm->sp_cursor = prev_sp;
-    vm->active_locals = prev_loc;
-    return res;
-}
-
 CVM_COLD_HELPER static CvmValue cvm_call_method_pic_slow(CvmVM *vm, CvmValue *sp, CvmValue *locals,
                                                          CvmValue *new_base, uint8_t argc,
                                                          CvmValue meth_name,
@@ -3015,23 +3127,33 @@ CVM_COLD_HELPER static CvmValue cvm_call_method_pic_slow(CvmVM *vm, CvmValue *sp
     CvmValue receiver = new_base[0];
     CvmValue *call_args = new_base + 1;
 
-    /* Populate method_pic for plain instance methods */
+    /* Populate method_pic for plain instance methods (shape-based or dict-version-guarded) */
     if (cvm_is_obj(receiver) && cvm_as_obj(receiver)->kind == CVM_OBJ_INSTANCE) {
         CvmInstance *inst = (CvmInstance *)cvm_as_obj(receiver);
         CvmType *tp = inst->type;
         if ((tp->tp_flags & CVM_TPFLAG_DEFAULT_GETATTR) != 0) {
             CvmValue slot_v = CVM_UNBOUND;
-            if (!cvm_instance_get_slot(inst, meth_name, &slot_v, NULL)) {
+            bool in_inst = (inst->dict == NULL)
+                               ? cvm_instance_get_slot(inst, meth_name, &slot_v, NULL)
+                               : cvm_dict_get_str(inst->dict, meth_name, &slot_v);
+            if (!in_inst) {
                 CvmValue cls_attr = cvm_type_lookup_mro(tp, meth_name);
                 if (cls_attr != CVM_UNBOUND && cvm_is_obj(cls_attr) &&
                     cvm_as_obj(cls_attr)->kind == CVM_OBJ_FUNC) {
                     CvmMethodPICEntry *pics = ensure_method_pic(co);
                     if (pics != NULL && pc < co->code_len) {
                         pics[pc].type_ver = tp->type_version;
-                        pics[pc].dict_ver = 0U;
-                        pics[pc].shape_id = inst->hdr.aux;
-                        pics[pc].kind = CVM_METHOD_IC_FUNC;
+                        pics[pc].extra_ver = 0U;
                         pics[pc].target_fn = cls_attr; /* borrowed, guarded by type_ver */
+                        if (inst->dict == NULL) {
+                            pics[pc].dict_ver = 0U;
+                            pics[pc].shape_id = inst->hdr.aux;
+                            pics[pc].kind = CVM_METHOD_IC_FUNC;
+                        } else {
+                            pics[pc].dict_ver = inst->dict->version;
+                            pics[pc].shape_id = 0U;
+                            pics[pc].kind = CVM_METHOD_IC_DICT_FUNC;
+                        }
                     }
                     CvmValue res = cvm_call_value(vm, cls_attr, new_base, (uint32_t)argc + 1U, NULL);
                     for (uint32_t i = 0; i <= (uint32_t)argc; i++) {
@@ -3041,6 +3163,53 @@ CVM_COLD_HELPER static CvmValue cvm_call_method_pic_slow(CvmVM *vm, CvmValue *sp
                     vm->active_locals = prev_loc;
                     return res;
                 }
+            }
+        }
+    }
+
+    /* Fast path: instance-bound super().method(...) cached in method_pic without CvmBoundMethod */
+    if (cvm_is_obj(receiver) && cvm_as_obj(receiver)->kind == CVM_OBJ_SUPER) {
+        CvmSuper *sup = (CvmSuper *)cvm_as_obj(receiver);
+        if (sup->obj_type != NULL && sup->this_class != NULL &&
+            sup->obj != cvm_from_obj(sup->obj_type) && sup->obj_type->mro != NULL) {
+            const CvmTuple *mro = sup->obj_type->mro;
+            uint16_t mro_len = mro->hdr.aux;
+            uint16_t start = mro_len;
+            for (uint16_t i = 0; i < mro_len; i++) {
+                if ((CvmType *)cvm_as_obj(mro->items[i]) == sup->this_class) {
+                    start = (uint16_t)(i + 1U);
+                    break;
+                }
+            }
+            CvmValue found = CVM_UNBOUND;
+            for (uint16_t i = start; i < mro_len; i++) {
+                CvmType *mt = (CvmType *)cvm_as_obj(mro->items[i]);
+                if (mt->dict != NULL && cvm_dict_get_str(mt->dict, meth_name, &found)) {
+                    break;
+                }
+            }
+            if (found != CVM_UNBOUND && cvm_is_obj(found) &&
+                cvm_as_obj(found)->kind == CVM_OBJ_FUNC) {
+                CvmMethodPICEntry *pics = ensure_method_pic(co);
+                if (pics != NULL && pc < co->code_len) {
+                    pics[pc].type_ver = sup->obj_type->type_version;
+                    pics[pc].extra_ver = sup->this_class->type_version;
+                    pics[pc].dict_ver = 0U;
+                    pics[pc].shape_id = 0U;
+                    pics[pc].kind = CVM_METHOD_IC_SUPER;
+                    pics[pc].target_fn = found; /* borrowed, guarded by both type_versions */
+                }
+                CvmValue self_obj = sup->obj;
+                cvm_incref(self_obj);
+                cvm_decref(vm, receiver);
+                new_base[0] = self_obj;
+                CvmValue res = cvm_call_value(vm, found, new_base, (uint32_t)argc + 1U, NULL);
+                for (uint32_t i = 0; i <= (uint32_t)argc; i++) {
+                    cvm_decref(vm, new_base[i]);
+                }
+                vm->sp_cursor = prev_sp;
+                vm->active_locals = prev_loc;
+                return res;
             }
         }
     }
@@ -3466,7 +3635,7 @@ CVM_OP_CC static CvmValue cvm_op_load_global_cold(CvmVM *vm, const uint32_t *ip,
     uint32_t pc = (uint32_t)((ip - 1) - co->code);
     CvmDict *g = vm->frames[vm->fp - 1].globals;
     CvmValue v = CVM_UNBOUND;
-    if (g != NULL && cvm_dict_get(g, name, &v)) {
+    if (g != NULL && cvm_dict_get_str(g, name, &v)) {
         CvmGlobalICEntry *ics = ensure_global_ic(co);
         if (ics != NULL && pc < co->code_len) {
             CvmGlobalICEntry *e = &ics[pc];
@@ -3692,6 +3861,15 @@ CVM_OP_CC static CvmValue cvm_op_load_attr_cold(CvmVM *vm, const uint32_t *ip, C
                 sp[-1] = v;
                 CVM_DISPATCH_NEXT();
             }
+        } else if (okind == CVM_OBJ_TYPE && e->kind == CVM_IC_TYPE_ATTR) {
+            CvmType *tp = (CvmType *)cvm_as_obj(obj);
+            if (tp->type_version == e->type_ver) {
+                CvmValue v = e->cached_val;
+                cvm_incref(v);
+                cvm_decref(vm, obj);
+                sp[-1] = v;
+                CVM_DISPATCH_NEXT();
+            }
         }
     }
     uint16_t bx = cvm_decode_argBx(inst);
@@ -3820,6 +3998,14 @@ CVM_OP_CC static CvmValue cvm_op_load_fast_attr_cold(CvmVM *vm, const uint32_t *
         } else if (okind == CVM_OBJ_MODULE && e->kind == CVM_IC_MODULE_ATTR) {
             CvmModule *m = (CvmModule *)cvm_as_obj(obj);
             if (m->mod_id == e->type_ver && m->dict != NULL && m->dict->version == e->dict_ver) {
+                CvmValue v = e->cached_val;
+                cvm_incref(v);
+                *sp++ = v;
+                CVM_DISPATCH_NEXT();
+            }
+        } else if (okind == CVM_OBJ_TYPE && e->kind == CVM_IC_TYPE_ATTR) {
+            CvmType *tp = (CvmType *)cvm_as_obj(obj);
+            if (tp->type_version == e->type_ver) {
                 CvmValue v = e->cached_val;
                 cvm_incref(v);
                 *sp++ = v;
@@ -4041,7 +4227,16 @@ CVM_OP_CC static CvmValue cvm_op_call_method_pic_cold(CvmVM *vm, const uint32_t 
             uint16_t rkey = cvm_builtin_method_recv_key(receiver);
             if (CVM_LIKELY(rkey != 0U && rkey == e->shape_id)) {
                 CvmNativeFn descr_fn = (CvmNativeFn)(uintptr_t)e->target_fn;
-                CvmValue res = cvm_call_builtin_descr_fast(vm, sp, locals, new_base, argc, descr_fn);
+                CvmValue *prev_sp = vm->sp_cursor;
+                CvmValue *prev_loc = vm->active_locals;
+                vm->sp_cursor = sp;
+                vm->active_locals = locals;
+                CvmValue res = descr_fn(vm, new_base, (uint32_t)argc + 1U, NULL);
+                for (uint32_t i = 0; i <= (uint32_t)argc; i++) {
+                    cvm_decref(vm, new_base[i]);
+                }
+                vm->sp_cursor = prev_sp;
+                vm->active_locals = prev_loc;
                 if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
                     [[clang::musttail]] return cvm_unwind_exception(vm, ip, new_base, locals, consts, 0U);
                 }
@@ -4066,10 +4261,16 @@ CVM_OP_CC static CvmValue cvm_op_call_method_pic_cold(CvmVM *vm, const uint32_t 
                     CVM_DISPATCH_NEXT();
                 }
             }
-        } else if (e->kind == CVM_METHOD_IC_FUNC &&
+        } else if ((e->kind == CVM_METHOD_IC_FUNC || e->kind == CVM_METHOD_IC_DICT_FUNC) &&
                    cvm_is_obj(receiver) && cvm_as_obj(receiver)->kind == CVM_OBJ_INSTANCE) {
             CvmInstance *inst_obj = (CvmInstance *)cvm_as_obj(receiver);
-            if (inst_obj->hdr.aux == e->shape_id && inst_obj->type->type_version == e->type_ver) {
+            bool guard_ok = (e->kind == CVM_METHOD_IC_FUNC)
+                                ? (inst_obj->hdr.aux == e->shape_id &&
+                                   inst_obj->type->type_version == e->type_ver)
+                                : (inst_obj->dict != NULL &&
+                                   inst_obj->dict->version == e->dict_ver &&
+                                   inst_obj->type->type_version == e->type_ver);
+            if (guard_ok) {
                 CvmFunc *fn = (CvmFunc *)cvm_as_obj(e->target_fn);
                 const CvmCodeObject *target = fn->code;
                 uint16_t total_args = (uint16_t)(argc + 1U);
@@ -4116,6 +4317,80 @@ CVM_OP_CC static CvmValue cvm_op_call_method_pic_cold(CvmVM *vm, const uint32_t 
                     sp = new_sp;
                     CVM_DISPATCH_NEXT();
                 }
+            }
+        } else if (e->kind == CVM_METHOD_IC_SUPER &&
+                   cvm_is_obj(receiver) && cvm_as_obj(receiver)->kind == CVM_OBJ_SUPER) {
+            CvmSuper *sup = (CvmSuper *)cvm_as_obj(receiver);
+            if (CVM_LIKELY(sup->obj_type != NULL && sup->this_class != NULL &&
+                           sup->obj != cvm_from_obj(sup->obj_type) &&
+                           sup->obj_type->type_version == e->type_ver &&
+                           sup->this_class->type_version == e->extra_ver)) {
+                CvmFunc *fn = (CvmFunc *)cvm_as_obj(e->target_fn);
+                const CvmCodeObject *target = fn->code;
+                uint16_t total_args = (uint16_t)(argc + 1U);
+                uint32_t ndef = (fn->defaults != NULL) ? fn->defaults->hdr.aux : 0U;
+                CvmValue self_obj = sup->obj;
+                cvm_incref(self_obj);
+                cvm_decref(vm, receiver);
+                new_base[0] = self_obj;
+                if (target->fast_call_ok &&
+                    fn->kwdefaults == NULL &&
+                    total_args <= target->num_params &&
+                    (uint32_t)total_args + ndef >= target->num_params &&
+                    vm->fp < vm->max_frames &&
+                    new_base + target->num_locals + target->max_stack <= vm->stack_limit) {
+                    uint32_t fp = vm->fp;
+                    CvmCallFrame *f = &vm->frames[fp];
+                    if (total_args < target->num_params) {
+                        uint32_t req = target->num_params - ndef;
+                        for (uint32_t i = total_args; i < target->num_params; i++) {
+                            CvmValue dv = fn->defaults->items[i - req];
+                            cvm_incref(dv);
+                            new_base[i] = dv;
+                        }
+                    }
+                    f->ip = ip;
+                    f->code = target;
+                    f->locals = locals;
+                    f->consts = consts;
+                    f->globals = fn->globals;
+                    f->locals_dict = NULL;
+                    f->locals_mapping = CVM_UNBOUND;
+                    f->globals_obj = fn->globals_obj;
+                    f->ret_slot = new_base;
+                    f->cells = NULL;
+                    f->active_gen = NULL;
+                    f->callee_num_locals = target->num_locals;
+                    f->num_cells = 0;
+                    f->stop_on_return = 0;
+                    f->cells_owned = 0;
+                    vm->fp = fp + 1U;
+                    locals = new_base;
+                    ip = target->code;
+                    consts = target->consts;
+                    CvmValue *new_sp = new_base + target->num_locals;
+                    for (CvmValue *p = new_base + target->num_params; p < new_sp; p++) {
+                        *p = CVM_UNBOUND;
+                    }
+                    sp = new_sp;
+                    CVM_DISPATCH_NEXT();
+                }
+                CvmValue *prev_sp = vm->sp_cursor;
+                CvmValue *prev_loc = vm->active_locals;
+                vm->sp_cursor = sp;
+                vm->active_locals = locals;
+                CvmValue res = cvm_call_func_ex(vm, fn, new_base, total_args, NULL, NULL);
+                for (uint32_t i = 0; i <= (uint32_t)argc; i++) {
+                    cvm_decref(vm, new_base[i]);
+                }
+                vm->sp_cursor = prev_sp;
+                vm->active_locals = prev_loc;
+                if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
+                    [[clang::musttail]] return cvm_unwind_exception(vm, ip, new_base, locals, consts, 0U);
+                }
+                *new_base = res;
+                sp = new_base + 1;
+                CVM_DISPATCH_NEXT();
             }
         }
     }
@@ -4654,16 +4929,84 @@ CVM_OP_CC static CvmValue cvm_op_compare_op_cold(CvmVM *vm, const uint32_t *ip, 
         sp[-1] = cvm_from_bool(cmp_op == CVM_CMP_IS ? eq : !eq);
         CVM_DISPATCH_NEXT();
     }
+    if (cmp_op == CVM_CMP_IN || cmp_op == CVM_CMP_NOT_IN) {
+        if (cvm_is_obj(b)) {
+            CvmObjHeader *hb = cvm_as_obj(b);
+            if (hb->kind == CVM_OBJ_DICT) {
+                CvmValue dummy = CVM_UNBOUND;
+                bool found = (cvm_is_sstr(a) || (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_STRING))
+                                 ? cvm_dict_get_str((CvmDict *)hb, a, &dummy)
+                                 : cvm_dict_get((CvmDict *)hb, a, &dummy);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                sp[-1] = cvm_from_bool(cmp_op == CVM_CMP_IN ? found : !found);
+                CVM_DISPATCH_NEXT();
+            }
+            if (hb->kind == CVM_OBJ_SET || hb->kind == CVM_OBJ_FROZENSET) {
+                bool found = cvm_set_contains((const CvmSet *)hb, a);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                sp[-1] = cvm_from_bool(cmp_op == CVM_CMP_IN ? found : !found);
+                CVM_DISPATCH_NEXT();
+            }
+            if (hb->kind == CVM_OBJ_INSTANCE) {
+                const CvmInstance *ib = (const CvmInstance *)hb;
+                CvmValue cf = ib->type->cached_contains_fn;
+                if (cf != CVM_UNBOUND && cf != CVM_NONE) {
+                    CvmValue *prev_sp = vm->sp_cursor;
+                    CvmValue *prev_loc = vm->active_locals;
+                    vm->sp_cursor = sp - 1;
+                    vm->active_locals = locals;
+                    CvmValue cargs[2] = { b, a };
+                    CvmValue cr = cvm_call_value(vm, cf, cargs, 2, NULL);
+                    vm->sp_cursor = prev_sp;
+                    vm->active_locals = prev_loc;
+                    cvm_decref(vm, a);
+                    cvm_decref(vm, b);
+                    if (CVM_UNLIKELY(cr == CVM_UNBOUND && vm->exc_pending)) {
+                        [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp - 1, locals, consts, 0U);
+                    }
+                    bool found = cvm_val_truthy(cr);
+                    cvm_decref(vm, cr);
+                    sp[-1] = cvm_from_bool(cmp_op == CVM_CMP_IN ? found : !found);
+                    CVM_DISPATCH_NEXT();
+                }
+            }
+        }
+    }
     if (cvm_is_obj(a) && cvm_is_obj(b) && cmp_op <= CVM_CMP_GTE) {
         const CvmObjHeader *ha = cvm_as_obj(a);
         const CvmObjHeader *hb = cvm_as_obj(b);
-        int ord = 0;
-        if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE &&
-            cvm_try_smi_tuple_cmp((const CvmTuple *)ha, (const CvmTuple *)hb, &ord)) {
-            bool res = cvm_cmp_result_from_order(ord, cmp_op);
+        if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE) {
+            int ord = 0;
+            if (cvm_try_smi_tuple_cmp((const CvmTuple *)ha, (const CvmTuple *)hb, &ord)) {
+                bool res = cvm_cmp_result_from_order(ord, cmp_op);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                sp[-1] = cvm_from_bool(res);
+                CVM_DISPATCH_NEXT();
+            }
+            if (cmp_op == CVM_CMP_EQ || cmp_op == CVM_CMP_NEQ) {
+                bool eq = cvm_val_equal(a, b);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                sp[-1] = cvm_from_bool(cmp_op == CVM_CMP_EQ ? eq : !eq);
+                CVM_DISPATCH_NEXT();
+            }
+            CvmValue *prev_sp = vm->sp_cursor;
+            CvmValue *prev_loc = vm->active_locals;
+            vm->sp_cursor = sp - 1;
+            vm->active_locals = locals;
+            bool err = false;
+            ord = cvm_tuple_richcmp(vm, (const CvmTuple *)ha, (const CvmTuple *)hb, &err);
+            vm->sp_cursor = prev_sp;
+            vm->active_locals = prev_loc;
             cvm_decref(vm, a);
             cvm_decref(vm, b);
-            sp[-1] = cvm_from_bool(res);
+            if (CVM_UNLIKELY(err)) {
+                [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp - 1, locals, consts, 0U);
+            }
+            sp[-1] = cvm_from_bool(cvm_cmp_result_from_order(ord, cmp_op));
             CVM_DISPATCH_NEXT();
         }
     }
@@ -4732,6 +5075,100 @@ CVM_OP_CC static CvmValue cvm_op_compare_jump_if_false_cold(CvmVM *vm, const uin
     CvmValue b = sp[-1];
     CvmValue a = sp[-2];
     sp -= 2;
+    if (cmp_op == CVM_CMP_IN || cmp_op == CVM_CMP_NOT_IN) {
+        if (cvm_is_obj(b)) {
+            CvmObjHeader *hb = cvm_as_obj(b);
+            if (hb->kind == CVM_OBJ_DICT) {
+                CvmValue dummy = CVM_UNBOUND;
+                bool found = (cvm_is_sstr(a) || (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_STRING))
+                                 ? cvm_dict_get_str((CvmDict *)hb, a, &dummy)
+                                 : cvm_dict_get((CvmDict *)hb, a, &dummy);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                bool take = (cmp_op == CVM_CMP_IN) ? found : !found;
+                if (!take) {
+                    ip = vm->frames[vm->fp - 1].code->code + target;
+                } else if ((*ip >> 24) == CVM_OP_NOP) {
+                    ip++;
+                }
+                CVM_DISPATCH_NEXT();
+            }
+            if (hb->kind == CVM_OBJ_SET || hb->kind == CVM_OBJ_FROZENSET) {
+                bool found = cvm_set_contains((const CvmSet *)hb, a);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                bool take = (cmp_op == CVM_CMP_IN) ? found : !found;
+                if (!take) {
+                    ip = vm->frames[vm->fp - 1].code->code + target;
+                } else if ((*ip >> 24) == CVM_OP_NOP) {
+                    ip++;
+                }
+                CVM_DISPATCH_NEXT();
+            }
+            if (hb->kind == CVM_OBJ_INSTANCE) {
+                const CvmInstance *ib = (const CvmInstance *)hb;
+                CvmValue cf = ib->type->cached_contains_fn;
+                if (cf != CVM_UNBOUND && cf != CVM_NONE) {
+                    CvmValue *prev_sp = vm->sp_cursor;
+                    CvmValue *prev_loc = vm->active_locals;
+                    vm->sp_cursor = sp;
+                    vm->active_locals = locals;
+                    CvmValue cargs[2] = { b, a };
+                    CvmValue cr = cvm_call_value(vm, cf, cargs, 2, NULL);
+                    vm->sp_cursor = prev_sp;
+                    vm->active_locals = prev_loc;
+                    cvm_decref(vm, a);
+                    cvm_decref(vm, b);
+                    if (CVM_UNLIKELY(cr == CVM_UNBOUND && vm->exc_pending)) {
+                        [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
+                    }
+                    bool found = cvm_val_truthy(cr);
+                    cvm_decref(vm, cr);
+                    bool take = (cmp_op == CVM_CMP_IN) ? found : !found;
+                    if (!take) {
+                        ip = vm->frames[vm->fp - 1].code->code + target;
+                    } else if ((*ip >> 24) == CVM_OP_NOP) {
+                        ip++;
+                    }
+                    CVM_DISPATCH_NEXT();
+                }
+            }
+        }
+    }
+    if (cvm_is_obj(a) && cvm_is_obj(b) && cmp_op <= CVM_CMP_GTE) {
+        const CvmObjHeader *ha = cvm_as_obj(a);
+        const CvmObjHeader *hb = cvm_as_obj(b);
+        if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE) {
+            bool take;
+            if (cmp_op == CVM_CMP_EQ || cmp_op == CVM_CMP_NEQ) {
+                bool eq = cvm_val_equal(a, b);
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                take = (cmp_op == CVM_CMP_EQ) ? eq : !eq;
+            } else {
+                CvmValue *prev_sp = vm->sp_cursor;
+                CvmValue *prev_loc = vm->active_locals;
+                vm->sp_cursor = sp;
+                vm->active_locals = locals;
+                bool err = false;
+                int ord = cvm_tuple_richcmp(vm, (const CvmTuple *)ha, (const CvmTuple *)hb, &err);
+                vm->sp_cursor = prev_sp;
+                vm->active_locals = prev_loc;
+                cvm_decref(vm, a);
+                cvm_decref(vm, b);
+                if (CVM_UNLIKELY(err)) {
+                    [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
+                }
+                take = cvm_cmp_result_from_order(ord, cmp_op);
+            }
+            if (!take) {
+                ip = vm->frames[vm->fp - 1].code->code + target;
+            } else if ((*ip >> 24) == CVM_OP_NOP) {
+                ip++;
+            }
+            CVM_DISPATCH_NEXT();
+        }
+    }
     CvmValue cv = cvm_compare_slow_at(vm, sp, locals, a, b, cmp_op);
     if (CVM_UNLIKELY(cv == CVM_UNBOUND && vm->exc_pending)) {
         [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
@@ -5106,36 +5543,38 @@ CVM_OP_CC CvmValue cvm_op_build_const_key_map(CvmVM *vm, const uint32_t *ip, Cvm
     CVM_DISPATCH_NEXT();
 }
 
-CVM_OP_CC CvmValue cvm_op_binary_subscr(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
-                              CvmValue *locals, const CvmValue *consts, uint32_t inst) {
+__attribute__((noinline, cold))
+CVM_OP_CC static CvmValue cvm_op_binary_subscr_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
+                                                    CvmValue *locals, const CvmValue *consts,
+                                                    uint32_t inst) {
     (void)inst;
     CvmValue key = sp[-1];
     CvmValue cont = sp[-2];
     sp--;
-    if (CVM_LIKELY(cvm_is_obj(cont) && cvm_is_smi(key))) {
-        int64_t idx = cvm_as_smi(key);
-        const CvmObjHeader *h = cvm_as_obj(cont);
-        if (h->kind == CVM_OBJ_TUPLE) {
-            int64_t n = (int64_t)h->aux;
-            int64_t i = (idx < 0) ? idx + n : idx;
-            if (CVM_LIKELY(i >= 0 && i < n)) {
-                CvmValue r = ((const CvmTuple *)h)->items[(uint32_t)i];
-                cvm_incref(r);
+    if (cvm_is_obj(cont)) {
+        CvmObjHeader *h = cvm_as_obj(cont);
+        if (h->kind == CVM_OBJ_DICT &&
+            (cvm_is_sstr(key) || (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING))) {
+            CvmValue v = CVM_UNBOUND;
+            if (CVM_LIKELY(cvm_dict_get_str((CvmDict *)h, key, &v))) {
+                cvm_incref(v);
                 cvm_decref(vm, cont);
-                sp[-1] = r;
+                cvm_decref(vm, key);
+                sp[-1] = v;
                 CVM_DISPATCH_NEXT();
             }
-        }
-        if (h->kind == CVM_OBJ_LIST) {
-            const CvmList *lst = (const CvmList *)h;
-            int64_t n = (int64_t)lst->len;
-            int64_t i = (idx < 0) ? idx + n : idx;
-            if (CVM_LIKELY(i >= 0 && i < n)) {
-                CvmValue r = lst->items[(uint32_t)i];
-                cvm_incref(r);
-                cvm_decref(vm, cont);
-                sp[-1] = r;
-                CVM_DISPATCH_NEXT();
+        } else if (h->kind == CVM_OBJ_STRING && cvm_is_smi(key)) {
+            const CvmString *s = (const CvmString *)h;
+            if (CVM_LIKELY(s->len == s->cp_len)) {
+                int64_t n = (int64_t)s->len;
+                int64_t idx = cvm_as_smi(key);
+                int64_t i = (idx < 0) ? idx + n : idx;
+                if (CVM_LIKELY(i >= 0 && i < n)) {
+                    CvmValue r = cvm_from_sstr(&s->data[(uint32_t)i], 1);
+                    cvm_decref(vm, cont);
+                    sp[-1] = r;
+                    CVM_DISPATCH_NEXT();
+                }
             }
         }
     }
@@ -5151,6 +5590,42 @@ CVM_OP_CC CvmValue cvm_op_binary_subscr(CvmVM *vm, const uint32_t *ip, CvmValue 
     }
     sp[-1] = r;
     CVM_DISPATCH_NEXT();
+}
+
+CVM_OP_CC CvmValue cvm_op_binary_subscr(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
+                              CvmValue *locals, const CvmValue *consts, uint32_t inst) {
+    CvmValue key = sp[-1];
+    CvmValue cont = sp[-2];
+    if (CVM_LIKELY(cvm_is_obj(cont) && cvm_is_smi(key))) {
+        int64_t idx = cvm_as_smi(key);
+        const CvmObjHeader *h = cvm_as_obj(cont);
+        if (h->kind == CVM_OBJ_TUPLE) {
+            int64_t n = (int64_t)h->aux;
+            int64_t i = (idx < 0) ? idx + n : idx;
+            if (CVM_LIKELY(i >= 0 && i < n)) {
+                sp--;
+                CvmValue r = ((const CvmTuple *)h)->items[(uint32_t)i];
+                cvm_incref(r);
+                cvm_decref(vm, cont);
+                sp[-1] = r;
+                CVM_DISPATCH_NEXT();
+            }
+        }
+        if (h->kind == CVM_OBJ_LIST) {
+            const CvmList *lst = (const CvmList *)h;
+            int64_t n = (int64_t)lst->len;
+            int64_t i = (idx < 0) ? idx + n : idx;
+            if (CVM_LIKELY(i >= 0 && i < n)) {
+                sp--;
+                CvmValue r = lst->items[(uint32_t)i];
+                cvm_incref(r);
+                cvm_decref(vm, cont);
+                sp[-1] = r;
+                CVM_DISPATCH_NEXT();
+            }
+        }
+    }
+    [[clang::musttail]] return cvm_op_binary_subscr_cold(vm, ip, sp, locals, consts, inst);
 }
 
 CVM_OP_CC CvmValue cvm_op_store_subscr(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
@@ -5277,6 +5752,12 @@ static inline bool cvm_const_is_callable(CvmValue v) {
            k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_GO_PROXY;
 }
 
+CVM_COLD_HELPER static bool cvm_getattr_try_tier_a(CvmVM *vm, CvmCodeObject *co, uint32_t pc,
+                                                   CvmDict *globals, CvmValue callee,
+                                                   CvmValue obj, CvmValue name,
+                                                   int32_t *out_target_ip,
+                                                   int32_t *out_stack_depth);
+
 __attribute__((noinline, cold))
 CVM_OP_CC static CvmValue cvm_op_call_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                                            CvmValue *locals, const CvmValue *consts,
@@ -5354,6 +5835,152 @@ CVM_OP_CC static CvmValue cvm_op_call_cold(CvmVM *vm, const uint32_t *ip, CvmVal
                 sp = new_sp;
                 CVM_DISPATCH_NEXT();
             }
+        }
+        if (h->kind == CVM_OBJ_BUILTIN_FN) {
+            CvmNativeFn bfn = ((const CvmBuiltinFn *)h)->fn;
+            if (argc == 2 && bfn == vm->builtin_getattr_fn) {
+                const CvmCodeObject *co = vm->frames[vm->fp - 1].code;
+                uint32_t pc = (uint32_t)((ip - 1) - co->code);
+                int32_t target_ip = -1;
+                int32_t target_depth = 0;
+                if (cvm_getattr_try_tier_a(vm, (CvmCodeObject *)co, pc,
+                                           vm->frames[vm->fp - 1].globals,
+                                           callee, arg_base[0], arg_base[1],
+                                           &target_ip, &target_depth)) {
+                    cvm_decref(vm, arg_base[0]);
+                    cvm_decref(vm, arg_base[1]);
+                    if (callee_on_stack) cvm_decref(vm, callee);
+                    sp = ret_slot;
+                    CvmValue *target_sp = locals + co->num_locals +
+                                          cvm_frame_cells_pad(&vm->frames[vm->fp - 1]) + target_depth;
+                    while (sp > target_sp) {
+                        cvm_decref(vm, *--sp);
+                    }
+                    ip = co->code + target_ip;
+                    CVM_DISPATCH_NEXT();
+                }
+            }
+            CvmValue *prev_sp = vm->sp_cursor;
+            CvmValue *prev_loc = vm->active_locals;
+            vm->sp_cursor = sp;
+            vm->active_locals = locals;
+            CvmValue res = bfn(vm, arg_base, argc, NULL);
+            for (uint32_t i = 0; i < argc; i++) {
+                cvm_decref(vm, arg_base[i]);
+            }
+            if (callee_on_stack) cvm_decref(vm, callee);
+            vm->sp_cursor = prev_sp;
+            vm->active_locals = prev_loc;
+            if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
+                [[clang::musttail]] return cvm_unwind_exception(vm, ip, ret_slot, locals, consts, 0U);
+            }
+            *ret_slot = res;
+            sp = ret_slot + 1;
+            CVM_DISPATCH_NEXT();
+        }
+        if (h->kind == CVM_OBJ_TYPE) {
+            CvmType *tp = (CvmType *)h;
+            /* Zero-copy direct VM frame push for types with a custom Python __new__
+             * and no __init__ or subclasses (e.g. markupsafe.Markup).
+             * Stack already holds [tp (at ret_slot), args... (at arg_base)]. */
+            if (callee_on_stack && tp->tp_call == NULL &&
+                (tp->tp_flags & CVM_TPFLAG_IS_EXC) == 0 &&
+                (tp->metaclass == NULL || tp->metaclass == vm->type_type) &&
+                tp->subclasses_len == 0 &&
+                tp->cached_init_fn == CVM_UNBOUND &&
+                cvm_is_obj(tp->cached_new_fn) &&
+                cvm_as_obj(tp->cached_new_fn)->kind == CVM_OBJ_FUNC) {
+                CvmFunc *fn = (CvmFunc *)cvm_as_obj(tp->cached_new_fn);
+                const CvmCodeObject *target = fn->code;
+                uint32_t total_args = (uint32_t)argc + 1U;
+                uint32_t ndef = (fn->defaults != NULL) ? fn->defaults->hdr.aux : 0U;
+                uint32_t fp = vm->fp;
+                CvmValue *new_sp = ret_slot + target->num_locals;
+                if (target->fast_call_ok &&
+                    fn->kwdefaults == NULL &&
+                    total_args <= target->num_params &&
+                    total_args + ndef >= target->num_params &&
+                    fp < vm->max_frames &&
+                    new_sp + target->max_stack <= vm->stack_limit) {
+                    if (total_args < target->num_params) {
+                        uint32_t req = target->num_params - ndef;
+                        for (uint32_t i = total_args; i < target->num_params; i++) {
+                            CvmValue dv = fn->defaults->items[i - req];
+                            cvm_incref(dv);
+                            ret_slot[i] = dv;
+                        }
+                    }
+                    CvmCallFrame *f = &vm->frames[fp];
+                    f->ip = ip;
+                    f->code = target;
+                    f->locals = locals;
+                    f->consts = consts;
+                    f->globals = fn->globals;
+                    f->locals_dict = NULL;
+                    f->locals_mapping = CVM_UNBOUND;
+                    f->globals_obj = fn->globals_obj;
+                    f->ret_slot = ret_slot;
+                    f->cells = NULL;
+                    f->active_gen = NULL;
+                    f->callee_num_locals = target->num_locals;
+                    f->num_cells = 0;
+                    f->stop_on_return = 0;
+                    f->cells_owned = 0;
+                    vm->fp = fp + 1U;
+                    locals = ret_slot;
+                    ip = target->code;
+                    consts = target->consts;
+                    for (CvmValue *p = ret_slot + target->num_params; p < new_sp; p++) {
+                        *p = CVM_UNBOUND;
+                    }
+                    sp = new_sp;
+                    CVM_DISPATCH_NEXT();
+                }
+            }
+            CvmValue *prev_sp = vm->sp_cursor;
+            CvmValue *prev_loc = vm->active_locals;
+            vm->sp_cursor = sp;
+            vm->active_locals = locals;
+            CvmValue res = cvm_type_call(vm, tp, arg_base, argc, NULL);
+            for (uint32_t i = 0; i < argc; i++) {
+                cvm_decref(vm, arg_base[i]);
+            }
+            if (callee_on_stack) cvm_decref(vm, callee);
+            vm->sp_cursor = prev_sp;
+            vm->active_locals = prev_loc;
+            if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
+                [[clang::musttail]] return cvm_unwind_exception(vm, ip, ret_slot, locals, consts, 0U);
+            }
+            *ret_slot = res;
+            sp = ret_slot + 1;
+            CVM_DISPATCH_NEXT();
+        }
+        if (h->kind == CVM_OBJ_BOUND_METHOD) {
+            CvmBoundMethod *bm = (CvmBoundMethod *)h;
+            CvmValue *prev_sp = vm->sp_cursor;
+            CvmValue *prev_loc = vm->active_locals;
+            vm->sp_cursor = sp;
+            vm->active_locals = locals;
+            CvmValue bstack[16];
+            CvmValue *bargs = (argc < 15U) ? bstack
+                                           : (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
+            if (!bargs) abort();
+            bargs[0] = bm->self;
+            for (uint32_t i = 0; i < argc; i++) bargs[i + 1U] = arg_base[i];
+            CvmValue res = cvm_call_value(vm, bm->func, bargs, (uint32_t)argc + 1U, NULL);
+            if (bargs != bstack) free(bargs);
+            for (uint32_t i = 0; i < argc; i++) {
+                cvm_decref(vm, arg_base[i]);
+            }
+            if (callee_on_stack) cvm_decref(vm, callee);
+            vm->sp_cursor = prev_sp;
+            vm->active_locals = prev_loc;
+            if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
+                [[clang::musttail]] return cvm_unwind_exception(vm, ip, ret_slot, locals, consts, 0U);
+            }
+            *ret_slot = res;
+            sp = ret_slot + 1;
+            CVM_DISPATCH_NEXT();
         }
         CvmValue res = cvm_call_slow(vm, sp, locals, callee, arg_base, argc, callee_on_stack);
         if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
@@ -5547,11 +6174,13 @@ CVM_COLD_HELPER static bool cvm_getattr_try_tier_a(CvmVM *vm, CvmCodeObject *co,
         return false;
     }
     const CvmBuiltinFn *bf = (const CvmBuiltinFn *)cvm_as_obj(callee);
-    char tmp[7];
-    const char *p = NULL;
-    uint32_t len = 0;
-    if (!cvm_str_view(bf->name, tmp, &p, &len) || len != 7 || memcmp(p, "getattr", 7) != 0) {
-        return false;
+    if (bf->fn != vm->builtin_getattr_fn) {
+        char tmp[7];
+        const char *p = NULL;
+        uint32_t len = 0;
+        if (!cvm_str_view(bf->name, tmp, &p, &len) || len != 7 || memcmp(p, "getattr", 7) != 0) {
+            return false;
+        }
     }
     if (!cvm_is_sstr(name) && !(cvm_is_obj(name) && cvm_as_obj(name)->kind == CVM_OBJ_STRING)) {
         return false;
@@ -5837,6 +6466,125 @@ CVM_COLD_HELPER static CvmValue cvm_call_kw_helper(CvmVM *vm, CvmValue *sp, CvmV
         nkw = kwt->hdr.aux;
     }
     uint32_t npos = (total_args >= nkw) ? (uint32_t)(total_args - nkw) : 0U;
+
+    /* Dict-free fast path for plain Python function calls with 1..4 keyword args. */
+    if (nkw >= 1 && nkw <= 4 && cvm_is_obj(callee) && cvm_as_obj(callee)->kind == CVM_OBJ_FUNC) {
+        CvmFunc *fn = (CvmFunc *)cvm_as_obj(callee);
+        const CvmCodeObject *co = fn->code;
+        if (co != NULL && co->code_len > 0 &&
+            (co->co_flags & (CVM_CO_GENERATOR | CVM_CO_COROUTINE | CVM_CO_ASYNC_GENERATOR)) == 0 &&
+            co->varargs_idx < 0 && co->varkw_idx < 0 &&
+            co->cellvars_len == 0 && co->freevars_len == 0 &&
+            co->direct_capture_count == 0 &&
+            co->param_names_len <= 64 &&
+            npos <= co->pos_param_count &&
+            vm->fp < vm->max_frames &&
+            sp + co->num_locals + co->max_stack <= vm->stack_limit) {
+            int32_t kw_slot[4];
+            uint64_t bound = (npos > 0) ? ((1ULL << npos) - 1ULL) : 0ULL;
+            bool fast_ok = true;
+            for (uint16_t i = 0; i < nkw; i++) {
+                CvmValue kk = kwt->items[i];
+                int32_t matched = -1;
+                for (uint32_t p = co->posonly_argcount; p < co->param_names_len; p++) {
+                    if (co->param_names[p] == kk || cvm_val_equal(co->param_names[p], kk)) {
+                        matched = (int32_t)p;
+                        break;
+                    }
+                }
+                if (matched < 0 || ((bound >> (uint32_t)matched) & 1ULL) != 0) {
+                    fast_ok = false;
+                    break;
+                }
+                kw_slot[i] = matched;
+                bound |= (1ULL << (uint32_t)matched);
+            }
+            uint16_t pos_total = co->pos_param_count;
+            uint16_t ndef = (fn->defaults != NULL) ? fn->defaults->hdr.aux : 0;
+            uint16_t def_start = (pos_total >= ndef) ? (uint16_t)(pos_total - ndef) : 0;
+            if (fast_ok) {
+                for (uint16_t p = 0; p < def_start; p++) {
+                    if (((bound >> p) & 1ULL) == 0) { fast_ok = false; break; }
+                }
+            }
+            if (fast_ok) {
+                CvmValue *base = sp;
+                for (uint16_t i = 0; i < co->num_locals; i++) base[i] = CVM_UNBOUND;
+                for (uint32_t i = 0; i < npos; i++) {
+                    cvm_incref(arg_base[i]);
+                    base[i] = arg_base[i];
+                }
+                for (uint16_t i = 0; i < nkw; i++) {
+                    CvmValue kv = arg_base[npos + i];
+                    cvm_incref(kv);
+                    base[kw_slot[i]] = kv;
+                }
+                for (uint16_t p = def_start; p < pos_total; p++) {
+                    if (((bound >> p) & 1ULL) == 0) {
+                        CvmValue dv = fn->defaults->items[p - def_start];
+                        cvm_incref(dv);
+                        base[p] = dv;
+                    }
+                }
+                bool kwdef_ok = true;
+                for (uint32_t p = pos_total; p < co->param_names_len; p++) {
+                    if (is_bare_star_param(co->param_names[p])) continue;
+                    if (((bound >> p) & 1ULL) == 0) {
+                        CvmValue dv = CVM_UNBOUND;
+                        if (fn->kwdefaults != NULL &&
+                            cvm_dict_get_str(fn->kwdefaults, co->param_names[p], &dv)) {
+                            cvm_incref(dv);
+                            base[p] = dv;
+                        } else {
+                            kwdef_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (kwdef_ok) {
+                    uint32_t fp = vm->fp;
+                    CvmCallFrame *f = &vm->frames[fp];
+                    f->ip = NULL;
+                    f->code = co;
+                    f->locals = NULL;
+                    f->consts = NULL;
+                    f->globals = (fn->globals != NULL) ? fn->globals : vm->globals;
+                    f->locals_dict = NULL;
+                    f->locals_mapping = CVM_UNBOUND;
+                    f->globals_obj = fn->globals_obj;
+                    f->ret_slot = NULL;
+                    f->cells = NULL;
+                    f->active_gen = NULL;
+                    f->callee_num_locals = co->num_locals;
+                    f->num_cells = 0;
+                    f->stop_on_return = 1;
+                    f->cells_owned = 0;
+                    vm->fp = fp + 1U;
+                    CvmValue *new_sp = base + co->num_locals;
+                    vm->sp_cursor = new_sp;
+                    vm->active_locals = base;
+                    const uint32_t *callee_ip = co->code;
+                    uint32_t first = *callee_ip++;
+                    CvmValue res = cvm_dispatch_table[first >> 24](vm, callee_ip, new_sp, base,
+                                                                   co->consts, first);
+                    for (uint8_t i = 0; i < total_args; i++) {
+                        cvm_decref(vm, arg_base[i]);
+                    }
+                    cvm_decref(vm, callee);
+                    vm->sp_cursor = prev_sp;
+                    vm->active_locals = prev_loc;
+                    return res;
+                }
+                for (uint16_t i = 0; i < co->num_locals; i++) {
+                    if (base[i] != CVM_UNBOUND) {
+                        cvm_decref(vm, base[i]);
+                        base[i] = CVM_UNBOUND;
+                    }
+                }
+            }
+        }
+    }
+
     CvmDict *kw = cvm_dict_new(vm, nkw > 0 ? nkw * 2U : 4U);
     for (uint16_t i = 0; i < nkw; i++) {
         cvm_dict_set(vm, kw, kwt->items[i], arg_base[npos + i]);
@@ -6064,7 +6812,7 @@ CVM_OP_CC static CvmValue cvm_op_load_global_fast_cold(CvmVM *vm, const uint32_t
     uint32_t pc = (uint32_t)((ip - 1) - co->code);
     CvmDict *gdict = vm->frames[vm->fp - 1].globals;
     CvmValue g = CVM_UNBOUND;
-    if (gdict != NULL && cvm_dict_get(gdict, name, &g)) {
+    if (gdict != NULL && cvm_dict_get_str(gdict, name, &g)) {
         CvmGlobalICEntry *ics = ensure_global_ic(co);
         if (ics != NULL && pc < co->code_len) {
             CvmGlobalICEntry *e = &ics[pc];
@@ -6790,6 +7538,19 @@ CVM_OP_CC CvmValue cvm_op_for_iter(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
             const CvmList *lst = (const CvmList *)cvm_as_obj(it->target);
             if (it->index < (int64_t)lst->len) {
                 CvmValue v = lst->items[it->index++];
+                cvm_incref(v);
+                *sp++ = v;
+                CVM_DISPATCH_NEXT();
+            }
+            sp--;
+            cvm_decref(vm, iter_v);
+            ip = vm->frames[vm->fp - 1].code->code + target;
+            CVM_DISPATCH_NEXT();
+        }
+        if (kind == CVM_ITER_TUPLE) {
+            const CvmTuple *t = (const CvmTuple *)cvm_as_obj(it->target);
+            if (it->index < (int64_t)t->hdr.aux) {
+                CvmValue v = t->items[it->index++];
                 cvm_incref(v);
                 *sp++ = v;
                 CVM_DISPATCH_NEXT();

@@ -338,6 +338,12 @@ bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
     return ok;
 }
 
+static inline bool cvm_is_cacheable_dunder(CvmValue v) {
+    if (!cvm_is_obj(v)) return false;
+    uint8_t k = cvm_as_obj(v)->kind;
+    return k == CVM_OBJ_FUNC || k == CVM_OBJ_METHOD_DESCR || k == CVM_OBJ_BUILTIN_FN;
+}
+
 static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     bool custom_getattr = false;
     bool custom_setattr = false;
@@ -345,6 +351,19 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     bool custom_new = false;
     bool builtin_base = false;
     CvmValue init_fn = CVM_UNBOUND;
+    CvmValue new_fn = CVM_UNBOUND;
+    CvmValue str_fn = CVM_UNBOUND;
+    CvmValue contains_fn = CVM_UNBOUND;
+    CvmValue getitem_fn = CVM_UNBOUND;
+    CvmValue lt_fn = CVM_UNBOUND;
+    CvmValue le_fn = CVM_UNBOUND;
+    CvmValue gt_fn = CVM_UNBOUND;
+    CvmValue ge_fn = CVM_UNBOUND;
+    CvmValue eq_fn = CVM_UNBOUND;
+    CvmValue ne_fn = CVM_UNBOUND;
+    bool seen_new = false, seen_str = false, seen_contains = false, seen_getitem = false;
+    bool seen_lt = false, seen_le = false, seen_gt = false, seen_ge = false;
+    bool seen_eq = false, seen_ne = false;
 
     if (t->mro != NULL) {
         uint16_t n = t->mro->hdr.aux;
@@ -368,11 +387,53 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
             if (!custom_delattr && dict_get_cstr(vm, c->dict, "__delattr__", &tmp)) {
                 custom_delattr = true;
             }
-            if (!custom_new && dict_get_cstr(vm, c->dict, "__new__", &tmp)) {
+            if (!seen_new && dict_get_cstr(vm, c->dict, "__new__", &tmp)) {
+                seen_new = true;
                 custom_new = true;
+                CvmValue unwrapped = tmp;
+                if (cvm_is_obj(unwrapped) && cvm_as_obj(unwrapped)->kind == CVM_OBJ_STATICMETHOD) {
+                    unwrapped = ((CvmStaticMethod *)cvm_as_obj(unwrapped))->callable;
+                }
+                new_fn = cvm_is_cacheable_dunder(unwrapped) ? unwrapped : CVM_NONE;
             }
             if (init_fn == CVM_UNBOUND && dict_get_cstr(vm, c->dict, "__init__", &tmp)) {
                 init_fn = tmp;
+            }
+            if (!seen_str && dict_get_cstr(vm, c->dict, "__str__", &tmp)) {
+                seen_str = true;
+                str_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_contains && dict_get_cstr(vm, c->dict, "__contains__", &tmp)) {
+                seen_contains = true;
+                contains_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_getitem && dict_get_cstr(vm, c->dict, "__getitem__", &tmp)) {
+                seen_getitem = true;
+                getitem_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_lt && dict_get_cstr(vm, c->dict, "__lt__", &tmp)) {
+                seen_lt = true;
+                lt_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_le && dict_get_cstr(vm, c->dict, "__le__", &tmp)) {
+                seen_le = true;
+                le_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_gt && dict_get_cstr(vm, c->dict, "__gt__", &tmp)) {
+                seen_gt = true;
+                gt_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_ge && dict_get_cstr(vm, c->dict, "__ge__", &tmp)) {
+                seen_ge = true;
+                ge_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_eq && dict_get_cstr(vm, c->dict, "__eq__", &tmp)) {
+                seen_eq = true;
+                eq_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_ne && dict_get_cstr(vm, c->dict, "__ne__", &tmp)) {
+                seen_ne = true;
+                ne_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
             }
         }
     }
@@ -398,6 +459,16 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
         t->tp_flags &= ~CVM_TPFLAG_DEFAULT_NEW;
     }
     t->cached_init_fn = init_fn;
+    t->cached_new_fn = new_fn;
+    t->cached_str_fn = str_fn;
+    t->cached_contains_fn = contains_fn;
+    t->cached_getitem_fn = getitem_fn;
+    t->cached_lt_fn = lt_fn;
+    t->cached_le_fn = le_fn;
+    t->cached_gt_fn = gt_fn;
+    t->cached_ge_fn = ge_fn;
+    t->cached_eq_fn = eq_fn;
+    t->cached_ne_fn = ne_fn;
 }
 
 void cvm_type_modified(CvmVM *vm, CvmType *t) {
@@ -457,6 +528,16 @@ void cvm_type_dealloc(CvmVM *vm, CvmType *t) {
     t->subclasses_len = 0;
     t->subclasses_cap = 0;
     t->cached_init_fn = CVM_UNBOUND;
+    t->cached_new_fn = CVM_UNBOUND;
+    t->cached_str_fn = CVM_UNBOUND;
+    t->cached_contains_fn = CVM_UNBOUND;
+    t->cached_getitem_fn = CVM_UNBOUND;
+    t->cached_lt_fn = CVM_UNBOUND;
+    t->cached_le_fn = CVM_UNBOUND;
+    t->cached_gt_fn = CVM_UNBOUND;
+    t->cached_ge_fn = CVM_UNBOUND;
+    t->cached_eq_fn = CVM_UNBOUND;
+    t->cached_ne_fn = CVM_UNBOUND;
 }
 
 static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
@@ -1989,9 +2070,12 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
         return cvm_from_obj(exc);
     }
 
-    /* 1. __new__ */
+    /* 1. __new__ (fast path via borrowed cached_new_fn, refreshed on cvm_type_modified) */
     CvmValue obj = CVM_UNBOUND;
-    CvmValue new_fn = lookup_mro_cstr(vm, t, "__new__");
+    CvmValue new_fn = t->cached_new_fn;
+    if (new_fn == CVM_NONE) {
+        new_fn = lookup_mro_cstr(vm, t, "__new__");
+    }
     if (new_fn != CVM_UNBOUND) {
         CvmValue new_stack[16];
         CvmValue *new_args = (argc < 15U) ? new_stack
@@ -3800,6 +3884,7 @@ void cvm_types_init(CvmVM *vm) {
     register_builtin_fn(vm, "isinstance", builtin_isinstance);
     register_builtin_fn(vm, "issubclass", builtin_issubclass);
     register_builtin_fn(vm, "getattr", builtin_getattr);
+    vm->builtin_getattr_fn = builtin_getattr;
     register_builtin_fn(vm, "setattr", builtin_setattr);
     register_builtin_fn(vm, "delattr", builtin_delattr);
     register_builtin_fn(vm, "hasattr", builtin_hasattr);

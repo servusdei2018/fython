@@ -135,7 +135,10 @@ static_assert(sizeof(CvmValue) == 8, "CvmValue must be 8 bytes");
 /* 16-byte GC header prepended exclusively before cycle-capable containers. */
 typedef struct CvmGCHead {
     struct CvmGCHead *gc_next;
-    uintptr_t         gc_prev_gen; /* aligned prev pointer | gen (bits 0..1) */
+    union {
+        uintptr_t gc_prev_gen; /* aligned prev pointer | gen (bits 0..1) */
+        int64_t   gc_refs;     /* live only during collect_generation */
+    };
 } CvmGCHead;
 
 static_assert(sizeof(CvmGCHead) == 16, "CvmGCHead must be 16 bytes");
@@ -298,6 +301,7 @@ typedef enum : uint8_t {
     CVM_IC_SLOT_TRANSITION = 5,
     CVM_IC_GLOBAL          = 6,
     CVM_IC_MODULE_ATTR     = 7,
+    CVM_IC_TYPE_ATTR       = 8,
 } CvmICKind;
 
 /*
@@ -326,10 +330,13 @@ typedef enum : uint8_t {
     CVM_METHOD_IC_FUNC          = 1,
     CVM_METHOD_IC_BUILTIN_DESCR = 2,
     CVM_METHOD_IC_MODULE_FN     = 3,
+    CVM_METHOD_IC_SUPER         = 4,
+    CVM_METHOD_IC_DICT_FUNC     = 5,
 } CvmMethodICKind;
 
 typedef struct CvmMethodPICEntry {
     uint64_t type_ver;
+    uint64_t extra_ver; /* this_class->type_version for CVM_METHOD_IC_SUPER */
     uint32_t dict_ver;
     uint16_t shape_id;
     uint8_t  kind;
@@ -777,8 +784,20 @@ struct CvmType {
     CvmIterFn      tp_iter;
     CvmIterNextFn  tp_iternext;
 
-    /* Borrowed __init__ cached by type_refresh_flags / cvm_type_modified (never owned). */
+    /* Borrowed dunders cached by type_refresh_flags / cvm_type_modified (never owned).
+     * 3-state encoding for dunders: CVM_UNBOUND = absent on MRO, CVM_NONE = non-cacheable
+     * (fall back to MRO lookup), otherwise plain CvmFunc / CvmMethodDescr / CvmBuiltinFn. */
     CvmValue       cached_init_fn;
+    CvmValue       cached_new_fn;
+    CvmValue       cached_str_fn;
+    CvmValue       cached_contains_fn;
+    CvmValue       cached_getitem_fn;
+    CvmValue       cached_lt_fn;
+    CvmValue       cached_le_fn;
+    CvmValue       cached_gt_fn;
+    CvmValue       cached_ge_fn;
+    CvmValue       cached_eq_fn;
+    CvmValue       cached_ne_fn;
     CvmRichCmpFn   tp_richcompare;
     CvmHashFn      tp_hash;
     CvmReprFn      tp_repr;
@@ -1006,6 +1025,7 @@ struct CvmVM {
     CvmValue           placeholder_singleton;
     CvmValue           lru_kwd_mark;
     CvmValue           str___contains__;
+    CvmNativeFn        builtin_getattr_fn;
     /* Lazily initialized native _ast module & core type pointers (owned refs). */
     CvmValue           ast_module;
     CvmType           *type_ast_base;

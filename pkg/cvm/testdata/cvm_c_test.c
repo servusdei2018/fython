@@ -634,9 +634,9 @@ static void test_long_lived_growth_gate(CvmVM *vm) {
     assert(vm->gc.full_collections == baseline_full);
 
     /* A real long-lived growth burst (>25% of the oldest generation)
-     * re-enables the full pass. 70K kept allocations drive ten gen1
-     * promotions, enough for the pending2 counter to reach its threshold. */
-    uint32_t grow_n = 70000;
+     * re-enables the full pass. Drive threshold0 * threshold1 * threshold2
+     * kept allocations so pending2 reaches its threshold. */
+    uint32_t grow_n = vm->gc.gens[0].threshold * vm->gc.gens[1].threshold * vm->gc.gens[2].threshold;
     CvmList **grow = (CvmList **)malloc((size_t)grow_n * sizeof(CvmList *));
     assert(grow != NULL);
     for (uint32_t i = 0; i < grow_n; i++) {
@@ -663,13 +663,13 @@ static void test_throttled_gc_cycles(CvmVM *vm) {
     cvm_list_append(vm, a, cvm_from_obj(a));
     cvm_decref(vm, cvm_from_obj(a));
 
-    /* Drive >700 tracked allocations so the throttled gen0 collector runs
+    /* Drive >2500 tracked allocations so the throttled gen0 collector runs
      * automatically from cvm_gc_track (no explicit cvm_gc_collect call). */
-    CvmList *keep[800];
-    for (int i = 0; i < 800; i++) {
+    CvmList *keep[2600];
+    for (int i = 0; i < 2600; i++) {
         keep[i] = cvm_list_new(vm, 0);
     }
-    for (int i = 0; i < 800; i++) {
+    for (int i = 0; i < 2600; i++) {
         cvm_decref(vm, cvm_from_obj(keep[i]));
     }
     /* The unreachable cycle must have been reclaimed by automatic collection. */

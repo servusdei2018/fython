@@ -476,25 +476,41 @@ static bool sre_at_check(SreCtx *c, int32_t sp, uint32_t atc) {
     }
 }
 
+#define SRE_SNAP_INLINE_WORDS 16U
+
 typedef struct {
     int32_t sp;
     int32_t lastindex;
-    int32_t *marks; /* owned copy */
+    int32_t *heap_marks; /* NULL when mark_words <= SRE_SNAP_INLINE_WORDS */
+    int32_t inline_marks[SRE_SNAP_INLINE_WORDS];
 } SreSnap;
 
-static SreSnap sre_snap_save(SreCtx *c, int32_t sp) {
+static inline SreSnap sre_snap_save(SreCtx *c, int32_t sp) {
     SreSnap s;
     s.sp = sp;
     s.lastindex = c->lastindex;
-    s.marks = (int32_t *)malloc(c->mark_words * sizeof(int32_t));
-    if (!s.marks) abort();
-    memcpy(s.marks, c->marks, c->mark_words * sizeof(int32_t));
+    if (CVM_LIKELY(c->mark_words <= SRE_SNAP_INLINE_WORDS)) {
+        s.heap_marks = NULL;
+        memcpy(s.inline_marks, c->marks, c->mark_words * sizeof(int32_t));
+    } else {
+        s.heap_marks = (int32_t *)malloc(c->mark_words * sizeof(int32_t));
+        if (!s.heap_marks) abort();
+        memcpy(s.heap_marks, c->marks, c->mark_words * sizeof(int32_t));
+    }
     return s;
 }
 
-static void sre_snap_restore(SreCtx *c, const SreSnap *s) {
-    memcpy(c->marks, s->marks, c->mark_words * sizeof(int32_t));
+static inline void sre_snap_restore(SreCtx *c, const SreSnap *s) {
+    const int32_t *src = (s->heap_marks != NULL) ? s->heap_marks : s->inline_marks;
+    memcpy(c->marks, src, c->mark_words * sizeof(int32_t));
     c->lastindex = s->lastindex;
+}
+
+static inline void sre_snap_free(SreSnap *s) {
+    if (CVM_UNLIKELY(s->heap_marks != NULL)) {
+        free(s->heap_marks);
+        s->heap_marks = NULL;
+    }
 }
 
 /* REPEAT_ONE family: body is a unit segment ending at a SUCCESS op.
@@ -519,11 +535,11 @@ static int sre_exec_repeat_one(SreCtx *c, const uint32_t *body, const uint32_t *
             SreSnap snap = sre_snap_save(c, cur);
             int r = sre_exec(c, rest, stop, cur, out_sp);
             if (r) {
-                free(snap.marks);
+                sre_snap_free(&snap);
                 return 1;
             }
             sre_snap_restore(c, &snap);
-            free(snap.marks);
+            sre_snap_free(&snap);
             if (count >= mx) return 0;
             int32_t nsp = cur;
             if (cur >= c->endpos) return 0;
@@ -533,23 +549,71 @@ static int sre_exec_repeat_one(SreCtx *c, const uint32_t *body, const uint32_t *
             count++;
         }
     }
-    /* greedy / possessive: consume as many as possible */
-    while (count < mx) {
-        int32_t nsp = cur;
-        if (cur >= c->endpos && body != seg_success) {
-            /* still try: unit ops will fail at endpos */
+    /* Mark-free single-unit greedy/possessive fast paths (exact ops only;
+     * all *_IGNORE variants stay on the general sre_exec path). */
+    bool fast_unit = false;
+    if (body < seg_success) {
+        uint32_t bop = body[0];
+        if (bop == SRE_LITERAL && body + 2 == seg_success) {
+            uint32_t lit = body[1];
+            while (count < mx && cur < c->endpos && sre_cp_at(c, cur) == lit) {
+                cur++;
+                count++;
+            }
+            fast_unit = true;
+        } else if (bop == SRE_NOT_LITERAL && body + 2 == seg_success) {
+            uint32_t lit = body[1];
+            while (count < mx && cur < c->endpos && sre_cp_at(c, cur) != lit) {
+                cur++;
+                count++;
+            }
+            fast_unit = true;
+        } else if (bop == SRE_ANY && body + 1 == seg_success) {
+            while (count < mx && cur < c->endpos && sre_cp_at(c, cur) != '\n') {
+                cur++;
+                count++;
+            }
+            fast_unit = true;
+        } else if (bop == SRE_ANY_ALL && body + 1 == seg_success) {
+            int32_t avail = c->endpos - cur;
+            if (avail > 0) {
+                uint32_t take = ((uint32_t)avail < mx) ? (uint32_t)avail : mx;
+                cur += (int32_t)take;
+                count += take;
+            }
+            fast_unit = true;
+        } else if (bop == SRE_CATEGORY && body + 2 == seg_success) {
+            uint32_t cat = body[1];
+            while (count < mx && cur < c->endpos && sre_match_category(sre_cp_at(c, cur), cat)) {
+                cur++;
+                count++;
+            }
+            fast_unit = true;
+        } else if (bop == SRE_IN && body + 1 + body[1] == seg_success) {
+            const uint32_t *cs = body + 2;
+            while (count < mx && cur < c->endpos && sre_charset_match(cs, sre_cp_at(c, cur), 0)) {
+                cur++;
+                count++;
+            }
+            fast_unit = true;
         }
-        SreSnap snap = sre_snap_save(c, cur);
-        int r = sre_exec(c, body, seg_success, cur, &nsp);
-        if (!r || nsp == cur) {
-            sre_snap_restore(c, &snap);
-            free(snap.marks);
-            break;
+    }
+    if (!fast_unit) {
+        /* greedy / possessive: consume as many as possible */
+        while (count < mx) {
+            int32_t nsp = cur;
+            SreSnap snap = sre_snap_save(c, cur);
+            int r = sre_exec(c, body, seg_success, cur, &nsp);
+            if (!r || nsp == cur) {
+                sre_snap_restore(c, &snap);
+                sre_snap_free(&snap);
+                break;
+            }
+            sre_snap_free(&snap);
+            cur = nsp;
+            count++;
+            if (c->hard_fail) return 0;
         }
-        free(snap.marks);
-        cur = nsp;
-        count++;
-        if (c->hard_fail) return 0;
     }
     if (count < mn) return 0;
     if (mode == 2) {
@@ -558,11 +622,11 @@ static int sre_exec_repeat_one(SreCtx *c, const uint32_t *body, const uint32_t *
     for (;;) {
         SreSnap snap = sre_snap_save(c, cur);
         if (sre_exec(c, rest, stop, cur, out_sp)) {
-            free(snap.marks);
+            sre_snap_free(&snap);
             return 1;
         }
         sre_snap_restore(c, &snap);
-        free(snap.marks);
+        sre_snap_free(&snap);
         if (count <= mn) return 0;
         count--;
         cur--;
@@ -589,10 +653,10 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
             int r = sre_exec(c, body, until_ptr, cur, &nsp);
             if (!r) {
                 sre_snap_restore(c, &before);
-                free(before.marks);
+                sre_snap_free(&before);
                 break;
             }
-            free(before.marks);
+            sre_snap_free(&before);
             if (nsp == cur) {
                 /* empty match: count it once toward min (marks retained), then stop */
                 if (count < mn) {
@@ -625,7 +689,7 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
                 if (c->hard_fail) break;
             }
         }
-        for (size_t i = 0; i < n; i++) free(snaps[i].marks);
+        for (size_t i = 0; i < n; i++) sre_snap_free(&snaps[i]);
         free(snaps);
         return done;
     }
@@ -635,12 +699,12 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
         if (count >= mn) {
             SreSnap cur_snap = sre_snap_save(c, cur);
             if (sre_exec(c, rest, stop, cur, out_sp)) {
-                free(cur_snap.marks);
+                sre_snap_free(&cur_snap);
                 done = 1;
                 break;
             }
             sre_snap_restore(c, &cur_snap);
-            free(cur_snap.marks);
+            sre_snap_free(&cur_snap);
             if (c->hard_fail) break;
         }
         if (count >= mx) break;
@@ -657,8 +721,8 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
                 if (count >= mx) break;
                 /* Prevent spin: empty reps stop here */
                 SreSnap cur_snap = sre_snap_save(c, cur);
-                if (sre_exec(c, rest, stop, cur, out_sp)) { free(cur_snap.marks); done = 1; }
-                free(cur_snap.marks);
+                if (sre_exec(c, rest, stop, cur, out_sp)) { done = 1; }
+                sre_snap_free(&cur_snap);
                 break;
             }
             continue;
@@ -668,7 +732,7 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
         if (c->hard_fail) break;
     }
     (void)snaps;
-    for (size_t i = 0; i < n; i++) free(snaps[i].marks);
+    for (size_t i = 0; i < n; i++) sre_snap_free(&snaps[i]);
     free(snaps);
     return done;
 }
@@ -827,11 +891,11 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
                     int32_t osp = save_sp;
                     if (sre_exec(c, alt_ip, jptr, save_sp, &osp) &&
                         sre_exec(c, rest, stop, osp, out_sp)) {
-                        free(snap.marks);
+                        sre_snap_free(&snap);
                         return 1;
                     }
                     sre_snap_restore(c, &snap);
-                    free(snap.marks);
+                    sre_snap_free(&snap);
                     if (c->hard_fail) return 0;
                 }
                 if (*next_skip_ptr == SRE_FAILURE) {
@@ -862,7 +926,7 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
                 }
             }
             sre_snap_restore(c, &snap);
-            free(snap.marks);
+            sre_snap_free(&snap);
             bool pass = (op == SRE_ASSERT) ? (r != 0) : (r == 0);
             if (!pass) return 0;
             ip = rest;
@@ -991,7 +1055,12 @@ static void sre_reg_method(CvmVM *vm, CvmType *tp, const char *name, CvmNativeFn
 static CvmValue sre_match_new(CvmVM *vm, CvmSrePattern *pat, CvmValue pat_val, CvmValue subject,
                               const int32_t *marks, int32_t lastindex, int32_t pos, int32_t endpos,
                               int32_t match_start, int32_t match_end) {
-    CvmSreMatch *m = (CvmSreMatch *)sre_gc_new(vm, sizeof(CvmSreMatch), CVM_OBJ_SRE_MATCH);
+    uint8_t cls = 0;
+    CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, sizeof(CvmGCHead) + sizeof(CvmSreMatch), &cls);
+    gc->gc_next = NULL;
+    gc->gc_prev_gen = 0;
+    CvmSreMatch *m = (CvmSreMatch *)cvm_gc_to_obj(gc);
+    cvm_hdr_init(&m->hdr, CVM_OBJ_SRE_MATCH, 0, cls, 0);
     uint32_t words = 2 * (pat->ngroups + 1);
     m->spans = (int32_t *)malloc(words * sizeof(int32_t));
     if (!m->spans) abort();
@@ -1032,7 +1101,9 @@ static bool sre_try_at(CvmVM *vm, CvmSrePattern *pat, SreText *text, int32_t sta
     ctx.pat = pat;
     ctx.text = *text;
     ctx.mark_words = 2 * (pat->ngroups + 1);
-    ctx.marks = (int32_t *)malloc(ctx.mark_words * sizeof(int32_t));
+    int32_t marks_buf[64];
+    bool use_heap = (ctx.mark_words > 64U);
+    ctx.marks = use_heap ? (int32_t *)malloc(ctx.mark_words * sizeof(int32_t)) : marks_buf;
     if (!ctx.marks) abort();
     for (uint32_t i = 0; i < ctx.mark_words; i++) ctx.marks[i] = -1;
     ctx.lastindex = 0;
@@ -1046,9 +1117,15 @@ static bool sre_try_at(CvmVM *vm, CvmSrePattern *pat, SreText *text, int32_t sta
     res->lastindex = ctx.lastindex;
     res->end_sp = out_sp;
     if (r) {
-        res->marks = ctx.marks; /* ownership transferred */
+        if (use_heap) {
+            res->marks = ctx.marks; /* ownership transferred */
+        } else {
+            res->marks = (int32_t *)malloc(ctx.mark_words * sizeof(int32_t));
+            if (!res->marks) abort();
+            memcpy(res->marks, marks_buf, ctx.mark_words * sizeof(int32_t));
+        }
     } else {
-        free(ctx.marks);
+        if (use_heap) free(ctx.marks);
         res->marks = NULL;
     }
     return res->matched;

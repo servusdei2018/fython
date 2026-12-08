@@ -506,6 +506,30 @@ static void append_float(StrBuf *sb, double d) {
     }
 }
 
+static uint32_t cvm_int64_to_ascii(int64_t val, char out[24]) {
+    uint64_t uv;
+    bool neg = val < 0;
+    if (neg) {
+        uv = (uint64_t)(-(val + 1)) + 1ULL;
+    } else {
+        uv = (uint64_t)val;
+    }
+    char rev[24];
+    uint32_t n = 0;
+    do {
+        rev[n++] = (char)('0' + (uv % 10ULL));
+        uv /= 10ULL;
+    } while (uv != 0ULL);
+    uint32_t pos = 0;
+    if (neg) {
+        out[pos++] = '-';
+    }
+    while (n > 0) {
+        out[pos++] = rev[--n];
+    }
+    return pos;
+}
+
 static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     if (depth > 16) {
         sb_append_cstr(sb, "...");
@@ -517,9 +541,9 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     if (v == CVM_ELLIPSIS) { sb_append_cstr(sb, "Ellipsis"); return; }
     if (v == CVM_NOT_IMPL) { sb_append_cstr(sb, "NotImplemented"); return; }
     if (cvm_is_smi(v)) {
-        char buf[32];
-        int n = snprintf(buf, sizeof(buf), "%lld", (long long)cvm_as_smi(v));
-        sb_append(sb, buf, (size_t)n);
+        char buf[24];
+        uint32_t n = cvm_int64_to_ascii(cvm_as_smi(v), buf);
+        sb_append(sb, buf, n);
         return;
     }
     if (cvm_is_sstr(v)) {
@@ -535,9 +559,9 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     const CvmObjHeader *h = cvm_as_obj(v);
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_INT64: {
-        char buf[32];
-        int n = snprintf(buf, sizeof(buf), "%lld", (long long)((const CvmInt64 *)h)->val);
-        sb_append(sb, buf, (size_t)n);
+        char buf[24];
+        uint32_t n = cvm_int64_to_ascii(((const CvmInt64 *)h)->val, buf);
+        sb_append(sb, buf, n);
         return;
     }
     case CVM_OBJ_BIGINT: {
@@ -764,19 +788,43 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
         cvm_incref(v);
         return v;
     }
+    if (cvm_is_smi(v)) {
+        char buf[24];
+        uint32_t n = cvm_int64_to_ascii(cvm_as_smi(v), buf);
+        if (n <= 6U) {
+            return cvm_from_sstr(buf, (uint8_t)n);
+        }
+        return cvm_string_new_ascii(vm, buf, n);
+    }
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INT64) {
+        char buf[24];
+        uint32_t n = cvm_int64_to_ascii(((const CvmInt64 *)cvm_as_obj(v))->val, buf);
+        if (n <= 6U) {
+            return cvm_from_sstr(buf, (uint8_t)n);
+        }
+        return cvm_string_new_ascii(vm, buf, n);
+    }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_GO_PROXY) {
         return cvm_proxy_str(vm, (CvmGoProxy *)cvm_as_obj(v));
     }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
         const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
-        CvmValue k_str = cvm_string_new(vm, "__str__", 7);
-        CvmValue fn = cvm_type_lookup_mro(inst->type, k_str);
-        cvm_decref(vm, k_str);
+        CvmValue fn = inst->type->cached_str_fn;
+        if (fn == CVM_NONE) {
+            CvmValue k_str = cvm_string_new(vm, "__str__", 7);
+            fn = cvm_type_lookup_mro(inst->type, k_str);
+            cvm_decref(vm, k_str);
+        }
         if (fn != CVM_UNBOUND) {
             return cvm_call_value(vm, fn, &v, 1, NULL);
         }
         if (inst->base_val != CVM_UNBOUND) {
-            return cvm_val_to_str(vm, inst->base_val);
+            CvmValue bv = inst->base_val;
+            if (cvm_is_sstr(bv) || (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_STRING)) {
+                cvm_incref(bv);
+                return bv;
+            }
+            return cvm_val_to_str(vm, bv);
         }
     }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_EXC) {
@@ -1175,21 +1223,42 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
                 cvm_sstr_bytes(item, ti);
                 if (!first && lsep > 0) sb_append(&sb, psep, lsep);
                 first = false;
-                if (li > 0) sb_append(&sb, ti, li);
+                if (li > 0) {
+                    if (CVM_LIKELY(sb.len + li <= sb.cap)) {
+                        memcpy(sb.data + sb.len, ti, li);
+                        sb.len += li;
+                    } else {
+                        sb_append(&sb, ti, li);
+                    }
+                }
             } else if (cvm_is_obj(item)) {
                 CvmObjHeader *ih = cvm_as_obj(item);
                 if (ih->kind == CVM_OBJ_STRING) {
                     const CvmString *ps = (const CvmString *)ih;
                     if (!first && lsep > 0) sb_append(&sb, psep, lsep);
                     first = false;
-                    if (ps->len > 0) sb_append(&sb, ps->data, ps->len);
+                    if (ps->len > 0) {
+                        if (CVM_LIKELY(sb.len + ps->len <= sb.cap)) {
+                            memcpy(sb.data + sb.len, ps->data, ps->len);
+                            sb.len += ps->len;
+                        } else {
+                            sb_append(&sb, ps->data, ps->len);
+                        }
+                    }
                 } else if (ih->kind == CVM_OBJ_INSTANCE) {
                     CvmValue bv = ((const CvmInstance *)ih)->base_val;
                     char ti[7]; const char *pi = NULL; uint32_t li = 0;
                     if (bv != CVM_UNBOUND && cvm_str_view(bv, ti, &pi, &li)) {
                         if (!first && lsep > 0) sb_append(&sb, psep, lsep);
                         first = false;
-                        if (li > 0) sb_append(&sb, pi, li);
+                        if (li > 0) {
+                            if (CVM_LIKELY(sb.len + li <= sb.cap)) {
+                                memcpy(sb.data + sb.len, pi, li);
+                                sb.len += li;
+                            } else {
+                                sb_append(&sb, pi, li);
+                            }
+                        }
                     } else {
                         cvm_decref(vm, item);
                         free(sb.data);
@@ -1546,10 +1615,22 @@ static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
                 return args[0];
             }
         }
+        /* Stack-buffered fast path for small replacements (avoids malloc/free). */
+        char sbuf[256];
+        size_t slen = 0;
+        bool use_heap = false;
         StrBuf sb;
-        sb_init(&sb, ls + (ln > lo ? (ln - lo) * 2U : 0U) + 16U);
-        sb_append(&sb, ps, (size_t)first);
-        sb_append(&sb, pn, ln);
+        size_t first_len = (size_t)first;
+        if (first_len + ln <= sizeof(sbuf)) {
+            if (first_len > 0) memcpy(sbuf, ps, first_len);
+            if (ln > 0) memcpy(sbuf + first_len, pn, ln);
+            slen = first_len + ln;
+        } else {
+            use_heap = true;
+            sb_init(&sb, ls + (ln > lo ? (ln - lo) * 2U : 0U) + 16U);
+            sb_append(&sb, ps, first_len);
+            sb_append(&sb, pn, ln);
+        }
         uint32_t pos = (uint32_t)first + lo;
         int64_t reps = 1;
         while (pos <= ls && (count < 0 || reps < count)) {
@@ -1563,12 +1644,40 @@ static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
                 f = bytes_find(ps, ls, po, lo, pos, ls);
             }
             if (f < 0) break;
-            sb_append(&sb, ps + pos, (size_t)(f - (int64_t)pos));
-            sb_append(&sb, pn, ln);
+            size_t gap = (size_t)(f - (int64_t)pos);
+            if (!use_heap) {
+                if (slen + gap + ln <= sizeof(sbuf)) {
+                    if (gap > 0) memcpy(sbuf + slen, ps + pos, gap);
+                    slen += gap;
+                    if (ln > 0) memcpy(sbuf + slen, pn, ln);
+                    slen += ln;
+                } else {
+                    use_heap = true;
+                    sb_init(&sb, slen + gap + ln + (ls - pos) + 32U);
+                    sb_append(&sb, sbuf, slen);
+                    sb_append(&sb, ps + pos, gap);
+                    sb_append(&sb, pn, ln);
+                }
+            } else {
+                sb_append(&sb, ps + pos, gap);
+                sb_append(&sb, pn, ln);
+            }
             pos = (uint32_t)f + lo;
             reps++;
         }
-        sb_append(&sb, ps + pos, ls - pos);
+        size_t tail = ls - pos;
+        if (!use_heap) {
+            if (slen + tail <= sizeof(sbuf)) {
+                if (tail > 0) memcpy(sbuf + slen, ps + pos, tail);
+                slen += tail;
+                return cvm_string_new(vm, sbuf, (uint32_t)slen);
+            }
+            sb_init(&sb, slen + tail + 1U);
+            sb_append(&sb, sbuf, slen);
+            sb_append(&sb, ps + pos, tail);
+            return sb_finish(vm, &sb);
+        }
+        sb_append(&sb, ps + pos, tail);
         return sb_finish(vm, &sb);
     }
 

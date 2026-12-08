@@ -2033,6 +2033,12 @@ static void dt_ensure_types(CvmVM *vm) {
     CvmValue dtres = dt_timedelta_make(vm, td, 0, 0, 1);
     dt_set_attr(vm, dt_tp->dict, "min", dtmin);
     dt_set_attr(vm, dt_tp->dict, "max", dtmax);
+    cvm_type_modified(vm, tzinfo);
+    cvm_type_modified(vm, td);
+    cvm_type_modified(vm, tz);
+    cvm_type_modified(vm, date_tp);
+    cvm_type_modified(vm, time_tp);
+    cvm_type_modified(vm, dt_tp);
     dt_set_attr(vm, dt_tp->dict, "resolution", dtres);
     cvm_decref(vm, dtmin); cvm_decref(vm, dtmax); cvm_decref(vm, dtres);
 }
