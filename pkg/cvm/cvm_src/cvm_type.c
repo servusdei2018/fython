@@ -156,6 +156,7 @@ CvmModule *cvm_module_new(CvmVM *vm, CvmValue name) {
     m->name = name;
     cvm_incref(name);
     m->dict = cvm_dict_new(vm, 16);
+    m->mod_id = ++vm->next_type_version;
     cvm_gc_track(vm, &m->hdr);
     return m;
 }
@@ -3802,6 +3803,14 @@ void cvm_types_init(CvmVM *vm) {
     register_builtin_fn(vm, "setattr", builtin_setattr);
     register_builtin_fn(vm, "delattr", builtin_delattr);
     register_builtin_fn(vm, "hasattr", builtin_hasattr);
+
+    vm->str___contains__ = cvm_string_new_ascii(vm, "__contains__", 12);
+    vm->ast_module = CVM_UNBOUND;
+    vm->ast_load_singleton = CVM_UNBOUND;
+    vm->ast_uadd_singleton = CVM_UNBOUND;
+    vm->ast_usub_singleton = CVM_UNBOUND;
+    vm->ast_add_singleton = CVM_UNBOUND;
+    vm->ast_sub_singleton = CVM_UNBOUND;
 }
 
 #define RELEASE_TYPE_SLOT(vm, field)                           \
@@ -3877,6 +3886,12 @@ void cvm_types_destroy(CvmVM *vm) {
         vm->lru_kwd_mark = CVM_UNBOUND;
         cvm_decref(vm, km);
     }
+    if (vm->str___contains__ != 0 && vm->str___contains__ != CVM_UNBOUND) {
+        CvmValue sc = vm->str___contains__;
+        vm->str___contains__ = CVM_UNBOUND;
+        cvm_decref(vm, sc);
+    }
+    cvm_ast_destroy(vm);
     RELEASE_TYPE_SLOT(vm, type_placeholder);
     RELEASE_TYPE_SLOT(vm, type_lru_cache);
     RELEASE_TYPE_SLOT(vm, type_partial);

@@ -287,14 +287,50 @@ bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
     const CvmDictKeys *dk = d->keys;
     uint32_t mask = dk->dk_size - 1U;
     uint32_t i = h & mask;
-    uint32_t perturb = h;
     const int32_t *indices = dk->dk_indices;
     const CvmDictKeyEntry *entries = dk->dk_entries;
+
+    /* Fast single-probe hit/empty check (handles >90% of lookups without loop setup). */
+    int32_t ix = indices[i];
+    if (CVM_LIKELY(ix >= 0)) {
+        const CvmDictKeyEntry *ep = &entries[ix];
+        CvmValue ek = ep->key;
+        if (CVM_LIKELY(ek == key)) {
+            CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+            if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
+            *out_val = v;
+            return true;
+        }
+        if (ep->hash == h && ek != CVM_UNBOUND) {
+            if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING &&
+                cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
+                const CvmString *ks = (const CvmString *)cvm_as_obj(key);
+                const CvmString *es = (const CvmString *)cvm_as_obj(ek);
+                if (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0)) {
+                    CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                    if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
+                    *out_val = v;
+                    return true;
+                }
+            } else if (dict_key_equal(ek, key)) {
+                CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
+                *out_val = v;
+                return true;
+            }
+        }
+    } else if (CVM_LIKELY(ix == DKIX_EMPTY)) {
+        return false;
+    }
+
+    uint32_t perturb = h;
     const CvmString *ks = (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING)
                               ? (const CvmString *)cvm_as_obj(key)
                               : NULL;
     for (;;) {
-        int32_t ix = indices[i];
+        perturb >>= 5;
+        i = (i * 5U + perturb + 1U) & mask;
+        ix = indices[i];
         if (ix == DKIX_EMPTY) {
             return false;
         }
@@ -324,8 +360,6 @@ bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
                 }
             }
         }
-        perturb >>= 5;
-        i = (i * 5U + perturb + 1U) & mask;
     }
 }
 

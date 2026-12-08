@@ -1160,6 +1160,8 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			loaded = C.cvm_datetime_module_new(v.cvm)
 		} else if currName == "_functools" {
 			loaded = C.cvm_functools_module_new(v.cvm)
+		} else if currName == "_ast" {
+			loaded = C.cvm_ast_module_new(v.cvm)
 		} else if currName == "itertools" {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
@@ -1293,6 +1295,73 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 	return 0
 }
 
+// lowerGoAstValue recursively lowers a Go _ast instance tree (produced by
+// pkg/pyast via Go's builtins.compile) into native C _ast CvmInstance nodes
+// backed by CvmVM's native _ast types, leaving zero Go handles behind.
+func (v *VM) lowerGoAstValue(gv val.Value) C.CvmValue {
+	switch gv.Kind() {
+	case val.KindInstance:
+		gi := gv.AsInstance()
+		if gi != nil && gi.Header.Type != nil {
+			tp := gi.Header.Type
+			isAst := false
+			if tp.Dict != nil {
+				if mv, ok := tp.Dict.Get(val.InternString("__module__")); ok && mv.IsAnyString() && mv.AsString() == "ast" {
+					isAst = true
+				}
+			}
+			if isAst {
+				cname := C.CString(tp.Name)
+				cType := C.cvm_ast_get_type(v.cvm, cname)
+				C.free(unsafe.Pointer(cname))
+				cInst := C.cvm_instance_new(v.cvm, cType)
+				if gi.Shape != nil {
+					for _, attr := range gi.Shape.Attrs {
+						if attr.Index < 0 || attr.Index >= len(gi.Slots) {
+							continue
+						}
+						sv := gi.Slots[attr.Index]
+						if sv == (val.Value{}) {
+							continue
+						}
+						if !attr.Name.IsAnyString() {
+							continue
+						}
+						aname := attr.Name.AsString()
+						cVal := v.lowerGoAstValue(sv)
+						if len(aname) > 0 {
+							ca := C.CString(aname)
+							C.cvm_instance_set_slot_c(v.cvm, cInst, ca, C.uint32_t(len(aname)), cVal)
+							C.free(unsafe.Pointer(ca))
+						}
+						C.cvm_decref(v.cvm, cVal)
+					}
+				}
+				return C.cvm_from_obj(unsafe.Pointer(cInst))
+			}
+		}
+	case val.KindList:
+		items := gv.AsList().Items
+		cLst := C.cvm_list_new(v.cvm, C.uint32_t(len(items)))
+		for _, item := range items {
+			cv := v.lowerGoAstValue(item)
+			C.cvm_list_append(v.cvm, cLst, cv)
+			C.cvm_decref(v.cvm, cv)
+		}
+		return C.cvm_from_obj(unsafe.Pointer(cLst))
+	case val.KindTuple:
+		items := gv.AsTuple().Items
+		cTup := C.cvm_tuple_new(v.cvm, C.uint16_t(len(items)))
+		for idx, item := range items {
+			cv := v.lowerGoAstValue(item)
+			C.cvm_tuple_set_item(cTup, C.uint32_t(idx), cv)
+		}
+		C.cvm_tuple_finalize_gc(v.cvm, cTup)
+		return C.cvm_from_obj(unsafe.Pointer(cTup))
+	}
+	return v.goValToCvm(gv, "_ast", "compile")
+}
+
 //export cvmGoCompileSource
 func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 	mode C.CvmValue, flags C.int64_t, outCode *C.CvmValue) C.int {
@@ -1320,7 +1389,7 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 				propagateGoCtxExcToCvm(v.cvm, goCtx)
 				return -1
 			}
-			*outCode = v.goValToCvm(res, "_ast", "compile")
+			*outCode = v.lowerGoAstValue(res)
 			return 0
 		}
 	}

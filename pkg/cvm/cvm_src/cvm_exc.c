@@ -292,16 +292,28 @@ void cvm_clear_exception(CvmVM *vm) {
 
 bool cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target) {
     CvmType *exc_tp = cvm_val_type(vm, exc_val);
-    if (exc_tp == NULL) return false;
-    if (cvm_is_obj(target)) {
+    if (CVM_UNLIKELY(exc_tp == NULL)) return false;
+    if (CVM_LIKELY(cvm_is_obj(target))) {
         CvmObjHeader *th = cvm_as_obj(target);
         if (th->kind == CVM_OBJ_TYPE) {
-            return cvm_type_is_subclass(exc_tp, (const CvmType *)th);
+            const CvmType *ttp = (const CvmType *)th;
+            return (exc_tp == ttp) || cvm_type_is_subclass(exc_tp, ttp);
         }
         if (th->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)th;
             for (uint16_t i = 0; i < t->hdr.aux; i++) {
-                if (cvm_exc_matches(vm, exc_val, t->items[i])) {
+                CvmValue elem = t->items[i];
+                if (cvm_is_obj(elem)) {
+                    CvmObjHeader *eh = cvm_as_obj(elem);
+                    if (eh->kind == CVM_OBJ_TYPE) {
+                        const CvmType *etp = (const CvmType *)eh;
+                        if (exc_tp == etp || cvm_type_is_subclass(exc_tp, etp)) {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+                if (cvm_exc_matches(vm, exc_val, elem)) {
                     return true;
                 }
             }
@@ -487,6 +499,61 @@ bool cvm_tier_a_check_attr_miss(CvmVM *vm, CvmCodeObject *co, uint32_t pc,
                     }
                     e->target_ip = dest;
                     e->target_stack_depth = best->target_stack_depth;
+                    e->check_type_error = 0;
+                }
+            }
+            /*
+             * Also match compiler-emitted `except (TypeError, AttributeError): pass`
+             * (or `(AttributeError, TypeError)`):
+             *   tip+0: OP_DUP_TOP
+             *   tip+1: OP_LOAD_GLOBAL or OP_LOAD_NAME "TypeError" / "AttributeError"
+             *   tip+2: OP_LOAD_GLOBAL or OP_LOAD_NAME "AttributeError" / "TypeError"
+             *   tip+3: OP_BUILD_TUPLE 2
+             *   tip+4: OP_CHECK_EXC_MATCH
+             *   tip+5: OP_JUMP_IF_FALSE
+             *   tip+6: OP_PUSH_EXC_INFO
+             *   tip+7: OP_POP_TOP
+             *   tip+8: OP_POP_EXCEPT
+             *   tip+9: OP_JUMP dest (optional)
+             */
+            if (e->target_ip < 0 && tip + 9 <= co->code_len) {
+                uint32_t i0 = co->code[tip + 0];
+                uint32_t i1 = co->code[tip + 1];
+                uint32_t i2 = co->code[tip + 2];
+                uint32_t i3 = co->code[tip + 3];
+                uint32_t i4 = co->code[tip + 4];
+                uint32_t i5 = co->code[tip + 5];
+                uint32_t i6 = co->code[tip + 6];
+                uint32_t i7 = co->code[tip + 7];
+                uint32_t i8 = co->code[tip + 8];
+                uint8_t op1 = cvm_decode_op(i1);
+                uint8_t op2 = cvm_decode_op(i2);
+                uint16_t bx1 = cvm_decode_argBx(i1);
+                uint16_t bx2 = cvm_decode_argBx(i2);
+                if (cvm_decode_op(i0) == CVM_OP_DUP_TOP &&
+                    (op1 == CVM_OP_LOAD_GLOBAL || op1 == CVM_OP_LOAD_NAME) &&
+                    (op2 == CVM_OP_LOAD_GLOBAL || op2 == CVM_OP_LOAD_NAME) &&
+                    bx1 < co->consts_len && bx2 < co->consts_len &&
+                    cvm_decode_op(i3) == CVM_OP_BUILD_TUPLE && cvm_decode_argBx(i3) == 2 &&
+                    cvm_decode_op(i4) == CVM_OP_CHECK_EXC_MATCH &&
+                    cvm_decode_op(i5) == CVM_OP_JUMP_IF_FALSE &&
+                    cvm_decode_op(i6) == CVM_OP_PUSH_EXC_INFO &&
+                    cvm_decode_op(i7) == CVM_OP_POP_TOP &&
+                    cvm_decode_op(i8) == CVM_OP_POP_EXCEPT) {
+                    bool pair_ok =
+                        (val_eq_cstr_exc(co->consts[bx1], "TypeError") &&
+                         val_eq_cstr_exc(co->consts[bx2], "AttributeError")) ||
+                        (val_eq_cstr_exc(co->consts[bx1], "AttributeError") &&
+                         val_eq_cstr_exc(co->consts[bx2], "TypeError"));
+                    if (pair_ok) {
+                        int32_t dest = (int32_t)(tip + 9);
+                        if (tip + 9 < co->code_len && cvm_decode_op(co->code[tip + 9]) == CVM_OP_JUMP) {
+                            dest = (int32_t)cvm_decode_argBx(co->code[tip + 9]);
+                        }
+                        e->target_ip = dest;
+                        e->target_stack_depth = best->target_stack_depth;
+                        e->check_type_error = 1;
+                    }
                 }
             }
         }
@@ -516,6 +583,21 @@ bool cvm_tier_a_check_attr_miss(CvmVM *vm, CvmCodeObject *co, uint32_t pc,
             }
         }
         cvm_decref(vm, attr_err_name);
+        if (ok && e->check_type_error) {
+            CvmValue type_err_name = cvm_string_new(vm, "TypeError", 9);
+            if (globals != NULL && cvm_dict_get(globals, type_err_name, &v)) {
+                if (v != cvm_from_obj(vm->type_type_error)) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                if (vm->builtins == NULL || !cvm_dict_get(vm->builtins, type_err_name, &v) ||
+                    v != cvm_from_obj(vm->type_type_error)) {
+                    ok = false;
+                }
+            }
+            cvm_decref(vm, type_err_name);
+        }
         if (!ok) {
             e->ver_valid = 0;
             return false;

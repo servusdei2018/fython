@@ -250,10 +250,6 @@ static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         cvm_set_exception(vm, "TypeError", "compile() requires at least 3 arguments");
         return CVM_UNBOUND;
     }
-    if (vm->go_compile == NULL) {
-        cvm_set_exception(vm, "RuntimeError", "compiler bridge not initialized");
-        return CVM_UNBOUND;
-    }
     int64_t flags = 0;
     if (argc >= 4) {
         cvm_val_as_i64(args[3], &flags);
@@ -264,6 +260,27 @@ static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
             cvm_val_as_i64(fv, &flags);
         }
         cvm_decref(vm, kf);
+    }
+    /* Fast path: PyCF_ONLY_AST (0x400) in mode="eval" on str source -> native C literal parser (0 CGO). */
+    if ((flags & 0x400) != 0 && (flags & ~0x8400LL) == 0) {
+        char mtmp[7];
+        const char *mp = NULL;
+        uint32_t ml = 0;
+        if (cvm_str_view(args[2], mtmp, &mp, &ml) && ml == 4 && memcmp(mp, "eval", 4) == 0) {
+            char stmp[7];
+            const char *sp = NULL;
+            uint32_t sl = 0;
+            if (cvm_str_view(args[0], stmp, &sp, &sl)) {
+                CvmValue ast_out = CVM_UNBOUND;
+                if (cvm_ast_try_parse_literal_eval(vm, sp, sl, &ast_out)) {
+                    return ast_out;
+                }
+            }
+        }
+    }
+    if (vm->go_compile == NULL) {
+        cvm_set_exception(vm, "RuntimeError", "compiler bridge not initialized");
+        return CVM_UNBOUND;
     }
     CvmValue out = CVM_UNBOUND;
     int rc = vm->go_compile(vm->vm_id, args[0], args[1], args[2], flags, &out);

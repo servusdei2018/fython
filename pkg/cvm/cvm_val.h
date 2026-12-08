@@ -284,7 +284,8 @@ typedef struct CvmTierAAttrEntry {
     uint32_t builtins_ver;
     uint8_t  checked;
     uint8_t  ver_valid;
-    uint8_t  pad[2];
+    uint8_t  check_type_error;   /* 1 when handler is `except (TypeError, AttributeError): pass` */
+    uint8_t  pad;
 } CvmTierAAttrEntry;
 
 /* Inline-cache kinds for attr_pic on CvmCodeObject */
@@ -296,17 +297,24 @@ typedef enum : uint8_t {
     CVM_IC_ATTR_MISS       = 4,
     CVM_IC_SLOT_TRANSITION = 5,
     CVM_IC_GLOBAL          = 6,
+    CVM_IC_MODULE_ATTR     = 7,
 } CvmICKind;
 
 /*
  * GUARDRAIL 3: cached_val, next_shape, and target_fn are BORROWED pointers
  * strictly guarded behind the 64-bit monotonic type_version check
- * (inst->type->type_version == pic->type_ver). Never decref them in cvm_code_dealloc.
+ * (inst->type->type_version == pic->type_ver) or module mod_id + dict_ver.
+ * Never decref them in cvm_code_dealloc.
  */
 typedef struct CvmAttrPICEntry {
     uint64_t  type_ver;
-    uint16_t  shape_id;
-    uint16_t  slot_idx;
+    union {
+        struct {
+            uint16_t shape_id;
+            uint16_t slot_idx;
+        };
+        uint32_t dict_ver;
+    };
     uint8_t   kind;
     uint8_t   pad[3];
     CvmValue  cached_val;
@@ -314,16 +322,18 @@ typedef struct CvmAttrPICEntry {
 } CvmAttrPICEntry;
 
 typedef enum : uint8_t {
-    CVM_METHOD_IC_NONE   = 0,
-    CVM_METHOD_IC_FUNC   = 1,
-    CVM_METHOD_IC_NATIVE = 2,
+    CVM_METHOD_IC_NONE          = 0,
+    CVM_METHOD_IC_FUNC          = 1,
+    CVM_METHOD_IC_BUILTIN_DESCR = 2,
+    CVM_METHOD_IC_MODULE_FN     = 3,
 } CvmMethodICKind;
 
 typedef struct CvmMethodPICEntry {
     uint64_t type_ver;
+    uint32_t dict_ver;
     uint16_t shape_id;
     uint8_t  kind;
-    uint8_t  pad[5];
+    uint8_t  pad;
     CvmValue target_fn;
 } CvmMethodPICEntry;
 
@@ -822,6 +832,7 @@ typedef struct CvmModule {
     CvmObjHeader hdr;
     CvmValue     name;
     CvmDict     *dict;
+    uint64_t     mod_id;
 } CvmModule;
 
 /* 10 slab size classes: 16, 32, 48, 64, 80, 96, 128, 160, 192, 256 B */
@@ -839,6 +850,8 @@ typedef struct CvmSlabChunk {
 
 typedef struct CvmSlabAlloc {
     void         *freelist[CVM_SLAB_NUM_CLASSES];
+    uint8_t      *bump_cur[CVM_SLAB_NUM_CLASSES];
+    uint8_t      *bump_end[CVM_SLAB_NUM_CLASSES];
     CvmSlabChunk *chunks;
     uint64_t      live_objects;
     uint64_t      live_bytes;
@@ -992,6 +1005,28 @@ struct CvmVM {
     CvmType           *type_placeholder;
     CvmValue           placeholder_singleton;
     CvmValue           lru_kwd_mark;
+    CvmValue           str___contains__;
+    /* Lazily initialized native _ast module & core type pointers (owned refs). */
+    CvmValue           ast_module;
+    CvmType           *type_ast_base;
+    CvmType           *type_ast_expression;
+    CvmType           *type_ast_constant;
+    CvmType           *type_ast_unaryop;
+    CvmType           *type_ast_uadd;
+    CvmType           *type_ast_usub;
+    CvmType           *type_ast_binop;
+    CvmType           *type_ast_add;
+    CvmType           *type_ast_sub;
+    CvmType           *type_ast_tuple;
+    CvmType           *type_ast_list;
+    CvmType           *type_ast_dict;
+    CvmType           *type_ast_set;
+    CvmType           *type_ast_load;
+    CvmValue           ast_load_singleton;
+    CvmValue           ast_uadd_singleton;
+    CvmValue           ast_usub_singleton;
+    CvmValue           ast_add_singleton;
+    CvmValue           ast_sub_singleton;
     CvmType           *type_tzinfo;
     CvmType           *type_timezone;
     CvmType           *type_timedelta;
@@ -1502,6 +1537,12 @@ CvmValue cvm_partial_call(CvmVM *vm, CvmPartial *p, const CvmValue *args, uint32
 CvmValue cvm_lru_cache_call(CvmVM *vm, CvmLRUCache *c, const CvmValue *args, uint32_t argc,
                             CvmDict *kwargs);
 void     cvm_lru_cache_detach_and_clear(CvmVM *vm, CvmLRUCache *c);
+
+/* Native _ast module & literal parser API (cvm_ast.c) */
+CvmValue cvm_ast_module_new(CvmVM *vm);
+int      cvm_ast_try_parse_literal_eval(CvmVM *vm, const char *src, uint32_t len, CvmValue *out_expr);
+CvmType *cvm_ast_get_type(CvmVM *vm, const char *name);
+void     cvm_ast_destroy(CvmVM *vm);
 
 /* VM lifecycle */
 void     cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke);

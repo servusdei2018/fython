@@ -598,20 +598,38 @@ CvmValue cvm_tuple_slice(CvmVM *vm, CvmTuple *a, CvmValue start_v, CvmValue stop
     return cvm_from_obj(res);
 }
 
-/* Fast lexicographical tuple compare with SMI/string fast path (bench_kernel.py k1 >= k2). */
+/* Fast lexicographical tuple compare with SMI/string/nested-tuple fast path. */
 int cvm_tuple_richcmp(CvmVM *vm, const CvmTuple *a, const CvmTuple *b, bool *err) {
     uint16_t la = a->hdr.aux, lb = b->hdr.aux;
     uint16_t minl = la < lb ? la : lb;
     for (uint16_t i = 0; i < minl; i++) {
         CvmValue xa = a->items[i];
         CvmValue xb = b->items[i];
-        if (xa == xb) continue;
+        if (xa == xb) {
+            if (!cvm_is_obj(xa) || cvm_as_obj(xa)->kind == CVM_OBJ_STRING) {
+                continue;
+            }
+            uint8_t k = cvm_as_obj(xa)->kind;
+            if (k != CVM_OBJ_FLOAT && k != CVM_OBJ_INSTANCE && k != CVM_OBJ_GO_PROXY) {
+                continue;
+            }
+        }
         if (CVM_LIKELY(cvm_is_smi(xa) && cvm_is_smi(xb))) {
             int64_t ia = cvm_as_smi(xa), ib = cvm_as_smi(xb);
             return (ia > ib) - (ia < ib);
         }
-        if (cvm_is_sstr(xa) && cvm_is_sstr(xb)) {
+        bool sa = cvm_is_sstr(xa) || (cvm_is_obj(xa) && cvm_as_obj(xa)->kind == CVM_OBJ_STRING);
+        bool sb = cvm_is_sstr(xb) || (cvm_is_obj(xb) && cvm_as_obj(xb)->kind == CVM_OBJ_STRING);
+        if (sa && sb) {
             int c = cvm_str_cmp(xa, xb);
+            if (c != 0) return c;
+            continue;
+        }
+        if (cvm_is_obj(xa) && cvm_is_obj(xb) &&
+            cvm_as_obj(xa)->kind == CVM_OBJ_TUPLE && cvm_as_obj(xb)->kind == CVM_OBJ_TUPLE) {
+            int c = cvm_tuple_richcmp(vm, (const CvmTuple *)cvm_as_obj(xa),
+                                      (const CvmTuple *)cvm_as_obj(xb), err);
+            if (*err) return 0;
             if (c != 0) return c;
             continue;
         }

@@ -428,3 +428,96 @@ RESULT = '\n'.join(lines)
 		t.Fatalf("functools mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
+
+func TestNativeAstLiteralEvalAndParseDifferential(t *testing.T) {
+	script := `
+import ast
+
+lines = []
+
+# 1. ast.literal_eval across all literal types and nested containers
+cases = [
+    "'linux'",
+    '"3.15"',
+    r"'a\nb\tc\\d\'e\"f\x41\u00e9\U0001f600'",
+    "r'raw\\nstring'",
+    "b'hello\\x00\\x7f'",
+    "'''triple\nquoted'''",
+    "'adj' 'acent'",
+    "0",
+    "42",
+    "-123_456",
+    "+99",
+    "0xff",
+    "0o77",
+    "0b101010",
+    "123456789012345678901234567890",
+    "3.14",
+    "-0.5e-2",
+    "True",
+    "False",
+    "None",
+    "()",
+    "(1,)",
+    "(1, 'x', None)",
+    "1, 2, 3",
+    "[]",
+    "[1, [2, -3], True]",
+    "{}",
+    "{'a': 1, 'b': [2, (3, 4)], 'c': {5, 6}}",
+    "{1, 2, 3}",
+]
+for src in cases:
+    val = ast.literal_eval(src)
+    if isinstance(val, set):
+        lines.append("set:" + repr(sorted(val)))
+    elif isinstance(val, dict) and 'c' in val and isinstance(val['c'], set):
+        d = dict(val)
+        d['c'] = sorted(d['c'])
+        lines.append(repr(d))
+    else:
+        lines.append(repr(val))
+
+# 2. SyntaxError on invalid syntax / trailing tokens
+for bad_syn in ["1 +", "'unterminated", "'a' trailing", "1 2", "[1, 2"]:
+    try:
+        ast.literal_eval(bad_syn)
+        lines.append("NO_SYN:" + bad_syn)
+    except SyntaxError:
+        lines.append("SyntaxError:" + bad_syn)
+
+# 3. ValueError on non-literal valid expressions (falls back to Go pyast -> C _ast)
+for bad_val in ["foo", "foo()", "[x for x in range(3)]", "1 * 2"]:
+    try:
+        ast.literal_eval(bad_val)
+        lines.append("NO_VAL:" + bad_val)
+    except ValueError:
+        lines.append("ValueError:" + bad_val)
+
+# 4. ast.parse & isinstance compatibility across Go-fallback AST nodes
+mod = ast.parse("def add(x, y):\n    return x + y\n")
+lines.append(str(isinstance(mod, ast.Module)))
+lines.append(str(isinstance(mod, ast.AST)))
+fn = mod.body[0]
+lines.append(str(isinstance(fn, ast.FunctionDef)))
+lines.append(fn.name)
+ret = fn.body[0]
+lines.append(str(isinstance(ret, ast.Return)))
+lines.append(str(isinstance(ret.value, ast.BinOp)))
+lines.append(str(isinstance(ret.value.op, ast.Add)))
+
+# 5. Direct Expression literal parse isinstance checks
+expr = ast.parse("{'k': [1, -2]}", mode="eval")
+lines.append(str(isinstance(expr, ast.Expression)))
+lines.append(str(isinstance(expr.body, ast.Dict)))
+lines.append(str(isinstance(expr.body.keys[0], ast.Constant)))
+lines.append(str(isinstance(expr.body.values[0], ast.List)))
+
+RESULT = '\n'.join(lines)
+`
+	want := runCPython(t, script+"\nprint(RESULT)")
+	got := runCVMResult(t, script)
+	if got != want {
+		t.Fatalf("ast differential mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}

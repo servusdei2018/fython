@@ -766,6 +766,64 @@ static void test_functools_partial_and_lru_cycles(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_native_ast_literal_parser(CvmVM *vm) {
+    CvmValue mod = cvm_ast_module_new(vm);
+    assert(cvm_is_obj(mod) && cvm_as_obj(mod)->kind == CVM_OBJ_MODULE);
+    cvm_decref(vm, mod);
+
+    const char *good[] = {
+        "'linux'",
+        "\"3.15\\n\\t\\x41\\u00e9\"",
+        "r'raw\\npath'",
+        "b'bytes\\x00\\x7f'",
+        "'hello ' 'world'",
+        "123_456",
+        "-42",
+        "+3.14e-2",
+        "0xff",
+        "0o77",
+        "0b1010",
+        "True",
+        "False",
+        "None",
+        "()",
+        "(1,)",
+        "(1, 2, [3, {'a': {4, 5}}])",
+        "1, 2",
+    };
+    const char *bail[] = {
+        "",
+        "foo",
+        "1 + 2",
+        "'a' trailing",
+        "1 2",
+        "[1, 2",
+        "1j",
+        "{1: 2, 3}",
+    };
+    /* Warm shape transitions on _ast types, then assert steady-state zero leaks. */
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t base_live = cvm_live_objects(vm);
+        for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+            CvmValue out = CVM_UNBOUND;
+            int ok = cvm_ast_try_parse_literal_eval(vm, good[i], (uint32_t)strlen(good[i]), &out);
+            assert(ok == 1);
+            assert(cvm_is_obj(out) && cvm_as_obj(out)->kind == CVM_OBJ_INSTANCE);
+            cvm_decref(vm, out);
+        }
+        for (size_t i = 0; i < sizeof(bail) / sizeof(bail[0]); i++) {
+            CvmValue out = CVM_UNBOUND;
+            int ok = cvm_ast_try_parse_literal_eval(vm, bail[i], (uint32_t)strlen(bail[i]), &out);
+            assert(ok == 0);
+            assert(out == CVM_UNBOUND);
+        }
+        cvm_gc_collect(vm);
+        if (pass == 1) {
+            assert(cvm_live_objects(vm) == base_live);
+        }
+    }
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -787,6 +845,7 @@ int main(void) {
     test_long_lived_growth_gate(&vm);
     test_throttled_gc_cycles(&vm);
     test_functools_partial_and_lru_cycles(&vm);
+    test_native_ast_literal_parser(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

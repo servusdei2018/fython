@@ -562,6 +562,9 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
         return cvm_proxy_contains(vm, (CvmGoProxy *)h, item, err);
     case CVM_OBJ_DICT: {
         CvmValue dummy = CVM_UNBOUND;
+        if (cvm_is_sstr(item) || (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_STRING)) {
+            return cvm_dict_get_str((CvmDict *)h, item, &dummy);
+        }
         return cvm_dict_get((CvmDict *)h, item, &dummy);
     }
     case CVM_OBJ_DICT_VIEW: {
@@ -590,15 +593,33 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
         return cvm_set_contains((const CvmSet *)h, item);
     case CVM_OBJ_LIST: {
         const CvmList *lst = (const CvmList *)h;
+        bool item_is_str = cvm_is_sstr(item) ||
+                           (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_STRING);
         for (uint32_t i = 0; i < lst->len; i++) {
-            if (cvm_val_equal(lst->items[i], item)) return true;
+            CvmValue cur = lst->items[i];
+            if (cur == item && (!cvm_is_obj(cur) || cvm_as_obj(cur)->kind != CVM_OBJ_FLOAT)) {
+                return true;
+            }
+            if (item_is_str && cvm_is_sstr(item) && cvm_is_sstr(cur)) {
+                continue;
+            }
+            if (cvm_val_equal(cur, item)) return true;
         }
         return false;
     }
     case CVM_OBJ_TUPLE: {
         const CvmTuple *t = (const CvmTuple *)h;
+        bool item_is_str = cvm_is_sstr(item) ||
+                           (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_STRING);
         for (uint16_t i = 0; i < t->hdr.aux; i++) {
-            if (cvm_val_equal(t->items[i], item)) return true;
+            CvmValue cur = t->items[i];
+            if (cur == item && (!cvm_is_obj(cur) || cvm_as_obj(cur)->kind != CVM_OBJ_FLOAT)) {
+                return true;
+            }
+            if (item_is_str && cvm_is_sstr(item) && cvm_is_sstr(cur)) {
+                continue;
+            }
+            if (cvm_val_equal(cur, item)) return true;
         }
         return false;
     }
@@ -630,9 +651,7 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
         }
         if (cvm_is_obj(container) && cvm_as_obj(container)->kind == CVM_OBJ_INSTANCE) {
             const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(container);
-            CvmValue kc = cvm_string_new(vm, "__contains__", 12);
-            CvmValue cf = cvm_type_lookup_mro(inst->type, kc);
-            cvm_decref(vm, kc);
+            CvmValue cf = cvm_type_lookup_mro(inst->type, vm->str___contains__);
             if (cf != CVM_UNBOUND) {
                 CvmValue cargs[2] = { container, item };
                 CvmValue cr = cvm_call_value(vm, cf, cargs, 2, NULL);

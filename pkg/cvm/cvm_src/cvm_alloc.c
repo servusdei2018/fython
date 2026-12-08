@@ -10,7 +10,8 @@ static const size_t kSlabSizes[CVM_SLAB_NUM_CLASSES] = {
     16, 32, 48, 64, 80, 96, 128, 160, 192, 256,
 };
 
-static const size_t kSlabChunkBytes = 65536;
+static const size_t kSlabChunkBytes = 131072; /* 128 KiB chunks with lazy 64-slot carving */
+static const size_t kSlabRefillSlots = 64;
 
 static uint8_t slab_class_for_size(size_t bytes) {
     if (bytes <= 16)  return 0;
@@ -40,26 +41,36 @@ void cvm_slab_destroy(CvmSlabAlloc *a) {
     a->chunks = NULL;
     for (int i = 0; i < CVM_SLAB_NUM_CLASSES; i++) {
         a->freelist[i] = NULL;
+        a->bump_cur[i] = NULL;
+        a->bump_end[i] = NULL;
     }
 }
 
 CVM_COLD_HELPER void *cvm_slab_refill_cls(CvmSlabAlloc *a, uint8_t cls) {
     size_t slot_size = kSlabSizes[cls];
-    void *mem = mmap(NULL, kSlabChunkBytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-        abort();
+    uint8_t *cur = a->bump_cur[cls];
+    uint8_t *end = a->bump_end[cls];
+    if (cur == NULL || (size_t)(end - cur) < slot_size) {
+        void *mem = mmap(NULL, kSlabChunkBytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
+            abort();
+        }
+        CvmSlabChunk *chunk = (CvmSlabChunk *)mem;
+        chunk->next = a->chunks;
+        chunk->bytes = kSlabChunkBytes;
+        a->chunks = chunk;
+
+        size_t offset = (sizeof(CvmSlabChunk) + 15U) & ~15U;
+        cur = (uint8_t *)mem + offset;
+        end = (uint8_t *)mem + kSlabChunkBytes;
+        a->bump_end[cls] = end;
     }
 
-    CvmSlabChunk *chunk = (CvmSlabChunk *)mem;
-    chunk->next = a->chunks;
-    chunk->bytes = kSlabChunkBytes;
-    a->chunks = chunk;
-
-    size_t offset = (sizeof(CvmSlabChunk) + 15U) & ~15U;
-    uint8_t *base = (uint8_t *)mem + offset;
-    size_t avail = kSlabChunkBytes - offset;
-    size_t count = avail / slot_size;
+    size_t avail_slots = (size_t)(end - cur) / slot_size;
+    size_t count = (avail_slots < kSlabRefillSlots) ? avail_slots : kSlabRefillSlots;
+    uint8_t *base = cur;
+    a->bump_cur[cls] = cur + count * slot_size;
 
     void *head = a->freelist[cls];
     for (size_t i = count - 1; i >= 1; i--) {

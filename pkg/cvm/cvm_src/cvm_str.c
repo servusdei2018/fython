@@ -1154,6 +1154,63 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
             }
         }
     }
+    /* Fast path: direct CvmGenerator -> StrBuf drain (e.g. Jinja2 "".join(root()))
+     * without cvm_get_iter / cvm_iter_next boxing. Unwraps str subclasses (e.g. Markup). */
+    if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_GEN) {
+        CvmGenerator *gen = (CvmGenerator *)cvm_as_obj(args[1]);
+        StrBuf sb;
+        sb_init(&sb, 512);
+        bool first = true;
+        for (;;) {
+            bool ex = false;
+            CvmValue item = cvm_gen_resume_dispatch(vm, gen, CVM_NONE, false, CVM_UNBOUND, &ex);
+            if (ex) break;
+            if (CVM_UNLIKELY(item == CVM_UNBOUND)) {
+                free(sb.data);
+                return CVM_UNBOUND;
+            }
+            if (cvm_is_sstr(item)) {
+                char ti[7];
+                uint8_t li = cvm_sstr_len(item);
+                cvm_sstr_bytes(item, ti);
+                if (!first && lsep > 0) sb_append(&sb, psep, lsep);
+                first = false;
+                if (li > 0) sb_append(&sb, ti, li);
+            } else if (cvm_is_obj(item)) {
+                CvmObjHeader *ih = cvm_as_obj(item);
+                if (ih->kind == CVM_OBJ_STRING) {
+                    const CvmString *ps = (const CvmString *)ih;
+                    if (!first && lsep > 0) sb_append(&sb, psep, lsep);
+                    first = false;
+                    if (ps->len > 0) sb_append(&sb, ps->data, ps->len);
+                } else if (ih->kind == CVM_OBJ_INSTANCE) {
+                    CvmValue bv = ((const CvmInstance *)ih)->base_val;
+                    char ti[7]; const char *pi = NULL; uint32_t li = 0;
+                    if (bv != CVM_UNBOUND && cvm_str_view(bv, ti, &pi, &li)) {
+                        if (!first && lsep > 0) sb_append(&sb, psep, lsep);
+                        first = false;
+                        if (li > 0) sb_append(&sb, pi, li);
+                    } else {
+                        cvm_decref(vm, item);
+                        free(sb.data);
+                        cvm_set_exception(vm, "TypeError", "sequence item: expected str instance");
+                        return CVM_UNBOUND;
+                    }
+                } else {
+                    cvm_decref(vm, item);
+                    free(sb.data);
+                    cvm_set_exception(vm, "TypeError", "sequence item: expected str instance");
+                    return CVM_UNBOUND;
+                }
+            } else {
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "sequence item: expected str instance");
+                return CVM_UNBOUND;
+            }
+            cvm_decref(vm, item);
+        }
+        return sb_finish(vm, &sb);
+    }
     CvmValue it = cvm_get_iter(vm, args[1]);
     if (it == CVM_UNBOUND) return CVM_UNBOUND;
     StrBuf sb;

@@ -175,4 +175,16 @@ static inline CvmValue cvm_instance_base_val(CvmValue v) {
     return CVM_UNBOUND;
 }
 
+static inline void cvm_tuple_set_item(CvmTuple *t, uint32_t idx, CvmValue val_owned) {
+    t->items[idx] = val_owned;
+}
+
+static inline void cvm_instance_set_slot_c(CvmVM *vm, CvmInstance *inst,
+                                           const char *name, uint32_t name_len,
+                                           CvmValue val) {
+    CvmValue k = cvm_string_new_ascii(vm, name, name_len);
+    cvm_instance_set_slot(vm, inst, k, val, NULL, NULL);
+    cvm_decref(vm, k);
+}
+
 #endif /* CVM_CGO_HELPERS_H */
