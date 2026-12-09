@@ -7,7 +7,7 @@
 #include <sys/mman.h>
 
 static const size_t kSlabSizes[CVM_SLAB_NUM_CLASSES] = {
-    16, 32, 48, 64, 80, 96, 128, 160, 192, 256,
+    16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512,
 };
 
 static const size_t kSlabChunkBytes = 131072; /* 128 KiB chunks with lazy 64-slot carving */
@@ -24,6 +24,9 @@ static uint8_t slab_class_for_size(size_t bytes) {
     if (bytes <= 160) return 7;
     if (bytes <= 192) return 8;
     if (bytes <= 256) return 9;
+    if (bytes <= 320) return 10;
+    if (bytes <= 384) return 11;
+    if (bytes <= 512) return 12;
     return CVM_CLS_MALLOC;
 }
 
@@ -46,7 +49,7 @@ void cvm_slab_destroy(CvmSlabAlloc *a) {
     }
 }
 
-CVM_COLD_HELPER void *cvm_slab_refill_cls(CvmSlabAlloc *a, uint8_t cls) {
+CVM_COLD_HELPER static void *slab_refill_raw(CvmSlabAlloc *a, uint8_t cls) {
     size_t slot_size = kSlabSizes[cls];
     uint8_t *cur = a->bump_cur[cls];
     uint8_t *end = a->bump_end[cls];
@@ -79,9 +82,48 @@ CVM_COLD_HELPER void *cvm_slab_refill_cls(CvmSlabAlloc *a, uint8_t cls) {
         head = slot;
     }
     a->freelist[cls] = head;
-    a->live_objects++;
-    a->live_bytes += slot_size;
     return base;
+}
+
+CVM_COLD_HELPER void *cvm_slab_refill_cls(CvmSlabAlloc *a, uint8_t cls) {
+    void *base = slab_refill_raw(a, cls);
+    a->live_objects++;
+    a->live_bytes += kSlabSizes[cls];
+    return base;
+}
+
+void *cvm_slab_alloc_buf(CvmVM *vm, size_t bytes, uint8_t *out_cls) {
+#ifdef CVM_ASAN_MALLOC
+    (void)vm;
+    *out_cls = CVM_SLAB_HEAP_CLS;
+    void *p = malloc(bytes > 0 ? bytes : 1U);
+    if (p == NULL) abort();
+    return p;
+#else
+    uint8_t cls = slab_class_for_size(bytes);
+    *out_cls = cls;
+    if (CVM_LIKELY(cls < CVM_SLAB_NUM_CLASSES)) {
+        void *p = vm->alloc.freelist[cls];
+        if (CVM_LIKELY(p != NULL)) {
+            vm->alloc.freelist[cls] = *(void **)p;
+            return p;
+        }
+        return slab_refill_raw(&vm->alloc, cls);
+    }
+    void *p = malloc(bytes > 0 ? bytes : 1U);
+    if (p == NULL) abort();
+    return p;
+#endif
+}
+
+void cvm_slab_free_buf(CvmVM *vm, void *ptr, uint8_t cls) {
+    if (ptr == NULL) return;
+    if (CVM_LIKELY(cls < CVM_SLAB_NUM_CLASSES)) {
+        *(void **)ptr = vm->alloc.freelist[cls];
+        vm->alloc.freelist[cls] = ptr;
+        return;
+    }
+    free(ptr);
 }
 
 void *cvm_raw_alloc(CvmSlabAlloc *a, size_t total_bytes, uint8_t *out_cls) {
@@ -148,7 +190,8 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_MEMORYVIEW:   return sizeof(CvmMemoryView);
     case CVM_OBJ_TUPLE:        return gc_pad + sizeof(CvmTuple) + (size_t)h->aux * sizeof(CvmValue);
     case CVM_OBJ_LIST:         return gc_pad + sizeof(CvmList);
-    case CVM_OBJ_DICT:         return gc_pad + sizeof(CvmDict);
+    case CVM_OBJ_DICT:
+        return gc_pad + (((h->flags & CVM_FLAG_DICT_INLINE_KEYS) != 0) ? sizeof(CvmSmallDict) : sizeof(CvmDict));
     case CVM_OBJ_DICT_VIEW:    return gc_pad + sizeof(CvmDictView);
     case CVM_OBJ_SET:
     case CVM_OBJ_FROZENSET:    return gc_pad + sizeof(CvmSet);
@@ -237,16 +280,90 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         CvmList *lst = (CvmList *)h;
         uint32_t n = lst->len;
         CvmValue *items = lst->items;
+        uint8_t bcls = cvm_list_buf_cls(lst);
+        lst->items = NULL;
+        lst->len = 0;
+        lst->cap = 0;
+        cvm_list_set_buf_cls(lst, CVM_SLAB_HEAP_CLS);
         for (uint32_t i = 0; i < n; i++) {
             CvmValue item = items[i];
             if (cvm_is_obj(item)) {
                 cvm_decref(vm, item);
             }
         }
-        free(items);
-        lst->items = NULL;
-        lst->len = 0;
-        lst->cap = 0;
+        if (items != NULL) {
+            if (CVM_LIKELY(bcls < CVM_SLAB_NUM_CLASSES)) {
+                *(void **)items = vm->alloc.freelist[bcls];
+                vm->alloc.freelist[bcls] = items;
+            } else {
+                free(items);
+            }
+        }
+        cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
+        return;
+    }
+    if (kind == CVM_OBJ_DICT) {
+        CvmDict *d = (CvmDict *)h;
+        if (CVM_LIKELY((h->flags & CVM_FLAG_DICT_INLINE_KEYS) != 0)) {
+            h->flags &= (uint8_t)~CVM_FLAG_DICT_INLINE_KEYS;
+            CvmDictKeys *dk = d->keys;
+            d->keys = NULL;
+            d->count = 0;
+            if (CVM_LIKELY(dk != NULL)) {
+                uint32_t n = dk->dk_nentries;
+                dk->dk_nentries = 0;
+                CvmDictKeyEntry *entries = dk->dk_entries;
+                for (uint32_t i = 0; i < n; i++) {
+                    CvmValue k = entries[i].key;
+                    CvmValue v = entries[i].val;
+                    entries[i].key = CVM_UNBOUND;
+                    entries[i].val = CVM_UNBOUND;
+                    if (cvm_is_obj(k)) cvm_decref(vm, k);
+                    if (cvm_is_obj(v)) cvm_decref(vm, v);
+                }
+            }
+            cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
+            return;
+        }
+        CvmValue *vals = d->values;
+        uint8_t vcls = (uint8_t)d->hdr.aux;
+        CvmDictKeys *dk = d->keys;
+        uint32_t n = (dk != NULL) ? dk->dk_nentries : 0U;
+        d->values = NULL;
+        d->hdr.aux = CVM_SLAB_HEAP_CLS;
+        d->keys = NULL;
+        d->count = 0;
+        if (vals != NULL) {
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue v = vals[i];
+                if (cvm_is_obj(v)) cvm_decref(vm, v);
+            }
+            if (CVM_LIKELY(vcls < CVM_SLAB_NUM_CLASSES)) {
+                *(void **)vals = vm->alloc.freelist[vcls];
+                vm->alloc.freelist[vcls] = vals;
+            } else {
+                free(vals);
+            }
+        }
+        if (dk != NULL && !dk->dk_inline && --dk->refcnt == 0) {
+            CvmDictKeyEntry *entries = dk->dk_entries;
+            bool shared = (dk->dk_is_shared != 0);
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = entries[i].key;
+                if (cvm_is_obj(k)) cvm_decref(vm, k);
+                if (!shared) {
+                    CvmValue v = entries[i].val;
+                    if (cvm_is_obj(v)) cvm_decref(vm, v);
+                }
+            }
+            uint8_t dk_cls = dk->dk_slab_cls;
+            if (CVM_LIKELY(dk_cls < CVM_SLAB_NUM_CLASSES)) {
+                *(void **)dk = vm->alloc.freelist[dk_cls];
+                vm->alloc.freelist[dk_cls] = dk;
+            } else {
+                free(dk);
+            }
+        }
         cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
         return;
     }
@@ -388,13 +505,17 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     }
     case CVM_OBJ_LIST: {
         CvmList *lst = (CvmList *)h;
-        for (uint32_t i = 0; i < lst->len; i++) {
-            cvm_decref(vm, lst->items[i]);
-        }
-        free(lst->items);
+        CvmValue *items = lst->items;
+        uint32_t n = lst->len;
+        uint8_t bcls = cvm_list_buf_cls(lst);
         lst->items = NULL;
         lst->len = 0;
         lst->cap = 0;
+        cvm_list_set_buf_cls(lst, CVM_SLAB_HEAP_CLS);
+        for (uint32_t i = 0; i < n; i++) {
+            cvm_decref(vm, items[i]);
+        }
+        cvm_slab_free_buf(vm, items, bcls);
         break;
     }
     case CVM_OBJ_DICT:
@@ -798,27 +919,75 @@ CvmList *cvm_list_new(CvmVM *vm, uint32_t cap) {
     gc->gc_next = NULL;
     gc->gc_prev_gen = 0;
     CvmList *lst = (CvmList *)cvm_gc_to_obj(gc);
-    cvm_hdr_init(&lst->hdr, CVM_OBJ_LIST, 0, cls, 0);
+    uint8_t bcls = CVM_SLAB_HEAP_CLS;
+    CvmValue *items = NULL;
+    if (cap > 0) {
+        size_t nbytes = (size_t)cap * sizeof(CvmValue);
+        if (cap <= 32U) {
+            items = (CvmValue *)cvm_slab_alloc_buf(vm, nbytes, &bcls);
+        } else {
+            items = (CvmValue *)malloc(nbytes);
+            if (items == NULL) abort();
+        }
+    }
+    cvm_hdr_init(&lst->hdr, CVM_OBJ_LIST, 0, cls, bcls);
     lst->len = 0;
     lst->cap = cap;
-    lst->items = (cap > 0) ? (CvmValue *)malloc((size_t)cap * sizeof(CvmValue)) : NULL;
-    if (cap > 0 && lst->items == NULL) {
-        abort();
-    }
+    lst->items = items;
     cvm_gc_track(vm, &lst->hdr);
     return lst;
 }
 
-void cvm_list_append(CvmVM *vm, CvmList *lst, CvmValue v) {
-    (void)vm;
-    if (lst->len == lst->cap) {
-        uint32_t new_cap = (lst->cap == 0) ? 4U : (lst->cap * 2U);
-        CvmValue *ni = (CvmValue *)realloc(lst->items, (size_t)new_cap * sizeof(CvmValue));
-        if (ni == NULL) {
-            abort();
-        }
+void cvm_list_grow(CvmVM *vm, CvmList *lst, uint32_t min_cap) {
+    if (min_cap <= lst->cap) return;
+    uint32_t new_cap = (lst->cap == 0) ? 4U : (lst->cap * 2U);
+    if (new_cap < min_cap) new_cap = min_cap;
+    uint8_t old_cls = cvm_list_buf_cls(lst);
+    size_t new_bytes = (size_t)new_cap * sizeof(CvmValue);
+    if (old_cls == CVM_SLAB_HEAP_CLS && new_cap > 32U) {
+        CvmValue *ni = (CvmValue *)realloc(lst->items, new_bytes);
+        if (ni == NULL) abort();
         lst->items = ni;
         lst->cap = new_cap;
+        return;
+    }
+    uint8_t new_cls = CVM_SLAB_HEAP_CLS;
+    CvmValue *ni = NULL;
+    if (new_cap <= 32U) {
+        ni = (CvmValue *)cvm_slab_alloc_buf(vm, new_bytes, &new_cls);
+    } else {
+        ni = (CvmValue *)malloc(new_bytes);
+        if (ni == NULL) abort();
+    }
+    if (lst->len > 0 && lst->items != NULL) {
+        memcpy(ni, lst->items, (size_t)lst->len * sizeof(CvmValue));
+    }
+    cvm_slab_free_buf(vm, lst->items, old_cls);
+    lst->items = ni;
+    lst->cap = new_cap;
+    cvm_list_set_buf_cls(lst, new_cls);
+}
+
+void cvm_list_clear(CvmVM *vm, CvmList *lst) {
+    if (lst == NULL) return;
+    CvmValue *items = lst->items;
+    uint32_t n = lst->len;
+    uint8_t bcls = cvm_list_buf_cls(lst);
+    lst->items = NULL;
+    lst->len = 0;
+    lst->cap = 0;
+    cvm_list_set_buf_cls(lst, CVM_SLAB_HEAP_CLS);
+    for (uint32_t i = 0; i < n; i++) {
+        if (cvm_is_obj(items[i])) {
+            cvm_decref(vm, items[i]);
+        }
+    }
+    cvm_slab_free_buf(vm, items, bcls);
+}
+
+void cvm_list_append(CvmVM *vm, CvmList *lst, CvmValue v) {
+    if (lst->len == lst->cap) {
+        cvm_list_grow(vm, lst, lst->len + 1U);
     }
     cvm_incref(v);
     lst->items[lst->len++] = v;

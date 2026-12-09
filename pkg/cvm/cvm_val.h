@@ -116,12 +116,15 @@ enum : uint8_t {
     CVM_FLAG_GC_UNREACHABLE = 1U << 1,
     CVM_FLAG_INTERNED       = 1U << 2,
     /* Bit 3: on CVM_OBJ_TUPLE, indicates the tuple owns references to heap objects;
-     * on CVM_OBJ_STRING, indicates a VM-side non-ASCII codepoint checkpoint entry exists. */
-    CVM_FLAG_HAS_OBJ_ITEMS  = 1U << 3,
-    CVM_FLAG_HAS_CP_INDEX   = 1U << 3,
+     * on CVM_OBJ_STRING, indicates a VM-side non-ASCII codepoint checkpoint entry exists;
+     * on CVM_OBJ_DICT, indicates d->keys points to the contiguous inline CvmDictKeys in CvmSmallDict. */
+    CVM_FLAG_HAS_OBJ_ITEMS     = 1U << 3,
+    CVM_FLAG_HAS_CP_INDEX      = 1U << 3,
+    CVM_FLAG_DICT_INLINE_KEYS  = 1U << 3,
     CVM_FLAG_MASK           = 0x0FU,
     CVM_CLS_SHIFT           = 4U,
     CVM_CLS_MALLOC          = 0x0FU,
+    CVM_SLAB_HEAP_CLS       = CVM_CLS_MALLOC,
 };
 
 /* Compact 8-byte object header. */
@@ -598,11 +601,21 @@ typedef struct CvmTuple {
 } CvmTuple;
 
 typedef struct CvmList {
-    CvmObjHeader hdr;
+    CvmObjHeader hdr; /* hdr.aux stores backing buffer slab class (CVM_SLAB_HEAP_CLS if heap/NULL) */
     uint32_t     len;
     uint32_t     cap;
     CvmValue    *items;
 } CvmList;
+
+static_assert(sizeof(CvmList) == 24, "CvmList must remain 24 bytes");
+
+static inline uint8_t cvm_list_buf_cls(const CvmList *lst) {
+    return (uint8_t)lst->hdr.aux;
+}
+
+static inline void cvm_list_set_buf_cls(CvmList *lst, uint8_t cls) {
+    lst->hdr.aux = (uint16_t)cls;
+}
 
 typedef struct CvmDictKeyEntry {
     uint32_t hash;
@@ -617,18 +630,32 @@ struct CvmDictKeys {
     uint32_t         dk_nentries;    /* used entries in dk_entries[] (insertion order) */
     uint32_t         dk_usable;      /* remaining usable slots before resize */
     uint32_t         dk_entries_cap; /* allocated capacity of dk_entries[] */
-    uint32_t         dk_is_shared;   /* 1 if created as shared split-table keys */
-    int32_t         *dk_indices;     /* -1 = empty, -2 = dummy, >= 0 = index into dk_entries */
+    uint8_t          dk_is_shared;   /* 1 if created as shared split-table keys */
+    uint8_t          dk_slab_cls;    /* slab class for standalone CvmDictKeys, or CVM_SLAB_HEAP_CLS */
+    uint8_t          dk_inline;      /* 1 if embedded inline inside CvmSmallDict */
+    uint8_t          dk_pad;
+    void            *dk_indices;     /* signed int8_t[] (size<=128), int16_t[] (<=32768), int32_t[] */
     CvmDictKeyEntry *dk_entries;
 };
 
 struct CvmDict {
-    CvmObjHeader hdr;
+    CvmObjHeader hdr; /* hdr.aux stores split-table values slab class (CVM_SLAB_HEAP_CLS if combined/heap) */
     uint32_t     count;
     uint32_t     version;
     CvmDictKeys *keys;
     CvmValue    *values; /* NULL = combined mode; non-NULL = split mode (CvmValue[keys->dk_nentries]) */
 };
+
+/* Fused inline small dict: CvmDict + contiguous 8-slot/5-entry CvmDictKeys in a single 256 B slab slot. */
+typedef struct CvmSmallDict {
+    CvmDict         base;
+    CvmDictKeys     inline_keys;
+    int8_t          inline_indices[8];
+    CvmDictKeyEntry inline_entries[5];
+} CvmSmallDict;
+
+static_assert(sizeof(CvmGCHead) + sizeof(CvmSmallDict) <= 256,
+              "CvmSmallDict with GC header must fit in 256-byte slab class");
 
 enum : uint16_t {
     CVM_DICT_VIEW_KEYS   = 0,
@@ -861,9 +888,9 @@ typedef struct CvmModule {
     uint64_t     mod_id;
 } CvmModule;
 
-/* 10 slab size classes: 16, 32, 48, 64, 80, 96, 128, 160, 192, 256 B */
+/* 13 slab size classes: 16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512 B */
 enum {
-    CVM_SLAB_NUM_CLASSES = 10,
+    CVM_SLAB_NUM_CLASSES = 13,
     CVM_GC_NUM_GENS      = 3,
     CVM_MAX_FRAMES       = 512,
     CVM_STACK_CAP        = 32768,
@@ -1237,6 +1264,8 @@ static inline void cvm_decref(CvmVM *vm, CvmValue v) {
 /* Object allocation & container operations */
 void     *cvm_raw_alloc(CvmSlabAlloc *a, size_t total_bytes, uint8_t *out_cls);
 void      cvm_raw_free(CvmSlabAlloc *a, void *ptr, uint8_t cls, size_t total_bytes);
+void     *cvm_slab_alloc_buf(CvmVM *vm, size_t bytes, uint8_t *out_cls);
+void      cvm_slab_free_buf(CvmVM *vm, void *ptr, uint8_t cls);
 
 CvmValue  cvm_int_from_i64(CvmVM *vm, int64_t n);
 bool      cvm_val_as_i64(CvmValue v, int64_t *out);
@@ -1259,10 +1288,12 @@ CvmTuple    *cvm_tuple_new(CvmVM *vm, uint16_t len);
 void         cvm_tuple_finalize_gc(CvmVM *vm, CvmTuple *t);
 bool         cvm_value_is_gc_leaf(CvmValue v);
 CvmList     *cvm_list_new(CvmVM *vm, uint32_t cap);
+void         cvm_list_grow(CvmVM *vm, CvmList *lst, uint32_t min_cap);
+void         cvm_list_clear(CvmVM *vm, CvmList *lst);
 void         cvm_list_append(CvmVM *vm, CvmList *lst, CvmValue v);
 
 /* PEP 412 Split-Table Dict & 32 B DictView API (cvm_dict.c) */
-CvmDictKeys *cvm_dict_keys_new(uint32_t min_size);
+CvmDictKeys *cvm_dict_keys_new(CvmVM *vm, uint32_t min_size);
 CvmDictKeys *cvm_dict_keys_new_split(CvmVM *vm, const CvmValue *keys, uint32_t n);
 void         cvm_dict_keys_incref(CvmDictKeys *dk);
 void         cvm_dict_keys_decref(CvmVM *vm, CvmDictKeys *dk);
@@ -1272,6 +1303,7 @@ void         cvm_dict_combine(CvmVM *vm, CvmDict *d);
 bool         cvm_dict_get(CvmDict *d, CvmValue key, CvmValue *out_val);
 bool         cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val);
 void         cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val);
+void         cvm_dict_set_str(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val);
 bool         cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key);
 void         cvm_dict_clear(CvmVM *vm, CvmDict *d);
 CvmDict     *cvm_dict_copy(CvmVM *vm, CvmDict *d);

@@ -21,23 +21,54 @@ static uint32_t dict_usable_for_size(uint32_t size) {
     return (size * 2U) / 3U;
 }
 
-CvmDictKeys *cvm_dict_keys_new(uint32_t min_size) {
+static inline size_t dk_ix_bytes(uint32_t size) {
+    if (size <= 128U) return (size_t)size;
+    if (size <= 32768U) return (size_t)size * 2U;
+    return (size_t)size * 4U;
+}
+
+static inline int32_t dk_get_index(const CvmDictKeys *dk, uint32_t i) {
+    if (CVM_LIKELY(dk->dk_size <= 128U)) {
+        return (int32_t)((const int8_t *)dk->dk_indices)[i];
+    }
+    if (dk->dk_size <= 32768U) {
+        return (int32_t)((const int16_t *)dk->dk_indices)[i];
+    }
+    return ((const int32_t *)dk->dk_indices)[i];
+}
+
+static inline void dk_set_index(CvmDictKeys *dk, uint32_t i, int32_t val) {
+    if (CVM_LIKELY(dk->dk_size <= 128U)) {
+        ((int8_t *)dk->dk_indices)[i] = (int8_t)val;
+    } else if (dk->dk_size <= 32768U) {
+        ((int16_t *)dk->dk_indices)[i] = (int16_t)val;
+    } else {
+        ((int32_t *)dk->dk_indices)[i] = val;
+    }
+}
+
+CvmDictKeys *cvm_dict_keys_new(CvmVM *vm, uint32_t min_size) {
     uint32_t size = dict_next_pow2(min_size);
     uint32_t usable = dict_usable_for_size(size);
-    CvmDictKeys *dk = (CvmDictKeys *)malloc(sizeof(CvmDictKeys));
-    if (dk == NULL) abort();
+    size_t ix_bytes = dk_ix_bytes(size);
+    /* size >= 8 is a power of 2, so ix_bytes is always a multiple of 8. */
+    size_t total = sizeof(CvmDictKeys) + ix_bytes + (size_t)usable * sizeof(CvmDictKeyEntry);
+    uint8_t cls = CVM_SLAB_HEAP_CLS;
+    CvmDictKeys *dk = (CvmDictKeys *)cvm_slab_alloc_buf(vm, total, &cls);
     dk->refcnt = 1;
     dk->dk_size = size;
     dk->dk_nentries = 0;
     dk->dk_usable = usable;
     dk->dk_entries_cap = usable;
     dk->dk_is_shared = 0;
-    dk->dk_indices = (int32_t *)malloc((size_t)size * sizeof(int32_t));
-    dk->dk_entries = (CvmDictKeyEntry *)malloc((size_t)usable * sizeof(CvmDictKeyEntry));
-    if (dk->dk_indices == NULL || dk->dk_entries == NULL) abort();
-    for (uint32_t i = 0; i < size; i++) {
-        dk->dk_indices[i] = DKIX_EMPTY;
-    }
+    dk->dk_slab_cls = cls;
+    dk->dk_inline = 0;
+    dk->dk_pad = 0;
+    uint8_t *base = (uint8_t *)(dk + 1);
+    dk->dk_indices = (void *)base;
+    dk->dk_entries = (CvmDictKeyEntry *)(base + ix_bytes);
+    /* 0xFF fills int8_t/int16_t/int32_t slots with -1 (DKIX_EMPTY). */
+    memset(dk->dk_indices, 0xFF, ix_bytes);
     return dk;
 }
 
@@ -62,10 +93,9 @@ static int32_t dk_lookup_index(const CvmDictKeys *dk, CvmValue key, uint32_t has
     uint32_t mask = dk->dk_size - 1U;
     uint32_t i = hash & mask;
     uint32_t perturb = hash;
-    const int32_t *indices = dk->dk_indices;
     const CvmDictKeyEntry *entries = dk->dk_entries;
     for (;;) {
-        int32_t ix = indices[i];
+        int32_t ix = dk_get_index(dk, i);
         if (ix == DKIX_EMPTY) {
             return DKIX_EMPTY;
         }
@@ -107,7 +137,7 @@ static uint32_t dk_find_empty_slot(const CvmDictKeys *dk, uint32_t hash) {
     uint32_t i = hash & mask;
     uint32_t perturb = hash;
     for (;;) {
-        if (dk->dk_indices[i] == DKIX_EMPTY) {
+        if (dk_get_index(dk, i) == DKIX_EMPTY) {
             return i;
         }
         perturb >>= 5;
@@ -116,9 +146,8 @@ static uint32_t dk_find_empty_slot(const CvmDictKeys *dk, uint32_t hash) {
 }
 
 CvmDictKeys *cvm_dict_keys_new_split(CvmVM *vm, const CvmValue *keys, uint32_t n) {
-    (void)vm;
     uint32_t min_size = (n * 3U) / 2U + 2U;
-    CvmDictKeys *dk = cvm_dict_keys_new(min_size);
+    CvmDictKeys *dk = cvm_dict_keys_new(vm, min_size);
     dk->dk_is_shared = 1;
     for (uint32_t idx = 0; idx < n; idx++) {
         CvmValue k = keys[idx];
@@ -132,7 +161,7 @@ CvmDictKeys *cvm_dict_keys_new_split(CvmVM *vm, const CvmValue *keys, uint32_t n
         uint32_t slot = dk_find_empty_slot(dk, h);
         uint32_t eidx = dk->dk_nentries++;
         dk->dk_usable--;
-        dk->dk_indices[slot] = (int32_t)eidx;
+        dk_set_index(dk, slot, (int32_t)eidx);
         cvm_incref(k);
         dk->dk_entries[eidx].hash = h;
         dk->dk_entries[eidx].pad = 0;
@@ -143,13 +172,13 @@ CvmDictKeys *cvm_dict_keys_new_split(CvmVM *vm, const CvmValue *keys, uint32_t n
 }
 
 void cvm_dict_keys_incref(CvmDictKeys *dk) {
-    if (dk != NULL) {
+    if (dk != NULL && !dk->dk_inline) {
         dk->refcnt++;
     }
 }
 
 void cvm_dict_keys_decref(CvmVM *vm, CvmDictKeys *dk) {
-    if (dk == NULL) return;
+    if (dk == NULL || dk->dk_inline) return;
     if (--dk->refcnt > 0) return;
     for (uint32_t i = 0; i < dk->dk_nentries; i++) {
         if (dk->dk_entries[i].key != CVM_UNBOUND) {
@@ -159,23 +188,50 @@ void cvm_dict_keys_decref(CvmVM *vm, CvmDictKeys *dk) {
             cvm_decref(vm, dk->dk_entries[i].val);
         }
     }
-    free(dk->dk_indices);
-    free(dk->dk_entries);
-    free(dk);
+    cvm_slab_free_buf(vm, dk, dk->dk_slab_cls);
 }
 
 CvmDict *cvm_dict_new(CvmVM *vm, uint32_t cap) {
+    if (CVM_LIKELY(cap <= 5U)) {
+        size_t total = sizeof(CvmGCHead) + sizeof(CvmSmallDict);
+        uint8_t cls = 0;
+        CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
+        gc->gc_next = NULL;
+        gc->gc_prev_gen = 0;
+        CvmSmallDict *sd = (CvmSmallDict *)cvm_gc_to_obj(gc);
+        CvmDict *d = &sd->base;
+        cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, CVM_FLAG_DICT_INLINE_KEYS, cls, CVM_SLAB_HEAP_CLS);
+        d->count = 0;
+        d->version = cvm_next_dict_version(vm);
+        CvmDictKeys *dk = &sd->inline_keys;
+        dk->refcnt = 1;
+        dk->dk_size = 8U;
+        dk->dk_nentries = 0;
+        dk->dk_usable = 5U;
+        dk->dk_entries_cap = 5U;
+        dk->dk_is_shared = 0;
+        dk->dk_slab_cls = CVM_SLAB_HEAP_CLS;
+        dk->dk_inline = 1;
+        dk->dk_pad = 0;
+        dk->dk_indices = (void *)sd->inline_indices;
+        dk->dk_entries = sd->inline_entries;
+        memset(sd->inline_indices, 0xFF, sizeof(sd->inline_indices));
+        d->keys = dk;
+        d->values = NULL;
+        cvm_gc_track(vm, &d->hdr);
+        return d;
+    }
     size_t total = sizeof(CvmGCHead) + sizeof(CvmDict);
     uint8_t cls = 0;
     CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
     gc->gc_next = NULL;
     gc->gc_prev_gen = 0;
     CvmDict *d = (CvmDict *)cvm_gc_to_obj(gc);
-    cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, 0, cls, 0);
+    cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, 0, cls, CVM_SLAB_HEAP_CLS);
     d->count = 0;
     d->version = cvm_next_dict_version(vm);
-    uint32_t min_size = (cap > 0) ? ((cap * 3U) / 2U + 1U) : 8U;
-    d->keys = cvm_dict_keys_new(min_size);
+    uint32_t min_size = (cap * 3U) / 2U + 1U;
+    d->keys = cvm_dict_keys_new(vm, min_size);
     d->values = NULL;
     cvm_gc_track(vm, &d->hdr);
     return d;
@@ -188,13 +244,13 @@ CvmDict *cvm_dict_new_split(CvmVM *vm, CvmDictKeys *keys, const CvmValue *vals) 
     gc->gc_next = NULL;
     gc->gc_prev_gen = 0;
     CvmDict *d = (CvmDict *)cvm_gc_to_obj(gc);
-    cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, 0, cls, 0);
+    uint32_t n = keys->dk_nentries;
+    uint8_t vcls = CVM_SLAB_HEAP_CLS;
+    d->values = (CvmValue *)cvm_slab_alloc_buf(vm, (size_t)(n > 0 ? n : 1U) * sizeof(CvmValue), &vcls);
+    cvm_hdr_init(&d->hdr, CVM_OBJ_DICT, 0, cls, vcls);
     d->version = cvm_next_dict_version(vm);
     d->keys = keys;
     cvm_dict_keys_incref(keys);
-    uint32_t n = keys->dk_nentries;
-    d->values = (CvmValue *)malloc((size_t)(n > 0 ? n : 1U) * sizeof(CvmValue));
-    if (d->values == NULL) abort();
     uint32_t live = 0;
     for (uint32_t i = 0; i < n; i++) {
         CvmValue v = (vals != NULL) ? vals[i] : CVM_UNBOUND;
@@ -211,7 +267,8 @@ CvmDict *cvm_dict_new_split(CvmVM *vm, CvmDictKeys *keys, const CvmValue *vals) 
 
 static void dict_resize_combined(CvmVM *vm, CvmDict *d, uint32_t min_size) {
     CvmDictKeys *old_dk = d->keys;
-    CvmDictKeys *new_dk = cvm_dict_keys_new(min_size);
+    bool was_inline = (d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0;
+    CvmDictKeys *new_dk = cvm_dict_keys_new(vm, min_size);
     if (old_dk != NULL) {
         for (uint32_t i = 0; i < old_dk->dk_nentries; i++) {
             CvmDictKeyEntry *ep = &old_dk->dk_entries[i];
@@ -219,14 +276,20 @@ static void dict_resize_combined(CvmVM *vm, CvmDict *d, uint32_t min_size) {
                 uint32_t slot = dk_find_empty_slot(new_dk, ep->hash);
                 uint32_t eidx = new_dk->dk_nentries++;
                 new_dk->dk_usable--;
-                new_dk->dk_indices[slot] = (int32_t)eidx;
+                dk_set_index(new_dk, slot, (int32_t)eidx);
                 new_dk->dk_entries[eidx] = *ep;
                 /* Transfer ownership of key & val from old_dk to new_dk */
                 ep->key = CVM_UNBOUND;
                 ep->val = CVM_UNBOUND;
             }
         }
-        cvm_dict_keys_decref(vm, old_dk);
+        if (was_inline) {
+            /* Clear inline flag while preserving hdr.size_cls (high 4 bits) for slab free. */
+            d->hdr.flags &= (uint8_t)~CVM_FLAG_DICT_INLINE_KEYS;
+            old_dk->dk_nentries = 0;
+        } else {
+            cvm_dict_keys_decref(vm, old_dk);
+        }
     }
     d->keys = new_dk;
 }
@@ -237,8 +300,9 @@ void cvm_dict_combine(CvmVM *vm, CvmDict *d) {
     }
     CvmDictKeys *old_dk = d->keys;
     CvmValue *old_vals = d->values;
+    uint8_t old_vcls = (uint8_t)d->hdr.aux;
     uint32_t min_size = (d->count * 3U) / 2U + 4U;
-    CvmDictKeys *new_dk = cvm_dict_keys_new(min_size);
+    CvmDictKeys *new_dk = cvm_dict_keys_new(vm, min_size);
 
     for (uint32_t i = 0; i < old_dk->dk_nentries; i++) {
         CvmValue v = old_vals[i];
@@ -248,7 +312,7 @@ void cvm_dict_combine(CvmVM *vm, CvmDict *d) {
             uint32_t slot = dk_find_empty_slot(new_dk, h);
             uint32_t eidx = new_dk->dk_nentries++;
             new_dk->dk_usable--;
-            new_dk->dk_indices[slot] = (int32_t)eidx;
+            dk_set_index(new_dk, slot, (int32_t)eidx);
             cvm_incref(k);
             new_dk->dk_entries[eidx].hash = h;
             new_dk->dk_entries[eidx].pad = 0;
@@ -256,9 +320,10 @@ void cvm_dict_combine(CvmVM *vm, CvmDict *d) {
             new_dk->dk_entries[eidx].val = v; /* steals ref from old_vals[i] */
         }
     }
-    free(old_vals);
     d->values = NULL;
+    d->hdr.aux = CVM_SLAB_HEAP_CLS;
     d->keys = new_dk;
+    cvm_slab_free_buf(vm, old_vals, old_vcls);
     cvm_dict_keys_decref(vm, old_dk);
 }
 
@@ -287,50 +352,90 @@ bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
     const CvmDictKeys *dk = d->keys;
     uint32_t mask = dk->dk_size - 1U;
     uint32_t i = h & mask;
-    const int32_t *indices = dk->dk_indices;
     const CvmDictKeyEntry *entries = dk->dk_entries;
+    const CvmValue *values = d->values;
 
-    /* Fast single-probe hit/empty check (handles >90% of lookups without loop setup). */
-    int32_t ix = indices[i];
-    if (CVM_LIKELY(ix >= 0)) {
-        const CvmDictKeyEntry *ep = &entries[ix];
-        CvmValue ek = ep->key;
-        if (CVM_LIKELY(ek == key)) {
-            CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
-            if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
-            *out_val = v;
-            return true;
-        }
-        if (ep->hash == h && ek != CVM_UNBOUND) {
-            if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING &&
-                cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
-                const CvmString *ks = (const CvmString *)cvm_as_obj(key);
-                const CvmString *es = (const CvmString *)cvm_as_obj(ek);
-                if (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0)) {
-                    CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
-                    if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
-                    *out_val = v;
-                    return true;
-                }
-            } else if (dict_key_equal(ek, key)) {
-                CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+    if (CVM_LIKELY(dk->dk_size <= 128U)) {
+        const int8_t *indices = (const int8_t *)dk->dk_indices;
+        int32_t ix = (int32_t)indices[i];
+        if (CVM_LIKELY(ix >= 0)) {
+            const CvmDictKeyEntry *ep = &entries[ix];
+            CvmValue ek = ep->key;
+            if (CVM_LIKELY(ek == key)) {
+                CvmValue v = (values != NULL) ? values[ix] : ep->val;
                 if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
                 *out_val = v;
                 return true;
             }
+            if (ep->hash == h && ek != CVM_UNBOUND) {
+                if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING &&
+                    cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
+                    const CvmString *ks = (const CvmString *)cvm_as_obj(key);
+                    const CvmString *es = (const CvmString *)cvm_as_obj(ek);
+                    if (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0)) {
+                        CvmValue v = (values != NULL) ? values[ix] : ep->val;
+                        if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
+                        *out_val = v;
+                        return true;
+                    }
+                } else if (dict_key_equal(ek, key)) {
+                    CvmValue v = (values != NULL) ? values[ix] : ep->val;
+                    if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
+                    *out_val = v;
+                    return true;
+                }
+            }
+        } else if (CVM_LIKELY(ix == DKIX_EMPTY)) {
+            return false;
         }
-    } else if (CVM_LIKELY(ix == DKIX_EMPTY)) {
-        return false;
+
+        uint32_t perturb = h;
+        const CvmString *ks = (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING)
+                                  ? (const CvmString *)cvm_as_obj(key)
+                                  : NULL;
+        for (;;) {
+            perturb >>= 5;
+            i = (i * 5U + perturb + 1U) & mask;
+            ix = (int32_t)indices[i];
+            if (ix == DKIX_EMPTY) {
+                return false;
+            }
+            if (ix >= 0) {
+                const CvmDictKeyEntry *ep = &entries[ix];
+                CvmValue ek = ep->key;
+                if (CVM_LIKELY(ek == key)) {
+                    CvmValue v = (values != NULL) ? values[ix] : ep->val;
+                    if (v == CVM_UNBOUND) return false;
+                    *out_val = v;
+                    return true;
+                }
+                if (ep->hash == h && ek != CVM_UNBOUND) {
+                    if (ks != NULL && cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
+                        const CvmString *es = (const CvmString *)cvm_as_obj(ek);
+                        if (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0)) {
+                            CvmValue v = (values != NULL) ? values[ix] : ep->val;
+                            if (v == CVM_UNBOUND) return false;
+                            *out_val = v;
+                            return true;
+                        }
+                    } else if (dict_key_equal(ek, key)) {
+                        CvmValue v = (values != NULL) ? values[ix] : ep->val;
+                        if (v == CVM_UNBOUND) return false;
+                        *out_val = v;
+                        return true;
+                    }
+                }
+            }
+        }
     }
 
+    /* Large table path (dk_size > 128) */
     uint32_t perturb = h;
     const CvmString *ks = (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING)
                               ? (const CvmString *)cvm_as_obj(key)
                               : NULL;
     for (;;) {
-        perturb >>= 5;
-        i = (i * 5U + perturb + 1U) & mask;
-        ix = indices[i];
+        int32_t ix = dk_get_index(dk, i);
         if (ix == DKIX_EMPTY) {
             return false;
         }
@@ -338,7 +443,7 @@ bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
             const CvmDictKeyEntry *ep = &entries[ix];
             CvmValue ek = ep->key;
             if (CVM_LIKELY(ek == key)) {
-                CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                CvmValue v = (values != NULL) ? values[ix] : ep->val;
                 if (v == CVM_UNBOUND) return false;
                 *out_val = v;
                 return true;
@@ -347,26 +452,128 @@ bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
                 if (ks != NULL && cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
                     const CvmString *es = (const CvmString *)cvm_as_obj(ek);
                     if (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0)) {
-                        CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                        CvmValue v = (values != NULL) ? values[ix] : ep->val;
                         if (v == CVM_UNBOUND) return false;
                         *out_val = v;
                         return true;
                     }
                 } else if (dict_key_equal(ek, key)) {
-                    CvmValue v = (d->values != NULL) ? d->values[ix] : ep->val;
+                    CvmValue v = (values != NULL) ? values[ix] : ep->val;
                     if (v == CVM_UNBOUND) return false;
                     *out_val = v;
                     return true;
                 }
             }
         }
+        perturb >>= 5;
+        i = (i * 5U + perturb + 1U) & mask;
+    }
+}
+
+void cvm_dict_set_str(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
+    if (CVM_UNLIKELY(d->keys == NULL)) {
+        d->keys = cvm_dict_keys_new(vm, 8);
+        d->values = NULL;
+        d->hdr.aux = CVM_SLAB_HEAP_CLS;
+    }
+    uint32_t h = dict_str_hash_fast(key);
+
+    if (CVM_UNLIKELY(d->values != NULL)) {
+        int32_t ix = dk_lookup_index(d->keys, key, h);
+        if (ix >= 0) {
+            CvmValue old = d->values[ix];
+            cvm_incref(val);
+            d->values[ix] = val;
+            if (old == CVM_UNBOUND) {
+                d->count++;
+            } else {
+                cvm_decref(vm, old);
+            }
+            d->version = cvm_next_dict_version(vm);
+            return;
+        }
+        cvm_dict_combine(vm, d);
+    }
+
+    CvmDictKeys *dk = d->keys;
+    uint32_t mask = dk->dk_size - 1U;
+    uint32_t i = h & mask;
+    uint32_t perturb = h;
+    int64_t first_dummy = -1;
+    const CvmString *ks = (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING)
+                              ? (const CvmString *)cvm_as_obj(key)
+                              : NULL;
+    for (;;) {
+        int32_t ix = dk_get_index(dk, i);
+        if (ix == DKIX_EMPTY) {
+            if (CVM_UNLIKELY(dk->dk_usable == 0)) {
+                uint32_t next_min = (d->count * 2U) + 2U;
+                if (next_min < dk->dk_size) next_min = dk->dk_size;
+                dict_resize_combined(vm, d, next_min);
+                dk = d->keys;
+                uint32_t slot = dk_find_empty_slot(dk, h);
+                uint32_t eidx = dk->dk_nentries++;
+                dk->dk_usable--;
+                dk_set_index(dk, slot, (int32_t)eidx);
+                cvm_incref(key);
+                cvm_incref(val);
+                dk->dk_entries[eidx].hash = h;
+                dk->dk_entries[eidx].pad = 0;
+                dk->dk_entries[eidx].key = key;
+                dk->dk_entries[eidx].val = val;
+                d->count++;
+                d->version = cvm_next_dict_version(vm);
+                return;
+            }
+            uint32_t dst_slot = (first_dummy >= 0) ? (uint32_t)first_dummy : i;
+            uint32_t eidx = dk->dk_nentries++;
+            dk->dk_usable--;
+            dk_set_index(dk, dst_slot, (int32_t)eidx);
+            cvm_incref(key);
+            cvm_incref(val);
+            dk->dk_entries[eidx].hash = h;
+            dk->dk_entries[eidx].pad = 0;
+            dk->dk_entries[eidx].key = key;
+            dk->dk_entries[eidx].val = val;
+            d->count++;
+            d->version = cvm_next_dict_version(vm);
+            return;
+        }
+        if (ix == DKIX_DUMMY) {
+            if (first_dummy < 0) first_dummy = (int64_t)i;
+        } else {
+            CvmDictKeyEntry *ep = &dk->dk_entries[ix];
+            CvmValue ek = ep->key;
+            bool match = (ek == key);
+            if (!match && ek != CVM_UNBOUND && ep->hash == h) {
+                if (ks != NULL && cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
+                    const CvmString *es = (const CvmString *)cvm_as_obj(ek);
+                    match = (es->len == ks->len && (ks->len == 0 || memcmp(es->data, ks->data, ks->len) == 0));
+                } else {
+                    match = dict_key_equal(ek, key);
+                }
+            }
+            if (match) {
+                CvmValue old = ep->val;
+                cvm_incref(val);
+                ep->val = val;
+                if (old != CVM_UNBOUND) {
+                    cvm_decref(vm, old);
+                }
+                d->version = cvm_next_dict_version(vm);
+                return;
+            }
+        }
+        perturb >>= 5;
+        i = (i * 5U + perturb + 1U) & mask;
     }
 }
 
 void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
     if (d->keys == NULL) {
-        d->keys = cvm_dict_keys_new(8);
+        d->keys = cvm_dict_keys_new(vm, 8);
         d->values = NULL;
+        d->hdr.aux = CVM_SLAB_HEAP_CLS;
     }
     uint32_t h = cvm_val_hash(key);
 
@@ -396,17 +603,17 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
     uint32_t perturb = h;
     int64_t first_dummy = -1;
     for (;;) {
-        int32_t ix = dk->dk_indices[i];
+        int32_t ix = dk_get_index(dk, i);
         if (ix == DKIX_EMPTY) {
             if (dk->dk_usable == 0) {
-                uint32_t next_min = (d->count * 3U) + 2U;
+                uint32_t next_min = (d->count * 2U) + 2U;
                 if (next_min < dk->dk_size) next_min = dk->dk_size;
                 dict_resize_combined(vm, d, next_min);
                 dk = d->keys;
                 uint32_t slot = dk_find_empty_slot(dk, h);
                 uint32_t eidx = dk->dk_nentries++;
                 dk->dk_usable--;
-                dk->dk_indices[slot] = (int32_t)eidx;
+                dk_set_index(dk, slot, (int32_t)eidx);
                 cvm_incref(key);
                 cvm_incref(val);
                 dk->dk_entries[eidx].hash = h;
@@ -420,7 +627,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
             uint32_t dst_slot = (first_dummy >= 0) ? (uint32_t)first_dummy : i;
             uint32_t eidx = dk->dk_nentries++;
             dk->dk_usable--;
-            dk->dk_indices[dst_slot] = (int32_t)eidx;
+            dk_set_index(dk, dst_slot, (int32_t)eidx);
             cvm_incref(key);
             cvm_incref(val);
             dk->dk_entries[eidx].hash = h;
@@ -435,7 +642,8 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
             if (first_dummy < 0) first_dummy = (int64_t)i;
         } else {
             CvmDictKeyEntry *ep = &dk->dk_entries[ix];
-            if (ep->key != CVM_UNBOUND && ep->hash == h && dict_key_equal(ep->key, key)) {
+            if (CVM_LIKELY(ep->key == key) ||
+                (ep->key != CVM_UNBOUND && ep->hash == h && dict_key_equal(ep->key, key))) {
                 CvmValue old = ep->val;
                 cvm_incref(val);
                 ep->val = val;
@@ -471,7 +679,7 @@ bool cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key) {
     uint32_t i = h & mask;
     uint32_t perturb = h;
     for (;;) {
-        int32_t ix = dk->dk_indices[i];
+        int32_t ix = dk_get_index(dk, i);
         if (ix == DKIX_EMPTY) {
             return false;
         }
@@ -482,7 +690,7 @@ bool cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key) {
                 CvmValue ov = ep->val;
                 ep->key = CVM_UNBOUND;
                 ep->val = CVM_UNBOUND;
-                dk->dk_indices[i] = DKIX_DUMMY;
+                dk_set_index(dk, i, DKIX_DUMMY);
                 d->count--;
                 d->version = cvm_next_dict_version(vm);
                 cvm_decref(vm, ok);
@@ -499,21 +707,49 @@ bool cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key) {
 
 void cvm_dict_clear(CvmVM *vm, CvmDict *d) {
     if (d == NULL) return;
-    if (d->values != NULL && d->keys != NULL) {
-        uint32_t n = d->keys->dk_nentries;
-        CvmValue *vals = d->values;
-        d->values = NULL;
-        for (uint32_t i = 0; i < n; i++) {
+    if ((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0 && d->keys != NULL) {
+        CvmDictKeys *dk = d->keys;
+        CvmValue old_kv[10];
+        uint32_t old_n = 0;
+        uint32_t n = dk->dk_nentries;
+        for (uint32_t i = 0; i < n && i < 5U; i++) {
+            CvmDictKeyEntry *ep = &dk->dk_entries[i];
+            if (ep->key != CVM_UNBOUND) {
+                old_kv[old_n++] = ep->key;
+                ep->key = CVM_UNBOUND;
+            }
+            if (ep->val != CVM_UNBOUND) {
+                old_kv[old_n++] = ep->val;
+                ep->val = CVM_UNBOUND;
+            }
+        }
+        d->count = 0;
+        d->version = cvm_next_dict_version(vm);
+        dk->dk_nentries = 0;
+        dk->dk_usable = 5U;
+        memset(dk->dk_indices, 0xFF, 8U);
+        for (uint32_t i = 0; i < old_n; i++) {
+            cvm_decref(vm, old_kv[i]);
+        }
+        return;
+    }
+    CvmValue *vals = d->values;
+    uint8_t vcls = (uint8_t)d->hdr.aux;
+    CvmDictKeys *old_dk = d->keys;
+    uint32_t old_n = (old_dk != NULL) ? old_dk->dk_nentries : 0U;
+    d->values = NULL;
+    d->hdr.aux = CVM_SLAB_HEAP_CLS;
+    d->keys = cvm_dict_keys_new(vm, 8);
+    d->count = 0;
+    d->version = cvm_next_dict_version(vm);
+    if (vals != NULL) {
+        for (uint32_t i = 0; i < old_n; i++) {
             if (vals[i] != CVM_UNBOUND) {
                 cvm_decref(vm, vals[i]);
             }
         }
-        free(vals);
+        cvm_slab_free_buf(vm, vals, vcls);
     }
-    CvmDictKeys *old_dk = d->keys;
-    d->keys = cvm_dict_keys_new(8);
-    d->count = 0;
-    d->version = cvm_next_dict_version(vm);
     if (old_dk != NULL) {
         cvm_dict_keys_decref(vm, old_dk);
     }
@@ -523,7 +759,7 @@ CvmDict *cvm_dict_copy(CvmVM *vm, CvmDict *d) {
     if (d->values != NULL && d->keys != NULL) {
         return cvm_dict_new_split(vm, d->keys, d->values);
     }
-    CvmDict *cp = cvm_dict_new(vm, d->count > 4 ? d->count : 4);
+    CvmDict *cp = cvm_dict_new(vm, d->count);
     if (d->keys != NULL) {
         for (uint32_t i = 0; i < d->keys->dk_nentries; i++) {
             CvmDictKeyEntry *ep = &d->keys->dk_entries[i];
@@ -551,23 +787,41 @@ bool cvm_dict_equal(CvmDict *a, CvmDict *b) {
 }
 
 void cvm_dict_dealloc(CvmVM *vm, CvmDict *d) {
-    if (d->values != NULL && d->keys != NULL) {
-        uint32_t n = d->keys->dk_nentries;
-        CvmValue *vals = d->values;
-        d->values = NULL;
+    if ((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0) {
+        d->hdr.flags &= (uint8_t)~CVM_FLAG_DICT_INLINE_KEYS;
+        CvmDictKeys *dk = d->keys;
+        d->keys = NULL;
+        d->count = 0;
+        if (dk != NULL) {
+            uint32_t n = dk->dk_nentries;
+            dk->dk_nentries = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = dk->dk_entries[i].key;
+                CvmValue v = dk->dk_entries[i].val;
+                dk->dk_entries[i].key = CVM_UNBOUND;
+                dk->dk_entries[i].val = CVM_UNBOUND;
+                if (k != CVM_UNBOUND) cvm_decref(vm, k);
+                if (v != CVM_UNBOUND) cvm_decref(vm, v);
+            }
+        }
+        return;
+    }
+    CvmValue *vals = d->values;
+    uint8_t vcls = (uint8_t)d->hdr.aux;
+    CvmDictKeys *dk = d->keys;
+    uint32_t n = (dk != NULL) ? dk->dk_nentries : 0U;
+    d->values = NULL;
+    d->hdr.aux = CVM_SLAB_HEAP_CLS;
+    d->keys = NULL;
+    d->count = 0;
+    if (vals != NULL) {
         for (uint32_t i = 0; i < n; i++) {
             if (vals[i] != CVM_UNBOUND) {
                 cvm_decref(vm, vals[i]);
             }
         }
-        free(vals);
-    } else if (d->values != NULL) {
-        free(d->values);
-        d->values = NULL;
+        cvm_slab_free_buf(vm, vals, vcls);
     }
-    CvmDictKeys *dk = d->keys;
-    d->keys = NULL;
-    d->count = 0;
     if (dk != NULL) {
         cvm_dict_keys_decref(vm, dk);
     }
@@ -644,8 +898,12 @@ static CvmValue dict_m_get(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         cvm_set_exception(vm, "TypeError", "dict.get expected 1 or 2 arguments");
         return CVM_UNBOUND;
     }
+    CvmValue key = args[1];
     CvmValue out = CVM_UNBOUND;
-    if (cvm_dict_get(d, args[1], &out)) {
+    bool found = (cvm_is_sstr(key) || (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING))
+                     ? cvm_dict_get_str(d, key, &out)
+                     : cvm_dict_get(d, key, &out);
+    if (found) {
         cvm_incref(out);
         return out;
     }

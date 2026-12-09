@@ -35,16 +35,9 @@ static inline void cvm_tuple_put_steal(CvmTuple *t, uint16_t idx, CvmValue v) {
 }
 
 static inline void cvm_list_clear_and_resize(CvmVM *vm, CvmList *lst, uint32_t new_len) {
-    for (uint32_t i = 0; i < lst->len; i++) {
-        cvm_decref(vm, lst->items[i]);
-    }
-    lst->len = 0;
+    cvm_list_clear(vm, lst);
     if (new_len > lst->cap) {
-        uint32_t nc = new_len;
-        CvmValue *ni = (CvmValue *)realloc(lst->items, (size_t)nc * sizeof(CvmValue));
-        if (!ni) abort();
-        lst->items = ni;
-        lst->cap = nc;
+        cvm_list_grow(vm, lst, new_len);
     }
 }
 

@@ -1727,10 +1727,7 @@ CVM_COLD_HELPER static bool cvm_store_subscr_slow(CvmVM *vm, CvmValue val, CvmVa
                     if (new_len > lst->cap) {
                         uint32_t ncap = (new_len > lst->cap * 2U) ? new_len : (lst->cap * 2U);
                         if (ncap < 8U) ncap = 8U;
-                        CvmValue *ni = (CvmValue *)realloc(lst->items, (size_t)ncap * sizeof(CvmValue));
-                        if (!ni) abort();
-                        lst->items = ni;
-                        lst->cap = ncap;
+                        cvm_list_grow(vm, lst, ncap);
                     }
                     if (tail_len > 0) {
                         memmove(lst->items + start + repl->len, lst->items + start + slicelen,
@@ -1927,7 +1924,7 @@ CVM_COLD_HELPER static bool cvm_store_name_slow(CvmVM *vm, CvmValue *sp, CvmValu
         cvm_decref(vm, val);
         return true;
     }
-    cvm_dict_set(vm, vm->globals, name, val);
+    cvm_dict_set_str(vm, vm->globals, name, val);
     cvm_decref(vm, val);
     return true;
 }
@@ -1951,11 +1948,15 @@ CVM_COLD_HELPER static CvmValue cvm_build_list_helper(CvmVM *vm, CvmValue *base,
 }
 
 CVM_COLD_HELPER static CvmValue cvm_build_map_helper(CvmVM *vm, CvmValue *base, uint16_t pairs) {
-    CvmDict *d = cvm_dict_new(vm, pairs * 2U + 4U);
+    CvmDict *d = cvm_dict_new(vm, pairs);
     for (uint16_t i = 0; i < pairs; i++) {
         CvmValue k = base[i * 2U];
         CvmValue v = base[i * 2U + 1U];
-        cvm_dict_set(vm, d, k, v);
+        if (CVM_LIKELY(cvm_is_sstr(k) || (cvm_is_obj(k) && cvm_as_obj(k)->kind == CVM_OBJ_STRING))) {
+            cvm_dict_set_str(vm, d, k, v);
+        } else {
+            cvm_dict_set(vm, d, k, v);
+        }
         cvm_decref(vm, k);
         cvm_decref(vm, v);
     }
@@ -1988,13 +1989,18 @@ CVM_COLD_HELPER static CvmValue cvm_build_const_key_map_helper(CvmVM *vm, const 
                 }
             }
         }
-        d = cvm_dict_new(vm, n * 2U + 4U);
+        d = cvm_dict_new(vm, n);
         for (uint16_t i = 0; i < n && i < kt->hdr.aux; i++) {
-            cvm_dict_set(vm, d, kt->items[i], vals[i]);
+            CvmValue k = kt->items[i];
+            if (CVM_LIKELY(cvm_is_sstr(k) || (cvm_is_obj(k) && cvm_as_obj(k)->kind == CVM_OBJ_STRING))) {
+                cvm_dict_set_str(vm, d, k, vals[i]);
+            } else {
+                cvm_dict_set(vm, d, k, vals[i]);
+            }
             cvm_decref(vm, vals[i]);
         }
     } else {
-        d = cvm_dict_new(vm, n * 2U + 4U);
+        d = cvm_dict_new(vm, n);
     }
     cvm_decref(vm, keys_tup);
     return cvm_from_obj(d);

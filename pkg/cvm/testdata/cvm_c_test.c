@@ -1053,6 +1053,152 @@ static void test_immortal_singletons_and_const_leaves(CvmVM *vm) {
     cvm_decref(vm, s);
 }
 
+static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
+    /* 1. Fused CvmSmallDict lifecycle: create -> inline lookup -> clear -> re-insert -> copy -> grow -> cycle GC */
+    CvmDict *d = cvm_dict_new(vm, 0);
+    assert((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0);
+    uint8_t orig_cls = cvm_hdr_size_cls(&d->hdr);
+    assert(orig_cls < CVM_SLAB_NUM_CLASSES);
+    assert(d->keys == &((CvmSmallDict *)d)->inline_keys);
+    assert(d->keys->dk_inline == 1);
+
+    CvmValue k1 = cvm_string_new(vm, "alpha", 5);
+    CvmValue k2 = cvm_string_new(vm, "beta_long_key", 13);
+    CvmValue k3 = cvm_string_new(vm, "gamma", 5);
+    CvmValue k4 = cvm_string_new(vm, "delta_long_key", 14);
+    CvmValue k5 = cvm_string_new(vm, "eps", 3);
+    cvm_dict_set_str(vm, d, k1, cvm_from_smi(10));
+    cvm_dict_set_str(vm, d, k2, cvm_from_smi(20));
+    cvm_dict_set_str(vm, d, k3, cvm_from_smi(30));
+    cvm_dict_set_str(vm, d, k4, cvm_from_smi(40));
+    cvm_dict_set_str(vm, d, k5, cvm_from_smi(50));
+    assert(d->count == 5);
+    assert((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0);
+
+    CvmValue out = CVM_UNBOUND;
+    assert(cvm_dict_get_str(d, k2, &out) && cvm_as_smi(out) == 20);
+    CvmValue k2_dup = cvm_string_new(vm, "beta_long_key", 13);
+    assert(cvm_dict_get_str(d, k2_dup, &out) && cvm_as_smi(out) == 20);
+    cvm_decref(vm, k2_dup);
+    CvmValue kmiss = cvm_string_new(vm, "missing_key", 11);
+    assert(!cvm_dict_get_str(d, kmiss, &out));
+    cvm_decref(vm, kmiss);
+
+    /* Inline clear() stays inline with zero realloc/free */
+    cvm_dict_clear(vm, d);
+    assert(d->count == 0);
+    assert((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0);
+    assert(d->keys == &((CvmSmallDict *)d)->inline_keys);
+    assert(!cvm_dict_get_str(d, k1, &out));
+
+    /* Re-insert & copy: copy must have independent inline keys */
+    cvm_dict_set_str(vm, d, k1, cvm_from_smi(101));
+    cvm_dict_set_str(vm, d, k2, cvm_from_smi(202));
+    CvmDict *cp = cvm_dict_copy(vm, d);
+    assert((cp->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0);
+    assert(cp->keys != d->keys);
+    assert(cvm_dict_get_str(cp, k1, &out) && cvm_as_smi(out) == 101);
+    assert(cvm_dict_get_str(cp, k2, &out) && cvm_as_smi(out) == 202);
+    cvm_decref(vm, cvm_from_obj(cp));
+
+    /* Grow past 5 entries -> clears CVM_FLAG_DICT_INLINE_KEYS, preserves hdr.size_cls */
+    cvm_dict_set_str(vm, d, k3, cvm_from_smi(303));
+    cvm_dict_set_str(vm, d, k4, cvm_from_smi(404));
+    cvm_dict_set_str(vm, d, k5, cvm_from_smi(505));
+    CvmValue k6 = cvm_string_new(vm, "zeta_long_key", 13);
+    cvm_dict_set_str(vm, d, k6, cvm_from_smi(606));
+    assert(d->count == 6);
+    assert((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) == 0);
+    assert(cvm_hdr_size_cls(&d->hdr) == orig_cls);
+    assert(d->keys->dk_inline == 0);
+    assert(d->keys->dk_slab_cls < CVM_SLAB_NUM_CLASSES);
+    assert(cvm_dict_get_str(d, k6, &out) && cvm_as_smi(out) == 606);
+
+    /* Grow past 128 slots to exercise signed int16_t compact index reads */
+    for (int i = 0; i < 150; i++) {
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "key_large_%d", i);
+        CvmValue ks = cvm_string_new(vm, buf, (uint32_t)n);
+        cvm_dict_set_str(vm, d, ks, cvm_from_smi(i));
+        cvm_decref(vm, ks);
+    }
+    assert(d->keys->dk_size >= 256U);
+    CvmValue probe = cvm_string_new(vm, "key_large_149", 13);
+    assert(cvm_dict_get_str(d, probe, &out) && cvm_as_smi(out) == 149);
+    cvm_decref(vm, probe);
+    cvm_dict_clear(vm, d);
+    assert(d->count == 0);
+    cvm_dict_set_str(vm, d, k1, cvm_from_smi(7));
+    assert(cvm_dict_get_str(d, k1, &out) && cvm_as_smi(out) == 7);
+
+    cvm_decref(vm, k1);
+    cvm_decref(vm, k2);
+    cvm_decref(vm, k3);
+    cvm_decref(vm, k4);
+    cvm_decref(vm, k5);
+    cvm_decref(vm, k6);
+    cvm_decref(vm, cvm_from_obj(d));
+
+    /* 2. Cycle GC teardown on an inline small dict */
+    CvmDict *cyc = cvm_dict_new(vm, 0);
+    assert((cyc->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0);
+    CvmValue kself = cvm_string_new(vm, "self", 4);
+    cvm_dict_set_str(vm, cyc, kself, cvm_from_obj(cyc));
+    cvm_decref(vm, kself);
+    cvm_decref(vm, cvm_from_obj(cyc));
+    assert(cvm_gc_collect(vm) >= 1);
+
+    /* 3. Split-table dict with slab-backed d->values -> combine -> dealloc */
+    CvmValue skeys[3] = {
+        cvm_string_new(vm, "type", 4),
+        cvm_string_new(vm, "method", 6),
+        cvm_string_new(vm, "path_info", 9),
+    };
+    CvmValue svals[3] = {
+        cvm_string_new(vm, "http", 4),
+        cvm_string_new(vm, "GET", 3),
+        cvm_string_new(vm, "/index", 6),
+    };
+    CvmDictKeys *sdk = cvm_dict_keys_new_split(vm, skeys, 3);
+    assert(sdk != NULL && sdk->dk_slab_cls < CVM_SLAB_NUM_CLASSES);
+    CvmDict *sd = cvm_dict_new_split(vm, sdk, svals);
+    assert((uint8_t)sd->hdr.aux < CVM_SLAB_NUM_CLASSES);
+    assert(cvm_dict_get_str(sd, skeys[2], &out) && cvm_val_equal(out, svals[2]));
+    CvmValue extra_k = cvm_string_new(vm, "extra_key", 9);
+    cvm_dict_set_str(vm, sd, extra_k, cvm_from_smi(99));
+    assert(sd->values == NULL && (uint8_t)sd->hdr.aux == CVM_SLAB_HEAP_CLS);
+    assert(cvm_dict_get_str(sd, extra_k, &out) && cvm_as_smi(out) == 99);
+    cvm_decref(vm, extra_k);
+    cvm_decref(vm, cvm_from_obj(sd));
+    cvm_dict_keys_decref(vm, sdk);
+    for (int i = 0; i < 3; i++) {
+        cvm_decref(vm, skeys[i]);
+        cvm_decref(vm, svals[i]);
+    }
+
+    /* 4. Slab-backed CvmList: create -> grow within slab -> grow to heap -> clear -> cycle GC */
+    CvmList *lst = cvm_list_new(vm, 4);
+    assert(cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+    for (int i = 0; i < 16; i++) {
+        cvm_list_append(vm, lst, cvm_from_smi(i));
+    }
+    assert(lst->len == 16 && lst->cap <= 32 && cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+    for (int i = 16; i < 40; i++) {
+        cvm_list_append(vm, lst, cvm_from_smi(i));
+    }
+    assert(lst->len == 40 && lst->cap >= 40 && cvm_list_buf_cls(lst) == CVM_SLAB_HEAP_CLS);
+    for (int i = 0; i < 40; i++) {
+        assert(cvm_as_smi(lst->items[i]) == i);
+    }
+    cvm_list_clear(vm, lst);
+    assert(lst->len == 0 && lst->cap == 0 && lst->items == NULL);
+    cvm_list_append(vm, lst, cvm_from_smi(123));
+    assert(lst->len == 1 && cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+    cvm_list_append(vm, lst, cvm_from_obj(lst)); /* self cycle */
+    cvm_decref(vm, cvm_from_obj(lst));
+    assert(cvm_gc_collect(vm) >= 1);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1078,6 +1224,7 @@ int main(void) {
     test_peephole_fusion_boundaries(&vm);
     test_quickening_property_and_builtin_deopt(&vm);
     test_immortal_singletons_and_const_leaves(&vm);
+    test_fused_small_dict_and_slab_list(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

@@ -378,13 +378,15 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmList *lst = (CvmList *)h;
         CvmValue *items = lst->items;
         uint32_t len = lst->len;
+        uint8_t bcls = cvm_list_buf_cls(lst);
         lst->items = NULL;
         lst->len = 0;
         lst->cap = 0;
+        cvm_list_set_buf_cls(lst, CVM_SLAB_HEAP_CLS);
         for (uint32_t i = 0; i < len; i++) {
             cvm_decref(vm, items[i]);
         }
-        free(items);
+        cvm_slab_free_buf(vm, items, bcls);
         break;
     }
     case CVM_OBJ_DICT: {

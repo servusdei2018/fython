@@ -387,11 +387,7 @@ static CvmValue list_m_insert(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     if (idx > (int64_t)lst->len) idx = (int64_t)lst->len;
 
     if (lst->len == lst->cap) {
-        uint32_t new_cap = (lst->cap == 0) ? 4U : (lst->cap * 2U);
-        CvmValue *ni = (CvmValue *)realloc(lst->items, (size_t)new_cap * sizeof(CvmValue));
-        if (!ni) abort();
-        lst->items = ni;
-        lst->cap = new_cap;
+        cvm_list_grow(vm, lst, lst->len + 1U);
     }
     for (uint32_t i = lst->len; i > (uint32_t)idx; i--) {
         lst->items[i] = lst->items[i - 1];
@@ -460,11 +456,7 @@ static CvmValue list_m_clear(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     (void)kwargs;
     CvmList *lst = expect_list_self(vm, args, argc);
     if (!lst) return CVM_UNBOUND;
-    uint32_t n = lst->len;
-    lst->len = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        cvm_decref(vm, lst->items[i]);
-    }
+    cvm_list_clear(vm, lst);
     return CVM_NONE;
 }
 
