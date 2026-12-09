@@ -349,7 +349,7 @@ static CvmValue ft_partial_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc
         cvm_incref(mod_v);
     }
 
-    char mtmp[7], ntmp[7];
+    char mtmp[8], ntmp[8];
     const char *mp = "functools";
     uint32_t ml = 9;
     cvm_str_view(mod_v, mtmp, &mp, &ml);
@@ -382,7 +382,7 @@ static CvmValue ft_partial_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc
 
     CvmValue fr = cvm_val_to_repr(vm, p->func);
     if (fr == CVM_UNBOUND) { free(buf); return CVM_UNBOUND; }
-    char rtmp[7]; const char *rp = NULL; uint32_t rl = 0;
+    char rtmp[8]; const char *rp = NULL; uint32_t rl = 0;
     if (cvm_str_view(fr, rtmp, &rp, &rl)) FT_APPEND(rp, rl);
     cvm_decref(vm, fr);
 
@@ -403,7 +403,7 @@ static CvmValue ft_partial_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc
             CvmValue k, v;
             if (!cvm_dict_entry_at_idx(p->keywords, i, &k, &v)) continue;
             FT_APPEND(", ", 2);
-            char ktmp[7]; const char *kp = NULL; uint32_t kl = 0;
+            char ktmp[8]; const char *kp = NULL; uint32_t kl = 0;
             if (cvm_str_view(k, ktmp, &kp, &kl)) {
                 FT_APPEND(kp, kl);
             } else {

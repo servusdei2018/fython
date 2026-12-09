@@ -341,7 +341,7 @@ CVM_COLD_HELPER static CvmValue cvm_add_slow(CvmVM *vm, CvmValue a, CvmValue b) 
             cvm_decref(vm, b);
             return r;
         }
-        char ta[7], tb[7]; const char *pa = NULL, *pb = NULL; uint32_t la = 0, lb = 0;
+        char ta[8], tb[8]; const char *pa = NULL, *pb = NULL; uint32_t la = 0, lb = 0;
         if (cvm_str_view(a, ta, &pa, &la) && cvm_str_view(b, tb, &pb, &lb)) {
             CvmValue sr = cvm_string_concat(vm, a, b);
             cvm_decref(vm, a);
@@ -1628,7 +1628,7 @@ CVM_COLD_HELPER static CvmValue cvm_subscr_slow(CvmVM *vm, CvmValue cont, CvmVal
     }
     {
         CvmType *ct = cvm_val_type(vm, cont);
-        char ctmp[7]; const char *cp = "object"; uint32_t cl = 6;
+        char ctmp[8]; const char *cp = "object"; uint32_t cl = 6;
         if (ct != NULL) cvm_str_view(ct->name, ctmp, &cp, &cl);
         char buf[128];
         snprintf(buf, sizeof(buf), "'%.*s' object is not subscriptable", (int)(cl < 60 ? cl : 60), cp);
@@ -1834,7 +1834,7 @@ CVM_COLD_HELPER static CvmValue cvm_load_global_slow(CvmVM *vm, CvmValue name) {
         cvm_incref(val);
         return val;
     }
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (cvm_str_view(name, tmp, &p, &l)) {
         char buf[192];
         snprintf(buf, sizeof(buf), "name '%.*s' is not defined", (int)(l < 120 ? l : 120), p);
@@ -1891,7 +1891,7 @@ CVM_COLD_HELPER static CvmValue cvm_load_name_slow(CvmVM *vm, CvmValue *sp, CvmV
         cvm_incref(val);
         return val;
     }
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (cvm_str_view(name, tmp, &p, &l)) {
         char buf[192];
         snprintf(buf, sizeof(buf), "name '%.*s' is not defined", (int)(l < 120 ? l : 120), p);
@@ -2009,7 +2009,7 @@ CVM_COLD_HELPER static CvmValue cvm_build_const_key_map_helper(CvmVM *vm, const 
 /* --- Full Python Argument Binding (CVM_COLD_HELPER) --- */
 
 static bool is_bare_star_param(CvmValue v) {
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     return cvm_str_view(v, tmp, &p, &len) && len == 1 && p[0] == '*';
@@ -2291,9 +2291,9 @@ static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, u
     CvmValue *new_sp = cells_base + ncells;
     if (fp >= vm->max_frames || new_sp + target->max_stack > vm->stack_limit) {
         char buf[240];
-        char tmp[7]; const char *p = "?"; uint32_t l = 1;
+        char tmp[8]; const char *p = "?"; uint32_t l = 1;
         cvm_str_view(target->qualname, tmp, &p, &l);
-        char ftmp[7]; const char *fp_s = "?"; uint32_t fl = 1;
+        char ftmp[8]; const char *fp_s = "?"; uint32_t fl = 1;
         cvm_str_view(target->filename, ftmp, &fp_s, &fl);
         snprintf(buf, sizeof(buf), "maximum recursion depth exceeded in %.*s (%.*s) fp=%u",
                  (int)(l < 60 ? l : 60), p, (int)(fl < 80 ? fl : 80), fp_s, fp);
@@ -2355,7 +2355,7 @@ static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, u
     f->active_gen = NULL;
     if (locals_dict != NULL && cells != NULL) {
         for (uint32_t i = 0; i < target->cellvars_len; i++) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(target->cellvars[i], tmp, &p, &l) && l == 9 && memcmp(p, "__class__", 9) == 0) {
                 CvmValue kcc = cvm_string_new(vm, "__classcell__", 13);
                 cvm_dict_set(vm, locals_dict, kcc, cells[i]);
@@ -2421,7 +2421,7 @@ CvmValue cvm_call_func_sync_ns(CvmVM *vm, CvmFunc *fn, CvmDict *locals_dict, Cvm
     f->active_gen = NULL;
     if (locals_dict != NULL && cells != NULL) {
         for (uint32_t i = 0; i < target->cellvars_len; i++) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(target->cellvars[i], tmp, &p, &l) && l == 9 && memcmp(p, "__class__", 9) == 0) {
                 CvmValue kcc = cvm_string_new(vm, "__classcell__", 13);
                 cvm_dict_set(vm, locals_dict, kcc, cells[i]);
@@ -2716,7 +2716,7 @@ CvmValue cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint
     }
     default: {
         CvmType *ct = cvm_val_type(vm, callable);
-        char ctmp[7]; const char *cp = "object"; uint32_t cl = 6;
+        char ctmp[8]; const char *cp = "object"; uint32_t cl = 6;
         if (ct != NULL) cvm_str_view(ct->name, ctmp, &cp, &cl);
         char msg[128];
         snprintf(msg, sizeof(msg), "'%.*s' object is not callable (kind=%d)", (int)(cl < 60 ? cl : 60), cp, (int)h->kind);
@@ -2788,7 +2788,7 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
         CvmType *tp = (CvmType *)cvm_as_obj(obj);
         if (tp->metaclass == NULL || tp->metaclass == vm->type_type) {
             bool is_computed = false;
-            char stmp[7]; const char *sp_s = NULL; uint32_t sl_s = 0;
+            char stmp[8]; const char *sp_s = NULL; uint32_t sl_s = 0;
             if (cvm_str_view(name, stmp, &sp_s, &sl_s)) {
                 if ((sl_s == 8 && (memcmp(sp_s, "__name__", 8) == 0 ||
                                    memcmp(sp_s, "__dict__", 8) == 0)) ||
@@ -2856,10 +2856,10 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                     (tp->tp_flags & CVM_TPFLAG_DEFAULT_GETATTR) != 0) {
                     if (decref_obj) cvm_decref(vm, obj);
                     {
-                        char ntmp[7]; const char *np = NULL; uint32_t nl = 0;
+                        char ntmp[8]; const char *np = NULL; uint32_t nl = 0;
                         if (cvm_str_view(name, ntmp, &np, &nl)) {
                             char buf[192];
-                            char ttmp[7]; const char *tpn = "object"; uint32_t tpl = 6;
+                            char ttmp[8]; const char *tpn = "object"; uint32_t tpl = 6;
                             cvm_str_view(tp->name, ttmp, &tpn, &tpl);
                             snprintf(buf, sizeof(buf), "'%.*s' object has no attribute '%.*s'",
                                      (int)(tpl < 60 ? tpl : 60), tpn, (int)(nl < 80 ? nl : 80), np);
@@ -2878,7 +2878,7 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
         /* Populate attr_pic on miss when type uses default getattr (skip __class__ / __dict__) */
         bool is_special_attr = false;
         {
-            char stmp[7]; const char *sp_s = NULL; uint32_t sl_s = 0;
+            char stmp[8]; const char *sp_s = NULL; uint32_t sl_s = 0;
             if (cvm_str_view(name, stmp, &sp_s, &sl_s)) {
                 if ((sl_s == 9 && memcmp(sp_s, "__class__", 9) == 0) ||
                     (sl_s == 8 && memcmp(sp_s, "__dict__", 8) == 0)) {
@@ -3033,7 +3033,7 @@ CVM_COLD_HELPER static bool cvm_store_attr_slow(CvmVM *vm, CvmValue *sp, CvmValu
             bool is_descr = (cls_attr != CVM_UNBOUND && cvm_is_obj(cls_attr) &&
                              (cvm_as_obj(cls_attr)->kind == CVM_OBJ_PROPERTY ||
                               cvm_as_obj(cls_attr)->kind == CVM_OBJ_INSTANCE));
-            char ntmp[7]; const char *np = NULL; uint32_t nl = 0;
+            char ntmp[8]; const char *np = NULL; uint32_t nl = 0;
             bool is_special = cvm_str_view(name, ntmp, &np, &nl) &&
                               ((nl == 8 && memcmp(np, "__dict__", 8) == 0) ||
                                (nl == 9 && memcmp(np, "__class__", 9) == 0));
@@ -3599,11 +3599,11 @@ CVM_OP_CC CvmValue cvm_op_load_const(CvmVM *vm, const uint32_t *ip, CvmValue *sp
  * (hidden ".save<id>.<name>" slots); those loads must propagate the unbound marker, not raise. */
 CVM_COLD_HELPER static bool cvm_local_is_comp_saved(const CvmCodeObject *co, uint16_t bx) {
     if (bx >= co->varnames_len) return false;
-    char t0[7]; const char *p0 = NULL; uint32_t l0 = 0;
+    char t0[8]; const char *p0 = NULL; uint32_t l0 = 0;
     if (!cvm_str_view(co->varnames[bx], t0, &p0, &l0)) return false;
     if (l0 >= 5 && memcmp(p0, ".save", 5) == 0) return true;
     for (uint32_t i = 0; i < co->varnames_len; i++) {
-        char t1[7]; const char *p1 = NULL; uint32_t l1 = 0;
+        char t1[8]; const char *p1 = NULL; uint32_t l1 = 0;
         if (!cvm_str_view(co->varnames[i], t1, &p1, &l1)) continue;
         if (l1 > 5 && memcmp(p1, ".save", 5) == 0) {
             const char *dot = memchr(p1 + 5, '.', l1 - 5);
@@ -6580,7 +6580,7 @@ static bool cvm_builtin_name_is(CvmValue callee, const char *name, uint32_t len)
         return false;
     }
     const CvmBuiltinFn *bf = (const CvmBuiltinFn *)cvm_as_obj(callee);
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t l = 0;
     return cvm_str_view(bf->name, tmp, &p, &l) && l == len && memcmp(p, name, len) == 0;
@@ -6678,7 +6678,7 @@ CVM_COLD_HELPER static bool cvm_getattr_try_tier_a(CvmVM *vm, CvmCodeObject *co,
     }
     const CvmBuiltinFn *bf = (const CvmBuiltinFn *)cvm_as_obj(callee);
     if (bf->fn != vm->builtin_getattr_fn) {
-        char tmp[7];
+        char tmp[8];
         const char *p = NULL;
         uint32_t len = 0;
         if (!cvm_str_view(bf->name, tmp, &p, &len) || len != 7 || memcmp(p, "getattr", 7) != 0) {
@@ -6707,7 +6707,7 @@ CVM_COLD_HELPER static bool cvm_getattr_try_tier_a(CvmVM *vm, CvmCodeObject *co,
             kind == CVM_OBJ_STRING || kind == CVM_OBJ_SET || kind == CVM_OBJ_FROZENSET ||
             kind == CVM_OBJ_BYTES || kind == CVM_OBJ_INT64 || kind == CVM_OBJ_FLOAT ||
             kind == CVM_OBJ_BIGINT) {
-            char ntmp[7]; const char *np = NULL; uint32_t nl = 0;
+            char ntmp[8]; const char *np = NULL; uint32_t nl = 0;
             if (cvm_str_view(name, ntmp, &np, &nl) && nl == 9 && memcmp(np, "__class__", 9) == 0) {
                 return false;
             }
@@ -6721,7 +6721,7 @@ CVM_COLD_HELPER static bool cvm_getattr_try_tier_a(CvmVM *vm, CvmCodeObject *co,
     }
     /* Non-obj immediates (SMI, None, bool, SSTR) */
     {
-        char ntmp[7]; const char *np = NULL; uint32_t nl = 0;
+        char ntmp[8]; const char *np = NULL; uint32_t nl = 0;
         if (cvm_str_view(name, ntmp, &np, &nl) && nl == 9 && memcmp(np, "__class__", 9) == 0) {
             return false;
         }
@@ -6812,8 +6812,8 @@ CVM_OP_CC CvmValue cvm_op_call_getattr(CvmVM *vm, const uint32_t *ip, CvmValue *
                 }
                 if (hit) {
                     char buf[192];
-                    char ntmp[7]; const char *np = NULL; uint32_t nl = 0;
-                    char ttmp[7]; const char *tpn = "object"; uint32_t tpl = 6;
+                    char ntmp[8]; const char *np = NULL; uint32_t nl = 0;
+                    char ttmp[8]; const char *tpn = "object"; uint32_t tpl = 6;
                     cvm_str_view(inst->type->name, ttmp, &tpn, &tpl);
                     if (cvm_str_view(name, ntmp, &np, &nl)) {
                         snprintf(buf, sizeof(buf), "'%.*s' object has no attribute '%.*s'",
@@ -8160,7 +8160,7 @@ CVM_COLD_HELPER static CvmValue cvm_build_string_helper(CvmVM *vm, CvmValue *bas
     }
     size_t total = 0;
     for (uint16_t i = 0; i < count; i++) {
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (cvm_str_view(base[i], tmp, &p, &l)) {
             total += l;
         } else {
@@ -8171,11 +8171,11 @@ CVM_COLD_HELPER static CvmValue cvm_build_string_helper(CvmVM *vm, CvmValue *bas
             total += l;
         }
     }
-    if (total <= 6) {
-        char buf[7];
+    if (total <= 7U) {
+        char buf[8];
         size_t pos = 0;
         for (uint16_t i = 0; i < count; i++) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             cvm_str_view(base[i], tmp, &p, &l);
             if (l > 0) memcpy(buf + pos, p, l);
             pos += l;
@@ -8187,7 +8187,7 @@ CVM_COLD_HELPER static CvmValue cvm_build_string_helper(CvmVM *vm, CvmValue *bas
     CvmValue res = cvm_string_alloc_uninit(vm, (uint32_t)total, &data);
     size_t pos = 0;
     for (uint16_t i = 0; i < count; i++) {
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         cvm_str_view(base[i], tmp, &p, &l);
         if (l > 0) memcpy(data + pos, p, l);
         pos += l;
@@ -8562,7 +8562,7 @@ CVM_OP_CC CvmValue cvm_op_import_star(CvmVM *vm, const uint32_t *ip, CvmValue *s
 CVM_COLD_HELPER static void cvm_raise_unbound_deref(CvmVM *vm, uint16_t bx) {
     const CvmCodeObject *co = (vm->fp > 0) ? vm->frames[vm->fp - 1].code : NULL;
     if (co != NULL && bx < co->cellvars_len) {
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (cvm_str_view(co->cellvars[bx], tmp, &p, &l)) {
             char buf[192];
             snprintf(buf, sizeof(buf), "cannot access local variable '%.*s' where it is not associated with a value",

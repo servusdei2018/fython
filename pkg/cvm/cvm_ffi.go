@@ -515,7 +515,7 @@ func cvmValToGo(cv C.CvmValue) any {
 		C.cvm_val_as_i64(cv, &out)
 		return int64(out)
 	case 101: // inline short string
-		var buf [7]C.char
+		var buf [8]C.char
 		n := C.cvm_str_extract(cv, &buf[0], 7)
 		return C.GoStringN(&buf[0], C.int(n))
 	case 102:

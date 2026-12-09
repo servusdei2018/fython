@@ -56,7 +56,7 @@ static CvmValue sb_finish(CvmVM *vm, StrBuf *sb) {
 
 /* --- Core String View & Comparison --- */
 
-bool cvm_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint32_t *out_len) {
+bool cvm_str_view(CvmValue v, char tmp[8], const char **out_ptr, uint32_t *out_len) {
     if (cvm_is_sstr(v)) {
         cvm_sstr_bytes(v, tmp);
         *out_ptr = tmp;
@@ -84,15 +84,15 @@ int cvm_str_cmp(CvmValue a, CvmValue b) {
         uint32_t lb = cvm_sstr_len(b);
         uint32_t minl = la < lb ? la : lb;
         for (uint32_t i = 0; i < minl; i++) {
-            uint8_t ca = (uint8_t)((a >> (16U + 8U * i)) & 0xFFU);
-            uint8_t cb = (uint8_t)((b >> (16U + 8U * i)) & 0xFFU);
+            uint8_t ca = (uint8_t)((a >> (8U + 8U * i)) & 0xFFU);
+            uint8_t cb = (uint8_t)((b >> (8U + 8U * i)) & 0xFFU);
             if (ca != cb) {
                 return ca < cb ? -1 : 1;
             }
         }
         return (la > lb) - (la < lb);
     }
-    char ta[7], tb[7];
+    char ta[8], tb[8];
     const char *pa = NULL, *pb = NULL;
     uint32_t la = 0, lb = 0;
     cvm_str_view(a, ta, &pa, &la);
@@ -107,7 +107,7 @@ int cvm_str_cmp(CvmValue a, CvmValue b) {
 
 CvmValue cvm_str_repeat(CvmVM *vm, CvmValue s, int64_t n) {
     if (n <= 0) return cvm_string_new(vm, "", 0);
-    char ts[7];
+    char ts[8];
     const char *ps = NULL;
     uint32_t ls = 0;
     if (!cvm_str_view(s, ts, &ps, &ls)) {
@@ -323,7 +323,7 @@ static CvmString *str_unwrap_heap(CvmValue s) {
 }
 
 CvmValue cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx) {
-    char ts[7];
+    char ts[8];
     const char *ps = NULL;
     uint32_t ls = 0;
     cvm_str_view(s, ts, &ps, &ls);
@@ -369,7 +369,7 @@ CvmValue cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx) {
 }
 
 CvmValue cvm_str_slice(CvmVM *vm, CvmValue s, CvmValue start_v, CvmValue stop_v, CvmValue step_v) {
-    char ts[7];
+    char ts[8];
     const char *ps = NULL;
     uint32_t ls = 0;
     cvm_str_view(s, ts, &ps, &ls);
@@ -451,7 +451,7 @@ static int64_t bytes_rfind(const char *hay, uint32_t hlen, const char *ndl, uint
 }
 
 bool cvm_str_contains(CvmValue haystack, CvmValue needle) {
-    char th[7], tn[7];
+    char th[8], tn[8];
     const char *ph = NULL, *pn = NULL;
     uint32_t lh = 0, ln = 0;
     if (!cvm_str_view(haystack, th, &ph, &lh) || !cvm_str_view(needle, tn, &pn, &ln)) {
@@ -547,7 +547,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         return;
     }
     if (cvm_is_sstr(v)) {
-        char tmp[7];
+        char tmp[8];
         cvm_sstr_bytes(v, tmp);
         append_str_repr(sb, tmp, cvm_sstr_len(v));
         return;
@@ -567,7 +567,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_BIGINT: {
         CvmValue s = cvm_bigint_to_str(vm, v, 10);
         if (s != CVM_UNBOUND) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             cvm_str_view(s, tmp, &p, &l);
             sb_append(sb, p, l);
             cvm_decref(vm, s);
@@ -653,7 +653,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_GO_PROXY: {
         CvmValue rv = cvm_proxy_repr(vm, (CvmGoProxy *)h);
         if (rv != CVM_UNBOUND) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(rv, tmp, &p, &l)) sb_append(sb, p, l);
             cvm_decref(vm, rv);
             return;
@@ -698,7 +698,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         if (fn != CVM_UNBOUND) {
             CvmValue rv = cvm_call_value(vm, fn, &v, 1, NULL);
             if (rv != CVM_UNBOUND) {
-                char tmp[7]; const char *p = NULL; uint32_t l = 0;
+                char tmp[8]; const char *p = NULL; uint32_t l = 0;
                 if (cvm_str_view(rv, tmp, &p, &l)) sb_append(sb, p, l);
                 cvm_decref(vm, rv);
                 return;
@@ -711,7 +711,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         }
         sb_append_cstr(sb, "<");
         if (inst->type != NULL) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(inst->type->name, tmp, &p, &l)) sb_append(sb, p, l);
         }
         sb_append_cstr(sb, " object>");
@@ -720,7 +720,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_EXC: {
         const CvmException *exc = (const CvmException *)h;
         if (exc->exc_type != NULL) {
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(exc->exc_type->name, tmp, &p, &l)) sb_append(sb, p, l);
         } else {
             sb_append_cstr(sb, "Exception");
@@ -738,7 +738,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_TYPE: {
         const CvmType *t = (const CvmType *)h;
         sb_append_cstr(sb, "<class '");
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (cvm_str_view(t->name, tmp, &p, &l)) sb_append(sb, p, l);
         sb_append_cstr(sb, "'>");
         return;
@@ -758,7 +758,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
             if (fn != CVM_UNBOUND) {
                 CvmValue rv = cvm_call_value(vm, fn, &v, 1, NULL);
                 if (rv != CVM_UNBOUND) {
-                    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+                    char tmp[8]; const char *p = NULL; uint32_t l = 0;
                     if (cvm_str_view(rv, tmp, &p, &l)) sb_append(sb, p, l);
                     cvm_decref(vm, rv);
                     vm->exc_pending = 0;
@@ -791,7 +791,7 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
     if (cvm_is_smi(v)) {
         char buf[24];
         uint32_t n = cvm_int64_to_ascii(cvm_as_smi(v), buf);
-        if (n <= 6U) {
+        if (n <= 7U) {
             return cvm_from_sstr(buf, (uint8_t)n);
         }
         return cvm_string_new_ascii(vm, buf, n);
@@ -799,7 +799,7 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INT64) {
         char buf[24];
         uint32_t n = cvm_int64_to_ascii(((const CvmInt64 *)cvm_as_obj(v))->val, buf);
-        if (n <= 6U) {
+        if (n <= 7U) {
             return cvm_from_sstr(buf, (uint8_t)n);
         }
         return cvm_string_new_ascii(vm, buf, n);
@@ -854,7 +854,7 @@ CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conver
     }
     if (v == CVM_UNBOUND) return CVM_UNBOUND;
 
-    char tspec[7];
+    char tspec[8];
     const char *pspec = "";
     uint32_t lspec = 0;
     if (spec != CVM_NONE && spec != CVM_UNBOUND) {
@@ -933,7 +933,7 @@ CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conver
         is_num = true;
         int base = (type == 'x' || type == 'X') ? 16 : (type == 'o' ? 8 : (type == 'b' ? 2 : 10));
         CvmValue sv = cvm_bigint_to_str(vm, v, base);
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         cvm_str_view(sv, tmp, &p, &l);
         bool neg = (l > 0 && p[0] == '-');
         if (neg) { p++; l--; }
@@ -956,7 +956,7 @@ CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conver
         cvm_decref(vm, sv);
     } else {
         CvmValue sv = cvm_val_to_str(vm, v);
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         cvm_str_view(sv, tmp, &p, &l);
         if (precision >= 0 && (uint32_t)precision < l) l = (uint32_t)precision;
         sb_append(&core, p, l);
@@ -1004,7 +1004,7 @@ CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conver
 }
 
 CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
-    char tf[7];
+    char tf[8];
     const char *pf = NULL;
     uint32_t lf = 0;
     if (!cvm_str_view(fmt, tf, &pf, &lf)) {
@@ -1109,7 +1109,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
             free(sb.data);
             return CVM_UNBOUND;
         }
-        char tmp[7]; const char *fp = NULL; uint32_t fl = 0;
+        char tmp[8]; const char *fp = NULL; uint32_t fl = 0;
         cvm_str_view(formatted, tmp, &fp, &fl);
         sb_append(&sb, fp, fl);
         cvm_decref(vm, formatted);
@@ -1120,7 +1120,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
 /* --- Native str methods --- */
 
 static bool expect_str_self(CvmVM *vm, const CvmValue *args, uint32_t argc,
-                            char tmp[7], const char **out_p, uint32_t *out_l) {
+                            char tmp[8], const char **out_p, uint32_t *out_l) {
     if (argc < 1 || !cvm_str_view(args[0], tmp, out_p, out_l)) {
         cvm_set_exception(vm, "TypeError", "descriptor requires a 'str' object");
         return false;
@@ -1130,7 +1130,7 @@ static bool expect_str_self(CvmVM *vm, const CvmValue *args, uint32_t argc,
 
 static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char tsep[7]; const char *psep = NULL; uint32_t lsep = 0;
+    char tsep[8]; const char *psep = NULL; uint32_t lsep = 0;
     if (!expect_str_self(vm, args, argc, tsep, &psep, &lsep)) return CVM_UNBOUND;
     if (argc != 2) {
         cvm_set_exception(vm, "TypeError", "str.join() takes exactly one argument");
@@ -1169,17 +1169,17 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
             uint64_t total = 0;
             bool ok = true;
             for (uint32_t i = 0; i < nitems; i++) {
-                char ti[7]; const char *pi = NULL; uint32_t li = 0;
+                char ti[8]; const char *pi = NULL; uint32_t li = 0;
                 if (!cvm_str_view(items[i], ti, &pi, &li)) { ok = false; break; }
                 total += li + (i > 0 ? lsep : 0);
                 if (total > 0x7fffffffULL) { ok = false; break; }
             }
             if (ok) {
-                if (total <= 6) {
-                    char buf[7];
+                if (total <= 7U) {
+                    char buf[8];
                     size_t pos = 0;
                     for (uint32_t i = 0; i < nitems; i++) {
-                        char ti[7]; const char *pi = NULL; uint32_t li = 0;
+                        char ti[8]; const char *pi = NULL; uint32_t li = 0;
                         if (i > 0 && lsep > 0) { memcpy(buf + pos, psep, lsep); pos += lsep; }
                         cvm_str_view(items[i], ti, &pi, &li);
                         if (li > 0) memcpy(buf + pos, pi, li);
@@ -1191,7 +1191,7 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
                 CvmValue res = cvm_string_alloc_uninit(vm, (uint32_t)total, &data);
                 size_t pos = 0;
                 for (uint32_t i = 0; i < nitems; i++) {
-                    char ti[7]; const char *pi = NULL; uint32_t li = 0;
+                    char ti[8]; const char *pi = NULL; uint32_t li = 0;
                     if (i > 0 && lsep > 0) { memcpy(data + pos, psep, lsep); pos += lsep; }
                     cvm_str_view(items[i], ti, &pi, &li);
                     if (li > 0) memcpy(data + pos, pi, li);
@@ -1218,7 +1218,7 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
                 return CVM_UNBOUND;
             }
             if (cvm_is_sstr(item)) {
-                char ti[7];
+                char ti[8];
                 uint8_t li = cvm_sstr_len(item);
                 cvm_sstr_bytes(item, ti);
                 if (!first && lsep > 0) sb_append(&sb, psep, lsep);
@@ -1247,7 +1247,7 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
                     }
                 } else if (ih->kind == CVM_OBJ_INSTANCE) {
                     CvmValue bv = ((const CvmInstance *)ih)->base_val;
-                    char ti[7]; const char *pi = NULL; uint32_t li = 0;
+                    char ti[8]; const char *pi = NULL; uint32_t li = 0;
                     if (bv != CVM_UNBOUND && cvm_str_view(bv, ti, &pi, &li)) {
                         if (!first && lsep > 0) sb_append(&sb, psep, lsep);
                         first = false;
@@ -1294,7 +1294,7 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
             cvm_decref(vm, it);
             return CVM_UNBOUND;
         }
-        char ti[7]; const char *pi = NULL; uint32_t li = 0;
+        char ti[8]; const char *pi = NULL; uint32_t li = 0;
         if (!cvm_str_view(item, ti, &pi, &li)) {
             cvm_decref(vm, item);
             cvm_decref(vm, it);
@@ -1317,7 +1317,7 @@ static bool is_py_space(unsigned char c) {
 
 static CvmValue str_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     CvmValue sep_v = (argc >= 2) ? args[1] : CVM_NONE;
     int64_t maxsplit = -1;
@@ -1351,7 +1351,7 @@ static CvmValue str_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         return cvm_from_obj(out);
     }
 
-    char tsep[7]; const char *psep = NULL; uint32_t lsep = 0;
+    char tsep[8]; const char *psep = NULL; uint32_t lsep = 0;
     if (!cvm_str_view(sep_v, tsep, &psep, &lsep)) {
         cvm_decref(vm, cvm_from_obj(out));
         cvm_set_exception(vm, "TypeError", "sep must be str or None");
@@ -1382,7 +1382,7 @@ static CvmValue str_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue str_m_rsplit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     CvmValue sep_v = (argc >= 2) ? args[1] : CVM_NONE;
     int64_t maxsplit = -1;
@@ -1417,7 +1417,7 @@ static CvmValue str_m_rsplit(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
             splits++;
         }
     } else {
-        char tsep[7]; const char *psep = NULL; uint32_t lsep = 0;
+        char tsep[8]; const char *psep = NULL; uint32_t lsep = 0;
         if (!cvm_str_view(sep_v, tsep, &psep, &lsep)) {
             cvm_decref(vm, cvm_from_obj(rev));
             cvm_set_exception(vm, "TypeError", "sep must be str or None");
@@ -1456,7 +1456,7 @@ static CvmValue str_m_rsplit(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 
 static CvmValue str_m_splitlines(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool keepends = (argc >= 2) ? cvm_val_truthy(args[1]) : false;
 
@@ -1486,10 +1486,10 @@ static bool char_in_set(char c, const char *chars, uint32_t clen) {
 }
 
 static CvmValue str_strip_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, bool do_left, bool do_right) {
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool use_chars = (argc >= 2 && args[1] != CVM_NONE);
-    char tc[7]; const char *pc = NULL; uint32_t lc = 0;
+    char tc[8]; const char *pc = NULL; uint32_t lc = 0;
     if (use_chars && !cvm_str_view(args[1], tc, &pc, &lc)) {
         cvm_set_exception(vm, "TypeError", "strip arg must be None or str");
         return CVM_UNBOUND;
@@ -1534,14 +1534,14 @@ static void clamp_str_bounds(uint32_t len, const CvmValue *args, uint32_t argc, 
 }
 
 static bool match_prefix_single(const char *ps, uint32_t start, uint32_t end, CvmValue pref) {
-    char tp[7]; const char *pp = NULL; uint32_t lp = 0;
+    char tp[8]; const char *pp = NULL; uint32_t lp = 0;
     if (!cvm_str_view(pref, tp, &pp, &lp)) return false;
     if (end < start || lp > end - start) return false;
     return lp == 0 || memcmp(ps + start, pp, lp) == 0;
 }
 
 static bool match_suffix_single(const char *ps, uint32_t start, uint32_t end, CvmValue suff) {
-    char tp[7]; const char *pp = NULL; uint32_t lp = 0;
+    char tp[8]; const char *pp = NULL; uint32_t lp = 0;
     if (!cvm_str_view(suff, tp, &pp, &lp)) return false;
     if (end < start || lp > end - start) return false;
     return lp == 0 || memcmp(ps + end - lp, pp, lp) == 0;
@@ -1549,7 +1549,7 @@ static bool match_suffix_single(const char *ps, uint32_t start, uint32_t end, Cv
 
 static CvmValue str_m_startswith(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2) return CVM_UNBOUND;
     uint32_t start = 0, end = ls;
     clamp_str_bounds(ls, args, argc, &start, &end);
@@ -1565,7 +1565,7 @@ static CvmValue str_m_startswith(CvmVM *vm, const CvmValue *args, uint32_t argc,
 
 static CvmValue str_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2) return CVM_UNBOUND;
     uint32_t start = 0, end = ls;
     clamp_str_bounds(ls, args, argc, &start, &end);
@@ -1581,7 +1581,7 @@ static CvmValue str_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 
 static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7], to[7], tn[7];
+    char ts[8], to[8], tn[8];
     const char *ps = NULL, *po = NULL, *pn = NULL;
     uint32_t ls = 0, lo = 0, ln = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
@@ -1698,7 +1698,7 @@ static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_find(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7], tn[7]; const char *ps = NULL, *pn = NULL; uint32_t ls = 0, ln = 0;
+    char ts[8], tn[8]; const char *ps = NULL, *pn = NULL; uint32_t ls = 0, ln = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2 || !cvm_str_view(args[1], tn, &pn, &ln)) {
         cvm_set_exception(vm, "TypeError", "find() requires str argument");
         return CVM_UNBOUND;
@@ -1710,7 +1710,7 @@ static CvmValue str_m_find(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
 
 static CvmValue str_m_rfind(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7], tn[7]; const char *ps = NULL, *pn = NULL; uint32_t ls = 0, ln = 0;
+    char ts[8], tn[8]; const char *ps = NULL, *pn = NULL; uint32_t ls = 0, ln = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2 || !cvm_str_view(args[1], tn, &pn, &ln)) {
         cvm_set_exception(vm, "TypeError", "rfind() requires str argument");
         return CVM_UNBOUND;
@@ -1732,7 +1732,7 @@ static CvmValue str_m_index(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue str_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7], tn[7]; const char *ps = NULL, *pn = NULL; uint32_t ls = 0, ln = 0;
+    char ts[8], tn[8]; const char *ps = NULL, *pn = NULL; uint32_t ls = 0, ln = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2 || !cvm_str_view(args[1], tn, &pn, &ln)) {
         cvm_set_exception(vm, "TypeError", "count() requires str argument");
         return CVM_UNBOUND;
@@ -1755,7 +1755,7 @@ static CvmValue str_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue str_m_lower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     char *buf = (char *)malloc((size_t)ls + 1);
     if (!buf) abort();
@@ -1768,7 +1768,7 @@ static CvmValue str_m_lower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue str_m_upper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     char *buf = (char *)malloc((size_t)ls + 1);
     if (!buf) abort();
@@ -1781,7 +1781,7 @@ static CvmValue str_m_upper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue str_m_isdigit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
     for (uint32_t i = 0; i < ls; i++) if (!isdigit((unsigned char)ps[i])) return CVM_FALSE;
@@ -1790,7 +1790,7 @@ static CvmValue str_m_isdigit(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_isalpha(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
     for (uint32_t i = 0; i < ls; i++) if (!isalpha((unsigned char)ps[i])) return CVM_FALSE;
@@ -1799,7 +1799,7 @@ static CvmValue str_m_isalpha(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_isalnum(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
     for (uint32_t i = 0; i < ls; i++) if (!isalnum((unsigned char)ps[i])) return CVM_FALSE;
@@ -1808,7 +1808,7 @@ static CvmValue str_m_isalnum(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_isspace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
     for (uint32_t i = 0; i < ls; i++) if (!is_py_space((unsigned char)ps[i])) return CVM_FALSE;
@@ -1816,7 +1816,7 @@ static CvmValue str_m_isspace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 }
 
 static CvmValue str_m_format(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     const CvmValue *fargs = args + 1;
     uint32_t fargc = argc - 1;
@@ -1957,7 +1957,7 @@ static CvmValue str_m_format(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
                 free(sb.data);
                 return CVM_UNBOUND;
             }
-            char ft[7]; const char *fp = NULL; uint32_t fl = 0;
+            char ft[8]; const char *fp = NULL; uint32_t fl = 0;
             if (cvm_str_view(formatted, ft, &fp, &fl)) sb_append(&sb, fp, fl);
             cvm_decref(vm, formatted);
             i = j + 1;
@@ -1986,7 +1986,7 @@ static CvmValue str_m_maketrans(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
             if (!cvm_dict_entry_at_idx(src, i, &k, &v)) continue;
-            char kt[7]; const char *kp = NULL; uint32_t kl = 0;
+            char kt[8]; const char *kp = NULL; uint32_t kl = 0;
             if (cvm_str_view(k, kt, &kp, &kl) && kl == 1) {
                 cvm_dict_set(vm, res, cvm_from_smi((int64_t)(unsigned char)kp[0]), v);
             } else {
@@ -1996,7 +1996,7 @@ static CvmValue str_m_maketrans(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         return cvm_from_obj(res);
     }
     if (argc == 2 || argc == 3) {
-        char t1[7], t2[7]; const char *p1 = NULL, *p2 = NULL; uint32_t l1 = 0, l2 = 0;
+        char t1[8], t2[8]; const char *p1 = NULL, *p2 = NULL; uint32_t l1 = 0, l2 = 0;
         if (!cvm_str_view(args[0], t1, &p1, &l1) || !cvm_str_view(args[1], t2, &p2, &l2) || l1 != l2) {
             cvm_set_exception(vm, "ValueError", "the first two maketrans arguments must have equal length");
             return CVM_UNBOUND;
@@ -2007,7 +2007,7 @@ static CvmValue str_m_maketrans(CvmVM *vm, const CvmValue *args, uint32_t argc, 
                          cvm_from_smi((int64_t)(unsigned char)p2[i]));
         }
         if (argc == 3) {
-            char t3[7]; const char *p3 = NULL; uint32_t l3 = 0;
+            char t3[8]; const char *p3 = NULL; uint32_t l3 = 0;
             if (cvm_str_view(args[2], t3, &p3, &l3)) {
                 for (uint32_t i = 0; i < l3; i++) {
                     cvm_dict_set(vm, res, cvm_from_smi((int64_t)(unsigned char)p3[i]), CVM_NONE);
@@ -2022,7 +2022,7 @@ static CvmValue str_m_maketrans(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 
 static CvmValue str_m_translate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "translate() takes 1 argument"); return CVM_UNBOUND; }
     if (!cvm_is_obj(args[1]) || cvm_as_obj(args[1])->kind != CVM_OBJ_DICT) {
@@ -2040,7 +2040,7 @@ static CvmValue str_m_translate(CvmVM *vm, const CvmValue *args, uint32_t argc, 
             if (cvm_val_as_i64(mapped, &cp) && cp >= 0 && cp <= 127) {
                 sb_append_char(&sb, (char)cp);
             } else {
-                char mt[7]; const char *mp = NULL; uint32_t ml = 0;
+                char mt[8]; const char *mp = NULL; uint32_t ml = 0;
                 if (cvm_str_view(mapped, mt, &mp, &ml)) sb_append(&sb, mp, ml);
             }
         } else {
@@ -2052,7 +2052,7 @@ static CvmValue str_m_translate(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 
 static CvmValue str_m_isidentifier(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
     unsigned char c0 = (unsigned char)ps[0];
@@ -2066,10 +2066,10 @@ static CvmValue str_m_isidentifier(CvmVM *vm, const CvmValue *args, uint32_t arg
 
 static CvmValue str_m_partition(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "partition() takes 1 argument"); return CVM_UNBOUND; }
-    char tsep[7]; const char *psep = NULL; uint32_t lsep = 0;
+    char tsep[8]; const char *psep = NULL; uint32_t lsep = 0;
     if (!cvm_str_view(args[1], tsep, &psep, &lsep) || lsep == 0) {
         cvm_set_exception(vm, "ValueError", "empty separator");
         return CVM_UNBOUND;
@@ -2098,10 +2098,10 @@ static CvmValue str_m_partition(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 
 static CvmValue str_m_rpartition(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "rpartition() takes 1 argument"); return CVM_UNBOUND; }
-    char tsep[7]; const char *psep = NULL; uint32_t lsep = 0;
+    char tsep[8]; const char *psep = NULL; uint32_t lsep = 0;
     if (!cvm_str_view(args[1], tsep, &psep, &lsep) || lsep == 0) {
         cvm_set_exception(vm, "ValueError", "empty separator");
         return CVM_UNBOUND;
@@ -2130,7 +2130,7 @@ static CvmValue str_m_rpartition(CvmVM *vm, const CvmValue *args, uint32_t argc,
 
 static CvmValue str_m_isascii(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     for (uint32_t i = 0; i < ls; i++) if ((unsigned char)ps[i] >= 128) return CVM_FALSE;
     return CVM_TRUE;
@@ -2138,7 +2138,7 @@ static CvmValue str_m_isascii(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_islower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool has_cased = false;
     for (uint32_t i = 0; i < ls; i++) {
@@ -2151,7 +2151,7 @@ static CvmValue str_m_islower(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_isupper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool has_cased = false;
     for (uint32_t i = 0; i < ls; i++) {
@@ -2164,10 +2164,10 @@ static CvmValue str_m_isupper(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 
 static CvmValue str_m_removeprefix(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "removeprefix() takes 1 argument"); return CVM_UNBOUND; }
-    char tp[7]; const char *pp = NULL; uint32_t lp = 0;
+    char tp[8]; const char *pp = NULL; uint32_t lp = 0;
     if (!cvm_str_view(args[1], tp, &pp, &lp)) { cvm_set_exception(vm, "TypeError", "removeprefix() requires str"); return CVM_UNBOUND; }
     if (lp <= ls && memcmp(ps, pp, lp) == 0) return cvm_string_new(vm, ps + lp, ls - lp);
     cvm_incref(args[0]);
@@ -2176,10 +2176,10 @@ static CvmValue str_m_removeprefix(CvmVM *vm, const CvmValue *args, uint32_t arg
 
 static CvmValue str_m_removesuffix(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "removesuffix() takes 1 argument"); return CVM_UNBOUND; }
-    char tp[7]; const char *pp = NULL; uint32_t lp = 0;
+    char tp[8]; const char *pp = NULL; uint32_t lp = 0;
     if (!cvm_str_view(args[1], tp, &pp, &lp)) { cvm_set_exception(vm, "TypeError", "removesuffix() requires str"); return CVM_UNBOUND; }
     if (lp > 0 && lp <= ls && memcmp(ps + ls - lp, pp, lp) == 0) return cvm_string_new(vm, ps, ls - lp);
     cvm_incref(args[0]);
@@ -2188,7 +2188,7 @@ static CvmValue str_m_removesuffix(CvmVM *vm, const CvmValue *args, uint32_t arg
 
 static CvmValue str_m_capitalize(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return cvm_string_new(vm, "", 0);
     StrBuf sb;
@@ -2200,7 +2200,7 @@ static CvmValue str_m_capitalize(CvmVM *vm, const CvmValue *args, uint32_t argc,
 
 static CvmValue str_m_zfill(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
-    char ts[7]; const char *ps = NULL; uint32_t ls = 0;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     int64_t width = 0;
     if (argc != 2 || !cvm_val_as_i64(args[1], &width)) { cvm_set_exception(vm, "TypeError", "zfill() requires int"); return CVM_UNBOUND; }
@@ -2216,7 +2216,7 @@ static CvmValue str_m_zfill(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 }
 
 static CvmValue str_m_expandtabs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (argc < 1 || !cvm_str_view(args[0], tmp, &p, &l)) {
         cvm_set_exception(vm, "TypeError", "expandtabs() requires str");
         return CVM_UNBOUND;
@@ -2251,7 +2251,7 @@ static CvmValue str_m_expandtabs(CvmVM *vm, const CvmValue *args, uint32_t argc,
 }
 
 static CvmValue str_m_just_common(CvmVM *vm, const CvmValue *args, uint32_t argc, int mode) {
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (argc < 2 || argc > 3 || !cvm_str_view(args[0], tmp, &p, &l)) {
         cvm_set_exception(vm, "TypeError", "justify requires (self, width[, fillchar])");
         return CVM_UNBOUND;
@@ -2261,7 +2261,7 @@ static CvmValue str_m_just_common(CvmVM *vm, const CvmValue *args, uint32_t argc
         cvm_set_exception(vm, "TypeError", "width must be int");
         return CVM_UNBOUND;
     }
-    char ftmp[7]; const char *fp = " "; uint32_t fl = 1;
+    char ftmp[8]; const char *fp = " "; uint32_t fl = 1;
     if (argc == 3) {
         if (!cvm_str_view(args[2], ftmp, &fp, &fl) || fl == 0) {
             cvm_set_exception(vm, "TypeError", "fillchar must be a character");

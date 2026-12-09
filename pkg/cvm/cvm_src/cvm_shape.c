@@ -239,7 +239,7 @@ bool cvm_instance_get_slot(const CvmInstance *inst, CvmValue attr_name,
 bool cvm_instance_set_slot(CvmVM *vm, CvmInstance *inst, CvmValue attr_name, CvmValue val,
                            uint16_t *out_slot_idx, CvmShape **out_next_shape) {
     {
-        char ctmp[7]; const char *cp = NULL; uint32_t cl = 0;
+        char ctmp[8]; const char *cp = NULL; uint32_t cl = 0;
         if (cvm_str_view(attr_name, ctmp, &cp, &cl) && cl == 9 && memcmp(cp, "__class__", 9) == 0) {
             if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_TYPE) {
                 cvm_set_exception(vm, "TypeError", "__class__ must be set to a class");

@@ -332,7 +332,7 @@ static CvmValue bytes_m_decode(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         return CVM_UNBOUND;
     }
     const char *enc = "utf-8";
-    char tmp[7];
+    char tmp[8];
     const char *ep = NULL;
     uint32_t el = 0;
     char enc_buf[64];
@@ -357,7 +357,7 @@ static CvmValue bytes_m_decode(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 
 static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
-    char tmp[7];
+    char tmp[8];
     const char *sp = NULL;
     uint32_t sl = 0;
     if (argc < 1 || !cvm_str_view(args[0], tmp, &sp, &sl)) {
@@ -1022,7 +1022,7 @@ static CvmValue mv_m_cast(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
         cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
         return CVM_UNBOUND;
     }
-    char ftmp[7];
+    char ftmp[8];
     const char *fp = NULL;
     uint32_t fl = 0;
     if (!cvm_str_view(args[1], ftmp, &fp, &fl) || fl == 0) {
@@ -1187,7 +1187,7 @@ static CvmValue construct_bytes_like(CvmVM *vm, const CvmValue *args, uint32_t a
         return as_ba ? cvm_from_obj(cvm_bytearray_new(vm, bp, blen))
                      : cvm_from_obj(cvm_bytes_new(vm, bp, blen));
     }
-    char tmp[7];
+    char tmp[8];
     const char *sp = NULL;
     uint32_t slen = 0;
     if (cvm_str_view(arg, tmp, &sp, &slen)) {

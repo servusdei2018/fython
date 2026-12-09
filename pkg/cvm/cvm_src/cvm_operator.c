@@ -337,7 +337,7 @@ static CvmValue op_length_hint(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 /* ---------------- attrgetter ---------------- */
 
 static CvmValue attrgetter_resolve_one(CvmVM *vm, CvmValue obj, CvmValue attr_str) {
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (!cvm_str_view(attr_str, tmp, &p, &len)) {
@@ -376,7 +376,7 @@ static CvmValue attrgetter_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, u
         return CVM_UNBOUND;
     }
     for (uint32_t i = 0; i < argc; i++) {
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (!cvm_str_view(args[i], tmp, &p, &l)) {
             cvm_set_exception(vm, "TypeError", "attribute name must be a string");
             return CVM_UNBOUND;
@@ -489,7 +489,7 @@ static CvmValue methodcaller_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args,
         cvm_set_exception(vm, "TypeError", "methodcaller needs at least one argument, the method name");
         return CVM_UNBOUND;
     }
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (!cvm_str_view(args[0], tmp, &p, &l)) {
         cvm_set_exception(vm, "TypeError", "method name must be a string");
         return CVM_UNBOUND;

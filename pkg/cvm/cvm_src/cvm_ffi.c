@@ -89,6 +89,7 @@ void cvm_vm_destroy(CvmVM *vm) {
     cvm_builtins_destroy(vm);
     cvm_types_destroy(vm);
     while (cvm_gc_collect(vm) > 0) {}
+    cvm_intern_table_destroy(vm);
     cvm_immortals_destroy(vm);
     cvm_gen_pool_destroy(vm);
     cvm_str_cp_index_destroy(vm);

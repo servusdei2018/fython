@@ -110,7 +110,7 @@ static void json_raise_error(CvmVM *vm, const char *msg, CvmValue doc, uint32_t 
      * does not reliably replace args when invoked from C). */
     char fbuf[512];
     {
-        char tdoc[7];
+        char tdoc[8];
         const char *dp = NULL;
         uint32_t dl = 0;
         uint32_t line = 1, line_start_cp = 0;
@@ -242,12 +242,74 @@ static int hexval(char c) {
     return -1;
 }
 
+/* Scan plain ASCII bytes (0x20..0x7F, excluding '"' and '\\') for fast JSON string parsing. */
+static inline uint32_t json_scan_plain_ascii(const char *s, uint32_t start, uint32_t len) {
+    uint32_t i = start;
+#if defined(__AVX2__)
+    const __m256i v_quote = _mm256_set1_epi8('"');
+    const __m256i v_bslash = _mm256_set1_epi8('\\');
+    const __m256i v_ctrl = _mm256_set1_epi8(0x20);
+    while (i + 32U <= len) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(s + i));
+        __m256i m_q = _mm256_cmpeq_epi8(v, v_quote);
+        __m256i m_b = _mm256_cmpeq_epi8(v, v_bslash);
+        /* Signed comparison: bytes < 0x20 include both 0x00..0x1F and 0x80..0xFF! */
+        __m256i m_c = _mm256_cmpgt_epi8(v_ctrl, v);
+        __m256i m = _mm256_or_si256(_mm256_or_si256(m_q, m_b), m_c);
+        uint32_t bits = (uint32_t)_mm256_movemask_epi8(m);
+        if (bits != 0U) {
+            return i + (uint32_t)__builtin_ctz(bits);
+        }
+        i += 32U;
+    }
+#endif
+    while (i + 8U <= len) {
+        uint64_t w;
+        memcpy(&w, s + i, 8U);
+        /* Check non-ASCII (>= 0x80), '"' (0x22), '\\' (0x5C), or control (< 0x20). */
+        uint64_t high = w & 0x8080808080808080ULL;
+        uint64_t xq = w ^ 0x2222222222222222ULL;
+        uint64_t has_q = (xq - 0x0101010101010101ULL) & ~xq & 0x8080808080808080ULL;
+        uint64_t xb = w ^ 0x5C5C5C5C5C5C5C5CULL;
+        uint64_t has_b = (xb - 0x0101010101010101ULL) & ~xb & 0x8080808080808080ULL;
+        /* For bytes < 0x80, (byte - 0x20) sets high bit iff byte < 0x20. */
+        uint64_t has_ctrl = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
+        uint64_t stop = high | has_q | has_b | has_ctrl;
+        if (stop != 0ULL) {
+            break;
+        }
+        i += 8U;
+    }
+    while (i < len) {
+        uint8_t c = (uint8_t)s[i];
+        if (c == '"' || c == '\\' || c < 0x20U || c >= 0x80U) {
+            break;
+        }
+        i++;
+    }
+    return i;
+}
+
 /* Parse string content (cursor just past the opening quote).
  * On success returns owned string value; cursor ends after closing quote. */
 static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start_cp) {
     CvmVM *vm = js->vm;
+    uint32_t start_b = js->byte_pos;
+    uint32_t stop_b = json_scan_plain_ascii(js->s, start_b, js->len);
+    if (CVM_LIKELY(stop_b < js->len && js->s[stop_b] == '"')) {
+        uint32_t run_len = stop_b - start_b;
+        js->byte_pos = stop_b + 1U;
+        js->cp_pos += run_len + 1U;
+        return cvm_string_new_ascii(vm, js->s + start_b, run_len);
+    }
     JBuf b;
     jb_init(&b);
+    if (stop_b > start_b) {
+        uint32_t run_len = stop_b - start_b;
+        jb_putn(&b, js->s + start_b, run_len);
+        js->byte_pos = stop_b;
+        js->cp_pos += run_len;
+    }
     for (;;) {
         if (js->byte_pos >= js->len) {
             free(b.data);
@@ -357,12 +419,16 @@ static CvmValue json_memoize(CvmVM *vm, CvmJsonScanner *sc, CvmValue s) {
         cvm_as_obj(sc->memo)->kind == CVM_OBJ_DICT) {
         CvmDict *d = (CvmDict *)cvm_as_obj(sc->memo);
         CvmValue hit = CVM_UNBOUND;
-        if (cvm_dict_get(d, s, &hit)) {
+        if (cvm_dict_get_str(d, s, &hit)) {
             cvm_decref(vm, s);
             cvm_incref(hit);
             return hit;
         }
-        cvm_dict_set(vm, d, s, s);
+        if (cvm_is_obj(s) && cvm_as_obj(s)->kind == CVM_OBJ_STRING &&
+            ((const CvmString *)cvm_as_obj(s))->len <= 32U) {
+            s = cvm_string_intern_take(vm, s);
+        }
+        cvm_dict_set_str(vm, d, s, s);
     }
     return s;
 }
@@ -483,7 +549,7 @@ static CvmValue json_parse_object(JScan *js) {
                 cvm_list_append(vm, (CvmList *)cvm_as_obj(pairs), cvm_from_obj((void *)t));
                 cvm_decref(vm, cvm_from_obj((void *)t));
             } else {
-                cvm_dict_set(vm, (CvmDict *)cvm_as_obj(dict), key, val);
+                cvm_dict_set_str(vm, (CvmDict *)cvm_as_obj(dict), key, val);
                 cvm_decref(vm, key);
                 cvm_decref(vm, val);
             }
@@ -650,7 +716,7 @@ static CvmValue json_parse_value(JScan *js) {
 
 static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, bool ascii_only) {
     (void)argc;
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (argc < 1 || !cvm_str_view(args[0], tmp, &p, &len)) {
@@ -714,7 +780,7 @@ static CvmValue json_fn_scanstring(CvmVM *vm, const CvmValue *args, uint32_t arg
         cvm_set_exception(vm, "TypeError", "scanstring() takes at least 2 arguments");
         return CVM_UNBOUND;
     }
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (!cvm_str_view(args[0], tmp, &p, &len)) {
@@ -816,7 +882,7 @@ CvmValue cvm_json_scanner_call(CvmVM *vm, CvmJsonScanner *sc, const CvmValue *ar
         cvm_set_exception(vm, "TypeError", "scanner() takes at least 2 arguments");
         return CVM_UNBOUND;
     }
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (!cvm_str_view(args[0], tmp, &p, &len)) {
@@ -895,7 +961,7 @@ static const char *json_kind_type_name(CvmValue v) {
     case CVM_OBJ_INSTANCE: {
         const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
         if (inst->type != NULL && inst->type->name != CVM_UNBOUND) {
-            char ttmp[7];
+            char ttmp[8];
             const char *tp = NULL;
             uint32_t tl = 0;
             static char buf[64];
@@ -944,7 +1010,7 @@ static bool enc_append_strval(EncCtx *c, JBuf *b, CvmValue v) {
     CvmValue args[1] = { v };
     CvmValue r = cvm_call_value(vm, c->enc->encoder_fn, args, 1, NULL);
     if (r == CVM_UNBOUND) return false;
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (cvm_str_view(r, tmp, &p, &len)) {
@@ -979,7 +1045,7 @@ static bool enc_is_floatlike(CvmValue v, CvmValue *base_out) {
 static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level);
 
 static bool enc_append_indent(EncCtx *c, JBuf *b, int level) {
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (!cvm_str_view(c->enc->indent, tmp, &p, &len)) return false;
@@ -1005,7 +1071,7 @@ static bool enc_encode_seq(EncCtx *c, JBuf *b, CvmValue v, int level, const CvmV
     bool indented = (c->enc->indent != CVM_NONE);
     for (uint32_t i = 0; i < n; i++) {
         if (i > 0) {
-            char stmp[7];
+            char stmp[8];
             const char *sp = NULL;
             uint32_t sl = 0;
             if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
@@ -1037,7 +1103,7 @@ typedef struct {
 static int enc_entry_cmp(const void *a, const void *b) {
     const EncEntry *x = (const EncEntry *)a;
     const EncEntry *y = (const EncEntry *)b;
-    char tx[7], ty[7];
+    char tx[8], ty[8];
     const char *px = NULL, *py = NULL;
     uint32_t lx = 0, ly = 0;
     cvm_str_view(x->display, tx, &px, &lx);
@@ -1055,7 +1121,7 @@ static CvmValue enc_key_display(CvmVM *vm, CvmValue key, bool *skip_out) {
     if (key == CVM_NONE) return cvm_string_new(vm, "null", 4);
     if (key == CVM_TRUE) return cvm_string_new(vm, "true", 4);
     if (key == CVM_FALSE) return cvm_string_new(vm, "false", 5);
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (cvm_str_view(key, tmp, &p, &len)) {
@@ -1131,7 +1197,7 @@ static bool enc_encode_dict(EncCtx *c, JBuf *b, CvmValue v, int level) {
         bool indented = (c->enc->indent != CVM_NONE);
         for (uint32_t i = 0; i < m; i++) {
             if (i > 0) {
-                char stmp[7];
+                char stmp[8];
                 const char *sp = NULL;
                 uint32_t sl = 0;
                 if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
@@ -1142,7 +1208,7 @@ static bool enc_encode_dict(EncCtx *c, JBuf *b, CvmValue v, int level) {
             if (indented && !enc_append_indent(c, b, level + 1)) { ok = false; break; }
             if (!enc_append_strval(c, b, entries[i].display)) { ok = false; break; }
             {
-                char stmp[7];
+                char stmp[8];
                 const char *sp = NULL;
                 uint32_t sl = 0;
                 if (cvm_str_view(c->enc->key_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
@@ -1174,7 +1240,7 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
     if (v == CVM_NONE) { jb_puts(b, "null"); return true; }
     if (v == CVM_TRUE) { jb_puts(b, "true"); return true; }
     if (v == CVM_FALSE) { jb_puts(b, "false"); return true; }
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (cvm_str_view(v, tmp, &p, &len)) {
@@ -1184,7 +1250,7 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
     if (enc_is_intlike(v, &base)) {
         CvmValue s = cvm_val_to_str(vm, base);
         if (s == CVM_UNBOUND) return false;
-        char t2[7];
+        char t2[8];
         const char *p2 = NULL;
         uint32_t l2 = 0;
         if (cvm_str_view(s, t2, &p2, &l2)) jb_putn(b, p2, l2);
@@ -1196,7 +1262,7 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
         if (isnan(d) || isinf(d)) {
             if (!c->enc->allow_nan) {
                 CvmValue r = cvm_val_to_repr(vm, base);
-                char rtmp[7];
+                char rtmp[8];
                 const char *rp = NULL;
                 uint32_t rl = 0;
                 char buf[160];
@@ -1219,7 +1285,7 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
         }
         CvmValue r = cvm_val_to_repr(vm, base);
         if (r == CVM_UNBOUND) return false;
-        char t2[7];
+        char t2[8];
         const char *p2 = NULL;
         uint32_t l2 = 0;
         if (cvm_str_view(r, t2, &p2, &l2)) jb_putn(b, p2, l2);

@@ -15,7 +15,7 @@ static bool val_eq_cstr(CvmValue v, const char *s) {
     size_t len = strlen(s);
     if (cvm_is_sstr(v)) {
         if (cvm_sstr_len(v) != len) return false;
-        char buf[7];
+        char buf[8];
         cvm_sstr_bytes(v, buf);
         return memcmp(buf, s, len) == 0;
     }
@@ -233,7 +233,7 @@ bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
             free(real_bases);
             char msg[128];
             CvmType *bt = cvm_val_type(vm, bv);
-            char btmp[7]; const char *bp = "unknown"; uint32_t bl = 7;
+            char btmp[8]; const char *bp = "unknown"; uint32_t bl = 7;
             if (bt != NULL) cvm_str_view(bt->name, btmp, &bp, &bl);
             snprintf(msg, sizeof(msg), "base must be a type (got %.*s kind=%d)",
                      (int)(bl < 60 ? bl : 60), bp, cvm_is_obj(bv) ? (int)cvm_as_obj(bv)->kind : -1);
@@ -1150,10 +1150,10 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                     return ga_res;
                 }
             }
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(name, tmp, &p, &l)) {
                 char buf[192];
-                char mtmp[7]; const char *mp = "module"; uint32_t ml = 6;
+                char mtmp[8]; const char *mp = "module"; uint32_t ml = 6;
                 cvm_str_view(m->name, mtmp, &mp, &ml);
                 snprintf(buf, sizeof(buf), "module '%.*s' has no attribute '%.*s'",
                          (int)(ml < 60 ? ml : 60), mp, (int)(l < 80 ? l : 80), p);
@@ -1493,10 +1493,10 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
             if (val_eq_cstr(name, "__module__")) { return make_cstr(vm, "builtins"); }
             if (val_eq_cstr(name, "__doc__")) { return CVM_NONE; }
 
-            char tmp[7]; const char *p = NULL; uint32_t l = 0;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
             if (cvm_str_view(name, tmp, &p, &l)) {
                 char buf[192];
-                char ttmp[7]; const char *tp = "type"; uint32_t tl = 4;
+                char ttmp[8]; const char *tp = "type"; uint32_t tl = 4;
                 cvm_str_view(t->name, ttmp, &tp, &tl);
                 snprintf(buf, sizeof(buf), "type object '%.*s' has no attribute '%.*s'",
                          (int)(tl < 60 ? tl : 60), tp, (int)(l < 80 ? l : 80), p);
@@ -1541,10 +1541,10 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                         return cvm_call_value(vm, fb, args, 2, NULL);
                     }
                     {
-                        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+                        char tmp[8]; const char *p = NULL; uint32_t l = 0;
                         if (cvm_str_view(name, tmp, &p, &l)) {
                             char buf[192];
-                            char otmp[7]; const char *op = "object"; uint32_t ol = 6;
+                            char otmp[8]; const char *op = "object"; uint32_t ol = 6;
                             cvm_str_view(tp->name, otmp, &op, &ol);
                             snprintf(buf, sizeof(buf), "'%.*s' object has no attribute '%.*s'",
                                      (int)(ol < 60 ? ol : 60), op, (int)(l < 80 ? l : 80), p);
@@ -1589,10 +1589,10 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
             }
 
             {
-                char tmp[7]; const char *p = NULL; uint32_t l = 0;
+                char tmp[8]; const char *p = NULL; uint32_t l = 0;
                 if (cvm_str_view(name, tmp, &p, &l)) {
                     char buf[192];
-                    char otmp[7]; const char *op = "object"; uint32_t ol = 6;
+                    char otmp[8]; const char *op = "object"; uint32_t ol = 6;
                     cvm_str_view(tp->name, otmp, &op, &ol);
                     snprintf(buf, sizeof(buf), "'%.*s' object has no attribute '%.*s'",
                              (int)(ol < 60 ? ol : 60), op, (int)(l < 80 ? l : 80), p);
@@ -1615,11 +1615,11 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
         return cls_attr;
     }
 
-    char tmp[7]; const char *p = NULL; uint32_t l = 0;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (cvm_str_view(name, tmp, &p, &l)) {
         char buf[192];
         CvmType *ot = cvm_val_type(vm, obj);
-        char otmp[7]; const char *op = "object"; uint32_t ol = 6;
+        char otmp[8]; const char *op = "object"; uint32_t ol = 6;
         if (ot != NULL) cvm_str_view(ot->name, otmp, &op, &ol);
         snprintf(buf, sizeof(buf), "'%.*s' object has no attribute '%.*s'",
                  (int)(ol < 60 ? ol : 60), op, (int)(l < 80 ? l : 80), p);
@@ -3377,7 +3377,7 @@ static CvmValue baseexc_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     (void)kw;
     if (argc < 1) return cvm_string_new(vm, "BaseException()", 15);
     CvmType *t = cvm_val_type(vm, args[0]);
-    char tmp[7];
+    char tmp[8];
     const char *p = "BaseException";
     uint32_t l = 13;
     if (t != NULL) cvm_str_view(t->name, tmp, &p, &l);
@@ -3423,7 +3423,7 @@ static CvmValue object_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     (void)kw;
     if (argc < 1) return CVM_UNBOUND;
     CvmType *t = cvm_val_type(vm, args[0]);
-    char tmp[7]; const char *p = "object"; uint32_t l = 6;
+    char tmp[8]; const char *p = "object"; uint32_t l = 6;
     if (t != NULL) cvm_str_view(t->name, tmp, &p, &l);
     char buf[128];
     int n = snprintf(buf, sizeof(buf), "<%.*s object at 0x%llx>", (int)(l < 64 ? l : 64), p, (unsigned long long)args[0]);

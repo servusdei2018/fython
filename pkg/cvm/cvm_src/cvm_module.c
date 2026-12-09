@@ -35,7 +35,7 @@ static CvmModule *ensure_builtins_module(CvmVM *vm) {
 
 /* C-native sys.modules fast path: 0 CGO crossings on cache hits. */
 CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals) {
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t l = 0;
     if (!cvm_str_view(name, tmp, &p, &l)) {
@@ -114,7 +114,7 @@ CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *glob
         return CVM_UNBOUND;
     }
 
-    char t1[7], t2[7];
+    char t1[8], t2[8];
     const char *p1 = NULL, *p2 = NULL;
     uint32_t l1 = 0, l2 = 0;
     if (cvm_str_view(mod_name, t1, &p1, &l1) && cvm_str_view(sym, t2, &p2, &l2)) {
@@ -208,7 +208,7 @@ bool cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals) {
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
             if (!cvm_dict_entry_at_idx(md, i, &k, &v)) continue;
-            char tmp[7];
+            char tmp[8];
             const char *p = NULL;
             uint32_t l = 0;
             if (cvm_str_view(k, tmp, &p, &l) && l > 0 && p[0] == '_') {
@@ -230,7 +230,7 @@ bool cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals) {
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
             if (!cvm_dict_entry_at_idx(md, i, &k, &v)) continue;
-            char tmp[7];
+            char tmp[8];
             const char *p = NULL;
             uint32_t l = 0;
             if (cvm_str_view(k, tmp, &p, &l) && l > 0 && p[0] == '_') {
@@ -263,11 +263,11 @@ static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     }
     /* Fast path: PyCF_ONLY_AST (0x400) in mode="eval" on str source -> native C literal parser (0 CGO). */
     if ((flags & 0x400) != 0 && (flags & ~0x8400LL) == 0) {
-        char mtmp[7];
+        char mtmp[8];
         const char *mp = NULL;
         uint32_t ml = 0;
         if (cvm_str_view(args[2], mtmp, &mp, &ml) && ml == 4 && memcmp(mp, "eval", 4) == 0) {
-            char stmp[7];
+            char stmp[8];
             const char *sp = NULL;
             uint32_t sl = 0;
             if (cvm_str_view(args[0], stmp, &sp, &sl)) {
@@ -421,7 +421,7 @@ static CvmValue bi_build_lazy_import(CvmVM *vm, const CvmValue *args, uint32_t a
     int64_t lv = 0;
     cvm_val_as_i64(args[2], &lv);
     uint8_t level = (lv >= 0 && lv < 128) ? (uint8_t)lv : 0U;
-    char tmp[7]; const char *sp = NULL; uint32_t sl = 0;
+    char tmp[8]; const char *sp = NULL; uint32_t sl = 0;
     bool has_sym = cvm_str_view(args[1], tmp, &sp, &sl) && sl > 0;
     CvmDict *g = (vm->fp > 0 && vm->frames[vm->fp - 1].globals != NULL)
                      ? vm->frames[vm->fp - 1].globals

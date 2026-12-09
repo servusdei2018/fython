@@ -7,7 +7,7 @@
 static void test_slab_size_classes(CvmVM *vm) {
     uint64_t base_live = cvm_live_objects(vm);
     /* Exercise all 10 slab size classes (16..256 B) plus >256 B malloc fallback. */
-    static const uint32_t kLens[] = { 7, 15, 31, 47, 63, 79, 110, 140, 170, 230, 400 };
+    static const uint32_t kLens[] = { 8, 15, 31, 47, 63, 79, 110, 140, 170, 230, 400 };
     char buf[401];
     memset(buf, 'a', sizeof(buf) - 1);
     buf[400] = '\0';
@@ -1199,6 +1199,74 @@ static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
     assert(cvm_gc_collect(vm) >= 1);
 }
 
+static void test_global_string_interning(CvmVM *vm) {
+    CvmValue s1 = cvm_string_new(vm, "cross_module_identifier_key", 27);
+    CvmValue s2 = cvm_string_new(vm, "cross_module_identifier_key", 27);
+    assert(s1 != s2);
+
+    CvmValue i1 = cvm_string_intern_take(vm, s1);
+    assert(i1 == s1);
+    assert((cvm_as_obj(i1)->flags & CVM_FLAG_INTERNED) != 0);
+    assert((cvm_as_obj(i1)->refcnt & CVM_OBJ_IMMORTAL) != 0);
+
+    /* Second intern hit must decref s2 and return canonical pointer i1. */
+    CvmValue i2 = cvm_string_intern_take(vm, s2);
+    assert(i2 == i1);
+
+    /* Dict lookup hits pointer-equality fast path and non-interned fallback. */
+    CvmDict *d = cvm_dict_new(vm, 8);
+    cvm_dict_set_str(vm, d, i1, cvm_from_smi(42));
+    CvmValue out = CVM_UNBOUND;
+    assert(cvm_dict_get_str(d, i2, &out) && out == cvm_from_smi(42));
+    CvmValue s3 = cvm_string_new(vm, "cross_module_identifier_key", 27);
+    assert(s3 != i1);
+    out = CVM_UNBOUND;
+    assert(cvm_dict_get_str(d, s3, &out) && out == cvm_from_smi(42));
+    cvm_decref(vm, s3);
+    cvm_decref(vm, cvm_from_obj(d));
+}
+
+static void test_sstr_7byte_and_simd_scan(CvmVM *vm) {
+    /* 7-byte ASCII stays inline SSTR; 8-byte ASCII allocates heap CvmString. */
+    CvmValue s7 = cvm_string_new(vm, "__str__", 7);
+    assert(cvm_is_sstr(s7));
+    assert(cvm_sstr_len(s7) == 7);
+    char buf[8];
+    cvm_sstr_bytes(s7, buf);
+    assert(strcmp(buf, "__str__") == 0);
+
+    CvmValue s7b = cvm_string_new_ascii(vm, "version", 7);
+    assert(cvm_is_sstr(s7b));
+    assert(cvm_str_cmp(s7, s7b) < 0);
+    assert(cvm_str_cmp(s7b, s7) > 0);
+    assert(cvm_str_cmp(s7, s7) == 0);
+
+    /* Concat 3 + 4 = 7 stays inline SSTR; 4 + 4 = 8 allocates heap. */
+    CvmValue a3 = cvm_string_new(vm, "abc", 3);
+    CvmValue b4 = cvm_string_new(vm, "defg", 4);
+    CvmValue c7 = cvm_string_concat(vm, a3, b4);
+    assert(cvm_is_sstr(c7));
+    assert(cvm_sstr_len(c7) == 7);
+    cvm_sstr_bytes(c7, buf);
+    assert(strcmp(buf, "abcdefg") == 0);
+
+    CvmValue c8 = cvm_string_concat(vm, b4, b4);
+    assert(cvm_is_obj(c8) && cvm_as_obj(c8)->kind == CVM_OBJ_STRING);
+    assert(((CvmString *)cvm_as_obj(c8))->len == 8);
+    cvm_decref(vm, c8);
+
+    /* Non-ASCII <= 7 bytes must stay heap CvmString (never SSTR). */
+    CvmValue utf = cvm_string_new(vm, "caf\xc3\xa9", 5);
+    assert(cvm_is_obj(utf) && cvm_as_obj(utf)->kind == CVM_OBJ_STRING);
+    cvm_decref(vm, utf);
+
+    /* Int-to-str up to 7 digits stays inline SSTR. */
+    CvmValue num7 = cvm_val_to_str(vm, cvm_from_smi(1234567));
+    assert(cvm_is_sstr(num7) && cvm_sstr_len(num7) == 7);
+    cvm_sstr_bytes(num7, buf);
+    assert(strcmp(buf, "1234567") == 0);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1225,6 +1293,8 @@ int main(void) {
     test_quickening_property_and_builtin_deopt(&vm);
     test_immortal_singletons_and_const_leaves(&vm);
     test_fused_small_dict_and_slab_list(&vm);
+    test_global_string_interning(&vm);
+    test_sstr_7byte_and_simd_scan(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

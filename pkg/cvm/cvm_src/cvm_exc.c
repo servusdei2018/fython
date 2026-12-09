@@ -18,7 +18,7 @@ static void copy_cstr_trunc(char *dst, size_t dst_cap, const char *src) {
 }
 
 static bool val_eq_cstr_exc(CvmValue v, const char *s) {
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (!cvm_str_view(v, tmp, &p, &len)) return false;
@@ -162,7 +162,7 @@ CvmType *cvm_exc_type_by_name(CvmVM *vm, const char *name) {
 static void sync_exc_strings(CvmVM *vm, CvmValue exc_obj) {
     CvmType *tp = cvm_val_type(vm, exc_obj);
     if (tp != NULL) {
-        char tmp[7];
+        char tmp[8];
         const char *p = NULL;
         uint32_t len = 0;
         if (cvm_str_view(tp->name, tmp, &p, &len)) {
@@ -176,7 +176,7 @@ static void sync_exc_strings(CvmVM *vm, CvmValue exc_obj) {
         CvmException *e = (CvmException *)cvm_as_obj(exc_obj);
         if (e->args != NULL && e->args->hdr.aux > 0) {
             CvmValue msg_v = cvm_val_to_str(vm, e->args->items[0]);
-            char tmp[7];
+            char tmp[8];
             const char *p = NULL;
             uint32_t len = 0;
             if (cvm_str_view(msg_v, tmp, &p, &len)) {

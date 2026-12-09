@@ -5,6 +5,9 @@
 
 #include <stdlib.h>
 #include <sys/mman.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static const size_t kSlabSizes[CVM_SLAB_NUM_CLASSES] = {
     16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512,
@@ -690,7 +693,25 @@ static uint32_t fnv1a_bytes(const char *s, uint32_t len) {
 }
 
 static bool is_ascii_bytes(const char *s, uint32_t len) {
-    for (uint32_t i = 0; i < len; i++) {
+    uint32_t i = 0;
+#if defined(__AVX2__)
+    while (i + 32U <= len) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(s + i));
+        if (_mm256_movemask_epi8(v) != 0) {
+            return false;
+        }
+        i += 32U;
+    }
+#endif
+    while (i + 8U <= len) {
+        uint64_t w;
+        memcpy(&w, s + i, 8U);
+        if ((w & 0x8080808080808080ULL) != 0) {
+            return false;
+        }
+        i += 8U;
+    }
+    for (; i < len; i++) {
         if (((uint8_t)s[i] & 0x80U) != 0) {
             return false;
         }
@@ -750,7 +771,7 @@ CvmValue cvm_float_new(CvmVM *vm, double d) {
 }
 
 CvmValue cvm_string_new(CvmVM *vm, const char *s, uint32_t len) {
-    if (len <= 6 && is_ascii_bytes(s, len)) {
+    if (len <= 7U && is_ascii_bytes(s, len)) {
         return cvm_from_sstr(s, (uint8_t)len);
     }
     bool ascii = true;
@@ -771,7 +792,7 @@ CvmValue cvm_string_new(CvmVM *vm, const char *s, uint32_t len) {
 }
 
 CvmValue cvm_string_new_ascii(CvmVM *vm, const char *s, uint32_t len) {
-    if (len <= 6) {
+    if (len <= 7U) {
         return cvm_from_sstr(s, (uint8_t)len);
     }
     size_t total = sizeof(CvmString) + (size_t)len + 1U;
@@ -810,7 +831,7 @@ void cvm_string_finalize(CvmValue v) {
     ps->ascii = ascii ? 1 : 0;
 }
 
-static bool extract_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint32_t *out_len) {
+static bool extract_str_view(CvmValue v, char tmp[8], const char **out_ptr, uint32_t *out_len) {
     if (cvm_is_sstr(v)) {
         cvm_sstr_bytes(v, tmp);
         *out_ptr = tmp;
@@ -827,7 +848,7 @@ static bool extract_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint
 }
 
 CvmValue cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b) {
-    char ta[7], tb[7];
+    char ta[8], tb[8];
     const char *pa = NULL, *pb = NULL;
     uint32_t la = 0, lb = 0;
     if (!extract_str_view(a, ta, &pa, &la) || !extract_str_view(b, tb, &pb, &lb)) {
@@ -835,8 +856,8 @@ CvmValue cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b) {
         return CVM_UNBOUND;
     }
     uint32_t total = la + lb;
-    if (total <= 6) {
-        char buf[7];
+    if (total <= 7U) {
+        char buf[8];
         if (la > 0) memcpy(buf, pa, la);
         if (lb > 0) memcpy(buf + la, pb, lb);
         if (is_ascii_bytes(buf, total)) {
@@ -1079,7 +1100,7 @@ bool cvm_val_equal(CvmValue a, CvmValue b) {
     if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_FLOAT && cvm_is_int_like(b)) {
         return ((const CvmFloat *)cvm_as_obj(a))->val == cvm_int_to_double(b);
     }
-    char ta[7], tb[7];
+    char ta[8], tb[8];
     const char *pa = NULL, *pb = NULL;
     uint32_t la = 0, lb = 0;
     if (extract_str_view(a, ta, &pa, &la) && extract_str_view(b, tb, &pb, &lb)) {
@@ -1322,4 +1343,97 @@ void cvm_immortals_destroy(CvmVM *vm) {
     vm->immortals = NULL;
     vm->immortals_len = 0;
     vm->immortals_cap = 0;
+}
+
+enum {
+    CVM_INTERN_MAX = 32768U,
+    CVM_INTERN_INIT_CAP = 2048U,
+};
+
+static void cvm_intern_table_grow(CvmVM *vm) {
+    uint32_t new_cap = (vm->intern_cap == 0) ? CVM_INTERN_INIT_CAP : (vm->intern_cap * 2U);
+    CvmString **nt = (CvmString **)calloc((size_t)new_cap, sizeof(CvmString *));
+    if (nt == NULL) {
+        abort();
+    }
+    uint32_t mask = new_cap - 1U;
+    if (vm->intern_table != NULL) {
+        for (uint32_t i = 0; i < vm->intern_cap; i++) {
+            CvmString *e = vm->intern_table[i];
+            if (e != NULL) {
+                uint32_t slot = e->hash & mask;
+                while (nt[slot] != NULL) {
+                    slot = (slot + 1U) & mask;
+                }
+                nt[slot] = e;
+            }
+        }
+        free(vm->intern_table);
+    }
+    vm->intern_table = nt;
+    vm->intern_cap = new_cap;
+}
+
+CvmValue cvm_string_intern_take(CvmVM *vm, CvmValue s) {
+    if (vm == NULL || !cvm_is_obj(s)) {
+        return s;
+    }
+    CvmObjHeader *h = cvm_as_obj(s);
+    if (h->kind != CVM_OBJ_STRING) {
+        return s;
+    }
+    if ((h->flags & CVM_FLAG_INTERNED) != 0 && (h->refcnt & CVM_OBJ_IMMORTAL) != 0) {
+        return s;
+    }
+    CvmString *ps = (CvmString *)h;
+    if (vm->intern_cap > 0) {
+        uint32_t mask = vm->intern_cap - 1U;
+        uint32_t slot = ps->hash & mask;
+        for (;;) {
+            CvmString *e = vm->intern_table[slot];
+            if (e == NULL) {
+                break;
+            }
+            if (e == ps) {
+                return s;
+            }
+            if (e->hash == ps->hash && e->len == ps->len &&
+                (e->len == 0 || memcmp(e->data, ps->data, e->len) == 0)) {
+                cvm_decref(vm, s);
+                return cvm_from_obj(e);
+            }
+            slot = (slot + 1U) & mask;
+        }
+    }
+    if (vm->intern_len >= CVM_INTERN_MAX) {
+        return s;
+    }
+    /* Immortalize BEFORE inserting; if the global immortal cap is reached,
+     * leave the string uninterned so teardown cannot dangle. */
+    cvm_immortalize(vm, &ps->hdr);
+    if ((ps->hdr.refcnt & CVM_OBJ_IMMORTAL) == 0) {
+        return s;
+    }
+    if (vm->intern_cap == 0 || (vm->intern_len + 1U) * 2U > vm->intern_cap) {
+        cvm_intern_table_grow(vm);
+    }
+    uint32_t mask = vm->intern_cap - 1U;
+    uint32_t slot = ps->hash & mask;
+    while (vm->intern_table[slot] != NULL) {
+        slot = (slot + 1U) & mask;
+    }
+    ps->hdr.flags |= CVM_FLAG_INTERNED;
+    vm->intern_table[slot] = ps;
+    vm->intern_len++;
+    return s;
+}
+
+void cvm_intern_table_destroy(CvmVM *vm) {
+    if (vm == NULL) {
+        return;
+    }
+    free(vm->intern_table);
+    vm->intern_table = NULL;
+    vm->intern_cap = 0;
+    vm->intern_len = 0;
 }

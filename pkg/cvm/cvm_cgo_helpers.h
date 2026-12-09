@@ -37,7 +37,7 @@ static inline double cvm_float_val(CvmValue v) {
 
 static inline uint32_t cvm_str_extract(CvmValue v, char *buf, uint32_t cap) {
     if (cvm_is_sstr(v)) {
-        char tmp[7];
+        char tmp[8];
         cvm_sstr_bytes(v, tmp);
         uint32_t n = cvm_sstr_len(v);
         if (n > cap) n = cap;
@@ -139,7 +139,7 @@ static inline void cvm_exc_top_frame(const CvmVM *vm, char *buf, uint32_t cap) {
         tbv = last->tb_next;
     }
     if (last == NULL) return;
-    char ft[7], nt[7];
+    char ft[8], nt[8];
     const char *fp = "?"; uint32_t fl = 1;
     const char *np = "?"; uint32_t nl = 1;
     cvm_str_view(last->tb_filename, ft, &fp, &fl);

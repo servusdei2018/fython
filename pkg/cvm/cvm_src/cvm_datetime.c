@@ -568,7 +568,7 @@ static CvmValue dt_timezone_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, 
         return CVM_UNBOUND;
     }
     if (name != CVM_NONE) {
-        char tmp[7]; const char *p = NULL; uint32_t l = 0;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (!cvm_str_view(name, tmp, &p, &l)) {
             cvm_set_exception(vm, "TypeError", "timezone() argument 'name' must be str");
             return CVM_UNBOUND;
@@ -654,13 +654,13 @@ static CvmValue dt_tz_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         return cvm_string_new_ascii(vm, "datetime.timezone.utc", 21);
     }
     CvmValue td_r = dt_td_repr(vm, &t->items[0], 1, NULL);
-    char tr[7]; const char *pr = NULL; uint32_t lr = 0;
+    char tr[8]; const char *pr = NULL; uint32_t lr = 0;
     cvm_str_view(td_r, tr, &pr, &lr);
     char buf[192];
     if (t->items[1] == CVM_NONE) {
         snprintf(buf, sizeof(buf), "datetime.timezone(%.*s)", (int)lr, pr);
     } else {
-        char tn[7]; const char *pn = NULL; uint32_t ln = 0;
+        char tn[8]; const char *pn = NULL; uint32_t ln = 0;
         cvm_str_view(t->items[1], tn, &pn, &ln);
         snprintf(buf, sizeof(buf), "datetime.timezone(%.*s, '%.*s')", (int)lr, pr, (int)ln, pn);
     }
@@ -999,7 +999,7 @@ static CvmValue dt_date_today(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 static CvmValue dt_date_fromisoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 2) { cvm_set_exception(vm, "TypeError", "fromisoformat() takes exactly 1 argument"); return CVM_UNBOUND; }
-    char tmp[7]; const char *ps = NULL; uint32_t ls = 0;
+    char tmp[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!cvm_str_view(args[1], tmp, &ps, &ls)) {
         cvm_set_exception(vm, "TypeError", "fromisoformat: argument must be str");
         return CVM_UNBOUND;
@@ -1184,7 +1184,7 @@ static CvmValue dt_time_fold(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 static CvmValue dt_time_fromisoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 2) { cvm_set_exception(vm, "TypeError", "fromisoformat() takes exactly 1 argument"); return CVM_UNBOUND; }
-    char tmp[7]; const char *ps = NULL; uint32_t ls = 0;
+    char tmp[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!cvm_str_view(args[1], tmp, &ps, &ls)) {
         cvm_set_exception(vm, "TypeError", "fromisoformat: argument must be str");
         return CVM_UNBOUND;
@@ -1212,7 +1212,7 @@ static CvmValue dt_time_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc
     int64_t off_us = 0; bool err = false;
     if (dt_get_utcoffset_us(vm, tz, CVM_NONE, &off_us, &err)) {
         CvmValue os = dt_tz_format_offset(vm, off_us, false);
-        char ot[7]; const char *op = NULL; uint32_t ol = 0;
+        char ot[8]; const char *op = NULL; uint32_t ol = 0;
         cvm_str_view(os, ot, &op, &ol);
         snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%.*s", (int)ol, op);
         cvm_decref(vm, os);
@@ -1232,7 +1232,7 @@ static CvmValue dt_time_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", us);
     if (tz != CVM_NONE) {
         CvmValue tr = dt_tz_repr(vm, &tz, 1, NULL);
-        char tt[7]; const char *tp = NULL; uint32_t tl = 0;
+        char tt[8]; const char *tp = NULL; uint32_t tl = 0;
         cvm_str_view(tr, tt, &tp, &tl);
         pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", tzinfo=%.*s", (int)tl, tp);
         cvm_decref(vm, tr);
@@ -1420,7 +1420,7 @@ static CvmValue dt_dt_fromisoformat(CvmVM *vm, const CvmValue *args, uint32_t ar
         cvm_set_exception(vm, "TypeError", "fromisoformat() takes exactly 1 argument");
         return CVM_UNBOUND;
     }
-    char tmp[7]; const char *ps = NULL; uint32_t ls = 0;
+    char tmp[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!cvm_str_view(args[1], tmp, &ps, &ls)) {
         cvm_set_exception(vm, "TypeError", "fromisoformat: argument must be str");
         return CVM_UNBOUND;
@@ -1459,7 +1459,7 @@ static CvmValue dt_dt_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     if (argc >= 2) sep_v = args[1];
     else if (kw != NULL) dt_kw_get(vm, kw, "sep", &sep_v);
     if (sep_v != CVM_UNBOUND) {
-        char st[7]; const char *sp = NULL; uint32_t sl = 0;
+        char st[8]; const char *sp = NULL; uint32_t sl = 0;
         if (!cvm_str_view(sep_v, st, &sp, &sl) || sl != 1) {
             cvm_set_exception(vm, "TypeError", "isoformat() argument 1 must be a unicode character, not str");
             return CVM_UNBOUND;
@@ -1472,7 +1472,7 @@ static CvmValue dt_dt_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     int64_t off_us = 0; bool err = false;
     if (dt_get_utcoffset_us(vm, tz, args[0], &off_us, &err)) {
         CvmValue os = dt_tz_format_offset(vm, off_us, false);
-        char ot[7]; const char *op = NULL; uint32_t ol = 0;
+        char ot[8]; const char *op = NULL; uint32_t ol = 0;
         cvm_str_view(os, ot, &op, &ol);
         snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%.*s", (int)ol, op);
         cvm_decref(vm, os);
@@ -1499,7 +1499,7 @@ static CvmValue dt_dt_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", us);
     if (tz != CVM_NONE) {
         CvmValue tr = dt_tz_repr(vm, &tz, 1, NULL);
-        char tt[7]; const char *tp = NULL; uint32_t tl = 0;
+        char tt[8]; const char *tp = NULL; uint32_t tl = 0;
         cvm_str_view(tr, tt, &tp, &tl);
         pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", tzinfo=%.*s", (int)tl, tp);
         cvm_decref(vm, tr);

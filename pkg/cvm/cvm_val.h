@@ -33,7 +33,7 @@ static inline void *memcpy(void *dst, const void *src, size_t n) { return __buil
  *   000 : Heap CvmObjHeader* (8-byte aligned)
  *   001 : 61-bit signed small integer (SMI)
  *   010 : Singletons (None, False, True, Unbound, NotImplemented, Ellipsis)
- *   011 : Inline short ASCII string (0..6 bytes + 3-bit length)
+ *   011 : Inline short ASCII string (0..7 bytes in bits 8..63 + 3-bit length in bits 3..5)
  */
 typedef uint64_t CvmValue;
 
@@ -1160,6 +1160,11 @@ struct CvmVM {
     uint32_t           immortals_len;
     uint32_t           immortals_cap;
 
+    /* VM-wide open-addressing string intern table (capped at 32,768 entries). */
+    CvmString        **intern_table;
+    uint32_t           intern_cap;
+    uint32_t           intern_len;
+
     /* Exception state */
     bool               exc_pending;
     CvmValue           exc_val;         /* pending CvmException* (owned) or CVM_UNBOUND */
@@ -1206,9 +1211,17 @@ static inline CvmObjHeader *cvm_as_obj(CvmValue v) {
 
 static inline CvmValue cvm_from_sstr(const char *s, uint8_t len) {
     uint64_t payload = 0;
-    for (uint8_t i = 0; i < len && i < 6; i++) {
-        payload |= ((uint64_t)(uint8_t)s[i]) << (16U + 8U * i);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (len > 0) {
+        if (len > 7U) len = 7U;
+        memcpy(&payload, s, len);
+        payload <<= 8U;
     }
+#else
+    for (uint8_t i = 0; i < len && i < 7U; i++) {
+        payload |= ((uint64_t)(uint8_t)s[i]) << (8U + 8U * i);
+    }
+#endif
     return payload | ((uint64_t)(len & 7U) << 3) | CVM_TAG_SSTR;
 }
 
@@ -1216,11 +1229,16 @@ static inline uint8_t cvm_sstr_len(CvmValue v) {
     return (uint8_t)((v >> 3) & 7U);
 }
 
-static inline void cvm_sstr_bytes(CvmValue v, char out[7]) {
+static inline void cvm_sstr_bytes(CvmValue v, char out[8]) {
     uint8_t len = cvm_sstr_len(v);
-    for (uint8_t i = 0; i < len && i < 6; i++) {
-        out[i] = (char)((v >> (16U + 8U * i)) & 0xFFU);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint64_t raw = v >> 8U;
+    memcpy(out, &raw, 8U);
+#else
+    for (uint8_t i = 0; i < len && i < 7U; i++) {
+        out[i] = (char)((v >> (8U + 8U * i)) & 0xFFU);
     }
+#endif
     out[len] = '\0';
 }
 
@@ -1240,6 +1258,8 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h);
 void cvm_immortalize(CvmVM *vm, CvmObjHeader *h);
 void cvm_immortalize_vm_singletons(CvmVM *vm);
 void cvm_immortals_destroy(CvmVM *vm);
+CvmValue cvm_string_intern_take(CvmVM *vm, CvmValue s);
+void cvm_intern_table_destroy(CvmVM *vm);
 
 static inline void cvm_incref(CvmValue v) {
     if (cvm_is_obj(v)) {
@@ -1342,7 +1362,7 @@ CvmValue     cvm_int_neg(CvmVM *vm, CvmValue a);
 CvmValue     cvm_int_abs(CvmVM *vm, CvmValue a);
 
 /* String Methods & Formatting API (cvm_str.c) */
-bool         cvm_str_view(CvmValue v, char tmp[7], const char **out_ptr, uint32_t *out_len);
+bool         cvm_str_view(CvmValue v, char tmp[8], const char **out_ptr, uint32_t *out_len);
 int          cvm_str_cmp(CvmValue a, CvmValue b);
 CvmValue     cvm_str_repeat(CvmVM *vm, CvmValue s, int64_t n);
 CvmValue     cvm_str_slice(CvmVM *vm, CvmValue s, CvmValue start, CvmValue stop, CvmValue step);

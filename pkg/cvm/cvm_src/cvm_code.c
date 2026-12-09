@@ -383,6 +383,16 @@ static CvmValue flat_read_val(CvmVM *vm, FlatReader *r) {
     }
 }
 
+static CvmValue cvm_intern_const_str_take(CvmVM *vm, CvmValue v, uint32_t max_len) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_STRING) {
+        const CvmString *ps = (const CvmString *)cvm_as_obj(v);
+        if (ps->len <= max_len) {
+            return cvm_string_intern_take(vm, v);
+        }
+    }
+    return v;
+}
+
 static bool cvm_immortalize_const_leaf(CvmVM *vm, CvmValue v) {
     if (!cvm_is_obj(v)) {
         return true;
@@ -393,7 +403,6 @@ static bool cvm_immortalize_const_leaf(CvmVM *vm, CvmValue v) {
     }
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_STRING:
-        h->flags |= CVM_FLAG_INTERNED;
         cvm_immortalize(vm, h);
         return (h->refcnt & CVM_OBJ_IMMORTAL) != 0;
     case CVM_OBJ_INT64:
@@ -405,6 +414,7 @@ static bool cvm_immortalize_const_leaf(CvmVM *vm, CvmValue v) {
         CvmTuple *t = (CvmTuple *)h;
         uint16_t n = h->aux;
         for (uint16_t i = 0; i < n; i++) {
+            t->items[i] = cvm_intern_const_str_take(vm, t->items[i], 64U);
             if (!cvm_immortalize_const_leaf(vm, t->items[i])) {
                 return false;
             }
@@ -496,26 +506,27 @@ static CvmCodeObject *flat_read_code(CvmVM *vm, FlatReader *r) {
     for (uint32_t i = 0; i < param_names_len; i++) {
         CvmValue v = flat_read_val(vm, r);
         if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
-        co->param_names[i] = v;
+        co->param_names[i] = cvm_intern_const_str_take(vm, v, 64U);
     }
     for (uint32_t i = 0; i < cellvars_len; i++) {
         CvmValue v = flat_read_val(vm, r);
         if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
-        co->cellvars[i] = v;
+        co->cellvars[i] = cvm_intern_const_str_take(vm, v, 64U);
     }
     for (uint32_t i = 0; i < freevars_len; i++) {
         CvmValue v = flat_read_val(vm, r);
         if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
-        co->freevars[i] = v;
+        co->freevars[i] = cvm_intern_const_str_take(vm, v, 64U);
     }
     for (uint32_t i = 0; i < varnames_len; i++) {
         CvmValue v = flat_read_val(vm, r);
         if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
-        co->varnames[i] = v;
+        co->varnames[i] = cvm_intern_const_str_take(vm, v, 64U);
     }
     for (uint32_t i = 0; i < consts_len; i++) {
         CvmValue v = flat_read_val(vm, r);
         if (r->err) { cvm_decref(vm, cvm_from_obj(co)); return NULL; }
+        v = cvm_intern_const_str_take(vm, v, 64U);
         co->consts[i] = v;
         cvm_immortalize_const_leaf(vm, v);
     }

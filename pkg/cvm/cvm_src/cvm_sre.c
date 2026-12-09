@@ -257,7 +257,7 @@ static uint32_t sre_utf8_decode(const char *s, uint32_t len, uint32_t *adv) {
 }
 
 /* Extract subject bytes. tmp must hold 7 bytes. Returns false if not str/bytes. */
-static bool sre_subject_view(CvmValue v, char tmp[7], const char **out, uint32_t *out_len,
+static bool sre_subject_view(CvmValue v, char tmp[8], const char **out, uint32_t *out_len,
                              int *out_ascii, int *out_is_bytes) {
     *out_is_bytes = 0;
     *out_ascii = 1;
@@ -1162,7 +1162,7 @@ static bool sre_charset_check(CvmSrePattern *pat, SreText *text, int32_t pos) {
 static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int32_t pos_from,
                              int32_t endpos, int mode) {
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(pat_val);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -1245,7 +1245,7 @@ static bool sre_parse_pos_args(CvmVM *vm, const CvmValue *args, uint32_t argc, u
 static CvmValue sre_resolve_endpos(CvmVM *vm, CvmValue subject, int32_t endpos) {
     (void)vm;
     if (endpos >= 0) return cvm_from_smi((int64_t)endpos);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -1275,7 +1275,7 @@ static int sre_group_index(CvmVM *vm, CvmSrePattern *pat, CvmValue arg, uint32_t
         *out_idx = (uint32_t)v;
         return 1;
     }
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (cvm_str_view(arg, tmp, &p, &len)) {
@@ -1329,13 +1329,13 @@ static CvmValue sre_group_slice(CvmVM *vm, CvmSreMatch *m, uint32_t gidx,
     return cvm_string_new(vm, bytes + bs, be - bs);
 }
 
-static bool sre_match_subject(CvmSreMatch *m, char tmp[7], const char **bytes, uint32_t *nbytes,
+static bool sre_match_subject(CvmSreMatch *m, char tmp[8], const char **bytes, uint32_t *nbytes,
                               int *is_ascii, int *is_bytes) {
     return sre_subject_view(m->string, tmp, bytes, nbytes, is_ascii, is_bytes);
 }
 
 static bool sre_name_eq(CvmValue name, const char *s) {
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     return cvm_str_view(name, tmp, &p, &len) && len == strlen(s) && memcmp(p, s, len) == 0;
@@ -1504,7 +1504,7 @@ typedef struct {
 static bool sre_findall_cb(CvmVM *vm, CvmValue match, void *vctx) {
     SreFindallCtx *c = (SreFindallCtx *)vctx;
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(match);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -1621,7 +1621,7 @@ static void sbuf_put_span(SreBuf *b, CvmSreMatch *m, const char *bytes, uint32_t
 static bool sre_expand_template(CvmVM *vm, CvmSreMatch *m, CvmValue repl, SreBuf *out,
                                 const char *bytes, uint32_t nbytes, int is_ascii, int is_bytes) {
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(m->pattern);
-    char rtmp[7];
+    char rtmp[8];
     const char *rp = NULL;
     uint32_t rlen = 0;
     int r_ascii = 1, r_bytes = 0;
@@ -1736,7 +1736,7 @@ static bool sre_expand_parts(CvmVM *vm, CvmSreMatch *m, CvmValue parts, SreBuf *
     CvmList *lst = (CvmList *)cvm_as_obj(parts);
     for (uint32_t i = 0; i < lst->len; i++) {
         CvmValue item = lst->items[i];
-        char tmp[7];
+        char tmp[8];
         const char *p = NULL;
         uint32_t len = 0;
         int ia = 1, ib = 0;
@@ -1774,7 +1774,7 @@ typedef struct {
 static bool sre_sub_cb(CvmVM *vm, CvmValue match, void *vctx) {
     SreSubCtx *c = (SreSubCtx *)vctx;
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(match);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -1798,7 +1798,7 @@ static bool sre_sub_cb(CvmVM *vm, CvmValue match, void *vctx) {
             c->failed = true;
             return false;
         }
-        char rtmp[7];
+        char rtmp[8];
         const char *rp = NULL;
         uint32_t rlen = 0;
         int ra = 1, rb = 0;
@@ -1841,7 +1841,7 @@ static CvmValue sre_sub_common(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         else if (cvm_val_as_i64(args[3], &v) && v == 0) maxcount = 0xFFFFFFFFu;
     }
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(args[0]);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -1871,7 +1871,7 @@ static CvmValue sre_sub_common(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         ctx.is_template_obj = true;
     } else {
         /* callable if not str/bytes */
-        char t2[7];
+        char t2[8];
         const char *p2 = NULL;
         uint32_t l2 = 0;
         int ia = 1, ib = 0;
@@ -1938,7 +1938,7 @@ static bool sre_split_cb(CvmVM *vm, CvmValue match, void *vctx) {
     SreSplitCtx *c = (SreSplitCtx *)vctx;
     if (c->splits >= c->maxsplit) return false;
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(match);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -1991,7 +1991,7 @@ static CvmValue sre_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         if (cvm_val_as_i64(args[2], &v)) maxsplit_v = (int32_t)v;
     }
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(args[0]);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -2149,7 +2149,7 @@ static CvmValue sre_m_group(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     if (argc < 1) return CVM_NONE;
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(args[0]);
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(m->pattern);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -2180,7 +2180,7 @@ static CvmValue sre_m_groups(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(args[0]);
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(m->pattern);
     CvmValue dflt = (argc >= 2) ? args[1] : CVM_NONE;
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -2203,7 +2203,7 @@ static CvmValue sre_m_groupdict(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(args[0]);
     CvmSrePattern *pat = (CvmSrePattern *)cvm_as_obj(m->pattern);
     CvmValue dflt = (argc >= 2) ? args[1] : CVM_NONE;
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -2269,7 +2269,7 @@ static CvmValue sre_m_expand(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         return CVM_NONE;
     }
     CvmSreMatch *m = (CvmSreMatch *)cvm_as_obj(args[0]);
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -2308,7 +2308,7 @@ static CvmValue sre_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     } else {
         if (!sre_group_index(vm, pat, key, &gidx)) return CVM_UNBOUND;
     }
-    char tmp[7];
+    char tmp[8];
     const char *bytes = NULL;
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
@@ -2323,7 +2323,7 @@ static CvmValue sre_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     CvmValue whole = sre_m_group(vm, args, 1, NULL);
     CvmValue wr = cvm_val_to_repr(vm, whole);
     cvm_decref(vm, whole);
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     char buf[512];
@@ -2482,7 +2482,7 @@ static bool sre_arg_cp(CvmVM *vm, CvmValue v, uint32_t *out, bool *was_str) {
         *out = (uint32_t)iv;
         return true;
     }
-    char tmp[7];
+    char tmp[8];
     const char *p = NULL;
     uint32_t len = 0;
     if (cvm_str_view(v, tmp, &p, &len)) {
