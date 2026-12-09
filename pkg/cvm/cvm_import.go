@@ -55,6 +55,10 @@ static inline void cvm_dict_del_cstr(CvmVM *vm, CvmDict *d, const char *key, uin
     cvm_decref(vm, kv);
 }
 
+static inline uint64_t cvm_proxy_handle_id_go(CvmValue v) {
+    return ((const CvmGoProxy *)cvm_as_obj(v))->handle_id;
+}
+
 static inline CvmDict *cvm_mod_dict(CvmModule *m) {
     return m->dict;
 }
@@ -100,6 +104,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -184,22 +189,24 @@ var goExtensionModules = map[string]bool{
 	"operator":                   true,
 	"os":                         true,
 	"os.path":                    true,
-	"posix":                      true,
-	"posixpath":                  true,
-	"pwd":                        true,
-	"pyexpat":                    true,
-	"resource":                   true,
-	"select":                     true,
-	"site":                       true,
-	"termios":                    true,
-	"threading":                  true,
-	"time":                       true,
-	"types":                      true,
-	"unicodedata":                true,
-	"venv":                       true,
-	"weakref":                    true,
-	"zipimport":                  true,
-	"zlib":                       true,
+	"pdb":                        true,
+
+	"posix":       true,
+	"posixpath":   true,
+	"pwd":         true,
+	"pyexpat":     true,
+	"resource":    true,
+	"select":      true,
+	"site":        true,
+	"termios":     true,
+	"threading":   true,
+	"time":        true,
+	"types":       true,
+	"unicodedata": true,
+	"venv":        true,
+	"weakref":     true,
+	"zipimport":   true,
+	"zlib":        true,
 }
 
 var (
@@ -456,7 +463,102 @@ func (v *VM) initSysModule() {
 	C.free(unsafe.Pointer(kHI))
 	C.cvm_decref(v.cvm, C.cvm_module_as_val(hiMod))
 
+	// Go-host sys attributes (meta_path, path_hooks, stdio, excepthook,
+	// etc.) are filled lazily on first Go-extension import via
+	// ensureSysGoExtras so Cold Startup pays zero Go-host cost.
+	// stdlib_module_names below is pure-C and stays eager.
+
+	if func() bool {
+		k := C.CString("stdlib_module_names")
+		var found C.int
+		existing := C.cvm_dict_get_cstr(v.cvm, sysDict, k, 19, &found)
+		C.free(unsafe.Pointer(k))
+		if found != 0 {
+			C.cvm_decref(v.cvm, existing)
+			return true
+		}
+		return false
+	}() {
+		// already present
+	} else {
+		names := make(map[string]bool)
+		if entries, err := fs.ReadDir(stdlib.StdlibFS, "lib"); err == nil {
+			for _, ent := range entries {
+				nm := ent.Name()
+				if ent.IsDir() {
+					names[nm] = true
+				} else if strings.HasSuffix(nm, ".py") {
+					names[strings.TrimSuffix(nm, ".py")] = true
+				}
+			}
+		}
+		for mod := range goExtensionModules {
+			top := mod
+			if idx := strings.Index(top, "."); idx >= 0 {
+				top = top[:idx]
+			}
+			names[top] = true
+		}
+		set := C.cvm_set_new(v.cvm, C.uint32_t(len(names)*2+16), true)
+		for nm := range names {
+			sv := v.newCvmString(nm)
+			C.cvm_set_add(v.cvm, set, sv)
+			C.cvm_decref(v.cvm, sv)
+		}
+		k := C.CString("stdlib_module_names")
+		C.cvm_dict_set_cstr(v.cvm, sysDict, k, 19, C.cvm_from_obj(unsafe.Pointer(set)))
+		C.free(unsafe.Pointer(k))
+		C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(set)))
+	}
+
 	C.cvm_decref(v.cvm, sysVal)
+}
+
+// ensureSysGoExtras fills sys attributes missing from the C-native module
+// using the Go host. It runs at most once per VM and only on first
+// Go-extension use, keeping Cold Startup free of Go-host cost.
+func (v *VM) ensureSysGoExtras() {
+	v.sysGoExtrasOnce.Do(func() {
+		goVM, _ := v.ensureGoHost()
+		if goVM == nil {
+			return
+		}
+		sysGoVal, ok := goVM.Modules().Get(val.InternString("sys"))
+		if !ok || !sysGoVal.IsModule() {
+			return
+		}
+		kSys := C.CString("sys")
+		var foundMod C.int
+		sysVal := C.cvm_dict_get_cstr(v.cvm, v.cvm.modules, kSys, 3, &foundMod)
+		C.free(unsafe.Pointer(kSys))
+		if foundMod == 0 {
+			return
+		}
+		defer C.cvm_decref(v.cvm, sysVal)
+		sysMod := C.cvm_val_as_module(sysVal)
+		if sysMod == nil {
+			return
+		}
+		sysDict := C.cvm_mod_dict(sysMod)
+		for _, it := range sysGoVal.AsModule().Dict.Items() {
+			if !it.Key.IsAnyString() {
+				continue
+			}
+			k := it.Key.AsString()
+			ck := C.CString(k)
+			var found C.int
+			existing := C.cvm_dict_get_cstr(v.cvm, sysDict, ck, C.uint32_t(len(k)), &found)
+			if found != 0 {
+				C.cvm_decref(v.cvm, existing)
+				C.free(unsafe.Pointer(ck))
+				continue
+			}
+			cv := v.goValToCvm(it.Value, "sys", k)
+			C.cvm_dict_set_cstr(v.cvm, sysDict, ck, C.uint32_t(len(k)), cv)
+			C.cvm_decref(v.cvm, cv)
+			C.free(unsafe.Pointer(ck))
+		}
+	})
 }
 
 func (v *VM) computeInitialSysPath() []string {
@@ -683,6 +785,7 @@ func diskFallbackFycPath(filePath string, optimize int) string {
 }
 
 func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
+	v.ensureSysGoExtras()
 	goVM, _ := v.ensureGoHost()
 	goModVal, err := goVM.ImportModule(name, 0, true, nil)
 	if err != nil {
@@ -1030,6 +1133,25 @@ func (v *VM) execPurePythonModule(currName, filePath, pkgDir string, isPkg bool,
 	if res != C.cvm_val_unbound() {
 		C.cvm_decref(v.cvm, res)
 	}
+	if currName == "importlib" {
+		{
+			kOrig := C.CString("import_module")
+			var found C.int
+			orig := C.cvm_dict_get_cstr(v.cvm, cDict, kOrig, 13, &found)
+			if found != 0 {
+				kSave := C.CString("_fython_go_import_module")
+				C.cvm_dict_set_cstr(v.cvm, cDict, kSave, 24, orig)
+				C.free(unsafe.Pointer(kSave))
+				C.cvm_decref(v.cvm, orig)
+			}
+			C.free(unsafe.Pointer(kOrig))
+		}
+		fn := C.cvm_importlib_import_module_fn(v.cvm)
+		k := C.CString("import_module")
+		C.cvm_dict_set_cstr(v.cvm, cDict, k, 13, fn)
+		C.free(unsafe.Pointer(k))
+		C.cvm_decref(v.cvm, fn)
+	}
 	// Re-read sys.modules[currName] in case the module replaced itself (e.g., pygments.lexers).
 	if replaced, ok := v.lookupCachedModule(currName); ok {
 		C.cvm_decref(v.cvm, C.cvm_module_as_val(cMod))
@@ -1258,8 +1380,21 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				}
 				loaded = modV
 			} else {
-				setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
-				return -1
+				// Platform-generated modules outside sys.path (e.g.
+				// _sysconfigdata__linux_x86_64-linux-gnu) are served
+				// by the Go host; everything else stays not-found so
+				// pure-Python fallbacks (e.g. _py_abc) still engage.
+				if strings.HasPrefix(currName, "_sysconfigdata") {
+					if modV, merr := v.materializeGoExtensionModule(currName); merr == nil {
+						loaded = modV
+					} else {
+						setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
+						return -1
+					}
+				} else {
+					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
+					return -1
+				}
 			}
 		}
 
@@ -1390,6 +1525,18 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 				return -1
 			}
 			*outCode = v.lowerGoAstValue(res)
+			return 0
+		}
+	}
+
+	if int(C.cvm_val_kind_go(source)) == int(C.CVM_OBJ_GO_PROXY) {
+		if gv, _, _, ok := v.lookupGoValHandle(uint64(C.cvm_proxy_handle_id_go(source))); ok && gv.IsCode() {
+			cCode, err := v.lowerCodeObject(vm.AsCodeObject(gv))
+			if err != nil {
+				setCvmException(v.cvm, "RuntimeError", err.Error())
+				return -1
+			}
+			*outCode = C.cvm_code_as_val(cCode)
 			return 0
 		}
 	}

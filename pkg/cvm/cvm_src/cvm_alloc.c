@@ -599,6 +599,7 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_decref(vm, exc->cause);
         cvm_decref(vm, exc->context);
         cvm_decref(vm, exc->stop_val);
+        if (exc->dict != NULL) cvm_decref(vm, cvm_from_obj(exc->dict));
         break;
     }
     case CVM_OBJ_TRACEBACK: {
@@ -606,6 +607,7 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_decref(vm, tb->tb_next);
         cvm_decref(vm, tb->tb_funcname);
         cvm_decref(vm, tb->tb_filename);
+        cvm_decref(vm, tb->code);
         break;
     }
     case CVM_OBJ_TYPE:
@@ -626,6 +628,7 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_decref(vm, p->fset);
         cvm_decref(vm, p->fdel);
         cvm_decref(vm, p->doc);
+        cvm_decref(vm, p->owner);
         break;
     }
     case CVM_OBJ_STATICMETHOD:

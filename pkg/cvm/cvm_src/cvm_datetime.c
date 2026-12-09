@@ -1536,6 +1536,115 @@ static CvmValue dt_dt_timestamp(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return cvm_float_new(vm, (double)t + (double)us / 1e6);
 }
 
+static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    int y, m, d, h, mi, s, us, f;
+    CvmValue tz_self;
+    dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz_self, &f);
+    CvmValue tz = CVM_NONE;
+    if (argc >= 2) tz = args[1];
+    if (kw != NULL) dt_kw_get(vm, kw, "tzinfo", &tz);
+    if (tz != CVM_NONE && tz != CVM_UNBOUND && !dt_is_inst_of(tz, vm->type_tzinfo)) {
+        cvm_set_exception(vm, "TypeError", "tzinfo argument must be None or of a tzinfo subclass");
+        return CVM_UNBOUND;
+    }
+    int64_t ord = dt_ymd_to_ord(y, m, d);
+    int64_t wall_us = (((ord - 719163LL) * 86400LL + (int64_t)h * 3600 + (int64_t)mi * 60 + s) * 1000000LL + us);
+    int64_t utc_us;
+    int64_t self_off = 0;
+    bool err = false;
+    if (dt_get_utcoffset_us(vm, tz_self, args[0], &self_off, &err)) {
+        utc_us = wall_us - self_off;
+    } else if (err) {
+        return CVM_UNBOUND;
+    } else {
+        struct tm tm_val;
+        memset(&tm_val, 0, sizeof(tm_val));
+        tm_val.tm_year = y - 1900;
+        tm_val.tm_mon = m - 1;
+        tm_val.tm_mday = d;
+        tm_val.tm_hour = h;
+        tm_val.tm_min = mi;
+        tm_val.tm_sec = s;
+        tm_val.tm_isdst = -1;
+        time_t t = mktime(&tm_val);
+        utc_us = (int64_t)t * 1000000LL + us;
+    }
+    if (tz == CVM_UNBOUND) tz = CVM_NONE;
+    if (tz == CVM_NONE) {
+        time_t tt = (time_t)(utc_us / 1000000LL);
+        struct tm lt;
+        localtime_r(&tt, &lt);
+        int64_t off_secs = (int64_t)lt.tm_gmtoff;
+        CvmValue td = dt_timedelta_make(vm, vm->type_timedelta, 0, off_secs, 0);
+        tz = dt_timezone_make(vm, vm->type_timezone, td, CVM_NONE);
+        cvm_decref(vm, td);
+        if (tz == CVM_UNBOUND) return CVM_UNBOUND;
+    }
+    CvmType *result_tp = cvm_val_type(vm, args[0]);
+    if (result_tp == NULL) result_tp = vm->type_datetime;
+    if (dt_is_inst_of(tz, vm->type_timezone)) {
+        const CvmTuple *t = (const CvmTuple *)cvm_as_obj(((const CvmInstance *)cvm_as_obj(tz))->base_val);
+        int64_t toff = dt_td_total_us(t->items[0]);
+        int64_t new_wall = utc_us + toff;
+        int64_t days = new_wall / 86400000000LL;
+        int64_t rem = new_wall - days * 86400000000LL;
+        if (rem < 0) { days -= 1; rem += 86400000000LL; }
+        int ny, nm, nd;
+        dt_ord_to_ymd(days + 719163LL, &ny, &nm, &nd);
+        int nh = (int)(rem / 3600000000LL); rem %= 3600000000LL;
+        int nmi = (int)(rem / 60000000LL); rem %= 60000000LL;
+        int ns = (int)(rem / 1000000LL);
+        int nus = (int)(rem % 1000000LL);
+        return dt_datetime_make(vm, result_tp, ny, nm, nd, nh, nmi, ns, nus, tz, 0);
+    }
+    {
+        CvmValue td0 = dt_timedelta_make(vm, vm->type_timedelta, 0, 0, 0);
+        CvmValue utc_tz = dt_timezone_make(vm, vm->type_timezone, td0, CVM_NONE);
+        cvm_decref(vm, td0);
+        if (utc_tz == CVM_UNBOUND) return CVM_UNBOUND;
+        int64_t days = utc_us / 86400000000LL;
+        int64_t rem = utc_us - days * 86400000000LL;
+        if (rem < 0) { days -= 1; rem += 86400000000LL; }
+        int ny, nm, nd;
+        dt_ord_to_ymd(days + 719163LL, &ny, &nm, &nd);
+        int nh = (int)(rem / 3600000000LL); rem %= 3600000000LL;
+        int nmi = (int)(rem / 60000000LL); rem %= 60000000LL;
+        int ns = (int)(rem / 1000000LL);
+        int nus = (int)(rem % 1000000LL);
+        CvmValue utc_dt = dt_datetime_make(vm, vm->type_datetime, ny, nm, nd, nh, nmi, ns, nus, utc_tz, 0);
+        cvm_decref(vm, utc_tz);
+        if (utc_dt == CVM_UNBOUND) return CVM_UNBOUND;
+        CvmValue k = cvm_string_new_ascii(vm, "fromutc", 7);
+        CvmValue fn = cvm_getattr(vm, tz, k);
+        cvm_decref(vm, k);
+        if (fn == CVM_UNBOUND) {
+            cvm_clear_exception(vm);
+            int64_t toff = 0;
+            bool err2 = false;
+            if (dt_get_utcoffset_us(vm, tz, utc_dt, &toff, &err2) || err2) {
+                cvm_decref(vm, utc_dt);
+                if (err2) return CVM_UNBOUND;
+            }
+            cvm_decref(vm, utc_dt);
+            int64_t new_wall = utc_us + toff;
+            int64_t d2 = new_wall / 86400000000LL;
+            int64_t r2 = new_wall - d2 * 86400000000LL;
+            if (r2 < 0) { d2 -= 1; r2 += 86400000000LL; }
+            int y2, m2, dd2;
+            dt_ord_to_ymd(d2 + 719163LL, &y2, &m2, &dd2);
+            int h2 = (int)(r2 / 3600000000LL); r2 %= 3600000000LL;
+            int mi2 = (int)(r2 / 60000000LL); r2 %= 60000000LL;
+            int s2 = (int)(r2 / 1000000LL);
+            int us2 = (int)(r2 % 1000000LL);
+            return dt_datetime_make(vm, result_tp, y2, m2, dd2, h2, mi2, s2, us2, tz, 0);
+        }
+        CvmValue res = cvm_call_value(vm, fn, &utc_dt, 1, NULL);
+        cvm_decref(vm, fn);
+        cvm_decref(vm, utc_dt);
+        return res;
+    }
+}
+
 static CvmValue dt_dt_date(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw; (void)argc;
     int y, m, d, h, mi, s, us, f; CvmValue tz;
@@ -2007,6 +2116,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_classmethod(vm, dt_tp, "fromisoformat", dt_dt_fromisoformat);
     dt_reg_method(vm, dt_tp, "isoformat", dt_dt_isoformat);
     dt_reg_method(vm, dt_tp, "timestamp", dt_dt_timestamp);
+    dt_reg_method(vm, dt_tp, "astimezone", dt_dt_astimezone);
     dt_reg_method(vm, dt_tp, "date", dt_dt_date);
     dt_reg_method(vm, dt_tp, "time", dt_dt_time);
     dt_reg_method(vm, dt_tp, "timetz", dt_dt_timetz);

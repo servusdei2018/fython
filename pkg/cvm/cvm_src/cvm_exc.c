@@ -74,7 +74,8 @@ CvmException *cvm_exception_from_cstr(CvmVM *vm, CvmType *exc_type, const char *
 }
 
 CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
-                                CvmValue funcname, CvmValue filename) {
+                                CvmValue funcname, CvmValue filename,
+                                CvmValue code, uint32_t lasti) {
     CvmTraceback *tb = (CvmTraceback *)alloc_gc_exc_obj(vm, CVM_OBJ_TRACEBACK, sizeof(CvmTraceback));
     tb->tb_next = tb_next;
     cvm_incref(tb_next);
@@ -82,8 +83,10 @@ CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
     cvm_incref(funcname);
     tb->tb_filename = filename;
     cvm_incref(filename);
+    tb->code = code;
+    cvm_incref(code);
     tb->tb_lineno = lineno;
-    tb->reserved = 0;
+    tb->tb_lasti = lasti * 2U;
     return tb;
 }
 
@@ -115,8 +118,8 @@ uint32_t cvm_code_ip_to_lineno(const CvmCodeObject *co, uint32_t pc) {
     return (uint32_t)co->first_lineno;
 }
 
-CvmType *cvm_exc_type_by_name(CvmVM *vm, const char *name) {
-    if (name == NULL) return vm->type_runtime_error;
+CvmType *cvm_exc_type_lookup(CvmVM *vm, const char *name) {
+    if (name == NULL) return NULL;
     if (strcmp(name, "AttributeError") == 0)      return vm->type_attribute_error;
     if (strcmp(name, "TypeError") == 0)           return vm->type_type_error;
     if (strcmp(name, "ValueError") == 0)          return vm->type_value_error;
@@ -154,9 +157,24 @@ CvmType *cvm_exc_type_by_name(CvmVM *vm, const char *name) {
     if (strcmp(name, "LookupError") == 0)         return vm->type_lookup_error;
     if (strcmp(name, "ArithmeticError") == 0)     return vm->type_arithmetic_error;
     if (strcmp(name, "GeneratorExit") == 0)       return vm->type_generator_exit;
+    if (strcmp(name, "BufferError") == 0)         return vm->type_buffer_error;
+    if (strcmp(name, "FloatingPointError") == 0)  return vm->type_floating_point_error;
+    if (strcmp(name, "ReferenceError") == 0)      return vm->type_reference_error;
+    if (strcmp(name, "SystemError") == 0)         return vm->type_system_error;
+    if (strcmp(name, "IndentationError") == 0)    return vm->type_indentation_error;
+    if (strcmp(name, "TabError") == 0)            return vm->type_tab_error;
+    if (strcmp(name, "UnicodeTranslateError") == 0) return vm->type_unicode_translate_error;
     if (strcmp(name, "Exception") == 0)           return vm->type_exception;
     if (strcmp(name, "BaseException") == 0)       return vm->type_base_exception;
-    return vm->type_runtime_error;
+    if (strcmp(name, "BaseExceptionGroup") == 0)  return vm->type_base_excgroup;
+    if (strcmp(name, "ExceptionGroup") == 0)      return vm->type_excgroup;
+    if (strcmp(name, "ValueError") == 0)          return vm->type_value_error;
+    return NULL;
+}
+
+CvmType *cvm_exc_type_by_name(CvmVM *vm, const char *name) {
+    CvmType *found = cvm_exc_type_lookup(vm, name);
+    return (found != NULL) ? found : vm->type_runtime_error;
 }
 
 static void sync_exc_strings(CvmVM *vm, CvmValue exc_obj) {
@@ -209,6 +227,26 @@ void cvm_set_exception(CvmVM *vm, const char *exc_type, const char *msg) {
     copy_cstr_trunc(vm->exc_msg, sizeof(vm->exc_msg), msg);
 }
 
+bool cvm_instance_exc_chain(CvmVM *vm, CvmValue obj, CvmValue active, bool is_cause) {
+    if (!cvm_is_obj(obj) || cvm_as_obj(obj)->kind != CVM_OBJ_INSTANCE) return false;
+    if (active == CVM_UNBOUND || active == CVM_NONE || active == obj) return false;
+    CvmType *tp = cvm_val_type(vm, obj);
+    if (tp == NULL || (tp->tp_flags & CVM_TPFLAG_IS_EXC) == 0) return false;
+    CvmValue k = cvm_string_new(vm, is_cause ? "__cause__" : "__context__", is_cause ? 9 : 11);
+    CvmValue cur = cvm_getattr(vm, obj, k);
+    if (cur == CVM_UNBOUND) { cvm_clear_exception(vm); cur = CVM_NONE; }
+    bool set = (cur == CVM_NONE);
+    if (set) cvm_setattr(vm, obj, k, active);
+    cvm_decref(vm, cur);
+    if (is_cause && set) {
+        CvmValue ks = cvm_string_new(vm, "__suppress_context__", 20);
+        cvm_setattr(vm, obj, ks, CVM_TRUE);
+        cvm_decref(vm, ks);
+    }
+    cvm_decref(vm, k);
+    return set;
+}
+
 void cvm_raise_exc(CvmVM *vm, CvmValue exc_obj) {
     CvmValue obj = exc_obj;
     bool owned = false;
@@ -247,6 +285,9 @@ void cvm_raise_exc(CvmVM *vm, CvmValue exc_obj) {
             cvm_decref(vm, e->context);
             e->context = vm->active_exc;
         }
+    } else if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE) {
+        (void)cvm_instance_exc_chain(vm, obj, vm->active_exc, false);
+        if (vm->exc_pending) cvm_clear_exception(vm);
     }
 
     CvmValue old = vm->exc_val;
@@ -355,7 +396,7 @@ void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, ui
     CvmObjHeader *h = cvm_as_obj(exc_val);
     if (h->kind == CVM_OBJ_EXC) {
         CvmException *exc = (CvmException *)h;
-        CvmTraceback *tb = cvm_traceback_new(vm, exc->tb, lineno, co->name, co->filename);
+        CvmTraceback *tb = cvm_traceback_new(vm, exc->tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc);
         CvmValue old_tb = exc->tb;
         exc->tb = cvm_from_obj(tb);
         cvm_decref(vm, old_tb);
@@ -369,11 +410,320 @@ void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, ui
         } else if (inst->dict != NULL) {
             cvm_dict_get(inst->dict, k, &cur_tb);
         }
-        CvmTraceback *tb = cvm_traceback_new(vm, cur_tb, lineno, co->name, co->filename);
+        CvmTraceback *tb = cvm_traceback_new(vm, cur_tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc);
         cvm_setattr(vm, exc_val, k, cvm_from_obj(tb));
         cvm_decref(vm, cvm_from_obj(tb));
         cvm_decref(vm, k);
     }
+}
+
+bool cvm_excgroup_is_group(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_EXC) return false;
+    CvmException *exc = (CvmException *)cvm_as_obj(v);
+    return exc->exc_type != NULL && cvm_type_is_subclass(exc->exc_type, vm->type_base_excgroup);
+}
+
+CvmValue cvm_excgroup_new(CvmVM *vm, CvmType *cls, CvmValue msg, const CvmValue *items, uint32_t n) {
+    if (cls == NULL) cls = vm->type_excgroup;
+    CvmTuple *excs = cvm_tuple_new(vm, (uint16_t)n);
+    for (uint32_t i = 0; i < n; i++) {
+        cvm_incref(items[i]);
+        excs->items[i] = items[i];
+    }
+    CvmTuple *args = cvm_tuple_new(vm, 2);
+    cvm_incref(msg);
+    args->items[0] = msg;
+    args->items[1] = cvm_from_obj(excs);
+    CvmException *exc = cvm_exception_new(vm, cls, args);
+    cvm_decref(vm, cvm_from_obj(args));
+    return cvm_from_obj(exc);
+}
+
+static bool excgroup_is_str_val(CvmValue v) {
+    return cvm_is_sstr(v) ||
+           (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_STRING);
+}
+
+static bool excgroup_item_is_baseexc(CvmValue v) {
+    if (!cvm_is_obj(v)) return false;
+    uint8_t k = cvm_as_obj(v)->kind;
+    return k == CVM_OBJ_EXC || k == CVM_OBJ_INSTANCE;
+}
+
+CvmValue cvm_excgroup_tp_call(CvmVM *vm, CvmValue callable, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmType *cls = vm->type_excgroup;
+    if (cvm_is_obj(callable) && cvm_as_obj(callable)->kind == CVM_OBJ_TYPE) {
+        cls = (CvmType *)cvm_as_obj(callable);
+    }
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "ExceptionGroup requires a message and a sequence of exceptions");
+        return CVM_UNBOUND;
+    }
+    if (!excgroup_is_str_val(args[0])) {
+        cvm_set_exception(vm, "TypeError", "argument 1 must be str");
+        return CVM_UNBOUND;
+    }
+    CvmValue *items = NULL;
+    uint32_t n = 0;
+    if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_LIST) {
+        CvmList *lst = (CvmList *)cvm_as_obj(args[1]);
+        items = lst->items;
+        n = lst->len;
+    } else if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
+        CvmTuple *tup = (CvmTuple *)cvm_as_obj(args[1]);
+        items = tup->items;
+        n = tup->hdr.aux;
+    } else {
+        cvm_set_exception(vm, "TypeError", "second argument (exceptions) must be a sequence");
+        return CVM_UNBOUND;
+    }
+    if (n == 0) {
+        cvm_set_exception(vm, "ValueError", "second argument (exceptions) must be a non-empty sequence");
+        return CVM_UNBOUND;
+    }
+    bool all_exception = true;
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue e = items[i];
+        CvmType *et = cvm_val_type(vm, e);
+        if (!excgroup_item_is_baseexc(e) || et == NULL ||
+            !cvm_type_is_subclass(et, vm->type_base_exception)) {
+            cvm_set_exception(vm, "ValueError", "Item in exceptions is not a BaseException");
+            return CVM_UNBOUND;
+        }
+        if (!cvm_type_is_subclass(et, vm->type_exception)) all_exception = false;
+    }
+    if (cvm_type_is_subclass(cls, vm->type_excgroup) && !all_exception) {
+        cvm_set_exception(vm, "TypeError", "Cannot nest BaseExceptions in an ExceptionGroup");
+        return CVM_UNBOUND;
+    }
+    if (cls == vm->type_base_excgroup && all_exception) cls = vm->type_excgroup;
+    return cvm_excgroup_new(vm, cls, args[0], items, n);
+}
+
+static bool excgroup_pred(CvmVM *vm, CvmValue cond, CvmValue exc, bool *out) {
+    *out = false;
+    if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TYPE) {
+        CvmType *et = cvm_val_type(vm, exc);
+        *out = et != NULL && cvm_type_is_subclass(et, (CvmType *)cvm_as_obj(cond));
+        return true;
+    }
+    if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TUPLE) {
+        CvmTuple *tup = (CvmTuple *)cvm_as_obj(cond);
+        CvmType *et = cvm_val_type(vm, exc);
+        if (et == NULL) return true;
+        for (uint32_t i = 0; i < tup->hdr.aux; i++) {
+            CvmValue it = tup->items[i];
+            if (cvm_is_obj(it) && cvm_as_obj(it)->kind == CVM_OBJ_TYPE &&
+                cvm_type_is_subclass(et, (CvmType *)cvm_as_obj(it))) {
+                *out = true;
+                return true;
+            }
+        }
+        return true;
+    }
+    CvmValue r = cvm_call_value(vm, cond, &exc, 1, NULL);
+    if (r == CVM_UNBOUND) return false;
+    *out = cvm_val_truthy(r);
+    cvm_decref(vm, r);
+    return true;
+}
+
+static CvmType *cvm_excgroup_derive(CvmVM *vm, CvmException *src, const CvmValue *items, uint32_t n) {
+    if (src->exc_type == vm->type_base_excgroup) {
+        bool all_exc = true;
+        for (uint32_t i = 0; i < n; i++) {
+            CvmType *et = cvm_val_type(vm, items[i]);
+            if (et == NULL || !cvm_type_is_subclass(et, vm->type_exception)) {
+                all_exc = false;
+                break;
+            }
+        }
+        if (all_exc) return vm->type_excgroup;
+    }
+    return src->exc_type;
+}
+
+static bool excgroup_partition(CvmVM *vm, CvmValue cond, const CvmValue *items, uint32_t n,
+                               CvmValue **out_match, uint32_t *out_nmatch,
+                               CvmValue **out_rest, uint32_t *out_nrest) {
+    CvmValue *match = NULL, *rest = NULL;
+    uint32_t nmatch = 0, nrest = 0, cmatch = 0, crest = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue e = items[i];
+        bool matched = false;
+        if (!excgroup_pred(vm, cond, e, &matched)) {
+            for (uint32_t j = 0; j < nmatch; j++) cvm_decref(vm, match[j]);
+            for (uint32_t j = 0; j < nrest; j++) cvm_decref(vm, rest[j]);
+            free(match);
+            free(rest);
+            return false;
+        }
+        if (matched) {
+            if (nmatch == cmatch) {
+                cmatch = cmatch ? cmatch * 2 : 4;
+                match = (CvmValue *)realloc(match, (size_t)cmatch * sizeof(CvmValue));
+                if (!match) abort();
+            }
+            cvm_incref(e);
+            match[nmatch++] = e;
+            continue;
+        }
+        if (cvm_excgroup_is_group(vm, e)) {
+            CvmException *sub = (CvmException *)cvm_as_obj(e);
+            CvmValue *sm = NULL, *sr = NULL;
+            uint32_t nsm = 0, nsr = 0;
+            CvmTuple *sub_excs = sub->args->items[1] != CVM_UNBOUND &&
+                                 cvm_is_obj(sub->args->items[1]) &&
+                                 cvm_as_obj(sub->args->items[1])->kind == CVM_OBJ_TUPLE
+                                     ? (CvmTuple *)cvm_as_obj(sub->args->items[1]) : NULL;
+            bool ok = sub_excs != NULL &&
+                        excgroup_partition(vm, cond, sub_excs->items, sub_excs->hdr.aux,
+                                           &sm, &nsm, &sr, &nsr);
+            if (!ok) {
+                for (uint32_t j = 0; j < nmatch; j++) cvm_decref(vm, match[j]);
+                for (uint32_t j = 0; j < nrest; j++) cvm_decref(vm, rest[j]);
+                free(match);
+                free(rest);
+                free(sm);
+                free(sr);
+                return false;
+            }
+            if (nsm > 0) {
+                CvmType *dt = cvm_excgroup_derive(vm, sub, sm, nsm);
+                CvmValue sub_match = cvm_excgroup_new(vm, dt, sub->args->items[0], sm, nsm);
+                for (uint32_t j = 0; j < nsm; j++) cvm_decref(vm, sm[j]);
+                if (nmatch == cmatch) {
+                    cmatch = cmatch ? cmatch * 2 : 4;
+                    match = (CvmValue *)realloc(match, (size_t)cmatch * sizeof(CvmValue));
+                    if (!match) abort();
+                }
+                match[nmatch++] = sub_match;
+            }
+            if (nsr > 0) {
+                CvmType *dt = cvm_excgroup_derive(vm, sub, sr, nsr);
+                CvmValue sub_rest = cvm_excgroup_new(vm, dt, sub->args->items[0], sr, nsr);
+                for (uint32_t j = 0; j < nsr; j++) cvm_decref(vm, sr[j]);
+                if (nrest == crest) {
+                    crest = crest ? crest * 2 : 4;
+                    rest = (CvmValue *)realloc(rest, (size_t)crest * sizeof(CvmValue));
+                    if (!rest) abort();
+                }
+                rest[nrest++] = sub_rest;
+            }
+            free(sm);
+            free(sr);
+            continue;
+        }
+        if (nrest == crest) {
+            crest = crest ? crest * 2 : 4;
+            rest = (CvmValue *)realloc(rest, (size_t)crest * sizeof(CvmValue));
+            if (!rest) abort();
+        }
+        cvm_incref(e);
+        rest[nrest++] = e;
+    }
+    *out_match = match;
+    *out_nmatch = nmatch;
+    *out_rest = rest;
+    *out_nrest = nrest;
+    return true;
+}
+
+bool cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_match, CvmValue *out_rest) {
+    *out_match = CVM_NONE;
+    *out_rest = CVM_NONE;
+    if (!cvm_excgroup_is_group(vm, group)) {
+        cvm_set_exception(vm, "TypeError", "expected an exception group");
+        return false;
+    }
+    if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TYPE) {
+        if (!cvm_type_is_subclass((CvmType *)cvm_as_obj(cond), vm->type_base_exception)) {
+            cvm_set_exception(vm, "TypeError", "expected a BaseException subclass");
+            return false;
+        }
+    } else if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TUPLE) {
+        CvmTuple *tup = (CvmTuple *)cvm_as_obj(cond);
+        for (uint32_t i = 0; i < tup->hdr.aux; i++) {
+            CvmValue it = tup->items[i];
+            if (!cvm_is_obj(it) || cvm_as_obj(it)->kind != CVM_OBJ_TYPE ||
+                !cvm_type_is_subclass((CvmType *)cvm_as_obj(it), vm->type_base_exception)) {
+                cvm_set_exception(vm, "TypeError", "expected a tuple of BaseException subclasses");
+                return false;
+            }
+        }
+        if (tup->hdr.aux == 0) {
+            cvm_set_exception(vm, "TypeError", "expected a tuple of BaseException subclasses");
+            return false;
+        }
+    } else {
+        uint8_t k = cvm_is_obj(cond) ? cvm_as_obj(cond)->kind : 0xFF;
+        if (!(k == CVM_OBJ_FUNC || k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_BOUND_METHOD ||
+              k == CVM_OBJ_INSTANCE || k == CVM_OBJ_PARTIAL || k == CVM_OBJ_GO_PROXY ||
+              k == CVM_OBJ_LRU_CACHE)) {
+            cvm_set_exception(vm, "TypeError", "expected an exception type, tuple of exception types, or callable");
+            return false;
+        }
+    }
+    CvmException *exc = (CvmException *)cvm_as_obj(group);
+    CvmTuple *excs = (CvmTuple *)cvm_as_obj(exc->args->items[1]);
+    CvmValue *match = NULL, *rest = NULL;
+    uint32_t nmatch = 0, nrest = 0;
+    if (!excgroup_partition(vm, cond, excs->items, excs->hdr.aux, &match, &nmatch, &rest, &nrest)) {
+        return false;
+    }
+    if (nmatch > 0) {
+        CvmType *dt = cvm_excgroup_derive(vm, exc, match, nmatch);
+        *out_match = cvm_excgroup_new(vm, dt, exc->args->items[0], match, nmatch);
+    }
+    if (nrest > 0) {
+        CvmType *dt = cvm_excgroup_derive(vm, exc, rest, nrest);
+        *out_rest = cvm_excgroup_new(vm, dt, exc->args->items[0], rest, nrest);
+    }
+    for (uint32_t i = 0; i < nmatch; i++) cvm_decref(vm, match[i]);
+    for (uint32_t i = 0; i < nrest; i++) cvm_decref(vm, rest[i]);
+    free(match);
+    free(rest);
+    return true;
+}
+
+static CvmValue excgroup_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "split() requires a condition argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue match = CVM_NONE, rest = CVM_NONE;
+    if (!cvm_excgroup_split(vm, args[0], args[1], &match, &rest)) return CVM_UNBOUND;
+    CvmTuple *t = cvm_tuple_new(vm, 2);
+    t->items[0] = match;
+    t->items[1] = rest;
+    return cvm_from_obj(t);
+}
+
+static CvmValue excgroup_m_subgroup(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "subgroup() requires a condition argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue match = CVM_NONE, rest = CVM_NONE;
+    if (!cvm_excgroup_split(vm, args[0], args[1], &match, &rest)) return CVM_UNBOUND;
+    cvm_decref(vm, rest);
+    return match;
+}
+
+void cvm_excgroup_register_methods(CvmVM *vm) {
+    CvmValue k1 = cvm_string_new(vm, "split", 5);
+    CvmMethodDescr *md1 = cvm_method_descr_new(vm, excgroup_m_split, k1, vm->type_base_excgroup);
+    cvm_dict_set(vm, vm->type_base_excgroup->dict, k1, cvm_from_obj(md1));
+    cvm_decref(vm, cvm_from_obj(md1));
+    cvm_decref(vm, k1);
+    CvmValue k2 = cvm_string_new(vm, "subgroup", 8);
+    CvmMethodDescr *md2 = cvm_method_descr_new(vm, excgroup_m_subgroup, k2, vm->type_base_excgroup);
+    cvm_dict_set(vm, vm->type_base_excgroup->dict, k2, cvm_from_obj(md2));
+    cvm_decref(vm, cvm_from_obj(md2));
+    cvm_decref(vm, k2);
 }
 
 CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
@@ -399,6 +749,29 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
     if (val_eq_cstr_exc(name, "__suppress_context__")) {
         return cvm_from_bool(exc->suppress_context != 0);
     }
+    if (exc->exc_type != NULL && cvm_type_is_subclass(exc->exc_type, vm->type_base_excgroup) &&
+        exc->args != NULL && exc->args->hdr.aux >= 2) {
+        if (val_eq_cstr_exc(name, "message")) {
+            cvm_incref(exc->args->items[0]);
+            return exc->args->items[0];
+        }
+        if (val_eq_cstr_exc(name, "exceptions")) {
+            cvm_incref(exc->args->items[1]);
+            return exc->args->items[1];
+        }
+    }
+    if (val_eq_cstr_exc(name, "__dict__")) {
+        if (exc->dict == NULL) exc->dict = cvm_dict_new(vm, 4);
+        cvm_incref(cvm_from_obj(exc->dict));
+        return cvm_from_obj(exc->dict);
+    }
+    if (exc->dict != NULL) {
+        CvmValue dv = CVM_UNBOUND;
+        if (cvm_dict_get(exc->dict, name, &dv)) {
+            cvm_incref(dv);
+            return dv;
+        }
+    }
     if (val_eq_cstr_exc(name, "value") && exc->exc_type != NULL &&
         cvm_type_is_subclass(exc->exc_type, vm->type_stop_iteration)) {
         cvm_incref(exc->stop_val);
@@ -418,6 +791,36 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
 CvmValue cvm_tb_getattr(CvmVM *vm, CvmTraceback *tb, CvmValue name) {
     if (val_eq_cstr_exc(name, "tb_lineno")) {
         return cvm_from_smi((int64_t)tb->tb_lineno);
+    }
+    if (val_eq_cstr_exc(name, "tb_lasti")) {
+        return cvm_from_smi((int64_t)tb->tb_lasti);
+    }
+    if (val_eq_cstr_exc(name, "tb_frame")) {
+        CvmValue fname = cvm_string_new(vm, "frame", 5);
+        CvmModule *fo = cvm_module_new(vm, fname);
+        cvm_decref(vm, fname);
+        CvmValue code = (tb->code != CVM_UNBOUND) ? tb->code : CVM_NONE;
+        {
+            CvmValue k = cvm_string_new(vm, "f_code", 6);
+            cvm_dict_set(vm, fo->dict, k, code);
+            cvm_decref(vm, k);
+            CvmValue k2 = cvm_string_new(vm, "f_lineno", 8);
+            cvm_dict_set(vm, fo->dict, k2, cvm_from_smi((int64_t)tb->tb_lineno));
+            cvm_decref(vm, k2);
+            CvmValue k3 = cvm_string_new(vm, "f_lasti", 7);
+            cvm_dict_set(vm, fo->dict, k3, cvm_from_smi((int64_t)tb->tb_lasti));
+            cvm_decref(vm, k3);
+            CvmValue k4 = cvm_string_new(vm, "f_globals", 9);
+            cvm_dict_set(vm, fo->dict, k4, cvm_from_obj(vm->globals));
+            cvm_decref(vm, k4);
+            CvmValue k5 = cvm_string_new(vm, "f_locals", 8);
+            cvm_dict_set(vm, fo->dict, k5, cvm_from_obj(vm->globals));
+            cvm_decref(vm, k5);
+            CvmValue k6 = cvm_string_new(vm, "f_back", 6);
+            cvm_dict_set(vm, fo->dict, k6, CVM_NONE);
+            cvm_decref(vm, k6);
+        }
+        return cvm_from_obj(fo);
     }
     if (val_eq_cstr_exc(name, "tb_next")) {
         cvm_incref(tb->tb_next);

@@ -641,6 +641,33 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         sb_append_cstr(sb, frozen ? "})" : "}");
         return;
     }
+    case CVM_OBJ_DICT_VIEW: {
+        const CvmDictView *dv = (const CvmDictView *)h;
+        sb_append_cstr(sb, dv->hdr.aux == CVM_DICT_VIEW_VALUES ? "dict_values(["
+                          : dv->hdr.aux == CVM_DICT_VIEW_ITEMS  ? "dict_items(["
+                                                                : "dict_keys([");
+        uint32_t n = cvm_dict_nentries(dv->dict);
+        bool first = true;
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(dv->dict, i, &k, &val)) continue;
+            if (!first) sb_append(sb, ", ", 2);
+            first = false;
+            if (dv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                append_repr(vm, sb, k, depth + 1);
+            } else if (dv->hdr.aux == CVM_DICT_VIEW_VALUES) {
+                append_repr(vm, sb, val, depth + 1);
+            } else {
+                sb_append_char(sb, '(');
+                append_repr(vm, sb, k, depth + 1);
+                sb_append(sb, ", ", 2);
+                append_repr(vm, sb, val, depth + 1);
+                sb_append_char(sb, ')');
+            }
+        }
+        sb_append_cstr(sb, "])");
+        return;
+    }
     case CVM_OBJ_RANGE: {
         const CvmRange *r = (const CvmRange *)h;
         char buf[96];
@@ -741,6 +768,14 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (cvm_str_view(t->name, tmp, &p, &l)) sb_append(sb, p, l);
         sb_append_cstr(sb, "'>");
+        return;
+    }
+    case CVM_OBJ_FUNC: {
+        const CvmFunc *fn = (const CvmFunc *)h;
+        sb_append_cstr(sb, "<function ");
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
+        if (fn->name != CVM_UNBOUND && cvm_str_view(fn->name, tmp, &p, &l)) sb_append(sb, p, l);
+        sb_append_char(sb, '>');
         return;
     }
     case CVM_OBJ_SRE_MATCH:

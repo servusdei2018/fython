@@ -26,6 +26,19 @@ static inline uint64_t cvm_go_proxy_handle_id(CvmValue v) {
     return ((const CvmGoProxy *)cvm_as_obj(v))->handle_id;
 }
 
+static inline int cvm_is_union_instance(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v)) return 0;
+    CvmObjHeader *h = cvm_as_obj(v);
+    return h->kind == CVM_OBJ_INSTANCE && ((CvmInstance *)h)->type == vm->type_union;
+}
+
+static inline CvmValue cvm_union_args_tuple(CvmVM *vm, CvmValue v) {
+    CvmValue k = cvm_string_new(vm, "__args__", 8);
+    CvmValue r = cvm_getattr(vm, v, k);
+    cvm_decref(vm, k);
+    return r;
+}
+
 static inline uint32_t cvm_go_proxy_flags(CvmValue v) {
     return ((const CvmGoProxy *)cvm_as_obj(v))->proxy_flags;
 }
@@ -113,6 +126,8 @@ func (v *VM) initBridgeHooks() {
 }
 
 var cgoStatsEnabled = os.Getenv("FYTHON_CVM_CGOSTATS") == "1"
+
+var cvmNoIDCache = os.Getenv("CVM_NO_IDCACHE") != ""
 
 type cgoStatKey struct {
 	mod string
@@ -324,10 +339,52 @@ func (v *VM) lookupGoValHandle(handleID uint64) (val.Value, string, string, bool
 	return slot.pyVal, slot.modName, slot.symName, true
 }
 
+type typeProxyEntry struct {
+	hid uint64
+	cv  C.CvmValue
+}
+
 // WrapGoValue wraps an opaque Go val.Value in a CVM_OBJ_GO_PROXY with optional telemetry tags.
 func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
+	cacheable := (pv.IsType() || pv.IsModule()) && pv.HeaderPtr() != nil && !cvmNoIDCache
+	var cacheKey unsafe.Pointer
+	if cacheable {
+		cacheKey = unsafe.Pointer(pv.HeaderPtr())
+		v.handleMu.Lock()
+		if v.typeHandleCache != nil {
+			if ent, ok := v.typeHandleCache[cacheKey]; ok {
+				idx := uint32(ent.hid)
+				gen := uint32(ent.hid >> 32)
+				hit := false
+				if int(idx) < len(v.handles) {
+					slot := &v.handles[idx]
+					hit = slot.live && slot.gen == gen && slot.isVal &&
+						slot.pyVal.HeaderPtr() != nil &&
+						unsafe.Pointer(slot.pyVal.HeaderPtr()) == cacheKey
+				}
+				if hit {
+					cv := ent.cv
+					v.handleMu.Unlock()
+					C.cvm_incref(cv)
+					return cv
+				}
+				delete(v.typeHandleCache, cacheKey)
+			}
+		}
+		v.handleMu.Unlock()
+	}
 	hid := v.allocGoValHandle(pv, modName, symName)
-	return C.cvm_go_proxy_new(v.cvm, C.uint64_t(hid), C.CVM_PROXY_FLAG_VAL)
+	cv := C.cvm_go_proxy_new(v.cvm, C.uint64_t(hid), C.CVM_PROXY_FLAG_VAL)
+	if cacheable {
+		C.cvm_incref(cv)
+		v.handleMu.Lock()
+		if v.typeHandleCache == nil {
+			v.typeHandleCache = make(map[unsafe.Pointer]typeProxyEntry)
+		}
+		v.typeHandleCache[cacheKey] = typeProxyEntry{hid: hid, cv: cv}
+		v.handleMu.Unlock()
+	}
+	return cv
 }
 
 // RegisterGoValue registers a Go val.Value as a global in the CVM (primarily for testing).
@@ -386,6 +443,15 @@ func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
 // goValToCvm marshals a Go val.Value into an owned CvmValue.
 // Primitives and tuples marshal by value; opaque Go stdlib objects wrap in CVM_OBJ_GO_PROXY.
 func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
+	if pv.Kind() == val.KindInstance && pv.HeaderPtr() != nil && v.mirrorActive.Load() {
+		v.pendingMu.Lock()
+		src, ok := v.mirrorBackrefs[instPtrOf(pv)]
+		v.pendingMu.Unlock()
+		if ok {
+			C.cvm_incref(src)
+			return src
+		}
+	}
 	switch pv.Kind() {
 	case val.KindNone:
 		return C.cvm_val_none()
@@ -482,6 +548,34 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 		}
 		return v.WrapGoValue(pv, modName, symName)
 	}
+}
+
+// tryFspathConvert converts a CVM instance implementing __fspath__
+// (e.g. pathlib.Path) by invoking it in CVM, so Go stdlib path handling
+// (pathArg/fspathOf) receives a plain str/bytes value.
+func (v *VM) tryFspathConvert(cv C.CvmValue) (val.Value, bool) {
+	if C.cvm_instance_has_fspath(v.cvm, cv) == 0 {
+		return val.NoneVal(), false
+	}
+	name := v.newCvmString("__fspath__")
+	fn := C.cvm_getattr(v.cvm, cv, name)
+	C.cvm_decref(v.cvm, name)
+	if fn == C.cvm_val_unbound() {
+		C.cvm_clear_exception(v.cvm)
+		return val.NoneVal(), false
+	}
+	res := C.cvm_call_value_from_go(v.cvm, fn, nil, 0, nil)
+	C.cvm_decref(v.cvm, fn)
+	if res == C.cvm_val_unbound() {
+		C.cvm_clear_exception(v.cvm)
+		return val.NoneVal(), false
+	}
+	gv := v.cvmValToGoVal(res, nil)
+	C.cvm_decref(v.cvm, res)
+	if gv.IsAnyString() || gv.IsBytes() {
+		return gv, true
+	}
+	return val.NoneVal(), false
 }
 
 // cvmValToGoVal converts a borrowed CvmValue into a Go val.Value.
@@ -617,22 +711,249 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		C.cvm_decref(v.cvm, drained)
 		return val.NewListVal(items...)
 	case C.CVM_OBJ_INSTANCE:
+		if C.cvm_is_union_instance(v.cvm, cv) != 0 {
+			argsT := C.cvm_union_args_tuple(v.cvm, cv)
+			if argsT != C.cvm_val_unbound() {
+				n := uint32(C.cvm_tuple_len(argsT))
+				hasGoItem := false
+				if n > 0 && val.UnionOrHook != nil {
+					for i := range n {
+						it := C.cvm_tuple_item(argsT, C.uint32_t(i))
+						if int(C.cvm_val_kind_go(it)) == int(C.CVM_OBJ_GO_PROXY) || goTypeForCvmType(v.cvm, it) != nil {
+							hasGoItem = true
+							break
+						}
+					}
+				}
+				if n > 0 && val.UnionOrHook != nil && hasGoItem {
+					_, goCtx := v.ensureGoHost()
+					convItem := func(item C.CvmValue) val.Value {
+						if item == C.cvm_from_obj(unsafe.Pointer(v.cvm.type_none)) {
+							return val.NoneVal()
+						}
+						if gt := goTypeForCvmType(v.cvm, item); gt != nil {
+							return val.TypeVal(gt)
+						}
+						return v.cvmValToGoVal(item, syncs)
+					}
+					acc := convItem(C.cvm_tuple_item(argsT, 0))
+					okAll := true
+					for i := uint32(1); okAll && i < n; i++ {
+						item := convItem(C.cvm_tuple_item(argsT, C.uint32_t(i)))
+						u, ok := val.UnionOrHook(goCtx, acc, item)
+						if !ok {
+							okAll = false
+							break
+						}
+						acc = u
+					}
+					C.cvm_decref(v.cvm, argsT)
+					if okAll {
+						return acc
+					}
+				} else {
+					C.cvm_decref(v.cvm, argsT)
+				}
+			}
+		}
 		if bv := C.cvm_instance_base_val(cv); bv != C.cvm_val_unbound() {
 			bk := int(C.cvm_val_kind_go(bv))
+			if bk == int(C.CVM_OBJ_GO_PROXY) {
+				return v.cvmValToGoVal(bv, syncs)
+			}
 			if bk == 100 || bk == 101 || bk == int(C.CVM_OBJ_STRING) ||
 				bk == int(C.CVM_OBJ_BIGINT) || bk == int(C.CVM_OBJ_FLOAT) ||
 				bk == int(C.CVM_OBJ_BYTES) {
 				return v.cvmValToGoVal(bv, syncs)
 			}
 		}
+		if C.cvm_instance_mirror_needed(cv) != 0 {
+			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+				return mr
+			}
+		}
 		return v.wrapCvmCallableForGo(cv)
-	case C.CVM_OBJ_FUNC, C.CVM_OBJ_BOUND_METHOD, C.CVM_OBJ_BUILTIN_FN,
+	case C.CVM_OBJ_BOUND_METHOD:
+		// Bound methods already carry their receiver; the C call path binds it.
+		return v.wrapCvmCallableForGo(cv)
+	case C.CVM_OBJ_FUNC, C.CVM_OBJ_BUILTIN_FN,
 		C.CVM_OBJ_METHOD_DESCR, C.CVM_OBJ_TYPE,
 		C.CVM_OBJ_PARTIAL, C.CVM_OBJ_LRU_CACHE:
 		return v.wrapCvmCallableForGo(cv)
 	default:
 		return val.NoneVal()
 	}
+}
+
+func instPtrOf(v val.Value) unsafe.Pointer {
+	if v.HeaderPtr() == nil {
+		return nil
+	}
+	return unsafe.Pointer(v.HeaderPtr())
+}
+
+func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
+	v.pendingMu.Lock()
+	pt := v.mirrorTypeCache[ct]
+	v.pendingMu.Unlock()
+	if pt != nil {
+		return pt
+	}
+	nameBuf := make([]byte, 128)
+	n := C.cvm_type_name_copy((*C.CvmType)(ct), (*C.char)(unsafe.Pointer(&nameBuf[0])), C.uint32_t(cap(nameBuf)))
+	name := string(nameBuf[:n])
+	if n > 127 {
+		full := make([]byte, int(n))
+		n2 := C.cvm_type_name_copy((*C.CvmType)(ct), (*C.char)(unsafe.Pointer(&full[0])), C.uint32_t(len(full)))
+		name = string(full[:n2])
+	}
+	pt = val.MustNewType(name, []*val.PyType{val.ObjectType}, val.NewDictVal(4).AsDict())
+	selfType := pt
+	vmSelf := v
+	pt.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, nameVal val.Value) val.Value {
+		attr := nameVal.AsString()
+		if attr == "__class__" {
+			return val.TypeVal(obj.Type())
+		}
+		if inst := obj.AsInstanceChecked(); inst != nil {
+			if idx, ok := inst.Shape.Lookup(nameVal); ok && idx < len(inst.Slots) {
+				return inst.Slots[idx]
+			}
+		}
+		if attr == "__context__" || attr == "__cause__" || attr == "__traceback__" {
+			return val.NoneVal()
+		}
+		if attr == "__suppress_context__" {
+			return val.BoolVal(false)
+		}
+		if attr == "args" {
+			return val.NewTupleVal()
+		}
+		if attr == "__dict__" {
+			d := val.NewDictVal(4)
+			if inst := obj.AsInstanceChecked(); inst != nil {
+				for _, a := range inst.Shape.Attrs {
+					if a.Index < len(inst.Slots) {
+						d.AsDict().Set(a.Name, inst.Slots[a.Index])
+					}
+				}
+			}
+			return d
+		}
+		vmSelf.pendingMu.Lock()
+		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+		vmSelf.pendingMu.Unlock()
+		if hasSrc {
+			cn := vmSelf.newCvmString(attr)
+			res := C.cvm_getattr(vmSelf.cvm, src, cn)
+			C.cvm_decref(vmSelf.cvm, cn)
+			if res != C.cvm_val_unbound() {
+				gv := vmSelf.cvmValToGoVal(res, nil)
+				C.cvm_decref(vmSelf.cvm, res)
+				return gv
+			}
+			C.cvm_clear_exception(vmSelf.cvm)
+		}
+		val.RaiseAttributeError(ctx, selfType, nameVal)
+		return val.NoneVal()
+	}
+	pt.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, nameVal, value val.Value) val.Value {
+		inst := obj.AsInstanceChecked()
+		if inst == nil {
+			return val.NoneVal()
+		}
+		if idx, ok := inst.Shape.Lookup(nameVal); ok && idx < len(inst.Slots) {
+			inst.Slots[idx] = value
+			return val.NoneVal()
+		}
+		child := inst.Shape.Transition(nameVal)
+		inst.Shape = child
+		idx := child.SlotIndex
+		for len(inst.Slots) <= idx {
+			inst.Slots = append(inst.Slots, val.NoneVal())
+		}
+		inst.Slots[idx] = value
+		return val.NoneVal()
+	}
+	pt.Slots.TpRepr = func(ctx *val.ExecContext, obj val.Value) val.Value {
+		return val.NewStringVal("<" + pt.Name + " object>")
+	}
+	pt.Slots.TpRichCompare = func(ctx *val.ExecContext, a, b val.Value, op int) val.Value {
+		if op == 2 {
+			return val.BoolVal(a.HeaderPtr() == b.HeaderPtr())
+		}
+		if op == 3 {
+			return val.BoolVal(a.HeaderPtr() != b.HeaderPtr())
+		}
+		return val.NotImplementedVal()
+	}
+	v.pendingMu.Lock()
+	if v.mirrorTypeCache == nil {
+		v.mirrorTypeCache = make(map[unsafe.Pointer]*val.PyType)
+	}
+	v.mirrorTypeCache[ct] = pt
+	v.pendingMu.Unlock()
+	pt.InvalidateVersion()
+	return pt
+}
+
+func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (val.Value, bool) {
+	v.pendingMu.Lock()
+	if v.mirrorByCv != nil {
+		if cached, ok := v.mirrorByCv[uintptr(cv)]; ok {
+			v.pendingMu.Unlock()
+			return cached, true
+		}
+	}
+	v.pendingMu.Unlock()
+	ct := C.cvm_instance_type_of(cv)
+	if ct == nil {
+		return val.NoneVal(), false
+	}
+	gt := v.mirroredGoTypeForCvm(unsafe.Pointer(ct))
+	inst := val.NewInstanceOfType(gt)
+	pi := inst.AsInstanceChecked()
+	if pi == nil || pi.Shape == nil {
+		return val.NoneVal(), false
+	}
+	srcDict := C.cvm_instance_dict_val(v.cvm, cv)
+	if srcDict != C.cvm_val_unbound() {
+		n := uint32(C.cvm_dict_cap(srcDict))
+		for i := range n {
+			var ck, cval C.CvmValue
+			if C.cvm_dict_entry_at(srcDict, C.uint32_t(i), &ck, &cval) != 0 {
+				if kn := C.cvm_val_kind_go(ck); kn == C.CVM_OBJ_STRING || kn == 101 {
+					ks := cvmValToGo(ck).(string)
+					gv := v.cvmValToGoVal(cval, syncs)
+					nv := val.InternString(ks)
+					if idx, ok := pi.Shape.Lookup(nv); ok && idx < len(pi.Slots) {
+						pi.Slots[idx] = gv
+					} else {
+						child := pi.Shape.Transition(nv)
+						pi.Shape = child
+						idx := child.SlotIndex
+						for len(pi.Slots) <= idx {
+							pi.Slots = append(pi.Slots, val.NoneVal())
+						}
+						pi.Slots[idx] = gv
+					}
+				}
+			}
+		}
+	}
+	C.cvm_incref(cv)
+	v.pendingMu.Lock()
+	if v.mirrorBackrefs == nil {
+		v.mirrorBackrefs = make(map[unsafe.Pointer]C.CvmValue)
+	}
+	if v.mirrorByCv == nil {
+		v.mirrorByCv = make(map[uintptr]val.Value)
+	}
+	v.mirrorBackrefs[instPtrOf(inst)] = cv
+	v.mirrorByCv[uintptr(cv)] = inst
+	v.mirrorActive.Store(true)
+	v.pendingMu.Unlock()
+	return inst, true
 }
 
 // wrapCvmCallableForGo wraps a CVM callable in a Go val.BuiltinFunc holding an owned *Handle
@@ -762,6 +1083,27 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 	if exc.IsInstance() {
 		if t := exc.Type(); t != nil && t.Name != "" {
 			excType = t.Name
+			// Preserve exception semantics across the bridge: when the Go
+			// exception type has no CVM-native counterpart, use the first
+			// native type found along its MRO so `except OSError` & friends
+			// still match (e.g. io.UnsupportedOperation -> OSError).
+			cname := C.CString(t.Name)
+			known := C.cvm_exc_type_lookup(cvm, cname) != nil
+			C.free(unsafe.Pointer(cname))
+			if !known {
+				for _, base := range t.MRO {
+					if base == nil || base.Name == "" {
+						continue
+					}
+					bc := C.CString(base.Name)
+					found := C.cvm_exc_type_lookup(cvm, bc) != nil
+					C.free(unsafe.Pointer(bc))
+					if found {
+						excType = base.Name
+						break
+					}
+				}
+			}
 		}
 		if argsVal, ok := val.LookupAttrOptional(ctx, exc, val.InternString("args")); ok && argsVal.IsTuple() {
 			items := argsVal.AsTuple().Items
@@ -843,6 +1185,7 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 	}
 
 	_, ctx := v.ensureGoHost()
+	v.ensureSysGoExtras()
 
 	// Save outer Go ctx exception state in case of nested Go -> C -> Go re-entrancy.
 	savedExc := ctx.ActiveException
@@ -953,8 +1296,18 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			}
 		}
 		goArgs := make([]val.Value, npos+len(kwVals))
+		isOsMod := modName == "os" || modName == "posix" || modName == "nt" || modName == "posixpath" || strings.HasPrefix(modName, "os.") ||
+			((modName == "builtins" || modName == "io") && symName == "open")
+		_ = isOsMod
 		for i := range npos {
-			goArgs[i] = v.cvmValToGoVal(C.cvm_arg_at(args, C.uint32_t(i)), &syncs)
+			rawArg := C.cvm_arg_at(args, C.uint32_t(i))
+			if isOsMod && int(C.cvm_val_kind_go(rawArg)) == int(C.CVM_OBJ_INSTANCE) {
+				if fsv, ok := v.tryFspathConvert(rawArg); ok {
+					goArgs[i] = fsv
+					continue
+				}
+			}
+			goArgs[i] = v.cvmValToGoVal(rawArg, &syncs)
 		}
 		copy(goArgs[npos:], kwVals)
 
@@ -1181,6 +1534,28 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		} else {
 			*outRes = C.cvm_val_false()
 		}
+		return 0
+
+	case C.CVM_PROXY_NEW_INSTANCE:
+		if pv.Kind() != val.KindType {
+			setCvmException(v.cvm, "TypeError", "new_instance target is not a type")
+			return -1
+		}
+		tp := pv.AsType()
+		var inst val.Value
+		newFn, _, ok := tp.LookupMRO(val.DunderNew)
+		if !ok || newFn.HeaderPtr() == val.ObjectNewBuiltin.HeaderPtr() {
+			// Default __new__: NewInstanceOfType would produce a malformed
+			// bundle for Go types with custom instance structs. Decline
+			// counterpart creation (caller falls back to no counterpart).
+			return -1
+		}
+		inst = ctx.Call(newFn, []val.Value{val.TypeVal(tp)}, nil)
+		if ctx.HasException() {
+			ctx.ClearException()
+			return -1
+		}
+		*outRes = v.WrapGoValue(inst, modName, symName)
 		return 0
 
 	case C.CVM_PROXY_HASH:

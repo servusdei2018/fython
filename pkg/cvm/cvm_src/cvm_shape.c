@@ -67,6 +67,7 @@ CvmShape *cvm_shape_transition(CvmVM *vm, CvmShape *shape, CvmValue attr_name) {
     /* Track observed slot count on owner_type for adaptive inline bundle sizing. */
     if (shape->owner_type != NULL &&
         (shape->owner_type->tp_flags & CVM_TPFLAG_HAS_SLOTS) == 0 &&
+        shape->owner_type->slot_names == NULL &&
         child->num_slots > shape->owner_type->num_fixed_slots &&
         child->num_slots <= CVM_INSTANCE_MAX_INLINE_SLOTS) {
         shape->owner_type->num_fixed_slots = child->num_slots;

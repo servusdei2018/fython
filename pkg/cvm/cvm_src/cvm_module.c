@@ -369,6 +369,53 @@ static CvmValue bi_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
     return bi_exec_or_eval(vm, args, argc, true);
 }
 
+/* importlib.import_module routed through the native CVM import hook so
+ * modules execute in CvmVM (the stock bootstrap loaders are Go-proxied
+ * and would return Go-executed proxy modules). */
+static CvmValue bi_importlib_import_module(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "import_module() missing required argument 'name'");
+        return CVM_UNBOUND;
+    }
+    if (vm->go_import == NULL) {
+        cvm_set_exception(vm, "RuntimeError", "import bridge not initialized");
+        return CVM_UNBOUND;
+    }
+    CvmValue out = CVM_UNBOUND;
+    int rc = vm->go_import(vm->vm_id, args[0], 0, 1, NULL, &out);
+    if (rc != 0) {
+        /* Fall back to the stock Go import_module for modules the native
+         * loader cannot resolve (e.g. on-disk platform _sysconfigdata). */
+        cvm_clear_exception(vm);
+        CvmValue imod = cvm_import_name(vm, cvm_string_new(vm, "importlib", 9));
+        if (imod != CVM_UNBOUND) {
+            CvmValue k = cvm_string_new(vm, "_fython_go_import_module", 24);
+            CvmValue orig = cvm_getattr(vm, imod, k);
+            cvm_decref(vm, k);
+            cvm_decref(vm, imod);
+            if (orig != CVM_UNBOUND) {
+                CvmValue r = cvm_call_value(vm, orig, args, argc, kw);
+                cvm_decref(vm, orig);
+                return r;
+            }
+            cvm_clear_exception(vm);
+        } else {
+            cvm_clear_exception(vm);
+        }
+        if (!vm->exc_pending) cvm_set_exception(vm, "ModuleNotFoundError", "No module named");
+        return CVM_UNBOUND;
+    }
+    return out;
+}
+
+CvmValue cvm_importlib_import_module_fn(CvmVM *vm) {
+    CvmValue nv = cvm_string_new(vm, "import_module", 13);
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, bi_importlib_import_module, nv);
+    cvm_decref(vm, nv);
+    return cvm_from_obj(bf);
+}
+
 static CvmValue bi_dunder_import(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     if (argc < 1) {
         cvm_set_exception(vm, "TypeError", "__import__() missing required argument 'name'");

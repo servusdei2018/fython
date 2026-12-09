@@ -372,6 +372,35 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
         }
         return cvm_from_obj(tup);
     }
+    case CVM_ITER_DICT_VIEW_REV: {
+        const CvmDict *d = (const CvmDict *)cvm_as_obj(it->target);
+        if ((int64_t)d->count != it->stop) {
+            cvm_set_exception(vm, "RuntimeError", "dictionary changed size during iteration");
+            return CVM_UNBOUND;
+        }
+        uint32_t n = cvm_dict_nentries(d);
+        while (it->index < n) {
+            int64_t pos = (int64_t)n - 1 - it->index++;
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(d, (uint32_t)pos, &k, &v)) continue;
+            if (sub_kind == CVM_DICT_VIEW_KEYS) {
+                cvm_incref(k);
+                return k;
+            }
+            if (sub_kind == CVM_DICT_VIEW_VALUES) {
+                cvm_incref(v);
+                return v;
+            }
+            CvmTuple *pair = cvm_tuple_new(vm, 2);
+            cvm_incref(k);
+            cvm_incref(v);
+            pair->items[0] = k;
+            pair->items[1] = v;
+            return cvm_from_obj(pair);
+        }
+        *exhausted = true;
+        return CVM_UNBOUND;
+    }
     case CVM_ITER_REVERSED: {
         if (it->index < 0) {
             *exhausted = true;
@@ -563,6 +592,11 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
     case CVM_OBJ_GO_PROXY:
         return cvm_proxy_contains(vm, (CvmGoProxy *)h, item, err);
     case CVM_OBJ_DICT: {
+        if (dict_key_unhashable(item)) {
+            *err = true;
+            cvm_set_exception(vm, "TypeError", "unhashable type");
+            return false;
+        }
         CvmValue dummy = CVM_UNBOUND;
         if (cvm_is_sstr(item) || (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_STRING)) {
             return cvm_dict_get_str((CvmDict *)h, item, &dummy);
@@ -572,6 +606,11 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
     case CVM_OBJ_DICT_VIEW: {
         const CvmDictView *dv = (const CvmDictView *)h;
         if (dv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+            if (dict_key_unhashable(item)) {
+                *err = true;
+                cvm_set_exception(vm, "TypeError", "unhashable type");
+                return false;
+            }
             CvmValue dummy = CVM_UNBOUND;
             return cvm_dict_get(dv->dict, item, &dummy);
         }
@@ -585,6 +624,11 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
         }
         if (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_TUPLE && cvm_as_obj(item)->aux == 2) {
             const CvmTuple *t = (const CvmTuple *)cvm_as_obj(item);
+            if (dict_key_unhashable(t->items[0])) {
+                *err = true;
+                cvm_set_exception(vm, "TypeError", "unhashable type");
+                return false;
+            }
             CvmValue v = CVM_UNBOUND;
             return cvm_dict_get(dv->dict, t->items[0], &v) && cvm_val_equal(v, t->items[1]);
         }
@@ -766,7 +810,7 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
                 return cvm_from_smi((int64_t)(int32_t)cvm_val_hash(inst->base_val));
             }
         }
-        if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET) {
+        if (dict_key_unhashable(args[0])) {
             cvm_set_exception(vm, "TypeError", "unhashable type");
             return CVM_UNBOUND;
         }
@@ -1345,10 +1389,22 @@ static CvmValue bi_zip(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     return cvm_from_obj(z);
 }
 
+CvmValue cvm_dictview_reversed(CvmVM *vm, CvmValue view) {
+    if (!cvm_is_obj(view) || cvm_as_obj(view)->kind != CVM_OBJ_DICT_VIEW) return CVM_UNBOUND;
+    const CvmDictView *dv = (const CvmDictView *)cvm_as_obj(view);
+    return cvm_from_obj(iter_alloc(vm, CVM_ITER_DICT_VIEW_REV, (uint8_t)dv->hdr.aux,
+                                    cvm_from_obj(dv->dict), CVM_NONE, 0,
+                                    (int64_t)dv->dict->count, 1));
+}
+
 static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 1) { cvm_set_exception(vm, "TypeError", "reversed expected 1 argument"); return CVM_UNBOUND; }
     CvmValue obj = args[0];
+    {
+        CvmValue rev = cvm_dictview_reversed(vm, obj);
+        if (rev != CVM_UNBOUND) return rev;
+    }
     int64_t len = 0;
     if (cvm_is_sstr(obj)) {
         len = (int64_t)cvm_sstr_len(obj);
@@ -1973,6 +2029,23 @@ static CvmValue time_sleep(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     return CVM_NONE;
 }
 
+static CvmValue mon_noop(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm;
+    (void)args;
+    (void)argc;
+    (void)kw;
+    cvm_incref(CVM_NONE);
+    return CVM_NONE;
+}
+
+static CvmValue mon_zero(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm;
+    (void)args;
+    (void)argc;
+    (void)kw;
+    return cvm_from_smi(0);
+}
+
 static CvmValue sys_intern(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 1) { cvm_set_exception(vm, "TypeError", "intern() takes exactly 1 argument"); return CVM_UNBOUND; }
@@ -1999,7 +2072,8 @@ static CvmValue sys_setrecursionlimit(CvmVM *vm, const CvmValue *args, uint32_t 
 static CvmValue sys_exception(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)args; (void)argc; (void)kw;
     if (vm->active_exc != CVM_UNBOUND && cvm_is_obj(vm->active_exc) &&
-        cvm_as_obj(vm->active_exc)->kind == CVM_OBJ_EXC) {
+        (cvm_as_obj(vm->active_exc)->kind == CVM_OBJ_EXC ||
+         cvm_as_obj(vm->active_exc)->kind == CVM_OBJ_INSTANCE)) {
         cvm_incref(vm->active_exc);
         return vm->active_exc;
     }
@@ -2022,6 +2096,19 @@ static CvmValue sys_exc_info(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         t->items[1] = vm->active_exc;
         cvm_incref(exc->tb);
         t->items[2] = exc->tb;
+    } else if (vm->active_exc != CVM_UNBOUND && cvm_is_obj(vm->active_exc) &&
+               cvm_as_obj(vm->active_exc)->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *inst = (CvmInstance *)cvm_as_obj(vm->active_exc);
+        cvm_incref(cvm_from_obj(inst->type));
+        t->items[0] = cvm_from_obj(inst->type);
+        cvm_incref(vm->active_exc);
+        t->items[1] = vm->active_exc;
+        CvmValue ktb = cvm_string_new(vm, "__traceback__", 13);
+        CvmValue tbv = CVM_NONE;
+        if (!cvm_instance_get_slot(inst, ktb, &tbv, NULL)) tbv = CVM_NONE;
+        cvm_decref(vm, ktb);
+        cvm_incref(tbv);
+        t->items[2] = tbv;
     } else {
         t->items[0] = CVM_NONE;
         t->items[1] = CVM_NONE;
@@ -2142,6 +2229,52 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
         mod_set_fn(vm, m->dict, "exc_info", sys_exc_info);
         mod_set_fn(vm, m->dict, "exception", sys_exception);
         mod_set_fn(vm, m->dict, "_getframe", sys_getframe);
+
+        {
+            CvmValue mon_name = cvm_string_new(vm, "monitoring", 10);
+            CvmModule *mon = cvm_module_new(vm, mon_name);
+            mod_set_cstr(vm, mon->dict, "__name__", mon_name);
+            cvm_decref(vm, mon_name);
+            CvmValue ev_name = cvm_string_new(vm, "events", 6);
+            CvmModule *ev = cvm_module_new(vm, ev_name);
+            mod_set_cstr(vm, ev->dict, "__name__", ev_name);
+            cvm_decref(vm, ev_name);
+            mod_set_cstr(vm, ev->dict, "NO_EVENTS", cvm_from_smi(0));
+            mod_set_cstr(vm, ev->dict, "PY_START", cvm_from_smi(1));
+            mod_set_cstr(vm, ev->dict, "PY_RESUME", cvm_from_smi(2));
+            mod_set_cstr(vm, ev->dict, "PY_RETURN", cvm_from_smi(4));
+            mod_set_cstr(vm, ev->dict, "PY_YIELD", cvm_from_smi(8));
+            mod_set_cstr(vm, ev->dict, "CALL", cvm_from_smi(16));
+            mod_set_cstr(vm, ev->dict, "LINE", cvm_from_smi(32));
+            mod_set_cstr(vm, ev->dict, "INSTRUCTION", cvm_from_smi(64));
+            mod_set_cstr(vm, ev->dict, "JUMP", cvm_from_smi(128));
+            mod_set_cstr(vm, ev->dict, "BRANCH_LEFT", cvm_from_smi(256));
+            mod_set_cstr(vm, ev->dict, "BRANCH_RIGHT", cvm_from_smi(512));
+            mod_set_cstr(vm, ev->dict, "STOP_ITERATION", cvm_from_smi(1024));
+            mod_set_cstr(vm, ev->dict, "RAISE", cvm_from_smi(2048));
+            mod_set_cstr(vm, ev->dict, "EXCEPTION_HANDLED", cvm_from_smi(4096));
+            mod_set_cstr(vm, ev->dict, "PY_UNWIND", cvm_from_smi(8192));
+            mod_set_cstr(vm, ev->dict, "PY_THROW", cvm_from_smi(16384));
+            mod_set_cstr(vm, ev->dict, "RERAISE", cvm_from_smi(32768));
+            mod_set_cstr(vm, ev->dict, "C_RETURN", cvm_from_smi(65536));
+            mod_set_cstr(vm, ev->dict, "C_RAISE", cvm_from_smi(131072));
+            mod_set_cstr(vm, ev->dict, "BRANCH", cvm_from_smi(262144));
+            mod_set_cstr(vm, mon->dict, "events", cvm_from_obj(ev));
+            cvm_decref(vm, cvm_from_obj(ev));
+            mod_set_cstr(vm, mon->dict, "DEBUGGER_ID", cvm_from_smi(0));
+            mod_set_cstr(vm, mon->dict, "COVERAGE_ID", cvm_from_smi(1));
+            mod_set_cstr(vm, mon->dict, "PROFILER_ID", cvm_from_smi(2));
+            mod_set_cstr(vm, mon->dict, "OPTIMIZER_ID", cvm_from_smi(3));
+            mod_set_fn(vm, mon->dict, "use_tool_id", mon_noop);
+            mod_set_fn(vm, mon->dict, "free_tool_id", mon_noop);
+            mod_set_fn(vm, mon->dict, "register_callback", mon_noop);
+            mod_set_fn(vm, mon->dict, "set_events", mon_noop);
+            mod_set_fn(vm, mon->dict, "get_events", mon_zero);
+            mod_set_fn(vm, mon->dict, "set_local_events", mon_noop);
+            mod_set_fn(vm, mon->dict, "get_local_events", mon_zero);
+            mod_set_cstr(vm, m->dict, "monitoring", cvm_from_obj(mon));
+            cvm_decref(vm, cvm_from_obj(mon));
+        }
 
         cvm_dict_set(vm, vm->modules, nv, cvm_from_obj(m));
         cvm_decref(vm, nv);

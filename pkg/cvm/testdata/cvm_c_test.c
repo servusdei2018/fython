@@ -1267,6 +1267,78 @@ static void test_sstr_7byte_and_simd_scan(CvmVM *vm) {
     assert(strcmp(buf, "1234567") == 0);
 }
 
+/* Regression: a type whose __slots__ contains "__dict__" keeps its inline
+ * slot_names allocation sized to the declared slots; shape transitions must
+ * not inflate num_fixed_slots past that allocation (heap-buffer-overflow
+ * detected by ASan in cvm_type_dealloc). */
+static void test_slots_with_dict_no_slot_inflation(CvmVM *vm) {
+    CvmValue nv = cvm_string_new(vm, "S", 1);
+    CvmTuple *bases = cvm_tuple_new(vm, 1);
+    bases->items[0] = cvm_from_obj(vm->type_object);
+    cvm_incref(bases->items[0]);
+    CvmDict *ns = cvm_dict_new(vm, 8);
+    CvmValue k_slots = cvm_string_new(vm, "__slots__", 9);
+    CvmValue slots_s = cvm_string_new(vm, "__dict__", 8);
+    cvm_dict_set(vm, ns, k_slots, slots_s);
+    cvm_decref(vm, k_slots);
+    cvm_decref(vm, slots_s);
+    CvmType *t = cvm_type_new(vm, nv, bases, ns, vm->type_type, CVM_TPFLAG_HEAPTYPE);
+    cvm_decref(vm, nv);
+    cvm_decref(vm, cvm_from_obj(bases));
+    cvm_decref(vm, cvm_from_obj(ns));
+    assert(t != NULL);
+    uint16_t declared = t->num_fixed_slots;
+    CvmInstance *inst = cvm_instance_new(vm, t);
+    CvmValue self = cvm_from_obj(inst);
+    const char *names[] = { "a", "b", "c", "d", "e" };
+    for (int i = 0; i < 5; i++) {
+        CvmValue k = cvm_string_new(vm, names[i], 1);
+        CvmValue val = cvm_from_smi(i);
+        assert(cvm_setattr(vm, self, k, val));
+        cvm_decref(vm, k);
+    }
+    assert(t->num_fixed_slots == declared);
+    cvm_decref(vm, self);
+    cvm_decref(vm, cvm_from_obj(t));
+    /* Freed by VM teardown: assert only the final zero-live invariant. */
+}
+
+/* Regression: ExceptionGroup construction/split and Template/Interpolation
+ * attribute round-trip (native types added for pytest parity). */
+static void test_excgroup_and_template_types(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    CvmValue ve = cvm_from_obj(cvm_exception_from_cstr(vm, vm->type_value_error, "v"));
+    CvmValue items[1] = { ve };
+    CvmValue msg = cvm_string_new(vm, "g", 1);
+    CvmValue eg = cvm_excgroup_new(vm, vm->type_excgroup, msg, items, 1);
+    cvm_decref(vm, msg);
+    cvm_decref(vm, ve);
+    assert(cvm_excgroup_is_group(vm, eg));
+    CvmValue match = CVM_NONE, rest = CVM_NONE;
+    CvmValue cond = cvm_from_obj(vm->type_value_error);
+    assert(cvm_excgroup_split(vm, eg, cond, &match, &rest));
+    assert(match != CVM_NONE);
+    assert(rest == CVM_NONE);
+    cvm_decref(vm, match);
+    cvm_decref(vm, eg);
+
+    CvmValue interp = cvm_make_interpolation_obj(vm, cvm_from_smi(42),
+                                                cvm_from_sstr("x", 1), CVM_NONE,
+                                                cvm_from_sstr("", 0));
+    CvmValue parts[6] = { cvm_from_sstr("v=", 2), cvm_from_smi(42), cvm_from_sstr("x", 1),
+                         CVM_NONE, cvm_from_sstr("", 0), cvm_from_sstr("!", 1) };
+    CvmValue tpl = cvm_make_template_parts(vm, parts, 1);
+    CvmValue k_i = cvm_string_new(vm, "interpolations", 14);
+    CvmValue got_i = cvm_getattr(vm, tpl, k_i);
+    cvm_decref(vm, k_i);
+    assert(cvm_is_obj(got_i) && cvm_as_obj(got_i)->kind == CVM_OBJ_TUPLE);
+    assert(((CvmTuple *)cvm_as_obj(got_i))->hdr.aux == 1);
+    cvm_decref(vm, got_i);
+    cvm_decref(vm, interp);
+    cvm_decref(vm, tpl);
+    (void)base_live; /* shape chains hang off VM-singleton types until teardown */
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1295,6 +1367,8 @@ int main(void) {
     test_fused_small_dict_and_slab_list(&vm);
     test_global_string_interning(&vm);
     test_sstr_7byte_and_simd_scan(&vm);
+    test_slots_with_dict_no_slot_inflation(&vm);
+    test_excgroup_and_template_types(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

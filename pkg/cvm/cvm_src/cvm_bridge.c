@@ -241,6 +241,13 @@ CVM_COLD_HELPER int cvm_proxy_isinstance(CvmVM *vm, CvmValue obj, CvmValue cls) 
     return res;
 }
 
+CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base) {
+    CvmValue out = CVM_UNBOUND;
+    int rc = cvm_proxy_dispatch(vm, base, CVM_PROXY_NEW_INSTANCE, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);
+    if (rc != 0) return CVM_UNBOUND;
+    return out;
+}
+
 CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p) {
     CvmValue out = CVM_NONE;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_HASH, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);

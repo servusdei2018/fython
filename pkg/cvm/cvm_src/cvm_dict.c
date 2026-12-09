@@ -1,6 +1,7 @@
 //go:build cvm && cgo
 
 #include "../cvm_val.h"
+#include "../cvm_opcodes.h"
 
 #include <stdlib.h>
 
@@ -8,6 +9,8 @@ enum : int32_t {
     DKIX_EMPTY = -1,
     DKIX_DUMMY = -2,
 };
+
+bool dict_key_unhashable(CvmValue key);
 
 static uint32_t dict_next_pow2(uint32_t n) {
     uint32_t p = 8;
@@ -569,7 +572,25 @@ void cvm_dict_set_str(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
     }
 }
 
+bool dict_key_unhashable(CvmValue key) {
+    if (!cvm_is_obj(key)) return false;
+    uint8_t k = cvm_as_obj(key)->kind;
+    if (k == CVM_OBJ_STRING) return false;
+    if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET || k == CVM_OBJ_DICT_VIEW) return true;
+    if (k == CVM_OBJ_TUPLE) {
+        const CvmTuple *t = (const CvmTuple *)cvm_as_obj(key);
+        for (uint16_t i = 0; i < t->hdr.aux; i++) {
+            if (dict_key_unhashable(t->items[i])) return true;
+        }
+    }
+    return false;
+}
+
 void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
+    if (dict_key_unhashable(key)) {
+        cvm_set_exception(vm, "TypeError", "unhashable type");
+        return;
+    }
     if (d->keys == NULL) {
         d->keys = cvm_dict_keys_new(vm, 8);
         d->values = NULL;
@@ -899,6 +920,7 @@ static CvmValue dict_m_get(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         return CVM_UNBOUND;
     }
     CvmValue key = args[1];
+    if (dict_key_unhashable(key)) { cvm_set_exception(vm, "TypeError", "unhashable type"); return CVM_UNBOUND; }
     CvmValue out = CVM_UNBOUND;
     bool found = (cvm_is_sstr(key) || (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING))
                      ? cvm_dict_get_str(d, key, &out)
@@ -920,6 +942,7 @@ static CvmValue dict_m_pop(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         cvm_set_exception(vm, "TypeError", "dict.pop expected 1 or 2 arguments");
         return CVM_UNBOUND;
     }
+    if (dict_key_unhashable(args[1])) { cvm_set_exception(vm, "TypeError", "unhashable type"); return CVM_UNBOUND; }
     CvmValue out = CVM_UNBOUND;
     if (cvm_dict_get(d, args[1], &out)) {
         cvm_incref(out);
@@ -949,6 +972,7 @@ static CvmValue dict_m_setdefault(CvmVM *vm, const CvmValue *args, uint32_t argc
     }
     CvmValue def = (argc == 3) ? args[2] : CVM_NONE;
     cvm_dict_set(vm, d, args[1], def);
+    if (vm->exc_pending) return CVM_UNBOUND;
     cvm_incref(def);
     return def;
 }
@@ -1120,6 +1144,36 @@ static CvmValue dict_m_clear(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     return CVM_NONE;
 }
 
+static CvmValue dict_m_popitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmDict *d = expect_dict_self(vm, args, argc, "popitem");
+    if (!d) return CVM_UNBOUND;
+    if (d->count == 0) {
+        cvm_set_exception(vm, "KeyError", "popitem(): dictionary is empty");
+        return CVM_UNBOUND;
+    }
+    CvmValue last_k = CVM_UNBOUND, last_v = CVM_UNBOUND;
+    uint32_t n = cvm_dict_nentries(d);
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+        if (cvm_dict_entry_at_idx(d, i, &k, &v)) {
+            last_k = k;
+            last_v = v;
+        }
+    }
+    if (last_k == CVM_UNBOUND) {
+        cvm_set_exception(vm, "KeyError", "popitem(): dictionary is empty");
+        return CVM_UNBOUND;
+    }
+    CvmTuple *t = cvm_tuple_new(vm, 2);
+    cvm_incref(last_k);
+    cvm_incref(last_v);
+    t->items[0] = last_k;
+    t->items[1] = last_v;
+    cvm_dict_del(vm, d, last_k);
+    return cvm_from_obj(t);
+}
+
 static CvmValue dict_m_fromkeys(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     /* Called as classmethod: args[0] is cls, args[1] is iterable, optional args[2] is value */
@@ -1152,6 +1206,7 @@ static CvmValue dict_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     CvmDict *d = expect_dict_self(vm, args, argc, "__getitem__");
     if (!d) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "__getitem__() takes 1 argument"); return CVM_UNBOUND; }
+    if (dict_key_unhashable(args[1])) { cvm_set_exception(vm, "TypeError", "unhashable type"); return CVM_UNBOUND; }
     CvmValue out = CVM_UNBOUND;
     if (cvm_dict_get(d, args[1], &out)) {
         cvm_incref(out);
@@ -1167,6 +1222,7 @@ static CvmValue dict_m_setitem(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     if (!d) return CVM_UNBOUND;
     if (argc != 3) { cvm_set_exception(vm, "TypeError", "__setitem__() takes 2 arguments"); return CVM_UNBOUND; }
     cvm_dict_set(vm, d, args[1], args[2]);
+    if (vm->exc_pending) return CVM_UNBOUND;
     return CVM_NONE;
 }
 
@@ -1175,11 +1231,816 @@ static CvmValue dict_m_delitem(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     CvmDict *d = expect_dict_self(vm, args, argc, "__delitem__");
     if (!d) return CVM_UNBOUND;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "__delitem__() takes 1 argument"); return CVM_UNBOUND; }
+    if (dict_key_unhashable(args[1])) { cvm_set_exception(vm, "TypeError", "unhashable type"); return CVM_UNBOUND; }
     if (!cvm_dict_del(vm, d, args[1])) {
         cvm_set_exception(vm, "KeyError", "key not found");
         return CVM_UNBOUND;
     }
     return CVM_NONE;
+}
+
+/* --- Dict-view set operations & rich comparisons --- */
+
+static bool dv_is_view(CvmValue v) {
+    return cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_DICT_VIEW;
+}
+
+static bool dv_is_setlike(CvmValue v) {
+    if (!cvm_is_obj(v)) return false;
+    uint8_t k = cvm_as_obj(v)->kind;
+    if (k == CVM_OBJ_SET || k == CVM_OBJ_FROZENSET) return true;
+    if (k == CVM_OBJ_DICT_VIEW) {
+        uint16_t w = ((const CvmDictView *)cvm_as_obj(v))->hdr.aux;
+        return w == CVM_DICT_VIEW_KEYS || w == CVM_DICT_VIEW_ITEMS;
+    }
+    return false;
+}
+
+static uint32_t dv_len(CvmValue v) {
+    const CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_DICT_VIEW) return ((const CvmDictView *)h)->dict->count;
+    return ((const CvmSet *)h)->count;
+}
+
+static bool dv_contains(CvmVM *vm, CvmValue view, CvmValue item) {
+    if (!dv_is_view(view)) return false;
+    CvmDictView *dv = (CvmDictView *)cvm_as_obj(view);
+    if (dv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+        if (cvm_is_obj(item)) {
+            uint8_t k = cvm_as_obj(item)->kind;
+            if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET || k == CVM_OBJ_DICT_VIEW) return false;
+        }
+        CvmValue dummy = CVM_UNBOUND;
+        return cvm_dict_get(dv->dict, item, &dummy);
+    }
+    if (dv->hdr.aux == CVM_DICT_VIEW_VALUES) {
+        uint32_t n = cvm_dict_nentries(dv->dict);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (cvm_dict_entry_at_idx(dv->dict, i, &k, &v) && (v == item || cvm_val_equal(v, item))) return true;
+        }
+        return false;
+    }
+    if (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_TUPLE && cvm_as_obj(item)->aux == 2) {
+        const CvmTuple *t = (const CvmTuple *)cvm_as_obj(item);
+        CvmValue v = CVM_UNBOUND;
+        if (!cvm_dict_get(dv->dict, t->items[0], &v)) return false;
+        return v == t->items[1] || cvm_val_equal(v, t->items[1]);
+    }
+    (void)vm;
+    return false;
+}
+
+static bool dv_all_in_view(CvmVM *vm, CvmDictView *a, CvmValue b) {
+    uint16_t wk = a->hdr.aux;
+    uint32_t n = cvm_dict_nentries(a->dict);
+    if (dv_is_view(b)) {
+        CvmDictView *bdv = (CvmDictView *)cvm_as_obj(b);
+        uint16_t bk = bdv->hdr.aux;
+        if (wk == CVM_DICT_VIEW_KEYS && bk == CVM_DICT_VIEW_KEYS) {
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(a->dict, i, &k, &v)) continue;
+                CvmValue dummy = CVM_UNBOUND;
+                if (!cvm_dict_get(bdv->dict, k, &dummy)) return false;
+            }
+            return true;
+        }
+        if (wk == CVM_DICT_VIEW_KEYS) {
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(a->dict, i, &k, &v)) continue;
+                if (!dv_contains(NULL, b, k)) return false;
+            }
+            return true;
+        }
+        if (bk == CVM_DICT_VIEW_ITEMS) {
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(a->dict, i, &k, &v)) continue;
+                CvmValue bv = CVM_UNBOUND;
+                if (!cvm_dict_get(bdv->dict, k, &bv)) return false;
+                if (!(v == bv || cvm_val_equal(v, bv))) return false;
+            }
+            return true;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(a->dict, i, &k, &v)) continue;
+            CvmTuple *pair = cvm_tuple_new(vm, 2);
+            cvm_incref(k);
+            cvm_incref(v);
+            pair->items[0] = k;
+            pair->items[1] = v;
+            CvmValue dummy = CVM_UNBOUND;
+            bool ok = cvm_dict_get(bdv->dict, cvm_from_obj(pair), &dummy);
+            cvm_decref(vm, cvm_from_obj(pair));
+            if (!ok) return false;
+        }
+        return true;
+    }
+    const CvmSet *bs = (const CvmSet *)cvm_as_obj(b);
+    if (wk == CVM_DICT_VIEW_KEYS) {
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(a->dict, i, &k, &v)) continue;
+            if (!cvm_set_contains(bs, k)) return false;
+        }
+        return true;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+        if (!cvm_dict_entry_at_idx(a->dict, i, &k, &v)) continue;
+        CvmTuple *pair = cvm_tuple_new(vm, 2);
+        cvm_incref(k);
+        cvm_incref(v);
+        pair->items[0] = k;
+        pair->items[1] = v;
+        bool ok = cvm_set_contains(bs, cvm_from_obj(pair));
+        cvm_decref(vm, cvm_from_obj(pair));
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool dv_set_all_in_view(CvmSet *s, CvmDictView *dv) {
+    for (uint32_t i = 0; i < s->cap; i++) {
+        if (s->entries[i].state == 1 && !dv_contains(NULL, cvm_from_obj(dv), s->entries[i].key)) return false;
+    }
+    return true;
+}
+
+CvmValue cvm_dictview_richcmp(CvmVM *vm, CvmValue a, CvmValue b, uint8_t cmp_op, bool *handled) {
+    *handled = false;
+    if (!dv_is_view(a) || !dv_is_setlike(b)) return CVM_NOT_IMPL;
+    CvmDictView *adv = (CvmDictView *)cvm_as_obj(a);
+    if (adv->hdr.aux == CVM_DICT_VIEW_VALUES) return CVM_NOT_IMPL;
+    *handled = true;
+    uint32_t len_a = adv->dict->count;
+    uint32_t len_b = dv_len(b);
+    switch (cmp_op) {
+    case CVM_CMP_EQ:
+        if (len_a != len_b) return CVM_FALSE;
+        return cvm_from_bool(dv_all_in_view(vm, adv, b));
+    case CVM_CMP_NEQ:
+        if (len_a != len_b) return CVM_TRUE;
+        return cvm_from_bool(!dv_all_in_view(vm, adv, b));
+    case CVM_CMP_LT:
+        if (len_a >= len_b) return CVM_FALSE;
+        return cvm_from_bool(dv_all_in_view(vm, adv, b));
+    case CVM_CMP_LTE:
+        if (len_a > len_b) return CVM_FALSE;
+        return cvm_from_bool(dv_all_in_view(vm, adv, b));
+    case CVM_CMP_GT:
+        if (len_a <= len_b) return CVM_FALSE;
+        return cvm_from_bool(dv_is_view(b) ? dv_all_in_view(vm, (CvmDictView *)cvm_as_obj(b), a)
+                                           : dv_set_all_in_view((CvmSet *)cvm_as_obj(b), adv));
+    case CVM_CMP_GTE:
+        if (len_a < len_b) return CVM_FALSE;
+        return cvm_from_bool(dv_is_view(b) ? dv_all_in_view(vm, (CvmDictView *)cvm_as_obj(b), a)
+                                           : dv_set_all_in_view((CvmSet *)cvm_as_obj(b), adv));
+    default:
+        *handled = false;
+        return CVM_NOT_IMPL;
+    }
+}
+
+static bool dv_build_set(CvmVM *vm, CvmValue v, CvmSet *dst) {
+    if (dv_is_view(v)) {
+        CvmDictView *dv = (CvmDictView *)cvm_as_obj(v);
+        uint32_t n = cvm_dict_nentries(dv->dict);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(dv->dict, i, &k, &val)) continue;
+            if (dv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                if (!cvm_set_add(vm, dst, k)) return false;
+            } else if (dv->hdr.aux == CVM_DICT_VIEW_VALUES) {
+                if (!cvm_set_add(vm, dst, val)) return false;
+            } else {
+                CvmTuple *pair = cvm_tuple_new(vm, 2);
+                cvm_incref(k);
+                cvm_incref(val);
+                pair->items[0] = k;
+                pair->items[1] = val;
+                bool ok = cvm_set_add(vm, dst, cvm_from_obj(pair));
+                cvm_decref(vm, cvm_from_obj(pair));
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+    if (cvm_is_obj(v) && (cvm_as_obj(v)->kind == CVM_OBJ_SET || cvm_as_obj(v)->kind == CVM_OBJ_FROZENSET)) {
+        const CvmSet *s = (const CvmSet *)cvm_as_obj(v);
+        for (uint32_t i = 0; i < s->cap; i++) {
+            if (s->entries[i].state == 1 && !cvm_set_add(vm, dst, s->entries[i].key)) return false;
+        }
+        return true;
+    }
+    CvmValue it = cvm_get_iter(vm, v);
+    if (it == CVM_UNBOUND) return false;
+    for (;;) {
+        bool exhausted = false;
+        CvmValue item = cvm_iter_next(vm, it, &exhausted);
+        if (exhausted) break;
+        if (item == CVM_UNBOUND) {
+            cvm_decref(vm, it);
+            return false;
+        }
+        bool ok = cvm_set_add(vm, dst, item);
+        cvm_decref(vm, item);
+        if (!ok) {
+            cvm_decref(vm, it);
+            return false;
+        }
+    }
+    cvm_decref(vm, it);
+    return true;
+}
+
+static bool dv_materialize(CvmVM *vm, CvmValue v, CvmSet **out, bool *owned) {
+    if (dv_is_view(v)) {
+        CvmSet *tmp = cvm_set_new(vm, ((const CvmDictView *)cvm_as_obj(v))->dict->count, false);
+        if (!dv_build_set(vm, v, tmp)) {
+            cvm_decref(vm, cvm_from_obj(tmp));
+            return false;
+        }
+        *out = tmp;
+        *owned = true;
+        return true;
+    }
+    if (cvm_is_obj(v) && (cvm_as_obj(v)->kind == CVM_OBJ_SET || cvm_as_obj(v)->kind == CVM_OBJ_FROZENSET)) {
+        *out = (CvmSet *)cvm_as_obj(v);
+        *owned = false;
+        return true;
+    }
+    CvmSet *tmp = cvm_set_new(vm, 8, false);
+    if (!dv_build_set(vm, v, tmp)) {
+        cvm_decref(vm, cvm_from_obj(tmp));
+        return false;
+    }
+    *out = tmp;
+    *owned = true;
+    return true;
+}
+
+static bool dv_left_handled(CvmValue a) {
+    if (!dv_is_view(a)) return false;
+    uint16_t w = ((const CvmDictView *)cvm_as_obj(a))->hdr.aux;
+    return w == CVM_DICT_VIEW_KEYS || w == CVM_DICT_VIEW_ITEMS;
+}
+
+CvmValue cvm_dictview_binop(CvmVM *vm, CvmValue a, CvmValue b, uint8_t op, bool *handled) {
+    *handled = false;
+    bool a_view = dv_is_view(a);
+    bool b_view = dv_is_view(b);
+    bool a_set = cvm_is_obj(a) && (cvm_as_obj(a)->kind == CVM_OBJ_SET || cvm_as_obj(a)->kind == CVM_OBJ_FROZENSET);
+    if (a_view && dv_left_handled(a)) {
+        /* left keys/items view takes priority */
+    } else if (b_view && dv_left_handled(b)) {
+        if (!dv_left_handled(b)) return CVM_NOT_IMPL;
+        (void)a_set;
+        if (op == CVM_DICTVIEW_OP_OR) {
+            CvmSet *other = NULL;
+            bool owned = false;
+            if (!dv_materialize(vm, a, &other, &owned)) return CVM_UNBOUND;
+            *handled = true;
+            CvmSet *res = cvm_set_new(vm, other->count + ((const CvmDictView *)cvm_as_obj(b))->dict->count, false);
+            bool ok = dv_build_set(vm, a, res);
+            if (ok && dv_is_view(b)) {
+                CvmDictView *bdv2 = (CvmDictView *)cvm_as_obj(b);
+                if (bdv2->hdr.aux == CVM_DICT_VIEW_ITEMS) {
+                    uint32_t nn = cvm_dict_nentries(bdv2->dict);
+                    for (uint32_t i = 0; i < nn && ok; i++) {
+                        CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+                        if (!cvm_dict_entry_at_idx(bdv2->dict, i, &k, &val)) continue;
+                        if (dict_key_unhashable(val)) {
+                            cvm_set_exception(vm, "TypeError", "unhashable type");
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            ok = ok && dv_build_set(vm, b, res);
+            if (owned) cvm_decref(vm, cvm_from_obj(other));
+            if (!ok) {
+                cvm_decref(vm, cvm_from_obj(res));
+                return CVM_UNBOUND;
+            }
+            return cvm_from_obj(res);
+        }
+        if (op == CVM_DICTVIEW_OP_AND) {
+            CvmSet *other = NULL;
+            bool owned = false;
+            if (!dv_materialize(vm, a, &other, &owned)) return CVM_UNBOUND;
+            *handled = true;
+            CvmSet *res = cvm_set_new(vm, other->count, false);
+            CvmDictView *bdv = (CvmDictView *)cvm_as_obj(b);
+            uint32_t n = cvm_dict_nentries(bdv->dict);
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(bdv->dict, i, &k, &val)) continue;
+                CvmValue elem;
+                CvmTuple *pair = NULL;
+                if (bdv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                    elem = k;
+                } else {
+                    if (dict_key_unhashable(val)) {
+                        cvm_set_exception(vm, "TypeError", "unhashable type");
+                        if (owned) cvm_decref(vm, cvm_from_obj(other));
+                        cvm_decref(vm, cvm_from_obj(res));
+                        return CVM_UNBOUND;
+                    }
+                    pair = cvm_tuple_new(vm, 2);
+                    cvm_incref(k);
+                    cvm_incref(val);
+                    pair->items[0] = k;
+                    pair->items[1] = val;
+                    elem = cvm_from_obj(pair);
+                }
+                if (cvm_set_contains(other, elem)) cvm_set_add(vm, res, elem);
+                if (pair) cvm_decref(vm, cvm_from_obj(pair));
+                if (vm->exc_pending) {
+                    if (owned) cvm_decref(vm, cvm_from_obj(other));
+                    cvm_decref(vm, cvm_from_obj(res));
+                    return CVM_UNBOUND;
+                }
+            }
+            if (owned) cvm_decref(vm, cvm_from_obj(other));
+            return cvm_from_obj(res);
+        }
+        if (op == CVM_DICTVIEW_OP_SUB || op == CVM_DICTVIEW_OP_XOR) {
+            if (b_view) {
+                CvmDictView *bdv0 = (CvmDictView *)cvm_as_obj(b);
+                if (bdv0->hdr.aux == CVM_DICT_VIEW_ITEMS) {
+                    uint32_t n0 = cvm_dict_nentries(bdv0->dict);
+                    for (uint32_t i = 0; i < n0; i++) {
+                        CvmValue k0 = CVM_UNBOUND, v0 = CVM_UNBOUND;
+                        if (!cvm_dict_entry_at_idx(bdv0->dict, i, &k0, &v0)) continue;
+                        if (dict_key_unhashable(v0)) {
+                            cvm_set_exception(vm, "TypeError", "unhashable type");
+                            return CVM_UNBOUND;
+                        }
+                    }
+                }
+            }
+            CvmSet *other = NULL;
+            bool owned = false;
+            if (!dv_materialize(vm, a, &other, &owned)) return CVM_UNBOUND;
+            *handled = true;
+            CvmSet *res = cvm_set_new(vm, other->count, false);
+            CvmDictView *bdv = (CvmDictView *)cvm_as_obj(b);
+            uint32_t n = cvm_dict_nentries(bdv->dict);
+            if (op == CVM_DICTVIEW_OP_SUB) {
+                for (uint32_t i = 0; i < other->cap; i++) {
+                    if (other->entries[i].state != 1) continue;
+                    if (!dv_contains(NULL, b, other->entries[i].key)) cvm_set_add(vm, res, other->entries[i].key);
+                }
+            } else {
+                for (uint32_t i = 0; i < other->cap; i++) {
+                    if (other->entries[i].state == 1 && !dv_contains(NULL, b, other->entries[i].key)) {
+                        cvm_set_add(vm, res, other->entries[i].key);
+                    }
+                }
+                for (uint32_t i = 0; i < n; i++) {
+                    CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+                    if (!cvm_dict_entry_at_idx(bdv->dict, i, &k, &val)) continue;
+                    CvmValue elem;
+                    CvmTuple *pair = NULL;
+                    if (bdv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                        elem = k;
+                    } else {
+                        pair = cvm_tuple_new(vm, 2);
+                        cvm_incref(k);
+                        cvm_incref(val);
+                        pair->items[0] = k;
+                        pair->items[1] = val;
+                        elem = cvm_from_obj(pair);
+                    }
+                    if (!cvm_set_contains(other, elem)) cvm_set_add(vm, res, elem);
+                    if (pair) cvm_decref(vm, cvm_from_obj(pair));
+                    if (vm->exc_pending) {
+                        if (owned) cvm_decref(vm, cvm_from_obj(other));
+                        cvm_decref(vm, cvm_from_obj(res));
+                        return CVM_UNBOUND;
+                    }
+                }
+            }
+            if (owned) cvm_decref(vm, cvm_from_obj(other));
+            return cvm_from_obj(res);
+        }
+        return CVM_NOT_IMPL;
+    } else {
+        return CVM_NOT_IMPL;
+    }
+    *handled = true;
+    CvmDictView *adv = (CvmDictView *)cvm_as_obj(a);
+    bool frozen = false;
+    if (op == CVM_DICTVIEW_OP_OR) {
+        CvmSet *other = NULL;
+        bool owned = false;
+        if (!dv_materialize(vm, b, &other, &owned)) return CVM_UNBOUND;
+        CvmSet *res = cvm_set_new(vm, adv->dict->count + other->count, frozen);
+        bool ok = true;
+        {
+            uint32_t n = cvm_dict_nentries(adv->dict);
+            for (uint32_t i = 0; i < n && ok; i++) {
+                CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(adv->dict, i, &k, &val)) continue;
+                if (adv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                    ok = cvm_set_add(vm, res, k);
+                } else {
+                    if (dict_key_unhashable(val)) {
+                        cvm_set_exception(vm, "TypeError", "unhashable type");
+                        ok = false;
+                        break;
+                    }
+                    CvmTuple *pair = cvm_tuple_new(vm, 2);
+                    cvm_incref(k);
+                    cvm_incref(val);
+                    pair->items[0] = k;
+                    pair->items[1] = val;
+                    ok = cvm_set_add(vm, res, cvm_from_obj(pair));
+                    cvm_decref(vm, cvm_from_obj(pair));
+                }
+            }
+        }
+        ok = ok && dv_build_set(vm, b, res);
+        if (owned) cvm_decref(vm, cvm_from_obj(other));
+        if (!ok) {
+            cvm_decref(vm, cvm_from_obj(res));
+            return CVM_UNBOUND;
+        }
+        return cvm_from_obj(res);
+    }
+    if (op == CVM_DICTVIEW_OP_AND) {
+        CvmSet *other = NULL;
+        bool owned = false;
+        if (!dv_materialize(vm, b, &other, &owned)) return CVM_UNBOUND;
+        CvmSet *res = cvm_set_new(vm, adv->dict->count, frozen);
+        uint32_t n = cvm_dict_nentries(adv->dict);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(adv->dict, i, &k, &val)) continue;
+            CvmValue elem;
+            CvmTuple *pair = NULL;
+            if (adv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                elem = k;
+            } else {
+                if (dict_key_unhashable(val)) {
+                    cvm_set_exception(vm, "TypeError", "unhashable type");
+                    if (owned) cvm_decref(vm, cvm_from_obj(other));
+                    cvm_decref(vm, cvm_from_obj(res));
+                    return CVM_UNBOUND;
+                }
+                pair = cvm_tuple_new(vm, 2);
+                cvm_incref(k);
+                cvm_incref(val);
+                pair->items[0] = k;
+                pair->items[1] = val;
+                elem = cvm_from_obj(pair);
+            }
+            if (cvm_set_contains(other, elem)) cvm_set_add(vm, res, elem);
+            if (pair) cvm_decref(vm, cvm_from_obj(pair));
+            if (vm->exc_pending) {
+                if (owned) cvm_decref(vm, cvm_from_obj(other));
+                cvm_decref(vm, cvm_from_obj(res));
+                return CVM_UNBOUND;
+            }
+        }
+        if (owned) cvm_decref(vm, cvm_from_obj(other));
+        return cvm_from_obj(res);
+    }
+    if (op == CVM_DICTVIEW_OP_SUB) {
+        CvmSet *other = NULL;
+        bool owned = false;
+        if (!dv_materialize(vm, b, &other, &owned)) return CVM_UNBOUND;
+        CvmSet *res = cvm_set_new(vm, adv->dict->count, frozen);
+        uint32_t n = cvm_dict_nentries(adv->dict);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(adv->dict, i, &k, &val)) continue;
+            CvmValue elem;
+            CvmTuple *pair = NULL;
+            if (adv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                elem = k;
+            } else {
+                if (dict_key_unhashable(val)) {
+                    cvm_set_exception(vm, "TypeError", "unhashable type");
+                    if (owned) cvm_decref(vm, cvm_from_obj(other));
+                    cvm_decref(vm, cvm_from_obj(res));
+                    return CVM_UNBOUND;
+                }
+                pair = cvm_tuple_new(vm, 2);
+                cvm_incref(k);
+                cvm_incref(val);
+                pair->items[0] = k;
+                pair->items[1] = val;
+                elem = cvm_from_obj(pair);
+            }
+            if (!cvm_set_contains(other, elem)) cvm_set_add(vm, res, elem);
+            if (pair) cvm_decref(vm, cvm_from_obj(pair));
+            if (vm->exc_pending) {
+                if (owned) cvm_decref(vm, cvm_from_obj(other));
+                cvm_decref(vm, cvm_from_obj(res));
+                return CVM_UNBOUND;
+            }
+        }
+        if (owned) cvm_decref(vm, cvm_from_obj(other));
+        return cvm_from_obj(res);
+    }
+    CvmSet *other = NULL;
+    bool owned = false;
+    if (!dv_materialize(vm, b, &other, &owned)) return CVM_UNBOUND;
+    CvmSet *res = cvm_set_new(vm, adv->dict->count + other->count, frozen);
+    {
+        uint32_t n = cvm_dict_nentries(adv->dict);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, val = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(adv->dict, i, &k, &val)) continue;
+            CvmValue elem;
+            CvmTuple *pair = NULL;
+            if (adv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+                elem = k;
+            } else {
+                if (dict_key_unhashable(val)) {
+                    cvm_set_exception(vm, "TypeError", "unhashable type");
+                    if (owned) cvm_decref(vm, cvm_from_obj(other));
+                    cvm_decref(vm, cvm_from_obj(res));
+                    return CVM_UNBOUND;
+                }
+                pair = cvm_tuple_new(vm, 2);
+                cvm_incref(k);
+                cvm_incref(val);
+                pair->items[0] = k;
+                pair->items[1] = val;
+                elem = cvm_from_obj(pair);
+            }
+            if (!cvm_set_contains(other, elem)) cvm_set_add(vm, res, elem);
+            if (pair) cvm_decref(vm, cvm_from_obj(pair));
+            if (vm->exc_pending) {
+                if (owned) cvm_decref(vm, cvm_from_obj(other));
+                cvm_decref(vm, cvm_from_obj(res));
+                return CVM_UNBOUND;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < other->cap; i++) {
+        if (other->entries[i].state == 1 && !dv_contains(NULL, a, other->entries[i].key)) {
+            cvm_set_add(vm, res, other->entries[i].key);
+        }
+    }
+    if (owned) cvm_decref(vm, cvm_from_obj(other));
+    if (vm->exc_pending) {
+        cvm_decref(vm, cvm_from_obj(res));
+        return CVM_UNBOUND;
+    }
+    return cvm_from_obj(res);
+}
+
+static CvmValue dv_expect_self(CvmVM *vm, const CvmValue *args, uint32_t argc) {
+    if (argc < 1 || !dv_is_view(args[0])) {
+        cvm_set_exception(vm, "TypeError", "descriptor requires a dict view object");
+        return CVM_UNBOUND;
+    }
+    return args[0];
+}
+
+static CvmValue dv_m_binop(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs, uint8_t op, const char *dunder) {
+    (void)kwargs;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "takes 1 argument");
+        return CVM_UNBOUND;
+    }
+    bool handled = false;
+    CvmValue r = cvm_dictview_binop(vm, args[0], args[1], op, &handled);
+    if (!handled) {
+        if (r == CVM_UNBOUND) return CVM_UNBOUND;
+        return CVM_NOT_IMPL;
+    }
+    (void)dunder;
+    return r;
+}
+
+static CvmValue dv_m_or(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_binop(vm, args, argc, kw, CVM_DICTVIEW_OP_OR, "__or__"); }
+static CvmValue dv_m_ror(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) { cvm_set_exception(vm, "TypeError", "takes 1 argument"); return CVM_UNBOUND; }
+    bool handled = false;
+    CvmValue r = cvm_dictview_binop(vm, args[1], args[0], CVM_DICTVIEW_OP_OR, &handled);
+    if (!handled) return (r == CVM_UNBOUND) ? CVM_UNBOUND : CVM_NOT_IMPL;
+    return r;
+}
+static CvmValue dv_m_and(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_binop(vm, args, argc, kw, CVM_DICTVIEW_OP_AND, "__and__"); }
+static CvmValue dv_m_rand(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) { cvm_set_exception(vm, "TypeError", "takes 1 argument"); return CVM_UNBOUND; }
+    bool handled = false;
+    CvmValue r = cvm_dictview_binop(vm, args[1], args[0], CVM_DICTVIEW_OP_AND, &handled);
+    if (!handled) return (r == CVM_UNBOUND) ? CVM_UNBOUND : CVM_NOT_IMPL;
+    return r;
+}
+static CvmValue dv_m_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_binop(vm, args, argc, kw, CVM_DICTVIEW_OP_SUB, "__sub__"); }
+static CvmValue dv_m_rsub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) { cvm_set_exception(vm, "TypeError", "takes 1 argument"); return CVM_UNBOUND; }
+    bool handled = false;
+    CvmValue r = cvm_dictview_binop(vm, args[1], args[0], CVM_DICTVIEW_OP_SUB, &handled);
+    if (!handled) return (r == CVM_UNBOUND) ? CVM_UNBOUND : CVM_NOT_IMPL;
+    return r;
+}
+static CvmValue dv_m_xor(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_binop(vm, args, argc, kw, CVM_DICTVIEW_OP_XOR, "__xor__"); }
+static CvmValue dv_m_rxor(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) { cvm_set_exception(vm, "TypeError", "takes 1 argument"); return CVM_UNBOUND; }
+    bool handled = false;
+    CvmValue r = cvm_dictview_binop(vm, args[1], args[0], CVM_DICTVIEW_OP_XOR, &handled);
+    if (!handled) return (r == CVM_UNBOUND) ? CVM_UNBOUND : CVM_NOT_IMPL;
+    return r;
+}
+
+static CvmValue dv_m_isdisjoint(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "isdisjoint() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmDictView *dv = (CvmDictView *)cvm_as_obj(args[0]);
+    CvmValue other = args[1];
+    if (dv->dict->count == 0) {
+        CvmSet *tmp = cvm_set_new(vm, 0, false);
+        if (!dv_build_set(vm, other, tmp)) {
+            cvm_decref(vm, cvm_from_obj(tmp));
+            return CVM_UNBOUND;
+        }
+        cvm_decref(vm, cvm_from_obj(tmp));
+        return CVM_TRUE;
+    }
+    if (cvm_is_obj(other) && (cvm_as_obj(other)->kind == CVM_OBJ_SET || cvm_as_obj(other)->kind == CVM_OBJ_FROZENSET)) {
+        const CvmSet *os = (const CvmSet *)cvm_as_obj(other);
+        if (os->count == 0) return CVM_TRUE;
+        if (dv->hdr.aux == CVM_DICT_VIEW_KEYS && dv->dict->count <= os->count) {
+            uint32_t n = cvm_dict_nentries(dv->dict);
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(dv->dict, i, &k, &v)) continue;
+                if (cvm_set_contains(os, k)) return CVM_FALSE;
+            }
+            return CVM_TRUE;
+        }
+        for (uint32_t i = 0; i < os->cap; i++) {
+            if (os->entries[i].state == 1 && dv_contains(vm, args[0], os->entries[i].key)) return CVM_FALSE;
+        }
+        return CVM_TRUE;
+    }
+    if (dv_is_view(other)) {
+        CvmDictView *odv = (CvmDictView *)cvm_as_obj(other);
+        if (odv->dict->count == 0) return CVM_TRUE;
+        if (dv->hdr.aux == CVM_DICT_VIEW_KEYS && odv->hdr.aux == CVM_DICT_VIEW_KEYS) {
+            CvmDict *da = dv->dict, *db = odv->dict;
+            if (da->count > db->count) { CvmDict *t = da; da = db; db = t; }
+            uint32_t n = cvm_dict_nentries(da);
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(da, i, &k, &v)) continue;
+                CvmValue dummy = CVM_UNBOUND;
+                if (cvm_dict_get(db, k, &dummy)) return CVM_FALSE;
+            }
+            return CVM_TRUE;
+        }
+    }
+    CvmValue it = cvm_get_iter(vm, other);
+    if (it == CVM_UNBOUND) return CVM_UNBOUND;
+    for (;;) {
+        bool exhausted = false;
+        CvmValue item = cvm_iter_next(vm, it, &exhausted);
+        if (exhausted) break;
+        if (item == CVM_UNBOUND) {
+            cvm_decref(vm, it);
+            return CVM_UNBOUND;
+        }
+        bool found = dv_contains(vm, args[0], item);
+        cvm_decref(vm, item);
+        if (found) {
+            cvm_decref(vm, it);
+            return CVM_FALSE;
+        }
+    }
+    cvm_decref(vm, it);
+    return CVM_TRUE;
+}
+
+static CvmValue dv_m_cmp(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw, uint8_t cmp_op) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc != 2) return CVM_NOT_IMPL;
+    bool handled = false;
+    CvmValue r = cvm_dictview_richcmp(vm, args[0], args[1], cmp_op, &handled);
+    if (!handled) return CVM_NOT_IMPL;
+    return r;
+}
+
+static CvmValue dv_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_cmp(vm, args, argc, kw, CVM_CMP_EQ); }
+static CvmValue dv_m_ne(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_cmp(vm, args, argc, kw, CVM_CMP_NEQ); }
+static CvmValue dv_m_lt(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_cmp(vm, args, argc, kw, CVM_CMP_LT); }
+static CvmValue dv_m_le(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_cmp(vm, args, argc, kw, CVM_CMP_LTE); }
+static CvmValue dv_m_gt(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_cmp(vm, args, argc, kw, CVM_CMP_GT); }
+static CvmValue dv_m_ge(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return dv_m_cmp(vm, args, argc, kw, CVM_CMP_GTE); }
+
+static CvmValue dv_m_contains(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "__contains__() takes 1 argument");
+        return CVM_UNBOUND;
+    }
+    return cvm_from_bool(dv_contains(vm, args[0], args[1]));
+}
+
+static CvmValue dv_m_len(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    return cvm_from_smi((int64_t)((const CvmDictView *)cvm_as_obj(args[0]))->dict->count);
+}
+
+static CvmValue dv_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    return cvm_val_to_repr(vm, args[0]);
+}
+
+static CvmValue dv_m_mapping(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmDictView *dv = (CvmDictView *)cvm_as_obj(args[0]);
+    cvm_incref(cvm_from_obj(dv->dict));
+    return cvm_from_obj(dv->dict);
+}
+
+static CvmValue dv_m_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    return cvm_dictview_reversed(vm, args[0]);
+}
+
+static CvmValue dv_m_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (dv_expect_self(vm, args, argc) == CVM_UNBOUND) return CVM_UNBOUND;
+    return cvm_get_iter(vm, args[0]);
+}
+
+static void reg_dictview_method(CvmVM *vm, CvmType *t, const char *name, CvmNativeFn fn) {
+    CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmMethodDescr *md = cvm_method_descr_new(vm, fn, nv, t);
+    cvm_dict_set(vm, t->dict, nv, cvm_from_obj(md));
+    cvm_decref(vm, cvm_from_obj(md));
+    cvm_decref(vm, nv);
+}
+
+static void reg_dictview_common(CvmVM *vm, CvmType *t, bool setops) {
+    if (setops) reg_dictview_method(vm, t, "isdisjoint", dv_m_isdisjoint);
+    if (setops) {
+        reg_dictview_method(vm, t, "__or__", dv_m_or);
+        reg_dictview_method(vm, t, "__ror__", dv_m_ror);
+        reg_dictview_method(vm, t, "__and__", dv_m_and);
+        reg_dictview_method(vm, t, "__rand__", dv_m_rand);
+        reg_dictview_method(vm, t, "__sub__", dv_m_sub);
+        reg_dictview_method(vm, t, "__rsub__", dv_m_rsub);
+        reg_dictview_method(vm, t, "__xor__", dv_m_xor);
+        reg_dictview_method(vm, t, "__rxor__", dv_m_rxor);
+        reg_dictview_method(vm, t, "__eq__", dv_m_eq);
+        reg_dictview_method(vm, t, "__ne__", dv_m_ne);
+        reg_dictview_method(vm, t, "__lt__", dv_m_lt);
+        reg_dictview_method(vm, t, "__le__", dv_m_le);
+        reg_dictview_method(vm, t, "__gt__", dv_m_gt);
+        reg_dictview_method(vm, t, "__ge__", dv_m_ge);
+    }
+    reg_dictview_method(vm, t, "__contains__", dv_m_contains);
+    reg_dictview_method(vm, t, "__len__", dv_m_len);
+    reg_dictview_method(vm, t, "__iter__", dv_m_iter);
+    reg_dictview_method(vm, t, "__reversed__", dv_m_reversed);
+    reg_dictview_method(vm, t, "__repr__", dv_m_repr);
+    {
+        CvmValue kh = cvm_string_new(vm, "__hash__", 8);
+        cvm_dict_set(vm, t->dict, kh, CVM_NONE);
+        cvm_decref(vm, kh);
+    }
+    {
+        CvmValue km = cvm_string_new(vm, "mapping", 7);
+        CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, dv_m_mapping, km);
+        CvmProperty *pr = cvm_property_new(vm, cvm_from_obj(bf), CVM_NONE, CVM_NONE, CVM_NONE);
+        pr->owner = cvm_from_obj(t);
+        cvm_incref(pr->owner);
+        cvm_dict_set(vm, t->dict, km, cvm_from_obj(pr));
+        cvm_decref(vm, cvm_from_obj(pr));
+        cvm_decref(vm, cvm_from_obj(bf));
+        cvm_decref(vm, km);
+    }
 }
 
 static void reg_dict_method(CvmVM *vm, const char *name, CvmNativeFn fn) {
@@ -1200,6 +2061,7 @@ void cvm_dict_register_methods(CvmVM *vm) {
     reg_dict_method(vm, "items", dict_m_items);
     reg_dict_method(vm, "copy", dict_m_copy);
     reg_dict_method(vm, "clear", dict_m_clear);
+    reg_dict_method(vm, "popitem", dict_m_popitem);
     reg_dict_method(vm, "__getitem__", dict_m_getitem);
     reg_dict_method(vm, "__setitem__", dict_m_setitem);
     reg_dict_method(vm, "__delitem__", dict_m_delitem);
@@ -1212,4 +2074,8 @@ void cvm_dict_register_methods(CvmVM *vm) {
     cvm_decref(vm, cvm_from_obj(cm));
     cvm_decref(vm, cvm_from_obj(bf));
     cvm_decref(vm, nv);
+
+    reg_dictview_common(vm, vm->type_dict_keys, true);
+    reg_dictview_common(vm, vm->type_dict_values, false);
+    reg_dictview_common(vm, vm->type_dict_items, true);
 }

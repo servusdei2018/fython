@@ -729,7 +729,7 @@ static void set_resize(CvmSet *s, uint32_t new_cap) {
 static bool is_unhashable(CvmValue key) {
     if (!cvm_is_obj(key)) return false;
     uint8_t k = cvm_as_obj(key)->kind;
-    return k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET;
+    return k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET || k == CVM_OBJ_DICT_VIEW;
 }
 
 bool cvm_set_add(CvmVM *vm, CvmSet *s, CvmValue key) {
@@ -1201,6 +1201,39 @@ static CvmValue set_m_symdiff_update(CvmVM *vm, const CvmValue *args, uint32_t a
     return CVM_NONE;
 }
 
+static CvmValue set_m_d_or(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc == 2 && cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT_VIEW) return CVM_NOT_IMPL;
+    return set_m_union(vm, args, argc, kw);
+}
+static CvmValue set_m_d_and(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc == 2 && cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT_VIEW) return CVM_NOT_IMPL;
+    return set_m_intersection(vm, args, argc, kw);
+}
+static CvmValue set_m_d_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc == 2 && cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT_VIEW) return CVM_NOT_IMPL;
+    return set_m_difference(vm, args, argc, kw);
+}
+static CvmValue set_m_d_xor(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc == 2 && cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT_VIEW) return CVM_NOT_IMPL;
+    return set_m_symdiff(vm, args, argc, kw);
+}
+static CvmValue set_m_d_ror(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw; (void)vm;
+    return CVM_NOT_IMPL;
+}
+static CvmValue set_m_d_rand(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw; (void)vm;
+    return CVM_NOT_IMPL;
+}
+static CvmValue set_m_d_rsub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw; (void)vm;
+    return CVM_NOT_IMPL;
+}
+static CvmValue set_m_d_rxor(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw; (void)vm;
+    return CVM_NOT_IMPL;
+}
+
 static void reg_type_method(CvmVM *vm, CvmType *t, const char *name, CvmNativeFn fn) {
     CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
     CvmMethodDescr *md = cvm_method_descr_new(vm, fn, nv, t);
@@ -1245,6 +1278,14 @@ void cvm_seq_register_methods(CvmVM *vm) {
     reg_type_method(vm, vm->type_set, "issubset", set_m_issubset);
     reg_type_method(vm, vm->type_set, "issuperset", set_m_issuperset);
     reg_type_method(vm, vm->type_set, "isdisjoint", set_m_isdisjoint);
+    reg_type_method(vm, vm->type_set, "__or__", set_m_d_or);
+    reg_type_method(vm, vm->type_set, "__and__", set_m_d_and);
+    reg_type_method(vm, vm->type_set, "__sub__", set_m_d_sub);
+    reg_type_method(vm, vm->type_set, "__xor__", set_m_d_xor);
+    reg_type_method(vm, vm->type_set, "__ror__", set_m_d_ror);
+    reg_type_method(vm, vm->type_set, "__rand__", set_m_d_rand);
+    reg_type_method(vm, vm->type_set, "__rsub__", set_m_d_rsub);
+    reg_type_method(vm, vm->type_set, "__rxor__", set_m_d_rxor);
 
     /* frozenset */
     reg_type_method(vm, vm->type_frozenset, "copy", set_m_copy);
@@ -1255,4 +1296,12 @@ void cvm_seq_register_methods(CvmVM *vm) {
     reg_type_method(vm, vm->type_frozenset, "issubset", set_m_issubset);
     reg_type_method(vm, vm->type_frozenset, "issuperset", set_m_issuperset);
     reg_type_method(vm, vm->type_frozenset, "isdisjoint", set_m_isdisjoint);
+    reg_type_method(vm, vm->type_frozenset, "__or__", set_m_d_or);
+    reg_type_method(vm, vm->type_frozenset, "__and__", set_m_d_and);
+    reg_type_method(vm, vm->type_frozenset, "__sub__", set_m_d_sub);
+    reg_type_method(vm, vm->type_frozenset, "__xor__", set_m_d_xor);
+    reg_type_method(vm, vm->type_frozenset, "__ror__", set_m_d_ror);
+    reg_type_method(vm, vm->type_frozenset, "__rand__", set_m_d_rand);
+    reg_type_method(vm, vm->type_frozenset, "__rsub__", set_m_d_rsub);
+    reg_type_method(vm, vm->type_frozenset, "__rxor__", set_m_d_rxor);
 }

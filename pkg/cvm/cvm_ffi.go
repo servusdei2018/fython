@@ -76,11 +76,18 @@ type VM struct {
 	freeHead  int32
 	liveGoCnt int
 
+	// typeHandleCache preserves Go type/module identity across the
+	// bridge: repeated wraps of the same Go type or module return the
+	// same C proxy object so `is` comparisons hold in Python code.
+	typeHandleCache map[unsafe.Pointer]typeProxyEntry
+
 	goHostOnce    sync.Once
 	goVM          *vm.VM
 	goCtx         *val.ExecContext
 	runtimeCfg    vm.RuntimeConfig
 	hasRuntimeCfg bool
+
+	sysGoExtrasOnce sync.Once
 
 	cgoStats *cgoStatsCollector
 
@@ -88,6 +95,10 @@ type VM struct {
 	pendingDecref   []C.CvmValue
 	callbackHandles []*Handle
 	cvmCallbacks    map[*val.PyBuiltinFunc]*Handle
+	mirrorTypeCache map[unsafe.Pointer]*val.PyType
+	mirrorBackrefs  map[unsafe.Pointer]C.CvmValue
+	mirrorByCv      map[uintptr]val.Value
+	mirrorActive    atomic.Bool
 	closed          bool
 	lastLiveObjects uint64
 	ownerTID        atomic.Uint64
@@ -168,6 +179,21 @@ func (v *VM) Close() {
 	if v.cgoStats != nil {
 		v.DumpCGOStats(os.Stderr)
 	}
+
+	v.handleMu.Lock()
+	for _, ent := range v.typeHandleCache {
+		C.cvm_decref(v.cvm, ent.cv)
+	}
+	v.typeHandleCache = nil
+	v.handleMu.Unlock()
+
+	v.pendingMu.Lock()
+	for _, src := range v.mirrorBackrefs {
+		C.cvm_decref(v.cvm, src)
+	}
+	v.mirrorBackrefs = nil
+	v.mirrorByCv = nil
+	v.pendingMu.Unlock()
 
 	C.cvm_vm_destroy(v.cvm)
 	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
@@ -310,6 +336,7 @@ func (v *VM) clearAllGoHandles() {
 	}
 	v.freeHead = -1
 	v.liveGoCnt = 0
+	v.typeHandleCache = nil
 }
 
 func (v *VM) drainDeadGoHandles() {

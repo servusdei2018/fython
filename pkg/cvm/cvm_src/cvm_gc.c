@@ -229,11 +229,13 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         visit(exc->cause, ctx);
         visit(exc->context, ctx);
         visit(exc->stop_val, ctx);
+        if (exc->dict != NULL) visit(cvm_from_obj(exc->dict), ctx);
         break;
     }
     case CVM_OBJ_TRACEBACK: {
         CvmTraceback *tb = (CvmTraceback *)h;
         visit(tb->tb_next, ctx);
+        visit(tb->code, ctx);
         break;
     }
     case CVM_OBJ_TYPE: {
@@ -272,6 +274,7 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         visit(p->fset, ctx);
         visit(p->fdel, ctx);
         visit(p->doc, ctx);
+        visit(p->owner, ctx);
         break;
     }
     case CVM_OBJ_STATICMETHOD:
@@ -466,19 +469,24 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmValue  ca = exc->cause;    exc->cause = CVM_NONE;
         CvmValue  cx = exc->context;  exc->context = CVM_NONE;
         CvmValue  sv = exc->stop_val; exc->stop_val = CVM_NONE;
+        CvmDict  *ed = exc->dict;     exc->dict = NULL;
         if (tp != NULL) cvm_decref(vm, cvm_from_obj(tp));
         if (ar != NULL) cvm_decref(vm, cvm_from_obj(ar));
         cvm_decref(vm, tb);
         cvm_decref(vm, ca);
         cvm_decref(vm, cx);
         cvm_decref(vm, sv);
+        if (ed != NULL) cvm_decref(vm, cvm_from_obj(ed));
         break;
     }
     case CVM_OBJ_TRACEBACK: {
         CvmTraceback *tb = (CvmTraceback *)h;
         CvmValue nxt = tb->tb_next;
         tb->tb_next = CVM_NONE;
+        CvmValue cd = tb->code;
+        tb->code = CVM_NONE;
         cvm_decref(vm, nxt);
+        cvm_decref(vm, cd);
         break;
     }
     case CVM_OBJ_TYPE: {
@@ -530,10 +538,12 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmValue fs = p->fset; p->fset = CVM_NONE;
         CvmValue fd = p->fdel; p->fdel = CVM_NONE;
         CvmValue dc = p->doc;  p->doc  = CVM_NONE;
+        CvmValue ow = p->owner; p->owner = CVM_NONE;
         cvm_decref(vm, fg);
         cvm_decref(vm, fs);
         cvm_decref(vm, fd);
         cvm_decref(vm, dc);
+        cvm_decref(vm, ow);
         break;
     }
     case CVM_OBJ_STATICMETHOD: {

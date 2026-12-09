@@ -73,6 +73,16 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     cvm_types_init(vm);
     cvm_builtins_init(vm);
     cvm_immortalize_vm_singletons(vm);
+    {
+        CvmValue main_name = cvm_string_new(vm, "__main__", 8);
+        CvmModule *main_mod = cvm_module_new(vm, main_name);
+        cvm_decref(vm, cvm_from_obj(main_mod->dict));
+        cvm_incref(cvm_from_obj(vm->globals));
+        main_mod->dict = vm->globals;
+        cvm_dict_set(vm, vm->modules, main_name, cvm_from_obj(main_mod));
+        cvm_decref(vm, cvm_from_obj(main_mod));
+        cvm_decref(vm, main_name);
+    }
     vm->gc.enabled = true;
 }
 

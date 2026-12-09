@@ -709,6 +709,7 @@ typedef enum : uint8_t {
     CVM_ITER_BYTES      = 12,
     CVM_ITER_SEQPROTO   = 13,
     CVM_ITER_ISLICE     = 14,
+    CVM_ITER_DICT_VIEW_REV = 15,
 } CvmIterKind;
 
 struct CvmIter {
@@ -750,6 +751,7 @@ struct CvmException {
     CvmValue     context;
     CvmValue     stop_val;
     uint8_t      suppress_context;
+    CvmDict     *dict;
 };
 
 struct CvmTraceback {
@@ -757,8 +759,9 @@ struct CvmTraceback {
     CvmValue     tb_next;
     CvmValue     tb_funcname;
     CvmValue     tb_filename;
+    CvmValue     code;
     uint32_t     tb_lineno;
-    uint32_t     reserved;
+    uint32_t     tb_lasti;
 };
 
 typedef enum : uint8_t {
@@ -862,6 +865,7 @@ typedef struct CvmProperty {
     CvmValue     fset;
     CvmValue     fdel;
     CvmValue     doc;
+    CvmValue     owner;
 } CvmProperty;
 
 typedef struct CvmStaticMethod {
@@ -978,6 +982,7 @@ typedef enum : uint8_t {
     CVM_PROXY_ISINSTANCE = 16,
     CVM_PROXY_HASH       = 17,
     CVM_PROXY_BINARY_OP  = 18,
+    CVM_PROXY_NEW_INSTANCE = 19,
 } CvmProxyOp;
 
 /* Return codes for CvmGoProxyOpFn:
@@ -1040,7 +1045,11 @@ struct CvmVM {
     CvmType           *type_none;
     CvmType           *type_range;
     CvmType           *type_slice;
-    CvmType           *type_dict_view;
+    CvmType           *type_dict_view; /* alias of type_dict_keys */
+    CvmType           *type_dict_keys;
+    CvmType           *type_dict_values;
+    CvmType           *type_dict_items;
+    CvmType           *type_defaultdict;
     CvmType           *type_iter;
     CvmType           *type_module;
     CvmType           *type_bytes;
@@ -1092,6 +1101,8 @@ struct CvmVM {
     CvmType           *type_classmethod;
     CvmType           *type_union;
     CvmType           *type_generic_alias;
+    CvmType           *type_template;
+    CvmType           *type_interpolation;
     CvmType           *type_bound_method;
     CvmType           *type_cell;
 
@@ -1102,6 +1113,8 @@ struct CvmVM {
     /* Exception hierarchy */
     CvmType           *type_base_exception;
     CvmType           *type_exception;
+    CvmType           *type_base_excgroup;
+    CvmType           *type_excgroup;
     CvmType           *type_lookup_error;
     CvmType           *type_index_error;
     CvmType           *type_key_error;
@@ -1140,6 +1153,13 @@ struct CvmVM {
     CvmType           *type_user_warning;
     CvmType           *type_runtime_warning;
     CvmType           *type_future_warning;
+    CvmType           *type_buffer_error;
+    CvmType           *type_floating_point_error;
+    CvmType           *type_reference_error;
+    CvmType           *type_system_error;
+    CvmType           *type_indentation_error;
+    CvmType           *type_tab_error;
+    CvmType           *type_unicode_translate_error;
 
     /* Pooled generator frame_buf freelist */
     CvmGenBufNode     *gen_buf_pool;
@@ -1322,6 +1342,7 @@ CvmDict     *cvm_dict_new_split(CvmVM *vm, CvmDictKeys *keys, const CvmValue *va
 void         cvm_dict_combine(CvmVM *vm, CvmDict *d);
 bool         cvm_dict_get(CvmDict *d, CvmValue key, CvmValue *out_val);
 bool         cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val);
+bool         dict_key_unhashable(CvmValue key);
 void         cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val);
 void         cvm_dict_set_str(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val);
 bool         cvm_dict_del(CvmVM *vm, CvmDict *d, CvmValue key);
@@ -1334,6 +1355,16 @@ bool         cvm_dict_entry_at_idx(const CvmDict *d, uint32_t idx, CvmValue *out
 bool         cvm_dict_update_val(CvmVM *vm, CvmDict *d, CvmValue other);
 CvmDictView *cvm_dict_view_new(CvmVM *vm, CvmDict *d, uint16_t kind);
 void         cvm_dict_register_methods(CvmVM *vm);
+
+enum : uint8_t {
+    CVM_DICTVIEW_OP_OR  = 0,
+    CVM_DICTVIEW_OP_AND = 1,
+    CVM_DICTVIEW_OP_SUB = 2,
+    CVM_DICTVIEW_OP_XOR = 3,
+};
+CvmValue     cvm_dictview_binop(CvmVM *vm, CvmValue a, CvmValue b, uint8_t op, bool *handled);
+CvmValue     cvm_dictview_richcmp(CvmVM *vm, CvmValue a, CvmValue b, uint8_t cmp_op, bool *handled);
+CvmValue     cvm_dictview_reversed(CvmVM *vm, CvmValue view);
 
 /* CvmBigInt Arbitrary-Precision Arithmetic API (cvm_bigint.c) */
 CvmValue     cvm_bigint_from_i64(CvmVM *vm, int64_t n);
@@ -1433,6 +1464,7 @@ void         cvm_thread_install(CvmVM *vm, CvmValue module);
 int64_t      cvm_val_len(CvmVM *vm, CvmValue obj);
 bool         cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err);
 CvmValue     cvm_import_name(CvmVM *vm, CvmValue name);
+CvmValue     cvm_importlib_import_module_fn(CvmVM *vm);
 CvmValue     cvm_import_from(CvmVM *vm, CvmValue mod, CvmValue sym);
 CvmValue     cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals);
 CvmValue     cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *globals);
@@ -1454,6 +1486,9 @@ CvmShape    *cvm_shape_transition(CvmVM *vm, CvmShape *shape, CvmValue attr_name
 int32_t      cvm_shape_lookup(const CvmShape *shape, CvmValue attr_name);
 void         cvm_shape_dealloc(CvmVM *vm, CvmShape *shape);
 CvmInstance *cvm_instance_new(CvmVM *vm, CvmType *type);
+CvmValue     cvm_make_interpolation_obj(CvmVM *vm, CvmValue value, CvmValue expr, CvmValue conv, CvmValue spec);
+CvmValue     cvm_make_union2(CvmVM *vm, CvmValue x, CvmValue y);
+CvmValue     cvm_make_template_parts(CvmVM *vm, const CvmValue *items, uint32_t ninterps);
 bool         cvm_instance_get_slot(const CvmInstance *inst, CvmValue attr_name, CvmValue *out_val, uint16_t *out_slot_idx);
 bool         cvm_instance_set_slot(CvmVM *vm, CvmInstance *inst, CvmValue attr_name, CvmValue val,
                                    uint16_t *out_slot_idx, CvmShape **out_next_shape);
@@ -1523,6 +1558,7 @@ void      cvm_gc_track(CvmVM *vm, CvmObjHeader *h);
 void      cvm_gc_untrack(CvmVM *vm, CvmObjHeader *h);
 uint64_t  cvm_gc_collect(CvmVM *vm);
 uint64_t  cvm_live_objects(const CvmVM *vm);
+void      cvm_debug_dump_live(CvmVM *vm);
 
 /* CodeObject API */
 CvmCodeObject *cvm_code_new(CvmVM *vm, const uint32_t *code, uint32_t code_len,
@@ -1558,9 +1594,11 @@ CvmCodeObject *cvm_lower_code_flat(CvmVM *vm, const uint8_t *buf, size_t len);
 CvmException *cvm_exception_new(CvmVM *vm, CvmType *exc_type, CvmTuple *args);
 CvmException *cvm_exception_from_cstr(CvmVM *vm, CvmType *exc_type, const char *msg);
 CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
-                                CvmValue funcname, CvmValue filename);
+                                CvmValue funcname, CvmValue filename,
+                                CvmValue code, uint32_t lasti);
 uint32_t      cvm_code_ip_to_lineno(const CvmCodeObject *co, uint32_t pc);
 CvmType      *cvm_exc_type_by_name(CvmVM *vm, const char *name);
+CvmType      *cvm_exc_type_lookup(CvmVM *vm, const char *name);
 void          cvm_raise_exc(CvmVM *vm, CvmValue exc_obj);
 void          cvm_raise_stop_iteration(CvmVM *vm, CvmValue stop_val);
 bool          cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target);
@@ -1568,6 +1606,12 @@ void          cvm_exc_push_info(CvmVM *vm, CvmValue exc_val);
 void          cvm_exc_pop_info(CvmVM *vm);
 void          cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc);
 CvmValue      cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name);
+CvmValue      cvm_excgroup_new(CvmVM *vm, CvmType *cls, CvmValue msg, const CvmValue *items, uint32_t n);
+CvmValue      cvm_excgroup_tp_call(CvmVM *vm, CvmValue callable, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
+bool          cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_match, CvmValue *out_rest);
+bool          cvm_excgroup_is_group(CvmVM *vm, CvmValue v);
+bool          cvm_instance_exc_chain(CvmVM *vm, CvmValue obj, CvmValue active, bool is_cause);
+void          cvm_excgroup_register_methods(CvmVM *vm);
 CvmValue      cvm_tb_getattr(CvmVM *vm, CvmTraceback *tb, CvmValue name);
 bool          cvm_tier_a_check_attr_miss(CvmVM *vm, CvmCodeObject *co, uint32_t pc,
                                          CvmDict *globals, int32_t *out_target_ip,
@@ -1621,6 +1665,7 @@ CVM_COLD_HELPER CvmValue cvm_proxy_repr(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_str(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER bool     cvm_proxy_contains(CvmVM *vm, CvmGoProxy *p, CvmValue item, bool *err);
 CVM_COLD_HELPER int      cvm_proxy_isinstance(CvmVM *vm, CvmValue obj, CvmValue cls);
+CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base);
 CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_binary_op(CvmVM *vm, CvmValue a, CvmValue b,
                                              uint8_t bin_op, bool a_is_proxy);

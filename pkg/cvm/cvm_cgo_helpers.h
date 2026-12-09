@@ -168,11 +168,48 @@ static inline CvmValue cvm_iter_drain_to_list(CvmVM *vm, CvmValue iterable) {
     return cvm_from_obj(lst);
 }
 
+static inline CvmValue cvm_bound_self(CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_BOUND_METHOD) {
+        return ((const CvmBoundMethod *)cvm_as_obj(v))->self;
+    }
+    return CVM_UNBOUND;
+}
+
 static inline CvmValue cvm_instance_base_val(CvmValue v) {
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
         return ((const CvmInstance *)cvm_as_obj(v))->base_val;
     }
     return CVM_UNBOUND;
+}
+
+static inline CvmType *cvm_instance_type_of(CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
+        return ((const CvmInstance *)cvm_as_obj(v))->type;
+    }
+    return NULL;
+}
+
+static inline uint32_t cvm_type_name_copy(CvmType *t, char *buf, uint32_t cap) {
+    if (t == NULL) return 0;
+    char tmp[8];
+    const char *p = NULL;
+    uint32_t len = 0;
+    if (!cvm_str_view(t->name, tmp, &p, &len)) return 0;
+    uint32_t n = len < cap ? len : cap;
+    if (n > 0) memcpy(buf, p, n);
+    return len;
+}
+
+static inline CvmValue cvm_instance_dict_val(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return CVM_UNBOUND;
+    CvmDict *d = cvm_instance_get_dict(vm, (CvmInstance *)cvm_as_obj(v));
+    if (d == NULL) return CVM_UNBOUND;
+    return cvm_from_obj(d);
+}
+
+static inline int cvm_instance_slot_count(CvmValue v) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return -1;
+    return (int)((const CvmInstance *)cvm_as_obj(v))->hdr.aux;
 }
 
 static inline void cvm_tuple_set_item(CvmTuple *t, uint32_t idx, CvmValue val_owned) {
@@ -185,6 +222,45 @@ static inline void cvm_instance_set_slot_c(CvmVM *vm, CvmInstance *inst,
     CvmValue k = cvm_string_new_ascii(vm, name, name_len);
     cvm_instance_set_slot(vm, inst, k, val, NULL, NULL);
     cvm_decref(vm, k);
+}
+
+static inline int cvm_instance_mirror_needed(CvmValue v) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return 0;
+    const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
+    if (cvm_is_obj(inst->base_val) &&
+        cvm_as_obj(inst->base_val)->kind == CVM_OBJ_GO_PROXY) {
+        return 1;
+    }
+    const CvmType *t = inst->type;
+    if (t == NULL || t->mro == NULL) return 0;
+    uint16_t n = t->mro->hdr.aux;
+    for (uint16_t i = 0; i < n; i++) {
+        CvmValue b = t->mro->items[i];
+        if (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_GO_PROXY) return 1;
+    }
+    return 0;
+}
+
+static inline int cvm_instance_has_fspath(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v)) return 0;
+    CvmType *t = cvm_val_type(vm, v);
+    if (t == NULL) return 0;
+    CvmValue k = cvm_string_new(vm, "__fspath__", 10);
+    CvmValue r = cvm_type_lookup_mro(t, k);
+    int found = (r != CVM_UNBOUND);
+    cvm_decref(vm, k);
+    if (found) return 1;
+    if (cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
+        CvmDict *d = ((const CvmInstance *)cvm_as_obj(v))->dict;
+        if (d != NULL) {
+            CvmValue k2 = cvm_string_new(vm, "__fspath__", 10);
+            CvmValue dv = CVM_UNBOUND;
+            int has = cvm_dict_get(d, k2, &dv) ? 1 : 0;
+            cvm_decref(vm, k2);
+            return has;
+        }
+    }
+    return 0;
 }
 
 #endif /* CVM_CGO_HELPERS_H */
