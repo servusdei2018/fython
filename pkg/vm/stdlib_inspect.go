@@ -19,6 +19,8 @@ var (
 	SignatureType   *val.PyType
 	FrameInfoType   *val.PyType
 	BoundArgsType   *val.PyType
+	BlockFinderType *val.PyType
+	EndOfBlockType  *val.PyType
 	EmptyType       *val.PyType
 	ParamKindType   *val.PyType
 	EmptyObject     val.Value
@@ -219,7 +221,27 @@ func initInspectTypes() {
 			self := args[0]
 			paramsDict := val.NewDictVal(4)
 			if len(args) > 1 && !args[1].IsNone() {
-				paramsDict = args[1]
+				if args[1].IsDict() {
+					paramsDict = args[1]
+				} else {
+					// CPython-style: iterable of Parameter objects.
+					var items []val.Value
+					if args[1].IsList() {
+						items = args[1].AsList().Items
+					} else if args[1].IsTuple() {
+						items = args[1].AsTuple().Items
+					}
+					if items != nil {
+						d := val.NewDictVal(len(items)).AsDict()
+						for _, p := range items {
+							pn := val.GetAttrCtx(ctx, p, val.InternString("name"))
+							d.Set(pn, p)
+						}
+						paramsDict = val.ObjectVal(&d.Header)
+					} else {
+						paramsDict = args[1]
+					}
+				}
 			}
 			var retAnn = EmptyObject
 			if len(args) > 2 {
@@ -538,6 +560,111 @@ func initInspectTypes() {
 			return val.NewIterVal(val.NewTupleVal(frameSeq(args[0])...))
 		}))
 		FrameInfoType.InvalidateVersion()
+
+		// BlockFinder / EndOfBlock: token-driven block boundary logic
+		// mirroring CPython inspect.BlockFinder.tokeneater.
+		EndOfBlockType = val.MustNewType("EndOfBlock", []*val.PyType{val.ExceptionType}, nil)
+		EndOfBlockType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
+
+		BlockFinderType = val.MustNewType("BlockFinder", []*val.PyType{val.ObjectType}, nil)
+		BlockFinderType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
+		decoKey := val.InternString("in" + "decorator")
+		BlockFinderType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			self := args[0]
+			set := func(name string, v val.Value) {
+				val.SetAttrCtx(ctx, self, val.InternString(name), v)
+			}
+			set("indent", val.Int64Val(0))
+			set("singleline", val.BoolVal(false))
+			set("started", val.BoolVal(false))
+			set("passline", val.BoolVal(false))
+			val.SetAttrCtx(ctx, self, decoKey, val.BoolVal(false))
+			set("last", val.Int64Val(1))
+			set("body_col0", val.NoneVal())
+			return val.NoneVal()
+		}))
+		BlockFinderType.Dict.Set(val.InternString("tokeneater"), val.NewBuiltinFuncVal("tokeneater", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 6 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "tokeneater() requires 6 arguments"))
+				return val.NoneVal()
+			}
+			self := args[0]
+			typ := args[1].AsInt64()
+			token := ""
+			if args[2].IsAnyString() {
+				token = args[2].AsString()
+			}
+			srow := int64(0)
+			scol := int64(0)
+			ecol := int64(0)
+			if args[3].IsTuple() && len(args[3].AsTuple().Items) >= 2 {
+				srow = args[3].AsTuple().Items[0].AsInt64()
+				scol = args[3].AsTuple().Items[1].AsInt64()
+			}
+			if args[4].IsTuple() && len(args[4].AsTuple().Items) >= 2 {
+				ecol = args[4].AsTuple().Items[1].AsInt64()
+			}
+			getB := func(name string) bool {
+				return val.GetAttrCtx(ctx, self, val.InternString(name)).IsTruthy()
+			}
+			setB := func(name string, b bool) {
+				val.SetAttrCtx(ctx, self, val.InternString(name), val.BoolVal(b))
+			}
+			started := getB("started")
+			inDeco := val.GetAttrCtx(ctx, self, decoKey).IsTruthy()
+			passline := getB("passline")
+			switch {
+			case !started && !inDeco:
+				switch {
+				case typ == tokINDENT || typ == tokCOMMENT || typ == tokNL:
+				case token == "async":
+				case token == "@":
+					val.SetAttrCtx(ctx, self, decoKey, val.BoolVal(true))
+				default:
+					setB("singleline", token != "def" && token != "class")
+					setB("started", true)
+				}
+				setB("passline", true)
+			case typ == tokNEWLINE:
+				setB("passline", false)
+				val.SetAttrCtx(ctx, self, val.InternString("last"), val.Int64Val(srow))
+				if getB("singleline") {
+					ctx.Raise(val.NewException(EndOfBlockType, ""))
+					return val.NoneVal()
+				}
+				if inDeco {
+					val.SetAttrCtx(ctx, self, decoKey, val.BoolVal(false))
+				}
+			case passline:
+			case typ == tokINDENT:
+				if val.GetAttrCtx(ctx, self, val.InternString("body_col0")).IsNone() && started {
+					val.SetAttrCtx(ctx, self, val.InternString("body_col0"), val.Int64Val(ecol))
+				}
+				cur := val.GetAttrCtx(ctx, self, val.InternString("indent")).AsInt64()
+				val.SetAttrCtx(ctx, self, val.InternString("indent"), val.Int64Val(cur+1))
+				setB("passline", true)
+			case typ == tokDEDENT:
+				cur := val.GetAttrCtx(ctx, self, val.InternString("indent")).AsInt64() - 1
+				val.SetAttrCtx(ctx, self, val.InternString("indent"), val.Int64Val(cur))
+				if cur <= 0 {
+					ctx.Raise(val.NewException(EndOfBlockType, ""))
+					return val.NoneVal()
+				}
+			case typ == tokCOMMENT:
+				bc := val.GetAttrCtx(ctx, self, val.InternString("body_col0"))
+				if !bc.IsNone() && scol >= bc.AsInt64() {
+					val.SetAttrCtx(ctx, self, val.InternString("last"), val.Int64Val(srow))
+				}
+			case val.GetAttrCtx(ctx, self, val.InternString("indent")).AsInt64() == 0 && typ != tokCOMMENT && typ != tokNL:
+				ctx.Raise(val.NewException(EndOfBlockType, ""))
+				return val.NoneVal()
+			}
+			return val.NoneVal()
+		}))
+		BlockFinderType.InvalidateVersion()
 	})
 }
 
@@ -583,62 +710,112 @@ func readSourceLines(file string) ([]string, error) {
 	return raw, nil
 }
 
-func indentSize(s string) int {
-	n := 0
-	for _, c := range s {
-		switch c {
-		case ' ':
-			n++
-		case '\t':
-			n += 8 - (n % 8)
-		default:
-			return n
-		}
-	}
-	return n
-}
-
+// getBlockLines mirrors CPython inspect.getblock: it feeds the lines
+// through a BlockFinder-equivalent state machine driven by _tokenize
+// tokens and returns the prefix belonging to the first block. This
+// handles decorators, nested blocks, and trailing blank lines the way
+// CPython does, unlike a plain indentation heuristic.
 func getBlockLines(lines []string) []string {
 	if len(lines) == 0 {
 		return lines
 	}
-	// Skip decorators/blank/comments to find def/class/lambda start? For simplicity,
-	// start at 0 and extend while indented more than first line or blank/comment.
-	firstIndent := indentSize(lines[0])
-	// If first line is decorator, include following def.
-	end := 1
-	for end < len(lines) {
-		l := lines[end]
-		trimmed := strings.TrimSpace(l)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			end++
+	toks := tokenizeSourceLines(lines, true)
+	indent := 0
+	singleline := false
+	started := false
+	passline := false
+	inDeco := false
+	last := 1
+	bodyCol0 := -1
+	done := false
+	for _, tokVal := range toks {
+		if done {
+			break
+		}
+		tup := tokVal.AsTuple().Items
+		if len(tup) < 5 {
 			continue
 		}
-		if indentSize(l) > firstIndent {
-			end++
-			continue
+		typ := tup[0].AsInt64()
+		token := tup[1].AsString()
+		srow := int(tup[2].AsTuple().Items[0].AsInt64())
+		scol := int(tup[2].AsTuple().Items[1].AsInt64())
+		ecol := int(tup[3].AsTuple().Items[1].AsInt64())
+		switch {
+		case !started && !inDeco:
+			switch {
+			case typ == tokINDENT || typ == tokCOMMENT || typ == tokNL:
+			case token == "async":
+			case token == "@":
+				inDeco = true
+			default:
+				singleline = token != "def" && token != "class"
+				started = true
+			}
+			passline = true
+		case typ == tokNEWLINE:
+			passline = false
+			last = srow
+			if singleline {
+				done = true
+				break
+			}
+			if inDeco {
+				inDeco = false
+			}
+		case passline:
+		case typ == tokINDENT:
+			if bodyCol0 < 0 && started {
+				bodyCol0 = ecol
+			}
+			indent++
+			passline = true
+		case typ == tokDEDENT:
+			indent--
+			if indent <= 0 {
+				done = true
+			}
+		case typ == tokCOMMENT:
+			if bodyCol0 >= 0 && scol >= bodyCol0 {
+				last = srow
+			}
+		case indent == 0 && typ != tokCOMMENT && typ != tokNL:
+			done = true
 		}
-		break
 	}
-	return lines[:end]
+	if last > len(lines) {
+		last = len(lines)
+	}
+	if last < 1 {
+		last = 1
+	}
+	return lines[:last]
 }
 
 func inspectFileAndLine(ctx *val.ExecContext, obj val.Value) (string, int, error) {
+	return inspectFileAndLineMode(ctx, obj, true)
+}
+
+// inspectFileAndLineMode mirrors CPython: getsourcelines unwraps
+// __wrapped__ first, findsource does not.
+func inspectFileAndLineMode(ctx *val.ExecContext, obj val.Value, unwrapWrapped bool) (string, int, error) {
 	// Unwrap methods/partials to function.
 	for range 8 {
 		if obj.IsBoundMethod() {
 			obj = obj.AsBoundMethod().Func
 			continue
 		}
-		if w, ok := vmGetAttrSafe(ctx, obj, "__wrapped__"); ok && !w.IsNone() && !w.IsUnbound() {
-			// Avoid bound-method __wrapped__ -> __func__ loop: only follow if different.
-			if w.HeaderPtr() != obj.HeaderPtr() {
-				// If w is the same as __func__, stop (bound method case already handled).
-				if obj.IsBoundMethod() {
-					break
+		if unwrapWrapped {
+			if w, ok := vmGetAttrSafe(ctx, obj, "__wrapped__"); ok && !w.IsNone() && !w.IsUnbound() {
+				// Avoid bound-method __wrapped__ -> __func__ loop: only follow if different.
+				if w.HeaderPtr() != obj.HeaderPtr() {
+					// If w is the same as __func__, stop (bound method case already handled).
+					if obj.IsBoundMethod() {
+						break
+					}
+					obj = w
+					continue
 				}
-				obj = w
-				continue
 			}
 		}
 		break
@@ -661,20 +838,24 @@ func inspectFileAndLine(ctx *val.ExecContext, obj val.Value) (string, int, error
 		return "", 0, errors.New("source code not available")
 	}
 	if obj.IsType() {
-		// Use __module__ file.
+		// CPython 3.15 findsource uses the class namespace's
+		// __firstlineno__ (decorator-inclusive class line).
+		var file string
 		if modName, ok := vmGetAttrSafe(ctx, obj, "__module__"); ok && modName.IsAnyString() {
 			if vmInstance, ok := ctx.VM.(*VM); ok {
 				if modVal, ok := vmInstance.modules.Get(val.InternString(modName.AsString())); ok && modVal.IsModule() {
-					f := modVal.AsModule().File
-					if f != "" {
-						// Best effort: first line of class? Use 0.
-						// Try to find class line via source search (fallback 0).
-						return f, 0, nil
-					}
+					file = modVal.AsModule().File
 				}
 			}
 		}
-		return "", 0, errors.New("source code not available")
+		if file == "" {
+			return "", 0, errors.New("source code not available")
+		}
+		ln := 0
+		if fl, ok := vmGetAttrSafe(ctx, obj, "__firstlineno__"); ok && fl.IsInt64() {
+			ln = max(int(fl.AsInt64())-1, 0)
+		}
+		return file, ln, nil
 	}
 	if obj.IsModule() {
 		f := obj.AsModule().File
@@ -855,6 +1036,8 @@ func (e *Engine) createInspectModule() val.Value {
 
 	mod.Dict.Set(val.InternString("Parameter"), val.TypeVal(ParameterType))
 	mod.Dict.Set(val.InternString("Signature"), val.TypeVal(SignatureType))
+	mod.Dict.Set(val.InternString("BlockFinder"), val.TypeVal(BlockFinderType))
+	mod.Dict.Set(val.InternString("EndOfBlock"), val.TypeVal(EndOfBlockType))
 	mod.Dict.Set(val.InternString("FrameInfo"), val.TypeVal(FrameInfoType))
 	mod.Dict.Set(val.InternString("BoundArguments"), val.TypeVal(BoundArgsType))
 	mod.Dict.Set(val.InternString("_empty"), EmptyObject)
@@ -1735,13 +1918,18 @@ func (e *Engine) createInspectModule() val.Value {
 			if idx >= defOffset && idx-defOffset < numDefaults {
 				dflt = defaults[idx-defOffset]
 			}
+			kind := kindPosOrKw
 			if v, ok := partialKw[name.AsString()]; ok {
 				dflt = v
 				delete(partialKw, name.AsString())
+				// CPython partial semantics: a keyword-bound
+				// positional-or-keyword parameter becomes keyword-only
+				// in the derived signature.
+				kind = kindKwOnly
 			}
 			pInst := val.NewInstanceOfType(ParameterType)
 			val.SetAttrCtx(ctx, pInst, val.InternString("name"), name)
-			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kindPosOrKw)
+			val.SetAttrCtx(ctx, pInst, val.InternString("kind"), kind)
 			val.SetAttrCtx(ctx, pInst, val.InternString("default"), dflt)
 			val.SetAttrCtx(ctx, pInst, val.InternString("annotation"), annFor(name))
 			paramDict.Set(name, pInst)
@@ -2241,7 +2429,7 @@ func (e *Engine) createInspectModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "findsource() requires 1 argument"))
 			return val.NoneVal()
 		}
-		file, lnum, err := inspectFileAndLine(ctx, args[0])
+		file, lnum, err := inspectFileAndLineMode(ctx, args[0], false)
 		if err != nil {
 			ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 			return val.NoneVal()

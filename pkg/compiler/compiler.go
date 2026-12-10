@@ -2269,6 +2269,20 @@ func (c *Compiler) compileAwaitExpr(expr *ASTExpr) error {
 	return nil
 }
 
+// firstLineWithDecorators returns the 1-based line where a def/class
+// statement starts, including any decorator lines. CPython's
+// co_firstlineno (and class __firstlineno__) point at the first decorator
+// when present, otherwise at the def/class keyword line.
+func (c *Compiler) firstLineWithDecorators(stmtStart uint32, decorStart uint32) uint32 {
+	line, _ := c.offsetToLineCol(stmtStart)
+	if decorStart > 0 {
+		if decLine, _ := c.offsetToLineCol(decorStart); decLine > 0 && decLine < line {
+			line = decLine
+		}
+	}
+	return line
+}
+
 func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 	fnDef := &c.arena.FuncDefs[stmt.Extra]
 
@@ -2286,7 +2300,7 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 		return errors.New("SyntaxError: missing function scope")
 	}
 
-	firstLine, _ := c.offsetToLineCol(stmt.Start)
+	firstLine := c.firstLineWithDecorators(stmt.Start, fnDef.DecorStart)
 	qualName := c.qualnamePrefix + fnDef.Name
 
 	// Compile function code object
@@ -2451,8 +2465,17 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 
 	var flags uint8
 
-	// PEP 649 / 749: Deferred __annotate__(format)
-	if fnDef.Returns != ExprNone || fnDef.ParamTypes.Count > 0 {
+	// PEP 649 / 749: Deferred __annotate__(format). ParamTypes is aligned
+	// with ParamNames (ExprNone for unannotated params), so presence of any
+	// annotation is detected by scanning for a non-ExprNone entry.
+	hasParamAnn := false
+	for _, pt := range c.arena.GetExprSlice(fnDef.ParamTypes) {
+		if pt != ExprNone {
+			hasParamAnn = true
+			break
+		}
+	}
+	if fnDef.Returns != ExprNone || hasParamAnn {
 		annScope := NewScope(ScopeFunction, "__annotate__", c.scope)
 		annScope.ParamNames = []string{"format"}
 		annScope.FastLocals = []string{"format"}
@@ -2641,7 +2664,7 @@ func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
 		return errors.New("SyntaxError: missing class scope")
 	}
 
-	firstLine, _ := c.offsetToLineCol(stmt.Start)
+	firstLine := c.firstLineWithDecorators(stmt.Start, clsDef.DecorStart)
 	clsQualName := c.qualnamePrefix + clsDef.Name
 
 	// Compile class body code object
@@ -2716,6 +2739,14 @@ func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
 		if err := subCompiler.compileNameStore("__doc__"); err != nil {
 			return err
 		}
+	}
+
+	// CPython records the class definition line (decorator-inclusive) in
+	// the class namespace; inspect.findsource relies on it.
+	flIdx := subCompiler.constPool.Add(val.Int64Val(int64(firstLine)))
+	subCompiler.emitOp(vm.OP_LOAD_CONST, 0, flIdx)
+	if err := subCompiler.compileNameStore("__firstlineno__"); err != nil {
+		return err
 	}
 
 	for _, sID := range clsBodySlice {
@@ -5194,6 +5225,20 @@ func (c *Compiler) compileLambda(expr *ASTExpr) error {
 		c.emitOp(vm.OP_BUILD_TUPLE, 0, uint16(numDefaults))
 	}
 
+	kwDefaults := c.arena.GetExprSlice(fnDef.KWDefaults)
+	kwDefNames := c.arena.GetIdentSlice(fnDef.KWDefaultNames)
+	if len(kwDefaults) > 0 {
+		flags |= 0x08
+		for i, dExpr := range kwDefaults {
+			_, nameIdx := c.constPool.InternName(kwDefNames[i])
+			c.emitOp(vm.OP_LOAD_CONST, 0, nameIdx)
+			if err := c.compileExpr(dExpr); err != nil {
+				return err
+			}
+		}
+		c.emitOp(vm.OP_BUILD_MAP, 0, uint16(len(kwDefaults)))
+	}
+
 	lambdaScope := c.nextChildScope(ScopeFunction, "<lambda>")
 	if lambdaScope == nil {
 		return errors.New("SyntaxError: missing lambda scope")
@@ -5280,6 +5325,8 @@ func (c *Compiler) compileLambda(expr *ASTExpr) error {
 		QualName:           lambdaQualName,
 		FileName:           c.filename,
 		FirstLineNo:        int(firstLine),
+		PosOnlyArgCount:    int(fnDef.PosOnlyCount),
+		KWOnlyArgCount:     int(fnDef.KWOnlyCount),
 		Code:               subCompiler.finalizedCode(),
 		Consts:             subCompiler.constPool.Slice(),
 		ParamNames:         paramValSlice,

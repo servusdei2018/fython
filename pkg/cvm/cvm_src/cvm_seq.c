@@ -43,6 +43,52 @@ static int seq_val_cmp(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
         if (ha->kind == CVM_OBJ_LIST && hb->kind == CVM_OBJ_LIST) {
             return cvm_list_richcmp(vm, (const CvmList *)ha, (const CvmList *)hb, err);
         }
+        if (ha->kind == CVM_OBJ_INSTANCE || hb->kind == CVM_OBJ_INSTANCE ||
+            ha->kind == CVM_OBJ_GO_PROXY || hb->kind == CVM_OBJ_GO_PROXY) {
+            /* Instance rich comparison via __lt__ / reflected __gt__,
+             * mirroring cvm_instance_richcmp in the VM compare path. */
+            CvmType *ta = cvm_val_type(vm, a);
+            CvmValue k_lt = cvm_string_new(vm, "__lt__", 6);
+            CvmValue fn = (ta != NULL) ? cvm_type_lookup_mro(ta, k_lt) : CVM_UNBOUND;
+            cvm_decref(vm, k_lt);
+            if (fn != CVM_UNBOUND) {
+                CvmValue cargs[2] = { a, b };
+                CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
+                if (r == CVM_UNBOUND) { *err = true; return 0; }
+                if (r != CVM_NOT_IMPL) {
+                    bool lt = cvm_val_truthy(r);
+                    cvm_decref(vm, r);
+                    if (lt) return -1;
+                    CvmValue k_gt = cvm_string_new(vm, "__gt__", 6);
+                    CvmValue gfn = (ta != NULL) ? cvm_type_lookup_mro(ta, k_gt) : CVM_UNBOUND;
+                    cvm_decref(vm, k_gt);
+                    if (gfn != CVM_UNBOUND) {
+                        CvmValue gr = cvm_call_value(vm, gfn, cargs, 2, NULL);
+                        if (gr == CVM_UNBOUND) { *err = true; return 0; }
+                        bool gt = (gr != CVM_NOT_IMPL) && cvm_val_truthy(gr);
+                        cvm_decref(vm, gr);
+                        return gt ? 1 : 0;
+                    }
+                    return 0;
+                }
+                cvm_decref(vm, r);
+            }
+            CvmType *tb = cvm_val_type(vm, b);
+            CvmValue k_gt = cvm_string_new(vm, "__gt__", 6);
+            CvmValue gfn = (tb != NULL) ? cvm_type_lookup_mro(tb, k_gt) : CVM_UNBOUND;
+            cvm_decref(vm, k_gt);
+            if (gfn != CVM_UNBOUND) {
+                CvmValue cargs[2] = { b, a };
+                CvmValue r = cvm_call_value(vm, gfn, cargs, 2, NULL);
+                if (r == CVM_UNBOUND) { *err = true; return 0; }
+                if (r != CVM_NOT_IMPL) {
+                    bool gt = cvm_val_truthy(r);
+                    cvm_decref(vm, r);
+                    return gt ? -1 : 0;
+                }
+                cvm_decref(vm, r);
+            }
+        }
     }
     *err = true;
     cvm_set_exception(vm, "TypeError", "'<' not supported between instances");

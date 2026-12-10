@@ -201,6 +201,13 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         }
         break;
     }
+    case CVM_OBJ_MAPPINGPROXY: {
+        CvmMappingProxy *mp = (CvmMappingProxy *)h;
+        if (mp->mapping != CVM_UNBOUND) {
+            visit(mp->mapping, ctx);
+        }
+        break;
+    }
     case CVM_OBJ_GEN:
     case CVM_OBJ_COROUTINE:
     case CVM_OBJ_ASYNC_GEN: {
@@ -450,6 +457,15 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmCell *cell = (CvmCell *)h;
         CvmValue v = cell->val;
         cell->val = CVM_UNBOUND;
+        if (v != CVM_UNBOUND) {
+            cvm_decref(vm, v);
+        }
+        break;
+    }
+    case CVM_OBJ_MAPPINGPROXY: {
+        CvmMappingProxy *mp = (CvmMappingProxy *)h;
+        CvmValue v = mp->mapping;
+        mp->mapping = CVM_UNBOUND;
         if (v != CVM_UNBOUND) {
             cvm_decref(vm, v);
         }

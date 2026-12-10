@@ -1550,6 +1550,44 @@ static CvmValue str_m_strip (CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 static CvmValue str_m_lstrip(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { (void)kw; return str_strip_impl(vm, args, argc, true, false); }
 static CvmValue str_m_rstrip(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { (void)kw; return str_strip_impl(vm, args, argc, false, true); }
 
+
+/* CPython str indices are character indices; CVM string views are
+ * UTF-8 bytes. Convert between the two for bounds-taking methods. */
+static uint32_t str_byte_from_char(const char *ps, uint32_t ls, uint32_t ci) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < ls;) {
+        if (count == ci) return i;
+        unsigned char c = (unsigned char)ps[i];
+        uint32_t adv = (c < 0x80U) ? 1U : (c < 0xC0U) ? 1U : (c < 0xE0U) ? 2U : (c < 0xF0U) ? 3U : 4U;
+        if (i + adv > ls) adv = ls - i;
+        i += adv;
+        count++;
+    }
+    return ls;
+}
+
+static uint32_t str_char_from_byte(const char *ps, uint32_t bytepos) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < bytepos; i++) {
+        if (((unsigned char)ps[i] & 0xC0U) != 0x80U) count++;
+    }
+    return count;
+}
+
+static void clamp_str_bounds(uint32_t len, const CvmValue *args, uint32_t argc, uint32_t *out_start, uint32_t *out_end);
+
+static void clamp_str_bounds_char(const char *ps, uint32_t ls, const CvmValue *args,
+                                  uint32_t argc, uint32_t *out_start_b, uint32_t *out_end_b) {
+    uint32_t clen = 0;
+    for (uint32_t i = 0; i < ls; i++) {
+        if (((unsigned char)ps[i] & 0xC0U) != 0x80U) clen++;
+    }
+    uint32_t cs = 0, ce = clen;
+    clamp_str_bounds(clen, args, argc, &cs, &ce);
+    *out_start_b = str_byte_from_char(ps, ls, cs);
+    *out_end_b = str_byte_from_char(ps, ls, ce);
+}
+
 static void clamp_str_bounds(uint32_t len, const CvmValue *args, uint32_t argc, uint32_t *out_start, uint32_t *out_end) {
     int64_t s = 0, e = (int64_t)len;
     if (argc >= 3 && args[2] != CVM_NONE) {
@@ -1587,7 +1625,7 @@ static CvmValue str_m_startswith(CvmVM *vm, const CvmValue *args, uint32_t argc,
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2) return CVM_UNBOUND;
     uint32_t start = 0, end = ls;
-    clamp_str_bounds(ls, args, argc, &start, &end);
+    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
         for (uint16_t i = 0; i < t->hdr.aux; i++) {
@@ -1603,7 +1641,7 @@ static CvmValue str_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2) return CVM_UNBOUND;
     uint32_t start = 0, end = ls;
-    clamp_str_bounds(ls, args, argc, &start, &end);
+    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
         for (uint16_t i = 0; i < t->hdr.aux; i++) {
@@ -1739,8 +1777,10 @@ static CvmValue str_m_find(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         return CVM_UNBOUND;
     }
     uint32_t start = 0, end = ls;
-    clamp_str_bounds(ls, args, argc, &start, &end);
-    return cvm_from_smi(bytes_find(ps, ls, pn, ln, start, end));
+    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
+    int64_t found = bytes_find(ps, ls, pn, ln, start, end);
+    if (found < 0) return cvm_from_smi(-1);
+    return cvm_from_smi((int64_t)str_char_from_byte(ps, (uint32_t)found));
 }
 
 static CvmValue str_m_rfind(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
@@ -1751,12 +1791,24 @@ static CvmValue str_m_rfind(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         return CVM_UNBOUND;
     }
     uint32_t start = 0, end = ls;
-    clamp_str_bounds(ls, args, argc, &start, &end);
-    return cvm_from_smi(bytes_rfind(ps, ls, pn, ln, start, end));
+    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
+    int64_t found = bytes_rfind(ps, ls, pn, ln, start, end);
+    if (found < 0) return cvm_from_smi(-1);
+    return cvm_from_smi((int64_t)str_char_from_byte(ps, (uint32_t)found));
 }
 
 static CvmValue str_m_index(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     CvmValue r = str_m_find(vm, args, argc, kwargs);
+    if (r == CVM_UNBOUND) return CVM_UNBOUND;
+    if (cvm_as_smi(r) < 0) {
+        cvm_set_exception(vm, "ValueError", "substring not found");
+        return CVM_UNBOUND;
+    }
+    return r;
+}
+
+static CvmValue str_m_rindex(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    CvmValue r = str_m_rfind(vm, args, argc, kwargs);
     if (r == CVM_UNBOUND) return CVM_UNBOUND;
     if (cvm_as_smi(r) < 0) {
         cvm_set_exception(vm, "ValueError", "substring not found");
@@ -1773,9 +1825,11 @@ static CvmValue str_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         return CVM_UNBOUND;
     }
     uint32_t start = 0, end = ls;
-    clamp_str_bounds(ls, args, argc, &start, &end);
+    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
     if (ln == 0) {
-        return cvm_from_smi((int64_t)(end >= start ? (end - start + 1) : 0));
+        uint32_t cs = str_char_from_byte(ps, start);
+        uint32_t ce = str_char_from_byte(ps, end);
+        return cvm_from_smi((int64_t)(ce >= cs ? (ce - cs + 1) : 0));
     }
     int64_t cnt = 0;
     uint32_t pos = start;
@@ -2348,6 +2402,7 @@ void cvm_str_register_methods(CvmVM *vm) {
     reg_str_method(vm, "find", str_m_find);
     reg_str_method(vm, "rfind", str_m_rfind);
     reg_str_method(vm, "index", str_m_index);
+    reg_str_method(vm, "rindex", str_m_rindex);
     reg_str_method(vm, "count", str_m_count);
     reg_str_method(vm, "lower", str_m_lower);
     reg_str_method(vm, "upper", str_m_upper);

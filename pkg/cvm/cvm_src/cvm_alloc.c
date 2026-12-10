@@ -205,6 +205,7 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_COROUTINE:
     case CVM_OBJ_ASYNC_GEN:    return gc_pad + sizeof(CvmGenerator);
     case CVM_OBJ_CELL:         return gc_pad + sizeof(CvmCell);
+    case CVM_OBJ_MAPPINGPROXY: return gc_pad + sizeof(CvmMappingProxy);
     case CVM_OBJ_TYPE:         return gc_pad + sizeof(CvmType);
     case CVM_OBJ_INSTANCE:
         return gc_pad + sizeof(CvmInstance) +
@@ -588,6 +589,13 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         CvmCell *cell = (CvmCell *)h;
         if (cell->val != CVM_UNBOUND) {
             cvm_decref(vm, cell->val);
+        }
+        break;
+    }
+    case CVM_OBJ_MAPPINGPROXY: {
+        CvmMappingProxy *mp = (CvmMappingProxy *)h;
+        if (mp->mapping != CVM_UNBOUND) {
+            cvm_decref(vm, mp->mapping);
         }
         break;
     }
@@ -1205,6 +1213,20 @@ CvmCell *cvm_cell_new(CvmVM *vm, CvmValue initial_val) {
     if (initial_val != CVM_UNBOUND) cvm_incref(initial_val);
     cvm_gc_track(vm, &cell->hdr);
     return cell;
+}
+
+CvmMappingProxy *cvm_mappingproxy_new(CvmVM *vm, CvmValue mapping) {
+    size_t total = sizeof(CvmGCHead) + sizeof(CvmMappingProxy);
+    uint8_t cls = 0;
+    CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
+    gc->gc_next = NULL;
+    gc->gc_prev_gen = 0;
+    CvmMappingProxy *mp = (CvmMappingProxy *)cvm_gc_to_obj(gc);
+    cvm_hdr_init(&mp->hdr, CVM_OBJ_MAPPINGPROXY, 0, cls, 0);
+    mp->mapping = mapping;
+    if (mapping != CVM_UNBOUND) cvm_incref(mapping);
+    cvm_gc_track(vm, &mp->hdr);
+    return mp;
 }
 
 CvmFunc *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmValue name,

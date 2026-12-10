@@ -100,6 +100,8 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
     }
     case CVM_OBJ_GO_PROXY:
         return cvm_proxy_iter(vm, (CvmGoProxy *)h);
+    case CVM_OBJ_MAPPINGPROXY:
+        return cvm_get_iter(vm, ((const CvmMappingProxy *)h)->mapping);
     case CVM_OBJ_TYPE: {
         const CvmType *t = (const CvmType *)h;
         if (t->metaclass != NULL && t->metaclass != vm->type_type) {
@@ -145,6 +147,45 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
         cvm_set_exception(vm, "TypeError", msg);
     }
     return CVM_UNBOUND;
+}
+
+static CvmValue iter_m_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "__iter__() takes no arguments");
+        return CVM_UNBOUND;
+    }
+    cvm_incref(args[0]);
+    return args[0];
+}
+
+static CvmValue iter_m_next(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_ITER) {
+        cvm_set_exception(vm, "TypeError", "__next__() requires an iterator");
+        return CVM_UNBOUND;
+    }
+    bool exhausted = false;
+    CvmValue r = cvm_iter_next(vm, args[0], &exhausted);
+    if (r == CVM_UNBOUND && exhausted && !vm->exc_pending) {
+        cvm_set_exception(vm, "StopIteration", "");
+    }
+    return r;
+}
+
+void cvm_iter_register_methods(CvmVM *vm) {
+    if (vm->type_iter == NULL) return;
+    struct { const char *name; CvmNativeFn fn; } methods[] = {
+        { "__iter__", iter_m_iter },
+        { "__next__", iter_m_next },
+    };
+    for (uint32_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        CvmValue k = cvm_string_new(vm, methods[i].name, (uint32_t)strlen(methods[i].name));
+        CvmMethodDescr *md = cvm_method_descr_new(vm, methods[i].fn, k, vm->type_iter);
+        cvm_dict_set(vm, vm->type_iter->dict, k, cvm_from_obj(md));
+        cvm_decref(vm, cvm_from_obj(md));
+        cvm_decref(vm, k);
+    }
 }
 
 CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
@@ -521,6 +562,8 @@ int64_t cvm_val_len(CvmVM *vm, CvmValue obj) {
         case CVM_OBJ_SET:
         case CVM_OBJ_FROZENSET: return (int64_t)((const CvmSet *)h)->count;
         case CVM_OBJ_RANGE:     return cvm_range_len((const CvmRange *)h);
+        case CVM_OBJ_MAPPINGPROXY:
+            return cvm_val_len(vm, ((const CvmMappingProxy *)h)->mapping);
         case CVM_OBJ_GO_PROXY:
             return cvm_proxy_len(vm, (CvmGoProxy *)h);
         case CVM_OBJ_TYPE: {

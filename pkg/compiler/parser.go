@@ -271,7 +271,11 @@ func (p *Parser) parseAsyncStmt() (StmtID, error) {
 
 func (p *Parser) parseDecoratedStmt() (StmtID, error) {
 	var decs []ExprID
+	var decorStart uint32
 	for p.cur.Type == TOKEN_AT {
+		if decorStart == 0 {
+			decorStart = p.cur.Start
+		}
 		p.advance() // '@'
 		decExpr, err := p.parsePrimary()
 		if err != nil {
@@ -283,29 +287,29 @@ func (p *Parser) parseDecoratedStmt() (StmtID, error) {
 	decSlice := p.arena.AddExprSlice(decs)
 	if p.cur.Type == TOKEN_DEF {
 		startTok, _ := p.expect(TOKEN_DEF)
-		return p.parseFuncDefFull(false, startTok.Start, decSlice)
+		return p.parseFuncDefFull(false, startTok.Start, decSlice, decorStart)
 	}
 	if p.cur.Type == TOKEN_ASYNC {
 		asyncTok, _ := p.expect(TOKEN_ASYNC)
-		return p.parseFuncDefFull(true, asyncTok.Start, decSlice)
+		return p.parseFuncDefFull(true, asyncTok.Start, decSlice, decorStart)
 	}
 	if p.cur.Type == TOKEN_CLASS {
 		startTok, _ := p.expect(TOKEN_CLASS)
-		return p.parseClassDefFull(startTok.Start, decSlice)
+		return p.parseClassDefFull(startTok.Start, decSlice, decorStart)
 	}
 	return StmtNone, fmt.Errorf("SyntaxError: expected def or class after decorator at line %d, col %d", p.cur.Line, p.cur.Col)
 }
 
 func (p *Parser) parseFuncDef() (StmtID, error) {
 	startTok, _ := p.expect(TOKEN_DEF)
-	return p.parseFuncDefFull(false, startTok.Start, ExprSlice{})
+	return p.parseFuncDefFull(false, startTok.Start, ExprSlice{}, 0)
 }
 
 func (p *Parser) parseFuncDefInternal(isAsync bool, startPos uint32) (StmtID, error) {
-	return p.parseFuncDefFull(isAsync, startPos, ExprSlice{})
+	return p.parseFuncDefFull(isAsync, startPos, ExprSlice{}, 0)
 }
 
-func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators ExprSlice) (StmtID, error) {
+func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators ExprSlice, decorStart uint32) (StmtID, error) {
 	if isAsync {
 		if _, err := p.expect(TOKEN_DEF); err != nil {
 			return StmtNone, err
@@ -363,6 +367,8 @@ func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators Expr
 						return StmtNone, err
 					}
 					paramTypes = append(paramTypes, ann)
+				} else {
+					paramTypes = append(paramTypes, ExprNone)
 				}
 			}
 			if !p.match(TOKEN_COMMA) {
@@ -383,6 +389,8 @@ func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators Expr
 					return StmtNone, err
 				}
 				paramTypes = append(paramTypes, ann)
+			} else {
+				paramTypes = append(paramTypes, ExprNone)
 			}
 			if !p.match(TOKEN_COMMA) {
 				break
@@ -406,6 +414,8 @@ func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators Expr
 				return StmtNone, err
 			}
 			paramTypes = append(paramTypes, ann)
+		} else {
+			paramTypes = append(paramTypes, ExprNone)
 		}
 
 		// Optional default value: = default
@@ -459,6 +469,7 @@ func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators Expr
 		IsAsync:        isAsync,
 		TypeParams:     p.arena.AddTypeParamSlice(typeParams),
 		Decorators:     decorators,
+		DecorStart:     decorStart,
 		Returns:        returnType,
 		ParamTypes:     p.arena.AddExprSlice(paramTypes),
 		PosOnlyCount:   uint16(posOnlyCount),
@@ -480,10 +491,10 @@ func (p *Parser) parseFuncDefFull(isAsync bool, startPos uint32, decorators Expr
 
 func (p *Parser) parseClassDef() (StmtID, error) {
 	startTok, _ := p.expect(TOKEN_CLASS)
-	return p.parseClassDefFull(startTok.Start, ExprSlice{})
+	return p.parseClassDefFull(startTok.Start, ExprSlice{}, 0)
 }
 
-func (p *Parser) parseClassDefFull(startPos uint32, decorators ExprSlice) (StmtID, error) {
+func (p *Parser) parseClassDefFull(startPos uint32, decorators ExprSlice, decorStart uint32) (StmtID, error) {
 	nameTok, err := p.expectIdent()
 	if err != nil {
 		return StmtNone, err
@@ -575,6 +586,7 @@ func (p *Parser) parseClassDefFull(startPos uint32, decorators ExprSlice) (StmtI
 		Body:       p.arena.StmtSlices[bodySlice],
 		TypeParams: p.arena.AddTypeParamSlice(typeParams),
 		Decorators: decorators,
+		DecorStart: decorStart,
 		Keywords:   p.arena.AddExprSlice(keywords),
 		KWNames:    p.arena.AddIdentSlice(kwNames),
 		KWArgs:     p.arena.AddExprSlice(kwArgs),
@@ -2352,9 +2364,16 @@ func (p *Parser) parseLambda() (ExprID, error) {
 	startTok, _ := p.expect(TOKEN_LAMBDA)
 	var paramNames []string
 	var defaults []ExprID
+	var kwDefaults []ExprID
+	var kwDefaultNames []string
+	posOnlyCount := 0
+	kwOnlyCount := 0
+	inKWOnly := false
 	if p.cur.Type != TOKEN_COLON {
 		for p.cur.Type != TOKEN_COLON && p.cur.Type != TOKEN_EOF {
 			switch {
+			case p.match(TOKEN_SLASH):
+				posOnlyCount = len(paramNames)
 			case p.match(TOKEN_STARSTAR):
 				pTok, err := p.expectIdent()
 				if err != nil {
@@ -2362,6 +2381,7 @@ func (p *Parser) parseLambda() (ExprID, error) {
 				}
 				paramNames = append(paramNames, "**"+p.tokenText(pTok))
 			case p.match(TOKEN_STAR):
+				inKWOnly = true
 				if isIdentToken(p.cur.Type) {
 					pTok, _ := p.expectIdent()
 					paramNames = append(paramNames, "*"+p.tokenText(pTok))
@@ -2372,12 +2392,20 @@ func (p *Parser) parseLambda() (ExprID, error) {
 					return ExprNone, err
 				}
 				paramNames = append(paramNames, p.tokenText(pTok))
+				if inKWOnly {
+					kwOnlyCount++
+				}
 				if p.match(TOKEN_ASSIGN) {
 					defVal, err := p.parseTernary()
 					if err != nil {
 						return ExprNone, err
 					}
-					defaults = append(defaults, defVal)
+					if inKWOnly {
+						kwDefaults = append(kwDefaults, defVal)
+						kwDefaultNames = append(kwDefaultNames, p.tokenText(pTok))
+					} else {
+						defaults = append(defaults, defVal)
+					}
 				}
 			}
 			if !p.match(TOKEN_COMMA) {
@@ -2399,10 +2427,14 @@ func (p *Parser) parseLambda() (ExprID, error) {
 	bodySlice := p.arena.AddStmtSlice([]StmtID{retStmt})
 	fnIdx := uint32(len(p.arena.FuncDefs))
 	p.arena.FuncDefs = append(p.arena.FuncDefs, ASTFuncDef{
-		Name:       "<lambda>",
-		ParamNames: p.arena.AddIdentSlice(paramNames),
-		Defaults:   p.arena.AddExprSlice(defaults),
-		Body:       p.arena.StmtSlices[bodySlice],
+		Name:           "<lambda>",
+		ParamNames:     p.arena.AddIdentSlice(paramNames),
+		Defaults:       p.arena.AddExprSlice(defaults),
+		KWDefaults:     p.arena.AddExprSlice(kwDefaults),
+		KWDefaultNames: p.arena.AddIdentSlice(kwDefaultNames),
+		Body:           p.arena.StmtSlices[bodySlice],
+		PosOnlyCount:   uint16(posOnlyCount),
+		KWOnlyCount:    uint16(kwOnlyCount),
 	})
 	return p.arena.AllocExpr(ASTExpr{
 		Kind:  ExprKindLambda,

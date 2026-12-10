@@ -1356,6 +1356,14 @@ func functionTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 			}
 			return NoneVal()
 		}
+		if name.StringEquals("__annotate__") {
+			if fn.Dict != nil {
+				if v, ok := fn.Dict.Get(name); ok {
+					return v
+				}
+			}
+			return NoneVal()
+		}
 		if fn.Dict != nil {
 			if v, ok := fn.Dict.Get(name); ok {
 				return v
@@ -1490,7 +1498,7 @@ func functionTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 		}
 		// Lazy PEP 649 deferred annotation evaluation
 		if fn.Dict != nil {
-			if annotateFn, ok := fn.Dict.Get(strAnnotate); ok {
+			if annotateFn, ok := fn.Dict.Get(strAnnotate); ok && !annotateFn.IsNone() {
 				var annDict Value
 				if ctx != nil && ctx.CallHook != nil {
 					base := ctx.SP
@@ -1512,6 +1520,13 @@ func functionTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 		}
 		fn.Dict.Set(name, emptyDict)
 		return emptyDict
+	case "__annotate__":
+		if fn.Dict != nil {
+			if v, ok := fn.Dict.Get(strAnnotate); ok {
+				return v
+			}
+		}
+		return NoneVal()
 	}
 	if fn.Dict != nil {
 		if v, ok := fn.Dict.Get(name); ok {
@@ -3321,6 +3336,43 @@ func typeMpSubscript(ctx *ExecContext, a, b Value) Value {
 	return TypeVal(t)
 }
 
+// canonicalCodeVarNames reorders the compiler's source-order varnames
+// (positional, *args, keyword-only, **kwargs, locals) into CPython's
+// co_varnames order (positional, keyword-only, *args, **kwargs, locals),
+// which inspect._signature_from_function slicing depends on. Flag bits
+// 0x04/0x08 are CO_VARARGS/CO_VARKEYWORDS (see pkg/vm flag constants).
+func canonicalCodeVarNames(obj Value) []Value {
+	names := CodeInspectorHook.VarNames(obj)
+	argcount := CodeInspectorHook.ArgCount(obj)
+	kwonly := CodeInspectorHook.KWOnlyArgCount(obj)
+	flags := CodeInspectorHook.Flags(obj)
+	hasVarArgs := flags&0x04 != 0
+	hasVarKW := flags&0x08 != 0
+	kwStart := argcount
+	if hasVarArgs {
+		kwStart++
+	}
+	kwEnd := kwStart + kwonly
+	restStart := kwEnd
+	if hasVarKW {
+		restStart++
+	}
+	if argcount < 0 || kwonly < 0 || kwEnd > len(names) || restStart > len(names) {
+		return names
+	}
+	out := make([]Value, 0, len(names))
+	out = append(out, names[:argcount]...)
+	out = append(out, names[kwStart:kwEnd]...)
+	if hasVarArgs {
+		out = append(out, names[argcount])
+	}
+	if hasVarKW {
+		out = append(out, names[kwEnd])
+	}
+	out = append(out, names[restStart:]...)
+	return out
+}
+
 func codeTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 	nameStr := name.AsString()
 	if CodeInspectorHook != nil {
@@ -3340,7 +3392,9 @@ func codeTpGetAttr(ctx *ExecContext, obj, name Value) Value {
 		case "co_kwonlyargcount":
 			return Int64Val(int64(CodeInspectorHook.KWOnlyArgCount(obj)))
 		case "co_varnames":
-			return NewTupleVal(CodeInspectorHook.VarNames(obj)...)
+			return NewTupleVal(canonicalCodeVarNames(obj)...)
+		case "co_nlocals":
+			return Int64Val(int64(len(canonicalCodeVarNames(obj))))
 		case "co_cellvars":
 			return NewTupleVal(CodeInspectorHook.CellVars(obj)...)
 		case "co_freevars":
@@ -5067,6 +5121,29 @@ func replaceOneByte(src []byte, oldByte byte, newBytes []byte, n int) []byte {
 	return out
 }
 
+// charIdxToByteIdx converts a CPython character index into a byte
+// offset in the UTF-8 encoding of sb. Indices at or past the end map
+// to len(sb).
+func charIdxToByteIdx(sb []byte, ci int) int {
+	if ci <= 0 {
+		return 0
+	}
+	count := 0
+	for i := 0; i < len(sb); {
+		if count == ci {
+			return i
+		}
+		_, size := utf8.DecodeRune(sb[i:])
+		i += size
+		count++
+	}
+	return len(sb)
+}
+
+func strCharLen(sb []byte) int {
+	return utf8.RuneCount(sb)
+}
+
 func initTypes() {
 	// 1. Pre-intern canonical dunder method names.
 	DunderAdd = InternString("__add__")
@@ -6583,7 +6660,7 @@ func initTypes() {
 		}
 		var sBuf, pBuf [7]byte
 		sb := valueStringBytes(args[0], &sBuf)
-		sLen := len(sb)
+		sLen := strCharLen(sb)
 		start := 0
 		end := sLen
 		if len(args) > 2 && !args[2].IsNone() {
@@ -6615,6 +6692,8 @@ func initTypes() {
 		if start > end {
 			start = end
 		}
+		start = charIdxToByteIdx(sb, start)
+		end = charIdxToByteIdx(sb, end)
 		sb = sb[start:end]
 		prefix := args[1]
 		if prefix.IsTuple() {
@@ -6635,7 +6714,7 @@ func initTypes() {
 		}
 		var sBuf, pBuf [7]byte
 		sb := valueStringBytes(args[0], &sBuf)
-		sLen := len(sb)
+		sLen := strCharLen(sb)
 		start := 0
 		end := sLen
 		if len(args) > 2 && !args[2].IsNone() {
@@ -6667,6 +6746,8 @@ func initTypes() {
 		if start > end {
 			start = end
 		}
+		start = charIdxToByteIdx(sb, start)
+		end = charIdxToByteIdx(sb, end)
 		sb = sb[start:end]
 		suffix := args[1]
 		if suffix.IsTuple() {

@@ -1339,6 +1339,115 @@ static void test_excgroup_and_template_types(CvmVM *vm) {
     (void)base_live; /* shape chains hang off VM-singleton types until teardown */
 }
 
+static bool c_test_str_eq(CvmValue v, const char *want) {
+    if (cvm_is_sstr(v)) {
+        char buf[8];
+        cvm_sstr_bytes(v, buf);
+        return strcmp(buf, want) == 0;
+    }
+    char tmp[8];
+    const char *p = NULL;
+    uint32_t len = 0;
+    if (!cvm_is_obj(v)) return false;
+    if (!cvm_str_view(v, tmp, &p, &len)) return false;
+    size_t wl = strlen(want);
+    return len == wl && memcmp(p, want, wl) == 0;
+}
+
+static void test_mappingproxy_and_code_metadata(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Code metadata: stored varnames are in source order
+     * (a, b, args, c, kw, x, y); co_varnames must present CPython order
+     * (a, b, c, args, kw, x, y) and co_argcount must exclude
+     * kwonly, var-positional, and var-keyword parameters. */
+    CvmValue name = cvm_string_new(vm, "f", 1);
+    CvmValue fname = cvm_string_new(vm, "t.py", 4);
+    CvmCodeObject *co = cvm_code_new(vm, NULL, 0, 0, 7, 0, 0, 7, 5, 9, 3,
+                                     CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS |
+                                         CVM_CO_VARARGS | CVM_CO_VARKEYWORDS,
+                                     name);
+    cvm_code_set_metadata(vm, co, fname, name, 1, 1, 2, 0, 0, 2, 4, 5, 0, 0, 0);
+    const char *src_names[7] = { "a", "b", "args", "c", "kw", "x", "y" };
+    for (uint32_t i = 0; i < 7; i++) {
+        CvmValue nv = cvm_string_new(vm, src_names[i], (uint32_t)strlen(src_names[i]));
+        cvm_code_set_varname(vm, co, i, nv);
+        cvm_decref(vm, nv);
+    }
+    CvmValue cov = cvm_from_obj(co);
+
+    CvmValue k_arg = cvm_string_new(vm, "co_argcount", 11);
+    CvmValue v_arg = cvm_getattr(vm, cov, k_arg);
+    cvm_decref(vm, k_arg);
+    assert(cvm_is_smi(v_arg) && cvm_as_smi(v_arg) == 2);
+    cvm_decref(vm, v_arg);
+
+    CvmValue k_vn = cvm_string_new(vm, "co_varnames", 11);
+    CvmValue v_vn = cvm_getattr(vm, cov, k_vn);
+    cvm_decref(vm, k_vn);
+    assert(cvm_is_obj(v_vn) && cvm_as_obj(v_vn)->kind == CVM_OBJ_TUPLE);
+    CvmTuple *vt = (CvmTuple *)cvm_as_obj(v_vn);
+    assert(vt->hdr.aux == 7);
+    const char *want_names[7] = { "a", "b", "c", "args", "kw", "x", "y" };
+    for (uint32_t i = 0; i < 7; i++) {
+        assert(c_test_str_eq(vt->items[i], want_names[i]));
+    }
+    cvm_decref(vm, v_vn);
+
+    CvmValue k_nl = cvm_string_new(vm, "co_nlocals", 10);
+    CvmValue v_nl = cvm_getattr(vm, cov, k_nl);
+    cvm_decref(vm, k_nl);
+    assert(cvm_is_smi(v_nl) && cvm_as_smi(v_nl) == 7);
+    cvm_decref(vm, v_nl);
+
+    /* mappingproxy over a plain dict: type call, item access, len,
+     * iteration, and read-only enforcement. */
+    CvmDict *d = cvm_dict_new(vm, 4);
+    CvmValue ka = cvm_string_new(vm, "a", 1);
+    cvm_dict_set(vm, d, ka, cvm_from_smi(1));
+    cvm_decref(vm, ka);
+    CvmValue dv = cvm_from_obj(d);
+    CvmValue mpv = cvm_type_call(vm, vm->type_mappingproxy, &dv, 1, NULL);
+    assert(cvm_is_obj(mpv) && cvm_as_obj(mpv)->kind == CVM_OBJ_MAPPINGPROXY);
+    assert(cvm_val_len(vm, mpv) == 1);
+
+    CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
+    CvmValue gi = cvm_getattr(vm, mpv, k_gi);
+    cvm_decref(vm, k_gi);
+    assert(gi != CVM_UNBOUND);
+    CvmValue key = cvm_string_new(vm, "a", 1);
+    CvmValue got = cvm_call_value(vm, gi, &key, 1, NULL);
+    cvm_decref(vm, gi);
+    assert(cvm_is_smi(got) && cvm_as_smi(got) == 1);
+    cvm_decref(vm, got);
+
+    CvmValue it = cvm_get_iter(vm, mpv);
+    assert(it != CVM_UNBOUND);
+    bool exhausted = false;
+    CvmValue first = cvm_iter_next(vm, it, &exhausted);
+    assert(!exhausted && c_test_str_eq(first, "a"));
+    cvm_decref(vm, first);
+    cvm_decref(vm, it);
+
+    CvmValue k_si = cvm_string_new(vm, "__setitem__", 11);
+    CvmValue si = cvm_getattr(vm, mpv, k_si);
+    cvm_decref(vm, k_si);
+    CvmValue sargs[2] = { key, cvm_from_smi(2) };
+    CvmValue sr = cvm_call_value(vm, si, sargs, 2, NULL);
+    cvm_decref(vm, si);
+    assert(sr == CVM_UNBOUND && vm->exc_pending);
+    assert(strcmp(vm->exc_type, "TypeError") == 0);
+    cvm_clear_exception(vm);
+    cvm_decref(vm, key);
+
+    cvm_decref(vm, mpv);
+    cvm_decref(vm, dv);
+    cvm_decref(vm, cov);
+    cvm_decref(vm, name);
+    cvm_decref(vm, fname);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1369,6 +1478,7 @@ int main(void) {
     test_sstr_7byte_and_simd_scan(&vm);
     test_slots_with_dict_no_slot_inflation(&vm);
     test_excgroup_and_template_types(&vm);
+    test_mappingproxy_and_code_metadata(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

@@ -84,6 +84,13 @@ func (e *Engine) createUnicodedataModule() val.Value {
 		}
 		return val.Int64Val(int64(unicodedata.Combining(r)))
 	})
+	def("east_asian_width", func(ctx *val.ExecContext, args []val.Value) val.Value {
+		r, ok := unicodedataChar(ctx, "east_asian_width", args, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		return val.InternString(unicodedata.EastAsianWidth(r))
+	})
 	def("mirrored", func(ctx *val.ExecContext, args []val.Value) val.Value {
 		r, ok := unicodedataChar(ctx, "mirrored", args, 0)
 		if !ok {

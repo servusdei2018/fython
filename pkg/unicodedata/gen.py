@@ -66,3 +66,20 @@ for lo, hi in [(0xC0, 0x24F), (0x370, 0x3FF), (0x400, 0x4FF), (0x1E00, 0x1FFF), 
 with gzip.GzipFile("decomp.txt.gz", "wb", mtime=0) as f:
     f.write("".join("%X\t%s\n" % (cp, d) for cp, d in dec).encode("ascii"))
 print(len(names), "names,", len(ALIASES), "aliases,", len(dec), "decompositions")
+
+# East Asian Width intervals (non-neutral classes only).
+runs = []
+start = 0
+prev = unicodedata.east_asian_width(chr(0))
+for cp in range(1, 0x110000):
+    c = unicodedata.east_asian_width(chr(cp))
+    if c != prev:
+        if prev != 'N':
+            runs.append((start, cp - 1, prev))
+        start = cp
+        prev = c
+if prev != 'N':
+    runs.append((start, 0x10FFFF, prev))
+with gzip.GzipFile("east_asian_width.txt.gz", "wb", mtime=0) as f:
+    f.write("".join("%x %x %s\n" % (lo, hi, cls) for lo, hi, cls in runs).encode("ascii"))
+print(len(runs), "east-asian-width ranges")

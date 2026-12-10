@@ -1250,6 +1250,34 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
         }
         return r;
     } else if (cmp_op == CVM_CMP_EQ || cmp_op == CVM_CMP_NEQ) {
+        if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_MAPPINGPROXY) ||
+            (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_MAPPINGPROXY)) {
+            CvmValue mpv = (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_MAPPINGPROXY) ? a : b;
+            CvmValue oth = (mpv == a) ? b : a;
+            CvmValue k = cvm_string_new(vm, "__eq__", 6);
+            CvmValue fn = cvm_type_lookup_mro(vm->type_mappingproxy, k);
+            cvm_decref(vm, k);
+            if (fn != CVM_UNBOUND) {
+                CvmValue cargs[2] = { mpv, oth };
+                CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
+                if (r == CVM_UNBOUND) {
+                    cvm_decref(vm, a);
+                    cvm_decref(vm, b);
+                    return CVM_UNBOUND;
+                }
+                if (r != CVM_NOT_IMPL) {
+                    bool eqv = (r == CVM_TRUE);
+                    cvm_decref(vm, r);
+                    cvm_decref(vm, a);
+                    cvm_decref(vm, b);
+                    return cvm_from_bool(cmp_op == CVM_CMP_EQ ? eqv : !eqv);
+                }
+                cvm_decref(vm, r);
+            }
+            cvm_decref(vm, a);
+            cvm_decref(vm, b);
+            return cvm_from_bool(cmp_op == CVM_CMP_NEQ);
+        }
         if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
             (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
             const char *dunder = (cmp_op == CVM_CMP_EQ) ? "__eq__" : "__ne__";

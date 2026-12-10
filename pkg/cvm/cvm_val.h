@@ -108,6 +108,7 @@ typedef enum : uint8_t {
     CVM_OBJ_SRE_SCANNER  = 43,
     CVM_OBJ_PARTIAL      = 44,
     CVM_OBJ_LRU_CACHE    = 45,
+    CVM_OBJ_MAPPINGPROXY = 46,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -729,6 +730,11 @@ struct CvmCell {
 static_assert(sizeof(CvmGCHead) + sizeof(CvmCell) == 32,
               "CvmCell with GC header must be 32 bytes");
 
+typedef struct CvmMappingProxy {
+    CvmObjHeader hdr;
+    CvmValue     mapping;
+} CvmMappingProxy;
+
 typedef struct CvmFunc {
     CvmObjHeader   hdr;
     CvmCodeObject *code;
@@ -1105,6 +1111,8 @@ struct CvmVM {
     CvmType           *type_interpolation;
     CvmType           *type_bound_method;
     CvmType           *type_cell;
+    CvmType           *type_mappingproxy;
+    CvmType           *type_dynamic_class_attr;
 
     /* Loaded module cache (sys, time, etc.) */
     CvmDict           *modules;
@@ -1479,6 +1487,9 @@ CvmFunc     *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, C
                              CvmTuple *defaults, CvmDict *kwdefaults,
                              CvmTuple *closure, CvmTuple *direct_captures);
 CvmCell     *cvm_cell_new(CvmVM *vm, CvmValue initial_val);
+CvmMappingProxy *cvm_mappingproxy_new(CvmVM *vm, CvmValue mapping);
+CvmValue     cvm_type_mappingproxy_val(CvmVM *vm);
+void         cvm_iter_register_methods(CvmVM *vm);
 
 /* Shape & Instance API (cvm_shape.c) */
 CvmShape    *cvm_shape_new_root(CvmVM *vm, CvmType *owner_type);

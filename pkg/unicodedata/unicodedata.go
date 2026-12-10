@@ -30,10 +30,18 @@ var namesGz []byte
 //go:embed decomp.txt.gz
 var decompGz []byte
 
+//go:embed east_asian_width.txt.gz
+var eastAsianWidthGz []byte
+
 var (
 	namesOnce  sync.Once
 	decompOnce sync.Once
 	catOnce    sync.Once
+	eawOnce    sync.Once
+
+	// eastAsianRanges holds non-neutral East Asian Width intervals
+	// sorted by code point: [lo, hi, class byte].
+	eastAsianRanges []eawRange
 
 	// nameBlob holds every character name back to back; entries index it.
 	nameBlob string
@@ -59,6 +67,41 @@ func (e nameEntry) name() string { return nameBlob[e.off : e.off+uint32(e.n)] }
 type decomposition struct {
 	compat bool
 	runes  []rune
+}
+
+type eawRange struct {
+	lo, hi rune
+	class  byte
+}
+
+func loadEastAsianWidth() {
+	eawOnce.Do(func() {
+		gunzipLines(eastAsianWidthGz, func(line string) {
+			f := strings.Fields(line)
+			if len(f) != 3 || len(f[2]) != 1 {
+				return
+			}
+			lo, err1 := strconv.ParseUint(f[0], 16, 32)
+			hi, err2 := strconv.ParseUint(f[1], 16, 32)
+			if err1 != nil || err2 != nil {
+				return
+			}
+			eastAsianRanges = append(eastAsianRanges, eawRange{rune(lo), rune(hi), f[2][0]})
+		})
+	})
+}
+
+// EastAsianWidth returns the Unicode East Asian Width class of r:
+// one of "N", "Na", "A", "H", "W", "F" (see unicodedata.east_asian_width).
+func EastAsianWidth(r rune) string {
+	loadEastAsianWidth()
+	i := sort.Search(len(eastAsianRanges), func(i int) bool {
+		return eastAsianRanges[i].hi >= r
+	})
+	if i < len(eastAsianRanges) && eastAsianRanges[i].lo <= r {
+		return string(eastAsianRanges[i].class)
+	}
+	return "N"
 }
 
 // gunzipLines decompresses b once and calls fn for every line; the lines are

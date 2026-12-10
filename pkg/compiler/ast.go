@@ -197,6 +197,7 @@ type ASTFuncDef struct {
 	IsAsync        bool
 	TypeParams     TypeParamSlice
 	Decorators     ExprSlice
+	DecorStart     uint32
 	Returns        ExprID
 	ParamTypes     ExprSlice
 	PosOnlyCount   uint16
@@ -210,6 +211,7 @@ type ASTClassDef struct {
 	Body       StmtSlice
 	TypeParams TypeParamSlice
 	Decorators ExprSlice
+	DecorStart uint32
 	Keywords   ExprSlice
 	KWNames    IdentSlice
 	KWArgs     ExprSlice

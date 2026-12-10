@@ -254,3 +254,131 @@ T = TypeVar("T")
 print(Generic[T].__origin__ is Generic)
 `)
 }
+
+// runParityCaseNoLeak is runParityCase plus post-Close leak assertions.
+func runParityCaseNoLeak(t *testing.T, src string) {
+	t.Helper()
+	want := runCPython(t, src)
+	got, v := runCVMWithPrint(t, src)
+	v.Close()
+	if got != want {
+		t.Fatalf("parity mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", n)
+	}
+	if n := v.LiveGoHandles(); n != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+	}
+}
+
+// TestSignatureCodeMetadataParity covers CPython-exact code metadata
+// through the real inspect.py running on CVM objects: canonical
+// co_varnames order, co_argcount including posonly, annotation name
+// mapping, lambda keyword-only defaults, and manual Signature objects.
+func TestSignatureCodeMetadataParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import inspect
+import functools
+
+def f(a, /, b=1, *args, c: int = 2, **kw) -> str:
+    x = 3
+    return str(x)
+
+print(str(inspect.signature(f)))
+print(f.__code__.co_argcount, f.__code__.co_posonlyargcount, f.__code__.co_kwonlyargcount)
+print(repr(f.__code__.co_varnames[:5]), f.__code__.co_nlocals)
+print(f.__annotations__['c'] is int, f.__annotations__['return'] is str)
+
+def h2(a, b: str, c: float):
+    pass
+
+print(h2.__annotations__ == {'b': str, 'c': float}, str(inspect.signature(h2)))
+
+def plain(a, b=1):
+    return a + b
+
+print(str(inspect.signature(plain)), plain.__annotate__ is None)
+
+lam = lambda a, b=2, *args, c=3, **kw: a
+print(str(inspect.signature(lam)), repr(lam.__defaults__), repr(lam.__kwdefaults__))
+print(lam.__code__.co_argcount, lam.__code__.co_kwonlyargcount)
+
+def g(a, b, c=3):
+    pass
+
+print(str(inspect.signature(functools.partial(g, 1))))
+print(str(inspect.signature(functools.partial(g, 1, c=9))))
+
+manual = inspect.Signature([inspect.Parameter("a", inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+print(str(manual), list(manual.parameters))
+`)
+}
+
+// TestMappingProxyAndIteratorParity covers the native mappingproxy
+// (wrapping an OrderedDict) and iterator __next__ attribute access.
+func TestMappingProxyAndIteratorParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import types
+from collections import OrderedDict
+
+mp = types.MappingProxyType(OrderedDict([("a", 1), ("b", 2)]))
+print(repr(dict(mp)), len(mp), mp["a"], repr(list(mp)), mp.get("b"), "a" in mp)
+print(mp == {"a": 1, "b": 2}, {"a": 1, "b": 2} == mp, mp != {"a": 1})
+print(repr(sorted(mp.keys())), repr(sorted(mp.values())), repr([tuple(p) for p in sorted(mp.items())]))
+print(type(mp).__name__)
+
+it = iter(["x", "y"])
+print(it.__next__(), it.__next__())
+try:
+    it.__next__()
+except StopIteration:
+    print("stop ok")
+`)
+}
+
+// TestSourceInspectionParity covers getsourcelines/getsource/getblock
+// on decorated functions and nested classes through inspect.py.
+func TestSourceInspectionParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import inspect
+import os
+
+src_path = "/tmp/fython_cvm_parity_src.py"
+src_text = (
+    "import functools\n"
+    "\n"
+    "\n"
+    "def deco(fn):\n"
+    "    @functools.wraps(fn)\n"
+    "    def inner(*a, **k):\n"
+    "        return fn(*a, **k)\n"
+    "    return inner\n"
+    "\n"
+    "\n"
+    "@deco\n"
+    "def decorated(x):\n"
+    "    y = x + 1\n"
+    "\n"
+    "    return y\n"
+    "\n"
+    "\n"
+    "class Outer:\n"
+    "    class Inner:\n"
+    "        def method(self, v):\n"
+    "            return v * 2\n"
+)
+with open(src_path, "w") as fh:
+    fh.write(src_text)
+import sys
+sys.path.insert(0, "/tmp")
+import fython_cvm_parity_src as mod
+
+d_lines, d_lnum = inspect.getsourcelines(mod.decorated)
+print(d_lnum, repr(d_lines))
+i_lines, i_lnum = inspect.getsourcelines(mod.Outer.Inner)
+print(i_lnum, repr(i_lines))
+print(repr(inspect.getblock(["@deco\n", "def f():\n", "    x = 1\n", "    return x\n", "z = 3\n"])))
+os.unlink(src_path)
+`)
+}

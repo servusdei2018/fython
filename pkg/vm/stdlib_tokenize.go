@@ -189,7 +189,7 @@ func tokenizeSourceLines(lines []string, extraTokens bool) []val.Value {
 				tripleQuote = ""
 				tripleBuilder.Reset()
 				col := endCol
-				scanLineRest(line, &col, row, parenDepth, &indents, emit, extraTokens, &inTriple, &tripleQuote, &tripleStartRow, &tripleStartCol, &tripleBuilder)
+				scanLineRest(line, &col, row, &parenDepth, &indents, emit, extraTokens, &inTriple, &tripleQuote, &tripleStartRow, &tripleStartCol, &tripleBuilder)
 				continue
 			} else {
 				tripleBuilder.WriteString(line)
@@ -240,7 +240,7 @@ func tokenizeSourceLines(lines []string, extraTokens bool) []val.Value {
 			continue
 		}
 
-		scanLineRest(line, &col, row, parenDepth, &indents, emit, extraTokens, &inTriple, &tripleQuote, &tripleStartRow, &tripleStartCol, &tripleBuilder)
+		scanLineRest(line, &col, row, &parenDepth, &indents, emit, extraTokens, &inTriple, &tripleQuote, &tripleStartRow, &tripleStartCol, &tripleBuilder)
 	}
 
 	// Emit trailing dedents and endmarker at EOF
@@ -276,7 +276,7 @@ func scanLineRest(
 	line string,
 	col *int,
 	row int,
-	parenDepth int,
+	parenDepth *int,
 	indents *[]int,
 	emit func(tokType int64, s string, srow, scol, erow, ecol int, line string),
 	extraTokens bool,
@@ -307,7 +307,7 @@ func scanLineRest(
 			*col = endCol
 			if *col < n {
 				newlineStr := line[*col:]
-				if parenDepth > 0 {
+				if *parenDepth > 0 {
 					if extraTokens {
 						emit(tokNL, newlineStr, row, *col, row, n, line)
 					}
@@ -322,7 +322,7 @@ func scanLineRest(
 		// Newline
 		if c == '\n' || c == '\r' {
 			newlineStr := line[*col:]
-			if parenDepth > 0 {
+			if *parenDepth > 0 {
 				if extraTokens {
 					emit(tokNL, newlineStr, row, *col, row, n, line)
 				}
@@ -483,10 +483,10 @@ func scanLineRest(
 				ch := line[*col+i]
 				switch ch {
 				case '(', '[', '{':
-					parenDepth++
+					*parenDepth++
 				case ')', ']', '}':
-					if parenDepth > 0 {
-						parenDepth--
+					if *parenDepth > 0 {
+						*parenDepth--
 					}
 				}
 			}

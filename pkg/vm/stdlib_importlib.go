@@ -592,11 +592,13 @@ func initImportlibTypes() {
 			}
 			baseIter := ctx.Call(findDist, callArgs, kwnames)
 			if ctx.HasException() {
-				return val.NoneVal()
+				ctx.ClearException()
+				return val.NewIterVal(val.NewTupleVal())
 			}
 			virtDists := findVirtualZipDistributions(ctx, vmInstance, metaMod, callArgs, kwnames)
 			if ctx.HasException() {
-				return val.NoneVal()
+				ctx.ClearException()
+				return val.NewIterVal(val.NewTupleVal())
 			}
 			if len(virtDists) == 0 {
 				return baseIter
@@ -605,7 +607,8 @@ func initImportlibTypes() {
 			combined := make([]val.Value, 0, len(virtDists)+4)
 			baseListVal := ctx.Invoke1(val.TypeVal(val.ListType), baseIter)
 			if ctx.HasException() {
-				return val.NoneVal()
+				ctx.ClearException()
+				return val.NewIterVal(val.NewTupleVal())
 			}
 			if baseListVal.IsList() {
 				combined = append(combined, baseListVal.AsList().Items...)

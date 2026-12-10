@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
@@ -70,6 +71,30 @@ var supportedHashAlgorithms = map[string]hashAlgorithmInfo{
 		digestSize:  64,
 		blockSize:   128,
 	},
+	"sha3_224": {
+		name:        "sha3_224",
+		constructor: func() hash.Hash { return sha3.New224() },
+		digestSize:  28,
+		blockSize:   144,
+	},
+	"sha3_256": {
+		name:        "sha3_256",
+		constructor: func() hash.Hash { return sha3.New256() },
+		digestSize:  32,
+		blockSize:   136,
+	},
+	"sha3_384": {
+		name:        "sha3_384",
+		constructor: func() hash.Hash { return sha3.New384() },
+		digestSize:  48,
+		blockSize:   104,
+	},
+	"sha3_512": {
+		name:        "sha3_512",
+		constructor: func() hash.Hash { return sha3.New512() },
+		digestSize:  64,
+		blockSize:   72,
+	},
 }
 
 func normalizeHashName(name string) string {
@@ -89,6 +114,18 @@ func normalizeHashName(name string) string {
 		return "sha384"
 	case "sha512":
 		return "sha512"
+	case "sha3224":
+		return "sha3_224"
+	case "sha3256":
+		return "sha3_256"
+	case "sha3384":
+		return "sha3_384"
+	case "sha3512":
+		return "sha3_512"
+	case "shake128":
+		return "shake_128"
+	case "shake256":
+		return "shake_256"
 	}
 	return lower
 }
@@ -315,6 +352,8 @@ func (e *Engine) createHashlibModule() val.Value {
 		val.InternString("sha256"), val.InternString("SHA256"),
 		val.InternString("sha384"), val.InternString("SHA384"),
 		val.InternString("sha512"), val.InternString("SHA512"),
+		val.InternString("sha3_224"), val.InternString("sha3_256"),
+		val.InternString("sha3_384"), val.InternString("sha3_512"),
 	}
 	mod.Dict.Set(val.InternString("openssl_md_meth_names"), val.NewSetVal(methNames...))
 

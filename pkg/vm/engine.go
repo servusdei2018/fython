@@ -3,6 +3,7 @@ package vm
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -11,8 +12,46 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/servusdei2018/fython/pkg/stdlib"
 	"github.com/servusdei2018/fython/pkg/val"
 )
+
+var stdlibModuleNamesOnce sync.Once
+var stdlibModuleNamesVal val.Value
+
+// stdlibModuleNames builds the sys.stdlib_module_names frozenset from
+// the vendored Lib/ tree plus the Go builtin module registry. It is
+// computed once and shared (frozensets are immutable).
+func stdlibModuleNames() val.Value {
+	stdlibModuleNamesOnce.Do(func() {
+		names := make(map[string]bool)
+		if entries, err := fs.ReadDir(stdlib.StdlibFS, "lib"); err == nil {
+			for _, ent := range entries {
+				nm := ent.Name()
+				if ent.IsDir() {
+					names[nm] = true
+				} else if stem, ok := strings.CutSuffix(nm, ".py"); ok {
+					names[stem] = true
+				}
+			}
+		}
+		names["sys"] = true
+		names["builtins"] = true
+		for mod := range builtinModuleLoaders {
+			top := mod
+			if idx := strings.Index(top, "."); idx >= 0 {
+				top = top[:idx]
+			}
+			names[top] = true
+		}
+		items := make([]val.Value, 0, len(names))
+		for nm := range names {
+			items = append(items, val.InternString(nm))
+		}
+		stdlibModuleNamesVal = val.NewFrozenSetVal(items...)
+	})
+	return stdlibModuleNamesVal
+}
 
 // CompilerSingleflight ensures concurrent goroutines compiling the same module execute exactly once.
 type compileCall struct {
@@ -220,6 +259,7 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	sysModVal := val.NewModuleVal("sys", "")
 	sysMod := sysModVal.AsModule()
 	sysMod.Dict.Set(val.InternString("modules"), val.ObjectVal(&modules.Header))
+	sysMod.Dict.Set(val.InternString("stdlib_module_names"), stdlibModuleNames())
 
 	// Search paths list
 	pathItems := make([]val.Value, len(disc.paths))

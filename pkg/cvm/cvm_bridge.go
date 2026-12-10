@@ -528,6 +528,15 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 			return true
 		})
 		return C.cvm_from_obj(unsafe.Pointer(cs))
+	case val.KindMappingProxy:
+		// Convert to the native C mappingproxy: as a generic Go proxy
+		// the mapping is invisible to CVM subscript/len/iter, which
+		// empties inspect.Signature.parameters.
+		mp := pv.AsMappingProxy()
+		target := v.goValToCvm(mp.Mapping, modName, symName)
+		native := C.cvm_mappingproxy_new(v.cvm, target)
+		C.cvm_decref(v.cvm, target)
+		return C.cvm_from_obj(unsafe.Pointer(native))
 	default:
 		if pv.Kind() == val.KindBuiltinFunc {
 			bf := pv.AsBuiltinFunc()
