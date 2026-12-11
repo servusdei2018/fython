@@ -319,7 +319,7 @@ int cvm_list_richcmp(CvmVM *vm, const CvmList *a, const CvmList *b, bool *err) {
     uint32_t minl = a->len < b->len ? a->len : b->len;
     for (uint32_t i = 0; i < minl; i++) {
         if (a->items[i] == b->items[i]) continue;
-        if (cvm_val_equal(a->items[i], b->items[i])) continue;
+        if (cvm_val_equal_vm(vm, a->items[i], b->items[i])) continue;
         return seq_val_cmp(vm, a->items[i], b->items[i], err);
     }
     return (a->len > b->len) - (a->len < b->len);
@@ -357,12 +357,303 @@ static bool merge_sort_rec(CvmVM *vm, SortEntry *arr, SortEntry *tmp,
 }
 
 static CvmList *expect_list_self(CvmVM *vm, const CvmValue *args, uint32_t argc) {
-    if (argc < 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_LIST) {
+    if (argc < 1 || !cvm_is_obj(args[0])) {
         cvm_set_exception(vm, "TypeError", "descriptor requires a 'list' object");
         return NULL;
     }
-    return (CvmList *)cvm_as_obj(args[0]);
+    CvmObjHeader *h = cvm_as_obj(args[0]);
+    if (h->kind == CVM_OBJ_LIST) return (CvmList *)h;
+    /* Subclass instances (e.g. via super().__method__) carry the list in base_val. */
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((CvmInstance *)h)->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_LIST) return (CvmList *)cvm_as_obj(bv);
+    }
+    cvm_set_exception(vm, "TypeError", "descriptor requires a 'list' object");
+    return NULL;
 }
+
+static CvmValue list_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    CvmList *lst = expect_list_self(vm, args, argc);
+    if (!lst) return CVM_UNBOUND;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "list.__getitem__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue key = args[1];
+    if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_SLICE) {
+        CvmSlice *sl = (CvmSlice *)cvm_as_obj(key);
+        return cvm_list_slice(vm, lst, sl->start, sl->stop, sl->step);
+    }
+    int64_t idx = 0;
+    if (!cvm_val_as_i64(key, &idx)) {
+        cvm_set_exception(vm, "TypeError", "list indices must be integers or slices");
+        return CVM_UNBOUND;
+    }
+    int64_t n = (int64_t)lst->len;
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) {
+        cvm_set_exception(vm, "IndexError", "list index out of range");
+        return CVM_UNBOUND;
+    }
+    CvmValue item = lst->items[idx];
+    cvm_incref(item);
+    return item;
+}
+
+static CvmValue tuple_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc < 1 || !cvm_is_obj(args[0])) {
+        if (argc >= 1) cvm_set_exception(vm, "TypeError", "descriptor requires a 'tuple' object");
+        return CVM_UNBOUND;
+    }
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "tuple.__getitem__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue selfv = args[0];
+    if (cvm_as_obj(selfv)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((CvmInstance *)cvm_as_obj(selfv))->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TUPLE) selfv = bv;
+    }
+    if (cvm_as_obj(selfv)->kind != CVM_OBJ_TUPLE) {
+        cvm_set_exception(vm, "TypeError", "descriptor requires a 'tuple' object");
+        return CVM_UNBOUND;
+    }
+    CvmTuple *t = (CvmTuple *)cvm_as_obj(selfv);
+    CvmValue key = args[1];
+    if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_SLICE) {
+        CvmSlice *sl = (CvmSlice *)cvm_as_obj(key);
+        return cvm_tuple_slice(vm, t, sl->start, sl->stop, sl->step);
+    }
+    int64_t idx = 0;
+    if (!cvm_val_as_i64(key, &idx)) {
+        cvm_set_exception(vm, "TypeError", "tuple indices must be integers or slices");
+        return CVM_UNBOUND;
+    }
+    int64_t n = (int64_t)t->hdr.aux;
+    if (idx < 0) idx += n;
+    if (idx < 0 || idx >= n) {
+        cvm_set_exception(vm, "IndexError", "tuple index out of range");
+        return CVM_UNBOUND;
+    }
+    CvmValue item = t->items[idx];
+    cvm_incref(item);
+    return item;
+}
+
+static CvmList *unwrap_list_val(CvmValue v) {
+    if (!cvm_is_obj(v)) return NULL;
+    CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_LIST) return (CvmList *)h;
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((CvmInstance *)h)->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_LIST) return (CvmList *)cvm_as_obj(bv);
+    }
+    return NULL;
+}
+
+static CvmTuple *unwrap_tuple_val(CvmValue v) {
+    if (!cvm_is_obj(v)) return NULL;
+    CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_TUPLE) return (CvmTuple *)h;
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((CvmInstance *)h)->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TUPLE) return (CvmTuple *)cvm_as_obj(bv);
+    }
+    return NULL;
+}
+
+static CvmValue list_m_add(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "list.__add__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmList *a = unwrap_list_val(args[0]);
+    CvmList *b = unwrap_list_val(args[1]);
+    if (a == NULL || b == NULL) return CVM_NOT_IMPL;
+    CvmList *res = cvm_list_new(vm, a->len + b->len);
+    for (uint32_t i = 0; i < a->len; i++) cvm_list_append(vm, res, a->items[i]);
+    for (uint32_t i = 0; i < b->len; i++) cvm_list_append(vm, res, b->items[i]);
+    return cvm_from_obj(res);
+}
+
+static CvmValue seq_repeat_common(CvmVM *vm, CvmValue selfv, CvmValue n_v, bool is_list) {
+    int64_t n = 0;
+    if (!cvm_val_as_i64(n_v, &n)) return CVM_NOT_IMPL;
+    if (is_list) {
+        CvmList *a = unwrap_list_val(selfv);
+        if (a == NULL) return CVM_NOT_IMPL;
+        CvmList *res = cvm_list_new(vm, 4);
+        if (n > 0) {
+            for (int64_t r = 0; r < n; r++) {
+                for (uint32_t i = 0; i < a->len; i++) cvm_list_append(vm, res, a->items[i]);
+            }
+        }
+        return cvm_from_obj(res);
+    }
+    CvmTuple *t = unwrap_tuple_val(selfv);
+    if (t == NULL) return CVM_NOT_IMPL;
+    uint32_t len = t->hdr.aux;
+    if (n <= 0 || len == 0) return cvm_from_obj(cvm_tuple_new(vm, 0));
+    CvmTuple *res = cvm_tuple_new(vm, (uint16_t)(len * (uint32_t)n));
+    uint32_t pos = 0;
+    for (int64_t r = 0; r < n; r++) {
+        for (uint32_t i = 0; i < len; i++) {
+            cvm_incref(t->items[i]);
+            res->items[pos++] = t->items[i];
+        }
+    }
+    return cvm_from_obj(res);
+}
+
+static CvmValue list_m_mul(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "list.__mul__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    {
+        int64_t dummy = 0;
+        if (unwrap_list_val(args[0]) == NULL && cvm_val_as_i64(args[0], &dummy)) {
+            return seq_repeat_common(vm, args[1], args[0], true);
+        }
+    }
+    return seq_repeat_common(vm, args[0], args[1], true);
+}
+
+static CvmValue tuple_m_add(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "tuple.__add__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmTuple *a = unwrap_tuple_val(args[0]);
+    CvmTuple *b = unwrap_tuple_val(args[1]);
+    if (a == NULL || b == NULL) return CVM_NOT_IMPL;
+    CvmTuple *res = cvm_tuple_new(vm, (uint16_t)(a->hdr.aux + b->hdr.aux));
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < a->hdr.aux; i++) { cvm_incref(a->items[i]); res->items[pos++] = a->items[i]; }
+    for (uint32_t i = 0; i < b->hdr.aux; i++) { cvm_incref(b->items[i]); res->items[pos++] = b->items[i]; }
+    return cvm_from_obj(res);
+}
+
+static CvmValue tuple_m_mul(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "tuple.__mul__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    if (unwrap_tuple_val(args[0]) == NULL) {
+        return seq_repeat_common(vm, args[1], args[0], false);
+    }
+    return seq_repeat_common(vm, args[0], args[1], false);
+}
+
+static CvmValue list_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmList *a = unwrap_list_val(args[0]);
+    CvmList *b = unwrap_list_val(args[1]);
+    if (a == NULL || b == NULL) return CVM_NOT_IMPL;
+    if (a->len != b->len) return CVM_FALSE;
+    for (uint32_t i = 0; i < a->len; i++) {
+        if (!cvm_val_equal_vm(vm, a->items[i], b->items[i])) {
+            if (vm->exc_pending) return CVM_UNBOUND;
+            return CVM_FALSE;
+        }
+        if (vm->exc_pending) return CVM_UNBOUND;
+    }
+    return CVM_TRUE;
+}
+
+static CvmValue list_m_ne(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    CvmValue r = list_m_eq(vm, args, argc, kwargs);
+    if (r == CVM_NOT_IMPL || r == CVM_UNBOUND) return r;
+    return cvm_from_bool(r == CVM_FALSE);
+}
+
+static CvmValue tuple_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmTuple *a = unwrap_tuple_val(args[0]);
+    CvmTuple *b = unwrap_tuple_val(args[1]);
+    if (a == NULL || b == NULL) return CVM_NOT_IMPL;
+    if (a->hdr.aux != b->hdr.aux) return CVM_FALSE;
+    for (uint32_t i = 0; i < a->hdr.aux; i++) {
+        if (!cvm_val_equal_vm(vm, a->items[i], b->items[i])) {
+            if (vm->exc_pending) return CVM_UNBOUND;
+            return CVM_FALSE;
+        }
+        if (vm->exc_pending) return CVM_UNBOUND;
+    }
+    return CVM_TRUE;
+}
+
+static CvmValue tuple_m_ne(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    CvmValue r = tuple_m_eq(vm, args, argc, kwargs);
+    if (r == CVM_NOT_IMPL || r == CVM_UNBOUND) return r;
+    return cvm_from_bool(r == CVM_FALSE);
+}
+
+enum CvmSeqOrdOp { CVM_SEQ_LT, CVM_SEQ_LE, CVM_SEQ_GT, CVM_SEQ_GE };
+
+static CvmValue seq_m_ord_items(CvmVM *vm, const CvmValue *a_items, uint32_t na,
+                                const CvmValue *b_items, uint32_t nb, int op, bool *handled) {
+    *handled = false;
+    uint32_t minl = na < nb ? na : nb;
+    for (uint32_t i = 0; i < minl; i++) {
+        bool err = false;
+        int c = seq_val_cmp(vm, a_items[i], b_items[i], &err);
+        if (err) return CVM_UNBOUND;
+        if (c != 0) {
+            *handled = true;
+            switch (op) {
+            case CVM_SEQ_LT: return cvm_from_bool(c < 0);
+            case CVM_SEQ_LE: return cvm_from_bool(c < 0);
+            case CVM_SEQ_GT: return cvm_from_bool(c > 0);
+            default: return cvm_from_bool(c > 0);
+            }
+        }
+    }
+    *handled = true;
+    int c = (na > nb) - (na < nb);
+    switch (op) {
+    case CVM_SEQ_LT: return cvm_from_bool(c < 0);
+    case CVM_SEQ_LE: return cvm_from_bool(c <= 0);
+    case CVM_SEQ_GT: return cvm_from_bool(c > 0);
+    default: return cvm_from_bool(c >= 0);
+    }
+}
+
+static CvmValue list_m_ord(CvmVM *vm, const CvmValue *args, uint32_t argc, int op) {
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmList *a = unwrap_list_val(args[0]);
+    CvmList *b = unwrap_list_val(args[1]);
+    if (a == NULL || b == NULL) return CVM_NOT_IMPL;
+    bool handled = false;
+    return seq_m_ord_items(vm, a->items, a->len, b->items, b->len, op, &handled);
+}
+
+static CvmValue list_m_lt(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return list_m_ord(vm, a, n, CVM_SEQ_LT); }
+static CvmValue list_m_le(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return list_m_ord(vm, a, n, CVM_SEQ_LE); }
+static CvmValue list_m_gt(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return list_m_ord(vm, a, n, CVM_SEQ_GT); }
+static CvmValue list_m_ge(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return list_m_ord(vm, a, n, CVM_SEQ_GE); }
+
+static CvmValue tuple_m_ord(CvmVM *vm, const CvmValue *args, uint32_t argc, int op) {
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmTuple *a = unwrap_tuple_val(args[0]);
+    CvmTuple *b = unwrap_tuple_val(args[1]);
+    if (a == NULL || b == NULL) return CVM_NOT_IMPL;
+    bool handled = false;
+    return seq_m_ord_items(vm, a->items, a->hdr.aux, b->items, b->hdr.aux, op, &handled);
+}
+
+static CvmValue tuple_m_lt(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return tuple_m_ord(vm, a, n, CVM_SEQ_LT); }
+static CvmValue tuple_m_le(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return tuple_m_ord(vm, a, n, CVM_SEQ_LE); }
+static CvmValue tuple_m_gt(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return tuple_m_ord(vm, a, n, CVM_SEQ_GT); }
+static CvmValue tuple_m_ge(CvmVM *vm, const CvmValue *a, uint32_t n, CvmDict *k) { (void)k; return tuple_m_ord(vm, a, n, CVM_SEQ_GE); }
 
 static CvmValue list_m_append(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
@@ -449,7 +740,7 @@ static CvmValue list_m_remove(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     CvmList *lst = expect_list_self(vm, args, argc);
     if (!lst || argc != 2) return CVM_UNBOUND;
     for (uint32_t i = 0; i < lst->len; i++) {
-        if (cvm_val_equal(lst->items[i], args[1])) {
+        if (cvm_val_equal_vm(vm, lst->items[i], args[1])) {
             CvmValue old = lst->items[i];
             for (uint32_t j = i; j + 1 < lst->len; j++) {
                 lst->items[j] = lst->items[j + 1];
@@ -479,7 +770,7 @@ static CvmValue list_m_index(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         if (end > (int64_t)lst->len) end = (int64_t)lst->len;
     }
     for (int64_t i = start; i < end; i++) {
-        if (cvm_val_equal(lst->items[i], args[1])) {
+        if (cvm_val_equal_vm(vm, lst->items[i], args[1])) {
             return cvm_from_smi(i);
         }
     }
@@ -493,7 +784,7 @@ static CvmValue list_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     if (!lst || argc != 2) return CVM_UNBOUND;
     int64_t cnt = 0;
     for (uint32_t i = 0; i < lst->len; i++) {
-        if (cvm_val_equal(lst->items[i], args[1])) cnt++;
+        if (cvm_val_equal_vm(vm, lst->items[i], args[1])) cnt++;
     }
     return cvm_from_smi(cnt);
 }
@@ -671,7 +962,7 @@ int cvm_tuple_richcmp(CvmVM *vm, const CvmTuple *a, const CvmTuple *b, bool *err
             if (c != 0) return c;
             continue;
         }
-        if (cvm_val_equal(xa, xb)) continue;
+        if (cvm_val_equal_vm(vm, xa, xb)) continue;
         return seq_val_cmp(vm, xa, xb, err);
     }
     return (la > lb) - (la < lb);
@@ -683,6 +974,21 @@ uint32_t cvm_tuple_hash(const CvmTuple *t) {
     uint16_t n = t->hdr.aux;
     for (uint16_t i = 0; i < n; i++) {
         uint32_t eh = cvm_val_hash(t->items[i]);
+        acc = (acc ^ eh) * mult;
+        mult += 82520U + (uint32_t)n + (uint32_t)n;
+    }
+    return acc + 97531U;
+}
+
+/* VM-aware tuple hash: elements hash through cvm_val_hash_vm so
+ * Python-level __hash__ on elements (and nested tuples) is honored,
+ * matching CPython's requirement that equal tuples hash equal. */
+uint32_t cvm_tuple_hash_vm(CvmVM *vm, const CvmTuple *t) {
+    uint32_t acc = 0x345678U;
+    uint32_t mult = 1000003U;
+    uint16_t n = t->hdr.aux;
+    for (uint16_t i = 0; i < n; i++) {
+        uint32_t eh = cvm_val_hash_vm(vm, t->items[i]);
         acc = (acc ^ eh) * mult;
         mult += 82520U + (uint32_t)n + (uint32_t)n;
     }
@@ -709,7 +1015,7 @@ static CvmValue tuple_m_index(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         if (end > n) end = n;
     }
     for (int64_t i = start; i < end; i++) {
-        if (cvm_val_equal(t->items[i], args[1])) return cvm_from_smi(i);
+        if (cvm_val_equal_vm(vm, t->items[i], args[1])) return cvm_from_smi(i);
     }
     cvm_set_exception(vm, "ValueError", "tuple.index(x): x not in tuple");
     return CVM_UNBOUND;
@@ -724,7 +1030,7 @@ static CvmValue tuple_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[0]);
     int64_t cnt = 0;
     for (uint16_t i = 0; i < t->hdr.aux; i++) {
-        if (cvm_val_equal(t->items[i], args[1])) cnt++;
+        if (cvm_val_equal_vm(vm, t->items[i], args[1])) cnt++;
     }
     return cvm_from_smi(cnt);
 }
@@ -745,6 +1051,7 @@ CvmSet *cvm_set_new(CvmVM *vm, uint32_t cap, bool is_frozen) {
     gc->gc_prev_gen = 0;
     CvmSet *s = (CvmSet *)cvm_gc_to_obj(gc);
     cvm_hdr_init(&s->hdr, is_frozen ? CVM_OBJ_FROZENSET : CVM_OBJ_SET, 0, cls, 0);
+    s->vm = vm;
     s->count = 0;
     s->used = 0;
     s->hash = 0;
@@ -786,7 +1093,7 @@ bool cvm_set_add(CvmVM *vm, CvmSet *s, CvmValue key) {
     if ((s->used + 1U) * 3U >= s->cap * 2U) {
         set_resize(s, s->cap * 2U);
     }
-    uint32_t h = cvm_val_hash(key);
+    uint32_t h = cvm_val_hash_vm(vm, key);
     uint32_t mask = s->cap - 1U;
     uint32_t idx = h & mask;
     int64_t first_tomb = -1;
@@ -805,7 +1112,7 @@ bool cvm_set_add(CvmVM *vm, CvmSet *s, CvmValue key) {
         }
         if (e->state == 2 && first_tomb < 0) {
             first_tomb = (int64_t)idx;
-        } else if (e->state == 1 && e->hash == h && cvm_val_equal(e->key, key)) {
+        } else if (e->state == 1 && e->hash == h && cvm_val_equal_vm(vm, e->key, key)) {
             return true;
         }
         idx = (idx + 1U) & mask;
@@ -814,26 +1121,26 @@ bool cvm_set_add(CvmVM *vm, CvmSet *s, CvmValue key) {
 
 bool cvm_set_contains(const CvmSet *s, CvmValue key) {
     if (s == NULL || s->count == 0) return false;
-    uint32_t h = cvm_val_hash(key);
+    uint32_t h = cvm_val_hash_vm(s->vm, key);
     uint32_t mask = s->cap - 1U;
     uint32_t idx = h & mask;
     for (;;) {
         const CvmSetEntry *e = &s->entries[idx];
         if (e->state == 0) return false;
-        if (e->state == 1 && e->hash == h && cvm_val_equal(e->key, key)) return true;
+        if (e->state == 1 && e->hash == h && cvm_val_equal_vm(s->vm, e->key, key)) return true;
         idx = (idx + 1U) & mask;
     }
 }
 
 bool cvm_set_discard(CvmVM *vm, CvmSet *s, CvmValue key) {
     if (s == NULL || s->count == 0) return false;
-    uint32_t h = cvm_val_hash(key);
+    uint32_t h = cvm_val_hash_vm(vm, key);
     uint32_t mask = s->cap - 1U;
     uint32_t idx = h & mask;
     for (;;) {
         CvmSetEntry *e = &s->entries[idx];
         if (e->state == 0) return false;
-        if (e->state == 1 && e->hash == h && cvm_val_equal(e->key, key)) {
+        if (e->state == 1 && e->hash == h && cvm_val_equal_vm(vm, e->key, key)) {
             CvmValue ok = e->key;
             e->state = 2;
             e->key = CVM_NONE;
@@ -1301,8 +1608,28 @@ void cvm_seq_register_methods(CvmVM *vm) {
     reg_type_method(vm, vm->type_list, "copy", list_m_copy);
     reg_type_method(vm, vm->type_list, "reverse", list_m_reverse);
     reg_type_method(vm, vm->type_list, "sort", list_m_sort);
+    reg_type_method(vm, vm->type_list, "__getitem__", list_m_getitem);
+    reg_type_method(vm, vm->type_list, "__add__", list_m_add);
+    reg_type_method(vm, vm->type_list, "__mul__", list_m_mul);
+    reg_type_method(vm, vm->type_list, "__rmul__", list_m_mul);
+    reg_type_method(vm, vm->type_list, "__eq__", list_m_eq);
+    reg_type_method(vm, vm->type_list, "__ne__", list_m_ne);
+    reg_type_method(vm, vm->type_list, "__lt__", list_m_lt);
+    reg_type_method(vm, vm->type_list, "__le__", list_m_le);
+    reg_type_method(vm, vm->type_list, "__gt__", list_m_gt);
+    reg_type_method(vm, vm->type_list, "__ge__", list_m_ge);
 
     /* tuple */
+    reg_type_method(vm, vm->type_tuple, "__getitem__", tuple_m_getitem);
+    reg_type_method(vm, vm->type_tuple, "__add__", tuple_m_add);
+    reg_type_method(vm, vm->type_tuple, "__mul__", tuple_m_mul);
+    reg_type_method(vm, vm->type_tuple, "__rmul__", tuple_m_mul);
+    reg_type_method(vm, vm->type_tuple, "__eq__", tuple_m_eq);
+    reg_type_method(vm, vm->type_tuple, "__ne__", tuple_m_ne);
+    reg_type_method(vm, vm->type_tuple, "__lt__", tuple_m_lt);
+    reg_type_method(vm, vm->type_tuple, "__le__", tuple_m_le);
+    reg_type_method(vm, vm->type_tuple, "__gt__", tuple_m_gt);
+    reg_type_method(vm, vm->type_tuple, "__ge__", tuple_m_ge);
     reg_type_method(vm, vm->type_tuple, "index", tuple_m_index);
     reg_type_method(vm, vm->type_tuple, "count", tuple_m_count);
 

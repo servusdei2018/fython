@@ -378,6 +378,26 @@ void cvm_exc_push_info(CvmVM *vm, CvmValue exc_val) {
     vm->active_exc = exc_val;
 }
 
+/* cvm_exc_snapshot_frame is static inline in cvm_val.h (hot call paths). */
+
+/* Restore exc_stack/active_exc to the frame-entry snapshot. Used when a
+ * frame is popped by exception unwinding (where POP_EXCEPT never ran for
+ * except blocks active in the dying frame) and on cold returns. Truncated
+ * stack entries are stolen references owned by the exc_stack slots. */
+void cvm_exc_restore_frame(CvmVM *vm, CvmCallFrame *f) {
+    while (vm->exc_stack_len > f->exc_stack_len) {
+        CvmValue v = vm->exc_stack[--vm->exc_stack_len];
+        if (v != CVM_UNBOUND) cvm_decref(vm, v);
+    }
+    if (vm->active_exc != f->exc_active_saved) {
+        if (vm->active_exc != CVM_UNBOUND) cvm_decref(vm, vm->active_exc);
+        vm->active_exc = f->exc_active_saved; /* transfer snapshot ref */
+    } else if (f->exc_active_saved != CVM_UNBOUND) {
+        cvm_decref(vm, f->exc_active_saved);
+    }
+    f->exc_active_saved = CVM_UNBOUND;
+}
+
 void cvm_exc_pop_info(CvmVM *vm) {
     CvmValue discarded = vm->active_exc;
     if (vm->exc_stack_len > 0) {
@@ -726,6 +746,75 @@ void cvm_excgroup_register_methods(CvmVM *vm) {
     cvm_decref(vm, k2);
 }
 
+CvmValue cvm_exc_with_traceback(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "with_traceback() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    CvmValue tb = args[1];
+    if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_EXC) {
+        CvmException *exc = (CvmException *)cvm_as_obj(self);
+        cvm_decref(vm, exc->tb);
+        cvm_incref(tb);
+        exc->tb = tb;
+    } else if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue k = cvm_string_new(vm, "__traceback__", 13);
+        bool ok = cvm_setattr(vm, self, k, tb);
+        cvm_decref(vm, k);
+        if (!ok) return CVM_UNBOUND;
+    } else {
+        cvm_set_exception(vm, "TypeError", "with_traceback() argument must be a traceback object");
+        return CVM_UNBOUND;
+    }
+    cvm_incref(self);
+    return self;
+}
+
+CvmValue cvm_exc_add_note(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "add_note() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    CvmValue k = cvm_string_new(vm, "__notes__", 9);
+    CvmValue notes = CVM_UNBOUND;
+    bool is_exc = cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_EXC;
+    if (is_exc) {
+        CvmException *exc = (CvmException *)cvm_as_obj(self);
+        if (exc->dict == NULL) exc->dict = cvm_dict_new(vm, 4);
+        if (!cvm_dict_get(exc->dict, k, &notes)) {
+            notes = cvm_from_obj(cvm_list_new(vm, 4));
+            cvm_dict_set(vm, exc->dict, k, notes);
+        } else {
+            cvm_incref(notes);
+        }
+    } else if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_INSTANCE) {
+        notes = cvm_getattr(vm, self, k);
+        if (notes == CVM_UNBOUND) {
+            cvm_clear_exception(vm);
+            notes = cvm_from_obj(cvm_list_new(vm, 4));
+            if (!cvm_setattr(vm, self, k, notes)) {
+                cvm_decref(vm, k);
+                cvm_decref(vm, notes);
+                return CVM_UNBOUND;
+            }
+        }
+    } else {
+        cvm_decref(vm, k);
+        cvm_set_exception(vm, "TypeError", "add_note() argument must be an exception");
+        return CVM_UNBOUND;
+    }
+    cvm_decref(vm, k);
+    if (cvm_is_obj(notes) && cvm_as_obj(notes)->kind == CVM_OBJ_LIST) {
+        cvm_list_append(vm, (CvmList *)cvm_as_obj(notes), args[1]);
+    }
+    cvm_decref(vm, notes);
+    return CVM_NONE;
+}
+
 CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
     if (val_eq_cstr_exc(name, "args")) {
         if (exc->args != NULL) {
@@ -772,6 +861,23 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
             return dv;
         }
     }
+    /* SyntaxError structured attributes default to None/msg when the
+     * exception was synthesised from a message-only error (loader). */
+    if (exc->exc_type != NULL && vm->type_syntax_error != NULL &&
+        cvm_type_is_subclass(exc->exc_type, vm->type_syntax_error)) {
+        if (val_eq_cstr_exc(name, "filename") || val_eq_cstr_exc(name, "lineno") ||
+            val_eq_cstr_exc(name, "text") || val_eq_cstr_exc(name, "offset") ||
+            val_eq_cstr_exc(name, "end_lineno") || val_eq_cstr_exc(name, "end_offset")) {
+            return CVM_NONE;
+        }
+        if (val_eq_cstr_exc(name, "msg")) {
+            if (exc->args != NULL && exc->args->hdr.aux >= 1) {
+                cvm_incref(exc->args->items[0]);
+                return exc->args->items[0];
+            }
+            return cvm_string_new(vm, "", 0);
+        }
+    }
     if (val_eq_cstr_exc(name, "value") && exc->exc_type != NULL &&
         cvm_type_is_subclass(exc->exc_type, vm->type_stop_iteration)) {
         cvm_incref(exc->stop_val);
@@ -780,6 +886,11 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
     if (exc->exc_type != NULL) {
         CvmValue found = cvm_type_lookup_mro(exc->exc_type, name);
         if (found != CVM_UNBOUND) {
+            if (cvm_is_obj(found) && cvm_as_obj(found)->kind == CVM_OBJ_METHOD_DESCR) {
+                CvmBoundMethod *bm = cvm_bound_method_new(vm, found, cvm_from_obj(exc));
+                cvm_decref(vm, found);
+                return cvm_from_obj(bm);
+            }
             cvm_incref(found);
             return found;
         }
@@ -1016,6 +1127,13 @@ bool cvm_tier_a_check_attr_miss(CvmVM *vm, CvmCodeObject *co, uint32_t pc,
 }
 
 void cvm_exc_destroy(CvmVM *vm) {
+    for (uint32_t i = 0; i < vm->max_frames; i++) {
+        CvmValue sv = vm->frames[i].exc_active_saved;
+        if (sv != CVM_UNBOUND && sv != 0) {
+            vm->frames[i].exc_active_saved = CVM_UNBOUND;
+            cvm_decref(vm, sv);
+        }
+    }
     cvm_clear_exception(vm);
     if (vm->active_exc != CVM_UNBOUND) {
         CvmValue old = vm->active_exc;

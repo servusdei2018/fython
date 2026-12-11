@@ -661,7 +661,7 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
             uint32_t n = cvm_dict_nentries(dv->dict);
             for (uint32_t i = 0; i < n; i++) {
                 CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
-                if (cvm_dict_entry_at_idx(dv->dict, i, &k, &v) && cvm_val_equal(v, item)) return true;
+                if (cvm_dict_entry_at_idx(dv->dict, i, &k, &v) && cvm_val_equal_vm(vm, v, item)) return true;
             }
             return false;
         }
@@ -673,7 +673,7 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
                 return false;
             }
             CvmValue v = CVM_UNBOUND;
-            return cvm_dict_get(dv->dict, t->items[0], &v) && cvm_val_equal(v, t->items[1]);
+            return cvm_dict_get(dv->dict, t->items[0], &v) && cvm_val_equal_vm(vm, v, t->items[1]);
         }
         return false;
     }
@@ -692,7 +692,7 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
             if (item_is_str && cvm_is_sstr(item) && cvm_is_sstr(cur)) {
                 continue;
             }
-            if (cvm_val_equal(cur, item)) return true;
+            if (cvm_val_equal_vm(vm, cur, item)) return true;
         }
         return false;
     }
@@ -708,7 +708,7 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
             if (item_is_str && cvm_is_sstr(item) && cvm_is_sstr(cur)) {
                 continue;
             }
-            if (cvm_val_equal(cur, item)) return true;
+            if (cvm_val_equal_vm(vm, cur, item)) return true;
         }
         return false;
     }
@@ -763,7 +763,7 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
             CvmValue cur = cvm_iter_next(vm, it, &ex);
             if (ex) { cvm_decref(vm, it); return false; }
             if (cur == CVM_UNBOUND) { cvm_decref(vm, it); *err = true; return false; }
-            bool eq = cvm_val_equal(cur, item);
+            bool eq = cvm_val_equal_vm(vm, cur, item);
             cvm_decref(vm, cur);
             if (eq) { cvm_decref(vm, it); return true; }
         }
@@ -858,7 +858,7 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
             return CVM_UNBOUND;
         }
     }
-    return cvm_from_smi((int64_t)(int32_t)cvm_val_hash(args[0]));
+    return cvm_from_smi((int64_t)(int32_t)cvm_val_hash_vm(vm, args[0]));
 }
 
 static CvmValue bi_abs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -873,6 +873,17 @@ static CvmValue bi_abs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_FLOAT) {
         double d = ((const CvmFloat *)cvm_as_obj(args[0]))->val;
         return cvm_float_new(vm, d < 0.0 ? -d : d);
+    }
+    if (cvm_is_obj(args[0])) {
+        CvmType *t = cvm_val_type(vm, args[0]);
+        if (t != NULL) {
+            CvmValue kabs = cvm_string_new(vm, "__abs__", 7);
+            CvmValue fn = cvm_type_lookup_mro(t, kabs);
+            cvm_decref(vm, kabs);
+            if (fn != CVM_UNBOUND) {
+                return cvm_call_value(vm, fn, args, 1, NULL);
+            }
+        }
     }
     cvm_set_exception(vm, "TypeError", "bad operand type for abs()");
     return CVM_UNBOUND;
@@ -898,6 +909,51 @@ static int bi_cmp_values(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
         }
         if (ka == CVM_OBJ_LIST && kb == CVM_OBJ_LIST) {
             return cvm_list_richcmp(vm, (const CvmList *)cvm_as_obj(a), (const CvmList *)cvm_as_obj(b), err);
+        }
+        if (ka == CVM_OBJ_INSTANCE || kb == CVM_OBJ_INSTANCE ||
+            ka == CVM_OBJ_GO_PROXY || kb == CVM_OBJ_GO_PROXY) {
+            /* Instance rich comparison via __lt__/__gt__/__eq__ dunders,
+             * mirroring cvm_instance_richcmp in the VM compare path. */
+            CvmType *ta = cvm_val_type(vm, a);
+            CvmType *tb = cvm_val_type(vm, b);
+            const char *names[3] = { "__lt__", "__gt__", "__eq__" };
+            CvmType *types2[3] = { ta, ta, ta };
+            (void)types2;
+            for (int step = 0; step < 3; step++) {
+                CvmValue k = cvm_string_new(vm, names[step], (uint32_t)strlen(names[step]));
+                CvmValue fn = (ta != NULL) ? cvm_type_lookup_mro(ta, k) : CVM_UNBOUND;
+                cvm_decref(vm, k);
+                if (fn == CVM_UNBOUND) continue;
+                CvmValue cargs[2] = { a, b };
+                CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
+                if (r == CVM_UNBOUND) { *err = true; return 0; }
+                if (r == CVM_NOT_IMPL) { cvm_decref(vm, r); continue; }
+                bool t = cvm_val_truthy_full(vm, r);
+                cvm_decref(vm, r);
+                if (vm->exc_pending) { *err = true; return 0; }
+                if (step == 0 && t) return -1;
+                if (step == 1 && t) return 1;
+                if (step == 2) return t ? 0 : 1;
+                if (step == 0 || step == 1) continue;
+            }
+            /* Reflected __gt__ on the right operand's type (a < b iff b > a). */
+            {
+                CvmValue k = cvm_string_new(vm, "__gt__", 6);
+                CvmValue fn = (tb != NULL) ? cvm_type_lookup_mro(tb, k) : CVM_UNBOUND;
+                cvm_decref(vm, k);
+                if (fn != CVM_UNBOUND) {
+                    CvmValue cargs[2] = { b, a };
+                    CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
+                    if (r == CVM_UNBOUND) { *err = true; return 0; }
+                    if (r != CVM_NOT_IMPL) {
+                        bool t = cvm_val_truthy_full(vm, r);
+                        cvm_decref(vm, r);
+                        if (vm->exc_pending) { *err = true; return 0; }
+                        return t ? -1 : 0;
+                    }
+                    cvm_decref(vm, r);
+                }
+            }
         }
     }
     *err = true;
@@ -1043,29 +1099,40 @@ static CvmValue bi_sum(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
             double da = cvm_is_int_like(acc) ? cvm_int_to_double(acc) : ((const CvmFloat *)cvm_as_obj(acc))->val;
             double db = cvm_is_int_like(item) ? cvm_int_to_double(item) : ((const CvmFloat *)cvm_as_obj(item))->val;
             next = cvm_float_new(vm, da + db);
-        } else if (cvm_is_obj(acc) && cvm_as_obj(acc)->kind == CVM_OBJ_INSTANCE) {
-            CvmValue k_add = cvm_string_new(vm, "__add__", 7);
-            CvmValue fn = cvm_type_lookup_mro(((CvmInstance *)cvm_as_obj(acc))->type, k_add);
-            cvm_decref(vm, k_add);
-            if (fn != CVM_UNBOUND) {
-                CvmValue aargs[2] = { acc, item };
-                next = cvm_call_value(vm, fn, aargs, 2, NULL);
+        } else {
+            /* Generic path: CPython rejects summing str/bytes/bytearray
+             * when accumulator and item share that type, and otherwise
+             * falls back to PyNumber_Add for any operand types (lists,
+             * tuples, instances with __add__/__radd__, proxies, ...). */
+            uint8_t acc_kind = cvm_is_obj(acc) ? cvm_as_obj(acc)->kind : 0;
+            uint8_t item_kind = cvm_is_obj(item) ? cvm_as_obj(item)->kind : 0;
+            bool acc_str = cvm_is_sstr(acc) || acc_kind == CVM_OBJ_STRING;
+            bool item_str = cvm_is_sstr(item) || item_kind == CVM_OBJ_STRING;
+            const char *sum_msg = NULL;
+            if (acc_str && item_str) {
+                sum_msg = "sum() can't sum strings [use ''.join(seq) instead]";
+            } else if (acc_kind == CVM_OBJ_BYTES && item_kind == CVM_OBJ_BYTES) {
+                sum_msg = "sum() can't sum bytes [use b''.join(seq) instead]";
+            } else if (acc_kind == CVM_OBJ_BYTEARRAY && item_kind == CVM_OBJ_BYTEARRAY) {
+                sum_msg = "sum() can't sum bytearray [use b''.join(seq) instead]";
             }
-            if (next == CVM_UNBOUND) {
+            if (sum_msg != NULL) {
                 cvm_decref(vm, item);
                 cvm_decref(vm, acc);
+                cvm_decref(vm, it);
+                cvm_set_exception(vm, "TypeError", sum_msg);
+                return CVM_UNBOUND;
+            }
+            next = cvm_add_slow(vm, acc, item); /* consumes both operands */
+            if (next == CVM_UNBOUND) {
                 cvm_decref(vm, it);
                 if (!vm->exc_pending) {
                     cvm_set_exception(vm, "TypeError", "unsupported operand type(s) for + in sum()");
                 }
                 return CVM_UNBOUND;
             }
-        } else {
-            cvm_decref(vm, item);
-            cvm_decref(vm, acc);
-            cvm_decref(vm, it);
-            cvm_set_exception(vm, "TypeError", "unsupported operand type(s) for + in sum()");
-            return CVM_UNBOUND;
+            acc = next;
+            continue;
         }
         cvm_decref(vm, acc);
         cvm_decref(vm, item);
@@ -1448,6 +1515,26 @@ static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         CvmValue rev = cvm_dictview_reversed(vm, obj);
         if (rev != CVM_UNBOUND) return rev;
     }
+    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *inst = (CvmInstance *)cvm_as_obj(obj);
+        /* A Python-defined __reversed__ wins (CPython precedence). Builtin
+         * __reversed__ slots found via the MRO (e.g. list.__reversed__ for
+         * a list subclass such as email's TokenList) are skipped here so
+         * the base_val unwrap below drives the native reversed iterator. */
+        CvmValue k_rev = cvm_string_new(vm, "__reversed__", 12);
+        CvmValue fn = cvm_type_lookup_mro(inst->type, k_rev);
+        cvm_decref(vm, k_rev);
+        if (fn != CVM_UNBOUND && fn != CVM_NONE && cvm_is_obj(fn) &&
+            cvm_as_obj(fn)->kind == CVM_OBJ_FUNC) {
+            CvmValue r = cvm_call_value(vm, fn, &obj, 1, NULL);
+            if (r == CVM_UNBOUND) return CVM_UNBOUND;
+            if (r != CVM_NOT_IMPL) return r;
+            cvm_decref(vm, r);
+        }
+        if (inst->base_val != CVM_UNBOUND) {
+            obj = inst->base_val;
+        }
+    }
     int64_t len = 0;
     if (cvm_is_sstr(obj)) {
         len = (int64_t)cvm_sstr_len(obj);
@@ -1740,6 +1827,11 @@ static CvmValue ctor_bool(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_
         if (vm->exc_pending) return CVM_UNBOUND;
         return cvm_from_bool(t);
     }
+    if (cvm_is_obj(args[0])) {
+        bool t = cvm_val_truthy_full(vm, args[0]);
+        if (vm->exc_pending) return CVM_UNBOUND;
+        return cvm_from_bool(t);
+    }
     return cvm_from_bool(cvm_val_truthy(args[0]));
 }
 
@@ -1870,7 +1962,22 @@ static CvmValue ctor_str(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
                 enc_buf[el] = '\0';
                 enc = enc_buf;
             }
-            return cvm_bytes_decode_val(vm, bp, bl, enc);
+            char err_buf[64];
+            const char *errs = "strict";
+            CvmValue err_val = (argc >= 3) ? args[2] : CVM_UNBOUND;
+            if (err_val == CVM_UNBOUND && kw != NULL) {
+                CvmValue k2 = cvm_string_new(vm, "errors", 6);
+                CvmValue ev2 = CVM_UNBOUND;
+                if (cvm_dict_get(kw, k2, &ev2)) err_val = ev2;
+                cvm_decref(vm, k2);
+            }
+            if (err_val != CVM_UNBOUND && cvm_str_view(err_val, etmp, &ep, &el)) {
+                if (el >= sizeof(err_buf)) el = sizeof(err_buf) - 1;
+                memcpy(err_buf, ep, el);
+                err_buf[el] = '\0';
+                errs = err_buf;
+            }
+            return cvm_bytes_decode_val_errs(vm, bp, bl, enc, errs);
         }
     }
     (void)kw;
@@ -2096,6 +2203,34 @@ static CvmValue sys_intern(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     return args[0];
 }
 
+static CvmValue sys_get_int_max_str_digits(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw;
+    return cvm_from_smi((int64_t)vm->int_max_str_digits);
+}
+
+static CvmValue sys_set_int_max_str_digits(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "set_int_max_str_digits() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    int64_t v = 0;
+    if (!cvm_val_as_i64(args[0], &v)) {
+        cvm_set_exception(vm, "TypeError", "set_int_max_str_digits() argument must be an integer");
+        return CVM_UNBOUND;
+    }
+    if (v < 0 || v > 2147483647LL) {
+        cvm_set_exception(vm, "OverflowError", "int_max_str_digits is too large");
+        return CVM_UNBOUND;
+    }
+    if (v != 0 && v < 640) {
+        cvm_set_exception(vm, "ValueError", "int_max_str_digits must be either 0 or >= 640");
+        return CVM_UNBOUND;
+    }
+    vm->int_max_str_digits = (int32_t)v;
+    return CVM_NONE;
+}
+
 static CvmValue sys_audit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)vm; (void)args; (void)argc; (void)kw;
     return CVM_NONE;
@@ -2252,6 +2387,7 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
         CvmValue maxsz = cvm_int_from_i64(vm, 9223372036854775807LL);
         mod_set_cstr(vm, m->dict, "maxsize", maxsz);
         cvm_decref(vm, maxsz);
+        mod_set_cstr(vm, m->dict, "maxunicode", cvm_from_smi(0x10FFFF));
 
         CvmValue bo = cvm_string_new(vm, "little", 6);
         mod_set_cstr(vm, m->dict, "byteorder", bo);
@@ -2266,6 +2402,8 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
         cvm_decref(vm, plat);
 
         mod_set_fn(vm, m->dict, "intern", sys_intern);
+        mod_set_fn(vm, m->dict, "get_int_max_str_digits", sys_get_int_max_str_digits);
+        mod_set_fn(vm, m->dict, "set_int_max_str_digits", sys_set_int_max_str_digits);
         mod_set_fn(vm, m->dict, "audit", sys_audit);
         mod_set_fn(vm, m->dict, "getrecursionlimit", sys_getrecursionlimit);
         mod_set_fn(vm, m->dict, "setrecursionlimit", sys_setrecursionlimit);

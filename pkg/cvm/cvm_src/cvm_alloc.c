@@ -855,6 +855,10 @@ static bool extract_str_view(CvmValue v, char tmp[8], const char **out_ptr, uint
         *out_len = ps->len;
         return true;
     }
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((const CvmInstance *)cvm_as_obj(v))->base_val;
+        if (bv != CVM_UNBOUND) return extract_str_view(bv, tmp, out_ptr, out_len);
+    }
     return false;
 }
 
@@ -1294,7 +1298,12 @@ void cvm_immortalize(CvmVM *vm, CvmObjHeader *h) {
     vm->immortals[vm->immortals_len++] = h;
 }
 
-void cvm_immortals_destroy(CvmVM *vm) {
+/* Pass 1 of immortal teardown, split from the free pass so the VM
+ * destroy sweep can run between them: after immortal outgoing refs are
+ * released (and unreachable mortals collected), surviving mortals may
+ * still reference immortals, which must remain allocated (with the
+ * IMMORTAL bit set, making decrefs no-ops) until the sweep is done. */
+void cvm_immortals_release_refs(CvmVM *vm) {
     if (vm == NULL || vm->immortals == NULL) {
         return;
     }
@@ -1356,6 +1365,13 @@ void cvm_immortals_destroy(CvmVM *vm) {
     }
 
     while (cvm_gc_collect(vm) > 0) {}
+}
+
+void cvm_immortals_free(CvmVM *vm) {
+    if (vm == NULL || vm->immortals == NULL) {
+        return;
+    }
+    uint32_t n = vm->immortals_len;
 
     /* Pass 2: unmark and free every immortal object itself. */
     for (uint32_t i = 0; i < n; i++) {
@@ -1368,6 +1384,11 @@ void cvm_immortals_destroy(CvmVM *vm) {
     vm->immortals = NULL;
     vm->immortals_len = 0;
     vm->immortals_cap = 0;
+}
+
+void cvm_immortals_destroy(CvmVM *vm) {
+    cvm_immortals_release_refs(vm);
+    cvm_immortals_free(vm);
 }
 
 enum {

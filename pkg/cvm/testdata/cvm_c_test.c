@@ -1448,6 +1448,80 @@ static void test_mappingproxy_and_code_metadata(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_complex_and_code_replace(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Complex constants: repr, real/imag attrs, equality via __eq__. */
+    CvmValue z = cvm_complex_new(vm, 1.0, 2.0);
+    CvmValue zr = cvm_val_to_repr(vm, z);
+    assert(c_test_str_eq(zr, "(1+2j)"));
+    cvm_decref(vm, zr);
+    CvmValue k_real = cvm_string_new(vm, "real", 4);
+    CvmValue vre = cvm_getattr(vm, z, k_real);
+    cvm_decref(vm, k_real);
+    assert(cvm_is_obj(vre) && cvm_as_obj(vre)->kind == CVM_OBJ_FLOAT);
+    assert(((const CvmFloat *)cvm_as_obj(vre))->val == 1.0);
+    cvm_decref(vm, vre);
+    CvmValue k_imag = cvm_string_new(vm, "imag", 4);
+    CvmValue vim = cvm_getattr(vm, z, k_imag);
+    cvm_decref(vm, k_imag);
+    assert(cvm_is_obj(vim) && cvm_as_obj(vim)->kind == CVM_OBJ_FLOAT);
+    assert(((const CvmFloat *)cvm_as_obj(vim))->val == 2.0);
+    cvm_decref(vm, vim);
+    CvmValue z2 = cvm_complex_new(vm, 1.0, 2.0);
+    CvmValue k_eq = cvm_string_new(vm, "__eq__", 6);
+    CvmValue eqfn = cvm_getattr(vm, z, k_eq);
+    cvm_decref(vm, k_eq);
+    assert(eqfn != CVM_UNBOUND);
+    CvmValue eqargs[1] = { z2 };
+    CvmValue eqr = cvm_call_value(vm, eqfn, eqargs, 1, NULL);
+    cvm_decref(vm, eqfn);
+    assert(eqr == CVM_TRUE);
+    cvm_decref(vm, z);
+    cvm_decref(vm, z2);
+
+    /* code.replace(co_name=...): clone with new name, qualname preserved,
+     * original untouched. */
+    CvmValue name = cvm_string_new(vm, "f", 1);
+    CvmValue fname = cvm_string_new(vm, "t.py", 4);
+    CvmCodeObject *co = cvm_code_new(vm, NULL, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                                     CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS, name);
+    cvm_code_set_metadata(vm, co, fname, name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    CvmValue cov = cvm_from_obj(co);
+    CvmValue k_rep = cvm_string_new(vm, "replace", 7);
+    CvmValue rep = cvm_getattr(vm, cov, k_rep);
+    cvm_decref(vm, k_rep);
+    assert(rep != CVM_UNBOUND);
+    CvmDict *kw = cvm_dict_new(vm, 4);
+    CvmValue kk = cvm_string_new(vm, "co_name", 7);
+    CvmValue nv = cvm_string_new(vm, "renamed", 7);
+    cvm_dict_set(vm, kw, kk, nv);
+    cvm_decref(vm, kk);
+    cvm_decref(vm, nv);
+    CvmValue newco = cvm_call_value(vm, rep, NULL, 0, kw);
+    cvm_decref(vm, rep);
+    cvm_decref(vm, cvm_from_obj(kw));
+    assert(newco != CVM_UNBOUND && !vm->exc_pending);
+    CvmValue k_name = cvm_string_new(vm, "co_name", 7);
+    CvmValue got_name = cvm_getattr(vm, newco, k_name);
+    assert(c_test_str_eq(got_name, "renamed"));
+    cvm_decref(vm, got_name);
+    CvmValue k_qual = cvm_string_new(vm, "co_qualname", 11);
+    CvmValue got_qual = cvm_getattr(vm, newco, k_qual);
+    cvm_decref(vm, k_qual);
+    assert(c_test_str_eq(got_qual, "f"));
+    cvm_decref(vm, got_qual);
+    CvmValue orig_name = cvm_getattr(vm, cov, k_name);
+    cvm_decref(vm, k_name);
+    assert(c_test_str_eq(orig_name, "f"));
+    cvm_decref(vm, orig_name);
+    cvm_decref(vm, newco);
+    cvm_decref(vm, cov);
+    cvm_decref(vm, name);
+    cvm_decref(vm, fname);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1479,6 +1553,7 @@ int main(void) {
     test_slots_with_dict_no_slot_inflation(&vm);
     test_excgroup_and_template_types(&vm);
     test_mappingproxy_and_code_metadata(&vm);
+    test_complex_and_code_replace(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

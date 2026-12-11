@@ -65,6 +65,94 @@ CvmCodeObject *cvm_code_new(CvmVM *vm, const uint32_t *code, uint32_t code_len,
     return co;
 }
 
+CvmCodeObject *cvm_code_clone(CvmVM *vm, const CvmCodeObject *src) {
+    uint8_t cls = 0;
+    CvmCodeObject *co = (CvmCodeObject *)cvm_raw_alloc(&vm->alloc, sizeof(CvmCodeObject), &cls);
+    memset(co, 0, sizeof(*co));
+    *co = *src;
+    cvm_hdr_init(&co->hdr, CVM_OBJ_CODE, 0, cls, 0);
+    co->attr_pic = NULL;
+    co->method_pic = NULL;
+    co->global_ic = NULL;
+    co->tier_a_attr = NULL;
+    co->const_key_pic = NULL;
+    cvm_incref(src->name);
+    cvm_incref(src->qualname);
+    cvm_incref(src->filename);
+    if (src->code_len > 0) {
+        co->code = (uint32_t *)malloc((size_t)src->code_len * sizeof(uint32_t));
+        if (!co->code) abort();
+        memcpy(co->code, src->code, (size_t)src->code_len * sizeof(uint32_t));
+    } else {
+        co->code = NULL;
+    }
+    co->consts = NULL;
+    if (src->consts_len > 0) {
+        co->consts = (CvmValue *)malloc((size_t)src->consts_len * sizeof(CvmValue));
+        if (!co->consts) abort();
+        for (uint32_t i = 0; i < src->consts_len; i++) {
+            co->consts[i] = src->consts[i];
+            cvm_incref(co->consts[i]);
+        }
+    }
+    co->varnames = NULL;
+    if (src->varnames_len > 0) {
+        co->varnames = (CvmValue *)malloc((size_t)src->varnames_len * sizeof(CvmValue));
+        if (!co->varnames) abort();
+        for (uint32_t i = 0; i < src->varnames_len; i++) {
+            co->varnames[i] = src->varnames[i];
+            cvm_incref(co->varnames[i]);
+        }
+    }
+    co->param_names = NULL;
+    if (src->param_names_len > 0) {
+        co->param_names = (CvmValue *)malloc((size_t)src->param_names_len * sizeof(CvmValue));
+        if (!co->param_names) abort();
+        for (uint32_t i = 0; i < src->param_names_len; i++) {
+            co->param_names[i] = src->param_names[i];
+            cvm_incref(co->param_names[i]);
+        }
+    }
+    co->cellvars = NULL;
+    if (src->cellvars_len > 0) {
+        co->cellvars = (CvmValue *)malloc((size_t)src->cellvars_len * sizeof(CvmValue));
+        if (!co->cellvars) abort();
+        for (uint32_t i = 0; i < src->cellvars_len; i++) {
+            co->cellvars[i] = src->cellvars[i];
+            cvm_incref(co->cellvars[i]);
+        }
+    }
+    co->freevars = NULL;
+    if (src->freevars_len > 0) {
+        co->freevars = (CvmValue *)malloc((size_t)src->freevars_len * sizeof(CvmValue));
+        if (!co->freevars) abort();
+        for (uint32_t i = 0; i < src->freevars_len; i++) {
+            co->freevars[i] = src->freevars[i];
+            cvm_incref(co->freevars[i]);
+        }
+    }
+    co->cell_param_indices = NULL;
+    if (src->cell_param_indices_len > 0 && src->cell_param_indices != NULL) {
+        co->cell_param_indices = (int32_t *)malloc((size_t)src->cell_param_indices_len * sizeof(int32_t));
+        if (!co->cell_param_indices) abort();
+        memcpy(co->cell_param_indices, src->cell_param_indices,
+               (size_t)src->cell_param_indices_len * sizeof(int32_t));
+    }
+    co->exc_table = NULL;
+    if (src->exc_len > 0) {
+        co->exc_table = (CvmExcEntry *)malloc((size_t)src->exc_len * sizeof(CvmExcEntry));
+        if (!co->exc_table) abort();
+        memcpy(co->exc_table, src->exc_table, (size_t)src->exc_len * sizeof(CvmExcEntry));
+    }
+    co->line_table = NULL;
+    if (src->line_len > 0) {
+        co->line_table = (CvmLineSpan *)malloc((size_t)src->line_len * sizeof(CvmLineSpan));
+        if (!co->line_table) abort();
+        memcpy(co->line_table, src->line_table, (size_t)src->line_len * sizeof(CvmLineSpan));
+    }
+    return co;
+}
+
 void cvm_code_set_const(CvmVM *vm, CvmCodeObject *co, uint32_t idx, CvmValue v) {
     if (idx >= co->consts_len) return;
     CvmValue old = co->consts[idx];
@@ -311,6 +399,7 @@ enum : uint8_t {
     FLAT_TAG_SET       = 11,
     FLAT_TAG_FROZENSET = 12,
     FLAT_TAG_CODE      = 13,
+    FLAT_TAG_COMPLEX   = 14,
 };
 
 static CvmValue flat_read_val(CvmVM *vm, FlatReader *r) {
@@ -371,6 +460,12 @@ static CvmValue flat_read_val(CvmVM *vm, FlatReader *r) {
             cvm_decref(vm, elem);
         }
         return cvm_from_obj(s);
+    }
+    case FLAT_TAG_COMPLEX: {
+        double re = flat_f64(r);
+        double im = flat_f64(r);
+        if (r->err) return CVM_UNBOUND;
+        return cvm_complex_new(vm, re, im);
     }
     case FLAT_TAG_CODE: {
         CvmCodeObject *sub = flat_read_code(vm, r);

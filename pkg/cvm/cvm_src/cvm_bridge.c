@@ -24,6 +24,16 @@ static inline int cvm_proxy_dispatch(CvmVM *vm, CvmGoProxy *p, CvmProxyOp op,
 }
 
 CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue name) {
+    /* PathFinder.find_distributions: delegate to the CVM-native
+     * MetadataPathFinder (see cx_find_distributions in cvm_module.c). */
+    {
+        char ntmp[8];
+        const char *np = NULL;
+        uint32_t nl = 0;
+        if (cvm_str_view(name, ntmp, &np, &nl) && nl == 18 && memcmp(np, "find_distributions", 18) == 0) {
+            return cvm_pathfinder_find_distributions_bound(vm, name, cvm_from_obj(p));
+        }
+    }
     /* Bound-method cache: repeated `proxy.method` lookups (e.g. per-token
      * `pattern.match`) reuse the previously created callable binding. Only
      * callable results are cached; data attributes always re-dispatch. */

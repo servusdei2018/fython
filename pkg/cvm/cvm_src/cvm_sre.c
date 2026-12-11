@@ -422,6 +422,7 @@ typedef struct {
     uint32_t mark_words;
     int32_t lastindex;
     int32_t endpos; /* cp index limit */
+    int32_t require_end; /* -1: any end; else a top-level match must end here */
     uint64_t steps;
     int hard_fail;
 } SreCtx;
@@ -756,6 +757,7 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
         case SRE_FAILURE:
             return 0;
         case SRE_SUCCESS:
+            if (c->require_end >= 0 && sp != c->require_end) return 0;
             *out_sp = sp;
             return 1;
         case SRE_INFO: {
@@ -1095,7 +1097,7 @@ typedef struct {
 /* Try to match pat against text at exactly start_pos (cp index).
  * Text/subject buffers are owned by caller frame. */
 static bool sre_try_at(CvmVM *vm, CvmSrePattern *pat, SreText *text, int32_t start_pos,
-                       int32_t endpos, SreRunResult *res) {
+                       int32_t endpos, int32_t require_end, SreRunResult *res) {
     SreCtx ctx;
     ctx.vm = vm;
     ctx.pat = pat;
@@ -1108,6 +1110,7 @@ static bool sre_try_at(CvmVM *vm, CvmSrePattern *pat, SreText *text, int32_t sta
     for (uint32_t i = 0; i < ctx.mark_words; i++) ctx.marks[i] = -1;
     ctx.lastindex = 0;
     ctx.endpos = endpos;
+    ctx.require_end = require_end;
     ctx.steps = 0;
     ctx.hard_fail = 0;
     int32_t out_sp = start_pos;
@@ -1200,7 +1203,7 @@ static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int3
                 continue;
             }
             SreRunResult res;
-            if (sre_try_at(vm, pat, &text, p, endpos, &res)) {
+            if (sre_try_at(vm, pat, &text, p, endpos, (mode == 2) ? endpos : -1, &res)) {
                 if (mode == 2 && res.end_sp != endpos) {
                     free(res.marks);
                     if (mode != 0) break;

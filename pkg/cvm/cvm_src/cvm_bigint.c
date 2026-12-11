@@ -1000,6 +1000,23 @@ CvmValue cvm_bigint_from_str(CvmVM *vm, const char *s, uint32_t len, int base) {
         }
     }
 
+    /* sys.set_int_max_str_digits enforcement for non-power-of-2 bases. */
+    if (vm->int_max_str_digits > 0 && base != 2 && base != 8 && base != 16) {
+        uint32_t ndigits = 0;
+        for (uint32_t k = i; k < len; k++) {
+            if (s[k] != '_') ndigits++;
+        }
+        if (ndigits > (uint32_t)vm->int_max_str_digits) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "Exceeds the limit (%d digits) for integer string conversion; "
+                     "use sys.set_int_max_str_digits() to increase the limit",
+                     (int)vm->int_max_str_digits);
+            cvm_set_exception(vm, "ValueError", msg);
+            return CVM_UNBOUND;
+        }
+    }
+
     uint32_t cap = 4;
     uint32_t *limbs = (uint32_t *)calloc(cap, sizeof(uint32_t));
     if (!limbs) abort();

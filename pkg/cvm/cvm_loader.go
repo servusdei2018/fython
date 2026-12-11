@@ -310,6 +310,7 @@ const (
 	flatTagSet       byte = 11
 	flatTagFrozenSet byte = 12
 	flatTagCode      byte = 13
+	flatTagComplex   byte = 14
 )
 
 func appendFlatStr(dst []byte, s string) []byte {
@@ -386,6 +387,11 @@ func appendFlatVal(dst []byte, c val.Value) ([]byte, error) {
 			return nil, convErr
 		}
 		return dst, nil
+	case val.KindComplex:
+		cx := c.AsComplex()
+		dst = append(dst, flatTagComplex)
+		dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(cx.Real))
+		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(cx.Imag)), nil
 	case val.KindCode:
 		sub := (*vm.CodeObject)(unsafe.Pointer(c.HeaderPtr()))
 		dst = append(dst, flatTagCode)

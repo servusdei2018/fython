@@ -57,6 +57,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     cvm_slab_init(&vm->alloc);
     cvm_gc_init(vm);
     vm->vm_id = vm_id;
+    vm->int_max_str_digits = 4300;
     vm->go_invoke = go_invoke;
     vm->max_frames = CVM_MAX_FRAMES;
     vm->stack_limit = vm->stack + CVM_STACK_CAP;
@@ -100,7 +101,37 @@ void cvm_vm_destroy(CvmVM *vm) {
     cvm_types_destroy(vm);
     while (cvm_gc_collect(vm) > 0) {}
     cvm_intern_table_destroy(vm);
-    cvm_immortals_destroy(vm);
+    /* Release immortal outgoing refs first (immortals stay allocated with
+     * the IMMORTAL bit set), then sweep surviving mortals, then free the
+     * immortals themselves. Sweeping after the free would decref freed
+     * immortal objects referenced by surviving mortals (use-after-free);
+     * sweeping before the release could free mortals still referenced
+     * by immortals. */
+    cvm_immortals_release_refs(vm);
+    /* Teardown sweep: release any remaining non-immortal GC objects
+     * (e.g. graphs retained only by Go-side handles cleared after
+     * destroy) so allocator accounting settles instead of leaking
+     * teardown-owned objects. Repeatedly decref the first remaining
+     * non-immortal object (re-reading the gen lists each step, so no
+     * stale snapshot pointers) until only immortals remain. Each step
+     * strictly reduces the total outstanding refcount, so this
+     * terminates; the iteration cap is a defensive bound. */
+    for (uint32_t step = 0; step < 1048576U; step++) {
+        CvmObjHeader *target = NULL;
+        for (int g = 0; g < CVM_GC_NUM_GENS && target == NULL; g++) {
+            CvmGCHead *head = &vm->gc.gens[g].head;
+            for (CvmGCHead *node = head->gc_next; node != NULL && node != head; node = node->gc_next) {
+                CvmObjHeader *o = cvm_gc_to_obj(node);
+                if (o != NULL && (o->refcnt & CVM_OBJ_IMMORTAL) == 0) {
+                    target = o;
+                    break;
+                }
+            }
+        }
+        if (target == NULL) break;
+        cvm_decref(vm, cvm_from_obj(target));
+    }
+    cvm_immortals_free(vm);
     cvm_gen_pool_destroy(vm);
     cvm_str_cp_index_destroy(vm);
     free(vm->dead_go_handles);

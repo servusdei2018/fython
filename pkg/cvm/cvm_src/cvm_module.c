@@ -416,6 +416,94 @@ CvmValue cvm_importlib_import_module_fn(CvmVM *vm) {
     return cvm_from_obj(bf);
 }
 
+/* PathFinder.find_distributions override: the Go-host shim receives the
+ * CVM-born DistributionFinder.Context across the bridge and fails (its
+ * exception is swallowed into an empty iterator), so importlib.metadata
+ * discovery found nothing. Intercept the attribute on Go proxies in
+ * cvm_proxy_getattr and delegate to the CVM-native MetadataPathFinder,
+ * keeping the context object native. A native bound method is created
+ * per access, so no CVM objects are retained by the Go host. */
+static CvmValue cx_find_distributions(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    CvmValue context = CVM_UNBOUND;
+    bool owned_ctx = false;
+    if (argc >= 2 && args[1] != CVM_NONE) context = args[1];
+    CvmValue modname = cvm_string_new(vm, "importlib.metadata", 18);
+    CvmValue mod = cvm_import_name(vm, modname);
+    cvm_decref(vm, modname);
+    if (mod == CVM_UNBOUND) return CVM_UNBOUND;
+    if (context == CVM_UNBOUND) {
+        CvmValue kdf = cvm_string_new(vm, "DistributionFinder", 18);
+        CvmValue dfc = cvm_getattr(vm, mod, kdf);
+        cvm_decref(vm, kdf);
+        if (dfc == CVM_UNBOUND) { cvm_decref(vm, mod); return CVM_UNBOUND; }
+        CvmValue kctx = cvm_string_new(vm, "Context", 7);
+        CvmValue ctxcls = cvm_getattr(vm, dfc, kctx);
+        cvm_decref(vm, dfc);
+        if (ctxcls == CVM_UNBOUND) { cvm_decref(vm, mod); return CVM_UNBOUND; }
+        context = cvm_call_value(vm, ctxcls, NULL, 0, (kw != NULL && kw->count > 0) ? kw : NULL);
+        cvm_decref(vm, ctxcls);
+        if (context == CVM_UNBOUND) { cvm_decref(vm, mod); return CVM_UNBOUND; }
+        owned_ctx = true;
+    }
+    CvmValue kmpf = cvm_string_new(vm, "MetadataPathFinder", 18);
+    CvmValue mpf = cvm_getattr(vm, mod, kmpf);
+    cvm_decref(vm, kmpf);
+    cvm_decref(vm, mod);
+    if (mpf == CVM_UNBOUND) {
+        if (owned_ctx) cvm_decref(vm, context);
+        return CVM_UNBOUND;
+    }
+    CvmValue kfd = cvm_string_new(vm, "find_distributions", 18);
+    CvmValue fdist = cvm_getattr(vm, mpf, kfd);
+    cvm_decref(vm, kfd);
+    cvm_decref(vm, mpf);
+    if (fdist == CVM_UNBOUND) {
+        if (owned_ctx) cvm_decref(vm, context);
+        return CVM_UNBOUND;
+    }
+    CvmValue callargs[1] = { context };
+    CvmValue r = cvm_call_value(vm, fdist, callargs, 1, NULL);
+    cvm_decref(vm, fdist);
+    if (owned_ctx) cvm_decref(vm, context);
+    return r;
+}
+
+CvmValue cvm_pathfinder_find_distributions_bound(CvmVM *vm, CvmValue name, CvmValue proxy) {
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, cx_find_distributions, name);
+    CvmBoundMethod *bm = cvm_bound_method_new(vm, cvm_from_obj(bf), proxy);
+    cvm_decref(vm, cvm_from_obj(bf));
+    return cvm_from_obj(bm);
+}
+
+/* Pure-C sys encoding/metadata builtins. Installed eagerly at VM init so
+ * cold code (no Go-host import yet) sees getdefaultencoding() etc. without
+ * triggering the lazy Go-host sys fill. The GIL is always enabled in this
+ * runtime, so _is_gil_enabled() returns True. */
+static CvmValue bi_sys_getdefaultencoding(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw;
+    return cvm_string_new(vm, "utf-8", 5);
+}
+
+static CvmValue bi_sys_is_gil_enabled(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)args; (void)argc; (void)kw;
+    return CVM_TRUE;
+}
+
+void cvm_sys_install_encoding_fns(CvmVM *vm, CvmDict *sys_dict) {
+    struct { const char *name; CvmNativeFn fn; } fns[] = {
+        { "getdefaultencoding", bi_sys_getdefaultencoding },
+        { "getfilesystemencoding", bi_sys_getdefaultencoding },
+        { "_is_gil_enabled", bi_sys_is_gil_enabled },
+    };
+    for (uint32_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) {
+        CvmValue nv = cvm_string_new(vm, fns[i].name, (uint32_t)strlen(fns[i].name));
+        CvmBuiltinFn *b = cvm_builtin_fn_new(vm, fns[i].fn, nv);
+        cvm_dict_set(vm, sys_dict, nv, cvm_from_obj(b));
+        cvm_decref(vm, cvm_from_obj(b));
+        cvm_decref(vm, nv);
+    }
+}
+
 static CvmValue bi_dunder_import(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     if (argc < 1) {
         cvm_set_exception(vm, "TypeError", "__import__() missing required argument 'name'");

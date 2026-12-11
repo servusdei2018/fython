@@ -488,6 +488,9 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 	case val.KindEllipsis:
 		return C.cvm_val_ellipsis()
 	case val.KindTuple:
+		if pv.Type() != nil && pv.Type() != val.TupleType {
+			return v.WrapGoValue(pv, modName, symName)
+		}
 		items := pv.AsTuple().Items
 		if len(items) > 0xFFFF {
 			return v.WrapGoValue(pv, modName, symName)
@@ -499,6 +502,9 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 		C.cvm_tuple_finalize_gc(v.cvm, t)
 		return C.cvm_from_obj(unsafe.Pointer(t))
 	case val.KindList:
+		if pv.Type() != nil && pv.Type() != val.ListType {
+			return v.WrapGoValue(pv, modName, symName)
+		}
 		items := pv.AsList().Items
 		lst := C.cvm_list_new(v.cvm, C.uint32_t(len(items)))
 		for _, item := range items {
@@ -707,7 +713,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			})
 		}
 		return gs
-	case C.CVM_OBJ_GEN, C.CVM_OBJ_ITER, C.CVM_OBJ_RANGE:
+	case C.CVM_OBJ_GEN, C.CVM_OBJ_ITER, C.CVM_OBJ_RANGE, C.CVM_OBJ_DICT_VIEW:
 		drained := C.cvm_iter_drain_to_list(v.cvm, cv)
 		if drained == C.cvm_val_unbound() {
 			return val.NoneVal()
@@ -781,6 +787,9 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				return mr
 			}
 		}
+		if lst, ok := v.tryDrainIterableInstance(cv, syncs); ok {
+			return lst
+		}
 		return v.wrapCvmCallableForGo(cv)
 	case C.CVM_OBJ_BOUND_METHOD:
 		// Bound methods already carry their receiver; the C call path binds it.
@@ -792,6 +801,62 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	default:
 		return val.NoneVal()
 	}
+}
+
+// tryDrainIterableInstance converts a plain CVM iterable instance (with
+// __iter__ but no __next__, and no native base_val container) to a Go list
+// by draining it with the CVM-native iterator protocol. Go-side iteration
+// over callback-wrapped CVM instances loses generator state (e.g.
+// itertools.chain over pathlib.Path.parents yields nothing), while the
+// CVM-native drain is exact for finite iterables.
+func (v *VM) tryDrainIterableInstance(cv C.CvmValue, syncs *[]mutContainerSync) (val.Value, bool) {
+	tp := C.cvm_instance_type_of(cv)
+	if tp == nil {
+		return val.NoneVal(), false
+	}
+	{
+		// Narrow to pathlib's _PathParents: draining arbitrary iterable
+		// instances breaks identity-sensitive Go consumers (weakrefs).
+		nameBuf := make([]byte, 64)
+		n := C.cvm_type_name_copy(tp, (*C.char)(unsafe.Pointer(&nameBuf[0])), C.uint32_t(cap(nameBuf)))
+		if string(nameBuf[:n]) != "_PathParents" {
+			return val.NoneVal(), false
+		}
+	}
+	if bv := C.cvm_instance_base_val(cv); bv != C.cvm_val_unbound() {
+		return val.NoneVal(), false
+	}
+	hasNext := false
+	{
+		kn := v.newCvmString("__next__")
+		if C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound() {
+			hasNext = true
+		}
+		C.cvm_decref(v.cvm, kn)
+	}
+	if hasNext {
+		return val.NoneVal(), false
+	}
+	{
+		ki := v.newCvmString("__iter__")
+		found := C.cvm_type_lookup_mro(tp, ki) != C.cvm_val_unbound()
+		C.cvm_decref(v.cvm, ki)
+		if !found {
+			return val.NoneVal(), false
+		}
+	}
+	drained := C.cvm_iter_drain_to_list(v.cvm, cv)
+	if drained == C.cvm_val_unbound() {
+		C.cvm_clear_exception(v.cvm)
+		return val.NoneVal(), false
+	}
+	n := uint32(C.cvm_list_len(drained))
+	items := make([]val.Value, n)
+	for i := range n {
+		items[i] = v.cvmValToGoVal(C.cvm_list_item(drained, C.uint32_t(i)), syncs)
+	}
+	C.cvm_decref(v.cvm, drained)
+	return val.NewListVal(items...), true
 }
 
 func instPtrOf(v val.Value) unsafe.Pointer {

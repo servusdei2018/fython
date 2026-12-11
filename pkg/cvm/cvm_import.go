@@ -261,6 +261,10 @@ func (v *VM) initSysModule() {
 	}
 	sysDict := C.cvm_mod_dict(sysMod)
 
+	// Pure-C sys.getdefaultencoding()/getfilesystemencoding()/_is_gil_enabled():
+	// installed here so cold code needs no Go-host fill (Cold Startup stays pure-C).
+	C.cvm_sys_install_encoding_fns(v.cvm, sysDict)
+
 	// Populate sys.flags as a lightweight C-native object (for warnings/jinja2).
 	flagsName := v.newCvmString("flags")
 	flagsMod := C.cvm_module_new(v.cvm, flagsName)
@@ -897,6 +901,68 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	C.free(unsafe.Pointer(kMat))
 	C.cvm_decref(v.cvm, matProxy)
 
+	if name == "os" {
+		// rich.pretty references os._Environ at import time; the Go os
+		// module does not expose it. Materialize environ eagerly and
+		// alias its type as _Environ (CPython: type of os.environ).
+		if gv, ok := goMod.Dict.Get(val.InternString("environ")); ok {
+			cv := v.goValToCvm(gv, name, "environ")
+			ckE := C.CString("environ")
+			C.cvm_dict_set_cstr(v.cvm, cDict, ckE, 7, cv)
+			C.free(unsafe.Pointer(ckE))
+			envType := C.cvm_val_type(v.cvm, cv)
+			if envType != nil {
+				ck := C.CString("_Environ")
+				C.cvm_dict_set_cstr(v.cvm, cDict, ck, 8, C.cvm_from_obj(unsafe.Pointer(envType)))
+				C.free(unsafe.Pointer(ck))
+			}
+			C.cvm_decref(v.cvm, cv)
+		}
+	}
+	if name == "time" {
+		// rich.__main__ imports time.process_time, which the Go time
+		// module does not provide; approximate with perf_counter.
+		const ptSrc = "import time as _time_for_process\n" +
+			"_perf_counter = _time_for_process.perf_counter\n" +
+			"def process_time():\n" +
+			"    return _perf_counter()\n" +
+			"def process_time_ns():\n" +
+			"    return int(process_time() * 1000000000)\n"
+		if ptCo, err := compiler.CompileString(ptSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(ptCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
+	// NOTE: _collections.defaultdict is intercepted at attribute access
+	// in cvm_getattr (cvm_type.c) to return the native type without
+	// storing it in the module dict (storing it leaked the module graph
+	// at VM teardown; see Step 15 notes).
+	if name == "_collections" {
+		// The Go-host _count_elements receives CVM Counter instances as
+		// generic callable wraps and fails item assignment on them; use
+		// the pure-Python implementation (as in CPython's fallback) so
+		// counting stays in CVM with native dict identity.
+		const ceSrc = "def _count_elements(mapping, iterable):\n" +
+			"    mapping_get = mapping.get\n" +
+			"    for elem in iterable:\n" +
+			"        mapping[elem] = mapping_get(elem, 0) + 1\n"
+		if ceCo, err := compiler.CompileString(ceSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(ceCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
 	if name == "_collections" {
 		const tgSrc = "def _tuplegetter(index, doc=None):\n" +
 			"    def _get(self):\n" +
@@ -933,15 +999,16 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 		setType("GenericAlias", v.cvm.type_generic_alias)
 		setType("NoneType", v.cvm.type_none)
 		setType("TracebackType", v.cvm.type_traceback)
-		setType("BuiltinFunctionType", v.cvm.type_function)
-		setType("BuiltinMethodType", v.cvm.type_function)
-		setType("WrapperDescriptorType", v.cvm.type_function)
-		setType("MethodDescriptorType", v.cvm.type_function)
+		setType("BuiltinFunctionType", v.cvm.type_builtin_function)
+		setType("BuiltinMethodType", v.cvm.type_builtin_function)
+		setType("WrapperDescriptorType", v.cvm.type_method_descriptor)
+		setType("MethodDescriptorType", v.cvm.type_method_descriptor)
 		setType("ClassMethodDescriptorType", v.cvm.type_function)
-		setType("MethodWrapperType", v.cvm.type_function)
+		setType("MethodWrapperType", v.cvm.type_builtin_function)
 		setType("GetSetDescriptorType", v.cvm.type_property)
 		setType("MemberDescriptorType", v.cvm.type_property)
 		setType("CellType", v.cvm.type_cell)
+		setType("SimpleNamespace", v.cvm.type_simple_namespace)
 		setType("CodeType", v.cvm.type_object)
 	}
 	return C.cvm_module_as_val(cMod), nil
