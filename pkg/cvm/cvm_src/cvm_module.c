@@ -114,7 +114,9 @@ bool cvm_module_make_spec(CvmVM *vm, CvmModule *m) {
     {
         CvmValue k = cvm_string_new(vm, "importlib.machinery", 19);
         bool ok = cvm_dict_get(vm->modules, k, &mach);
-        if (!ok) {
+        if (ok) {
+            cvm_incref(mach); /* dict_get is borrowed; own a local ref */
+        } else {
             mach = cvm_import_name_ex(vm, k, 0, true, NULL);
             if (vm->exc_pending) cvm_clear_exception(vm);
         }
@@ -132,12 +134,12 @@ bool cvm_module_make_spec(CvmVM *vm, CvmModule *m) {
     {
         CvmValue kf = cvm_string_new(vm, "__file__", 8);
         has_file = cvm_dict_get(m->dict, kf, &filev);
+        if (has_file) cvm_incref(filev); /* borrowed from the module dict */
         cvm_decref(vm, kf);
         CvmValue kp2 = cvm_string_new(vm, "__path__", 8);
         CvmValue pv = CVM_UNBOUND;
         if (cvm_dict_get(m->dict, kp2, &pv)) {
-            is_pkg = true;
-            cvm_decref(vm, pv);
+            is_pkg = true; /* borrowed presence check only; do not decref */
         }
         cvm_decref(vm, kp2);
     }

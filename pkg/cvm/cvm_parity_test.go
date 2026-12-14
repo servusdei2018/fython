@@ -272,6 +272,27 @@ func runParityCaseNoLeak(t *testing.T, src string) {
 	}
 }
 
+// TestModuleMakeSpecBorrowedRefs covers lazy __spec__ construction: the
+// machinery module and the target module's __file__/__path__ values are
+// borrowed from dicts during construction and must stay alive afterwards.
+func TestModuleMakeSpecBorrowedRefs(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import importlib.machinery
+import sys
+import types
+m = types.ModuleType("fakemod")
+m.__file__ = "/tmp/fakemod.py"
+m.__path__ = []
+try:
+    _ = m.__spec__
+except AttributeError:
+    pass
+print(sys.modules["importlib.machinery"].SourceFileLoader.__name__)
+print(m.__file__, m.__path__)
+print("ok")
+`)
+}
+
 // TestSignatureCodeMetadataParity covers CPython-exact code metadata
 // through the real inspect.py running on CVM objects: canonical
 // co_varnames order, co_argcount including posonly, annotation name

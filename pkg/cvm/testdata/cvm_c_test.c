@@ -1598,6 +1598,51 @@ static void test_unicode_classification_and_code_type(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_module_make_spec_borrowed_refs(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Machinery stand-in owned solely by vm->modules. */
+    CvmValue mach_name = cvm_string_new(vm, "importlib.machinery", 19);
+    CvmModule *mach_mod = cvm_module_new(vm, mach_name);
+    cvm_decref(vm, mach_name);
+    CvmValue mach_key = cvm_string_new(vm, "importlib.machinery", 19);
+    cvm_dict_set(vm, vm->modules, mach_key, cvm_from_obj(mach_mod));
+    cvm_decref(vm, mach_key);
+    cvm_decref(vm, cvm_from_obj(mach_mod));
+    assert(cvm_as_obj(cvm_from_obj(mach_mod))->refcnt == 1);
+
+    /* Target module whose dict solely owns __file__ and __path__. */
+    CvmValue tname = cvm_string_new(vm, "fakemod", 7);
+    CvmModule *tmod = cvm_module_new(vm, tname);
+    cvm_decref(vm, tname);
+    CvmValue filev = cvm_string_new(vm, "fakemod.py", 10);
+    CvmValue kf = cvm_string_new(vm, "__file__", 8);
+    cvm_dict_set(vm, tmod->dict, kf, filev);
+    cvm_decref(vm, kf);
+    cvm_decref(vm, filev);
+    CvmList *path = cvm_list_new(vm, 1);
+    CvmValue kp = cvm_string_new(vm, "__path__", 8);
+    cvm_dict_set(vm, tmod->dict, kp, cvm_from_obj(path));
+    cvm_decref(vm, kp);
+    cvm_decref(vm, cvm_from_obj(path));
+    assert(cvm_as_obj(cvm_from_obj(path))->refcnt == 1);
+
+    uint64_t before = cvm_live_objects(vm);
+    /* The stand-in has no SourceFileLoader, so construction fails soft;
+     * none of the borrowed values may be released by the attempt. */
+    bool made = cvm_module_make_spec(vm, tmod);
+    assert(!made);
+    assert(cvm_as_obj(cvm_from_obj(mach_mod))->refcnt == 1);
+    assert(cvm_as_obj(cvm_from_obj(path))->refcnt == 1);
+    assert(cvm_live_objects(vm) == before);
+
+    cvm_decref(vm, cvm_from_obj(tmod));
+    CvmValue cleanup_key = cvm_string_new(vm, "importlib.machinery", 19);
+    cvm_dict_del(vm, vm->modules, cleanup_key);
+    cvm_decref(vm, cleanup_key);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1632,6 +1677,7 @@ int main(void) {
     test_mappingproxy_and_code_metadata(&vm);
     test_complex_and_code_replace(&vm);
     test_unicode_classification_and_code_type(&vm);
+    test_module_make_spec_borrowed_refs(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);
