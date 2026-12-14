@@ -588,6 +588,38 @@ static void test_atomic_tuple_untracking(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_items_aware_tuple(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* GC-unlisted inner tuples are GC leaves: the outer tuple stays unlisted. */
+    CvmValue inner_items[2] = { cvm_from_smi(3), cvm_from_sstr("zz", 2) };
+    CvmTuple *inner = cvm_tuple_new_items(vm, inner_items, 2);
+    assert((inner->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    CvmValue outer_items[2] = { cvm_from_obj(inner), cvm_from_smi(9) };
+    CvmTuple *outer = cvm_tuple_new_items(vm, outer_items, 2);
+    assert((outer->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    assert((outer->hdr.flags & CVM_FLAG_HAS_OBJ_ITEMS) != 0);
+    cvm_decref(vm, cvm_from_obj(outer));
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* finalize_gc agrees: a tuple over a GC-unlisted tuple unlists. */
+    CvmTuple *inner2 = cvm_tuple_new_items(vm, inner_items, 2);
+    CvmTuple *outer2 = cvm_tuple_new(vm, 1);
+    outer2->items[0] = cvm_from_obj(inner2);
+    cvm_tuple_finalize_gc(vm, outer2);
+    assert((outer2->hdr.flags & CVM_FLAG_GC_TRACKED) == 0);
+    cvm_decref(vm, cvm_from_obj(outer2));
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* An item that can cycle keeps the items-aware tuple tracked. */
+    CvmList *l = cvm_list_new(vm, 1);
+    CvmValue cyc_items[1] = { cvm_from_obj(l) };
+    CvmTuple *ct = cvm_tuple_new_items(vm, cyc_items, 1);
+    assert((ct->hdr.flags & CVM_FLAG_GC_TRACKED) != 0);
+    cvm_decref(vm, cvm_from_obj(ct));
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 static void test_finalized_tuple_cycle(CvmVM *vm) {
     uint64_t base_live = cvm_live_objects(vm);
 
@@ -1522,6 +1554,50 @@ static void test_complex_and_code_replace(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_unicode_classification_and_code_type(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    /* XID_Start / XID_Continue / word classification on key codepoints. */
+    assert(cvm_uni_is_xid_start('a'));
+    assert(cvm_uni_is_xid_start('_'));
+    assert(cvm_uni_is_xid_start(0x00E9));   /* e-acute */
+    assert(cvm_uni_is_xid_start(0x1885));   /* Mongolian (jinja lexer case) */
+    assert(cvm_uni_is_xid_start(0x2118));   /* script capital P */
+    assert(cvm_uni_is_xid_start(0x212E));   /* estimated symbol (Ll) */
+    assert(cvm_uni_is_xid_start(0x4E2D));   /* CJK */
+    assert(cvm_uni_is_xid_start(0x3042));   /* Hiragana */
+    assert(!cvm_uni_is_xid_start('1'));
+    assert(!cvm_uni_is_xid_start(0x00B7));  /* middle dot: continue only */
+    assert(!cvm_uni_is_xid_start(0x1F40D)); /* snake emoji */
+    assert(cvm_uni_is_xid_continue(0x00B7));
+    assert(cvm_uni_is_xid_continue('5'));
+    assert(cvm_uni_is_xid_continue(0x0301)); /* combining acute */
+    assert(!cvm_uni_is_xid_continue(0x1F40D));
+    assert(!cvm_uni_is_xid_continue('-'));
+    assert(cvm_uni_is_word('a'));
+    assert(cvm_uni_is_word(0x0660));  /* Arabic-Indic digit */
+    assert(cvm_uni_is_word(0x2460));  /* circled digit one (No) */
+    assert(!cvm_uni_is_word(0x1F40D));
+    assert(!cvm_uni_is_word(0x00B7));
+    assert(!cvm_uni_is_word(' '));
+    /* Native code type exists and reports code objects. */
+    assert(vm->type_code != NULL);
+    {
+        char nbuf[16];
+        const char *np = NULL;
+        uint32_t nl = 0;
+        assert(cvm_str_view(vm->type_code->name, nbuf, &np, &nl));
+        assert(nl == 4 && memcmp(np, "code", 4) == 0);
+        CvmValue coname = cvm_string_new(vm, "<test>", 6);
+        CvmCodeObject *co = cvm_code_new(vm, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                                         CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS, coname);
+        assert(co != NULL);
+        assert(cvm_val_type(vm, cvm_from_obj(co)) == vm->type_code);
+        cvm_decref(vm, cvm_from_obj(co));
+        cvm_decref(vm, coname);
+    }
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1539,6 +1615,7 @@ int main(void) {
     test_cell_closure_cycles(&vm);
     test_generator_frame_pool_and_cleanup(&vm);
     test_atomic_tuple_untracking(&vm);
+    test_items_aware_tuple(&vm);
     test_finalized_tuple_cycle(&vm);
     test_long_lived_growth_gate(&vm);
     test_throttled_gc_cycles(&vm);
@@ -1554,6 +1631,7 @@ int main(void) {
     test_excgroup_and_template_types(&vm);
     test_mappingproxy_and_code_metadata(&vm);
     test_complex_and_code_replace(&vm);
+    test_unicode_classification_and_code_type(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

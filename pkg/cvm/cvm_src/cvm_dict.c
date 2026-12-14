@@ -1235,6 +1235,19 @@ static CvmValue dict_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         cvm_incref(out);
         return out;
     }
+    /* Subclass instances dispatch __missing__ (CPython dict semantics);
+     * the subscript opcode path handles this too, but a bound
+     * __getitem__method (e.g. map(d.__getitem__, ...)) lands here. */
+    if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_INSTANCE) {
+        CvmType *tp = ((const CvmInstance *)cvm_as_obj(args[0]))->type;
+        CvmValue km = cvm_string_new(vm, "__missing__", 11);
+        CvmValue mfn = cvm_type_lookup_mro(tp, km);
+        cvm_decref(vm, km);
+        if (mfn != CVM_UNBOUND && mfn != CVM_NONE) {
+            CvmValue margs[2] = { args[0], args[1] };
+            return cvm_call_value(vm, mfn, margs, 2, NULL);
+        }
+    }
     cvm_set_exception(vm, "KeyError", "key not found");
     return CVM_UNBOUND;
 }

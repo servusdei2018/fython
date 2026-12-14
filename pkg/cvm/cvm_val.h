@@ -419,6 +419,11 @@ typedef struct CvmGoProxy {
      * result by name. Only BUILTIN_FN/FUNC/BOUNDED results are cached. */
     CvmValue     cached_name;
     CvmValue     cached_result;
+    /* Cached Go-host hash (valid when hash_valid): avoids a bridge
+     * crossing per dict/set operation on proxy keys (weakrefs, types). */
+    int64_t      cached_hash;
+    uint8_t      hash_valid;
+    uint8_t      hash_pad[7];
 } CvmGoProxy;
 
 /* Native _sre pattern (CPython SRE bytecode program). */
@@ -793,7 +798,12 @@ struct CvmGenerator {
     CvmValue      *cells;
     CvmValue      *frame_buf;
     CvmValue       yield_from_sub;
-    CvmValue       exc_stack_saved;
+    CvmValue       gen_return_val; /* return value delivered via the zero-StopIteration channel */
+    uint8_t        has_return_val; /* gen_return_val holds an owned value (gen finished) */
+    CvmValue       exc_stack_saved; /* detached active_exc while suspended (NONE = none) */
+    CvmValue      *saved_exc_stack; /* detached exc_stack entries in stack order */
+    uint32_t       saved_exc_len;
+    uint32_t       saved_exc_cap;
     uint32_t       saved_ip;
     uint32_t       saved_sp_len;
     uint16_t       frame_buf_cap;
@@ -844,6 +854,8 @@ struct CvmType {
     CvmValue       cached_eq_fn;
     CvmValue       cached_ne_fn;
     CvmValue       cached_hash_fn;
+    CvmValue       cached_bool_fn;
+    CvmValue       cached_len_fn;
     CvmRichCmpFn   tp_richcompare;
     CvmHashFn      tp_hash;
     CvmReprFn      tp_repr;
@@ -963,8 +975,6 @@ typedef struct CvmCallFrame {
     CvmGenerator        *active_gen;
     uint16_t             callee_num_locals;
     uint16_t             num_cells;
-    uint32_t             exc_stack_len;   /* snapshot of vm->exc_stack_len at frame entry */
-    CvmValue             exc_active_saved; /* snapshot of vm->active_exc at frame entry */
     uint8_t              stop_on_return;
     uint8_t              cells_owned;   /* 0 = borrowed, 1 = malloc-owned, 2 = inline in value stack */
 } CvmCallFrame;
@@ -994,6 +1004,7 @@ typedef enum : uint8_t {
     CVM_PROXY_HASH       = 17,
     CVM_PROXY_BINARY_OP  = 18,
     CVM_PROXY_NEW_INSTANCE = 19,
+    CVM_PROXY_ISSUBCLASS   = 20,
 } CvmProxyOp;
 
 /* Return codes for CvmGoProxyOpFn:
@@ -1017,6 +1028,16 @@ enum : uint32_t {
     CVM_PROXY_FLAG_LEGACY_FN = 0U,
     CVM_PROXY_FLAG_VAL       = 1U << 0,
 };
+
+/* One saved active_exc slot. owner_fp is the 1-based vm->fp of the frame
+ * whose PUSH_EXC_INFO created the entry (0 = none). Frame exit pops every
+ * entry with owner_fp >= the exiting frame's 1-based fp, so entry needs no
+ * per-call snapshot: ownership is carried by the stack itself. */
+typedef struct CvmExcStackEntry {
+    CvmValue val;       /* previous active_exc (owned ref, stolen on push) */
+    uint32_t owner_fp;
+    uint32_t pad;
+} CvmExcStackEntry;
 
 struct CvmVM {
     CvmSlabAlloc       alloc;
@@ -1086,6 +1107,8 @@ struct CvmVM {
     CvmValue           lru_kwd_mark;
     CvmValue           str___contains__;
     CvmNativeFn        builtin_getattr_fn;
+    CvmNativeFn        builtin_len_fn;
+    CvmNativeFn        builtin_isinstance_fn;
     /* Lazily initialized native _ast module & core type pointers (owned refs). */
     CvmValue           ast_module;
     CvmType           *type_ast_base;
@@ -1153,6 +1176,7 @@ struct CvmVM {
     CvmType           *type_os_error;
     CvmType           *type_generator_exit;
     CvmType           *type_traceback;
+    CvmType           *type_code;
     CvmType           *type_import_error;
     CvmType           *type_module_not_found_error;
     CvmType           *type_syntax_error;
@@ -1208,9 +1232,10 @@ struct CvmVM {
     bool               exc_pending;
     CvmValue           exc_val;         /* pending CvmException* (owned) or CVM_UNBOUND */
     CvmValue           active_exc;      /* currently handled exception for bare raise / __context__ */
-    CvmValue          *exc_stack;       /* saved active_exc stack for nested except blocks */
+    CvmExcStackEntry  *exc_stack;       /* saved active_exc stack for nested except blocks */
     uint32_t           exc_stack_len;
     uint32_t           exc_stack_cap;
+    uint32_t           exc_top_fp;      /* owner_fp of top entry, 0 when empty */
     char               exc_type[64];
     char               exc_msg[256];
 
@@ -1343,6 +1368,7 @@ void      cvm_str_cp_index_remove(CvmVM *vm, const CvmString *s);
 void      cvm_str_cp_index_destroy(CvmVM *vm);
 
 CvmTuple    *cvm_tuple_new(CvmVM *vm, uint16_t len);
+CvmTuple    *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint16_t len);
 /* Untrack a tuple once fully populated if every item is a non-GC leaf
  * (immediates or CvmFloat/CvmBigInt/CvmString/CvmBytes). Such a tuple can
  * never participate in a reference cycle, so the cycle collector may skip it. */
@@ -1494,6 +1520,7 @@ void         cvm_sys_install_encoding_fns(CvmVM *vm, CvmDict *sys_dict);
 CvmValue     cvm_pathfinder_find_distributions_bound(CvmVM *vm, CvmValue name, CvmValue proxy);
 CvmValue     cvm_import_from(CvmVM *vm, CvmValue mod, CvmValue sym);
 CvmValue     cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals);
+bool         cvm_module_make_spec(CvmVM *vm, CvmModule *m);
 CvmValue     cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *globals);
 bool         cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals);
 void         cvm_module_register_builtins(CvmVM *vm);
@@ -1568,6 +1595,7 @@ CvmValue         cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const Cvm
 
 CvmValue         cvm_type_lookup_mro(const CvmType *t, CvmValue name);
 CvmValue         cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name);
+CvmValue         cvm_getattr_raw(CvmVM *vm, CvmValue obj, CvmValue name);
 bool             cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val);
 bool             cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name);
 bool             cvm_hasattr(CvmVM *vm, CvmValue obj, CvmValue name);
@@ -1585,6 +1613,9 @@ bool      cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b);
 bool      cvm_val_equal(CvmValue a, CvmValue b);
 bool      cvm_val_truthy(CvmValue v);
 bool      cvm_val_truthy_full(CvmVM *vm, CvmValue v);
+bool      cvm_uni_is_xid_start(uint32_t cp);
+bool      cvm_uni_is_xid_continue(uint32_t cp);
+bool      cvm_uni_is_word(uint32_t cp);
 
 /* Cycle GC API */
 void      cvm_gc_init(CvmVM *vm);
@@ -1592,6 +1623,7 @@ void      cvm_gc_track(CvmVM *vm, CvmObjHeader *h);
 void      cvm_gc_untrack(CvmVM *vm, CvmObjHeader *h);
 uint64_t  cvm_gc_collect(CvmVM *vm);
 uint64_t  cvm_live_objects(const CvmVM *vm);
+CvmValue cvm_gc_m_get_objects(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
 void      cvm_debug_dump_live(CvmVM *vm);
 
 /* CodeObject API */
@@ -1639,28 +1671,13 @@ void          cvm_raise_stop_iteration(CvmVM *vm, CvmValue stop_val);
 bool          cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target);
 void          cvm_exc_push_info(CvmVM *vm, CvmValue exc_val);
 void          cvm_exc_pop_info(CvmVM *vm);
-/* Inline snapshot: called from hot call-frame setups; an out-of-line call
- * here forced extra VM-state spills in cvm_op_call/cvm_op_call_cold. Pure
- * stores + one incref (no decref call) in the hot path: every other exit
- * from an activation restores (which clears exc_active_saved to UNBOUND),
- * fresh slots are zeroed, and the one re-snapshot of a suspended activation
- * (generator resume) releases the stale ref itself before snapshotting.
- * The restore path stays out-of-line in cvm_exc.c. */
-static inline void cvm_exc_snapshot_frame(CvmVM *vm, CvmCallFrame *f) {
-    /* Fast path: no exception state anywhere and the reused slot already
-     * holds the clean snapshot (UNBOUND/0), so the stores are no-ops.
-     * Keeps call-heavy loops from paying snapshot stores per call. */
-    if (__builtin_expect(vm->active_exc == CVM_UNBOUND && vm->exc_stack_len == 0 &&
-                         f->exc_active_saved == CVM_UNBOUND && f->exc_stack_len == 0, 1)) {
-        return;
-    }
-    f->exc_stack_len = vm->exc_stack_len;
-    f->exc_active_saved = vm->active_exc;
-    if (__builtin_expect(f->exc_active_saved != CVM_UNBOUND, 0)) {
-        cvm_incref(f->exc_active_saved);
-    }
-}
-void          cvm_exc_restore_frame(CvmVM *vm, CvmCallFrame *f);
+/* Zero-cost call entry: exc_stack entries carry the 1-based fp of the
+ * frame that pushed them (see CvmExcStackEntry). Frame exit pops every
+ * entry with owner_fp >= its own fp via cvm_exc_pop_owned (cold paths in
+ * cvm_exc.c); the hot return path needs only vm->exc_top_fp >= vm->fp. */
+void          cvm_exc_pop_owned(CvmVM *vm, uint32_t frame_no);
+void          cvm_gen_exc_detach(CvmVM *vm, CvmGenerator *gen);
+void          cvm_gen_exc_reattach(CvmVM *vm, CvmGenerator *gen, uint32_t frame_no);
 void          cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc);
 CvmValue      cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name);
 CvmValue      cvm_exc_with_traceback(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
@@ -1680,6 +1697,7 @@ void          cvm_exc_destroy(CvmVM *vm);
 /* Generator Frame & Pool API (cvm_gen.c) */
 CvmGenerator *cvm_gen_new(CvmVM *vm, CvmFunc *fn, const CvmValue *bound_locals,
                           CvmValue *cells, uint16_t num_cells);
+bool          cvm_gen_take_return(CvmGenerator *gen, CvmValue *out);
 CvmValue      cvm_gen_send(CvmVM *vm, CvmGenerator *gen, CvmValue send_val, bool *exhausted);
 CvmValue      cvm_gen_throw(CvmVM *vm, CvmGenerator *gen, CvmValue exc_val, bool *exhausted);
 bool          cvm_gen_close(CvmVM *vm, CvmGenerator *gen);
@@ -1701,6 +1719,7 @@ CvmValue cvm_go_proxy_new(CvmVM *vm, uint64_t handle_id, uint32_t proxy_flags);
 void     cvm_push_dead_go_handle(CvmVM *vm, uint64_t handle_id);
 uint32_t cvm_drain_dead_go_handles(CvmVM *vm, uint64_t *out, uint32_t cap);
 void     cvm_set_exception(CvmVM *vm, const char *exc_type, const char *msg);
+void     cvm_set_exception_val(CvmVM *vm, CvmValue exc_val, const char *exc_type, const char *msg);
 void     cvm_clear_exception(CvmVM *vm);
 void     cvm_vm_set_bridge_hooks(CvmVM *vm, CvmGoProxyOpFn proxy_op,
                                  CvmGoImportFn import_fn, CvmGoCompileFn compile_fn);
@@ -1720,12 +1739,16 @@ CVM_COLD_HELPER int64_t  cvm_proxy_len(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER bool     cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
                                            uint8_t cmp_op, bool a_is_proxy);
+CVM_COLD_HELPER CvmValue cvm_proxy_richcmp_p(CvmVM *vm, CvmValue pval, CvmValue other,
+                                             uint8_t cmp_op, bool proxy_is_a);
 CVM_COLD_HELPER CvmValue cvm_proxy_repr(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_str(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER bool     cvm_proxy_contains(CvmVM *vm, CvmGoProxy *p, CvmValue item, bool *err);
 CVM_COLD_HELPER int      cvm_proxy_isinstance(CvmVM *vm, CvmValue obj, CvmValue cls);
+CVM_COLD_HELPER int      cvm_proxy_issubclass(CvmVM *vm, CvmValue cls, CvmValue target);
 CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base);
 CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p);
+CvmValue         cvm_proxy_base_of(CvmValue v);
 CVM_COLD_HELPER CvmValue cvm_proxy_binary_op(CvmVM *vm, CvmValue a, CvmValue b,
                                              uint8_t bin_op, bool a_is_proxy);
 CvmValue cvm_call_value_from_go(CvmVM *vm, CvmValue callable, const CvmValue *args,

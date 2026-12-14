@@ -257,6 +257,8 @@ func proxyOpName(op uint8) string {
 		return "contains"
 	case C.CVM_PROXY_ISINSTANCE:
 		return "isinstance"
+	case C.CVM_PROXY_ISSUBCLASS:
+		return "issubclass"
 	case C.CVM_PROXY_HASH:
 		return "hash"
 	case C.CVM_PROXY_BINARY_OP:
@@ -646,6 +648,14 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			}
 		}
 		return v.wrapCvmCallableForGo(cv)
+	case C.CVM_OBJ_SLICE:
+		var cs, ce, ct C.CvmValue
+		C.cvm_slice_parts(cv, &cs, &ce, &ct)
+		return val.NewSliceVal(
+			v.cvmValToGoVal(cs, syncs),
+			v.cvmValToGoVal(ce, syncs),
+			v.cvmValToGoVal(ct, syncs),
+		)
 	case C.CVM_OBJ_TUPLE:
 		n := uint32(C.cvm_tuple_len(cv))
 		items := make([]val.Value, n)
@@ -1154,27 +1164,38 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 	ctx.ClearException()
 	excType := "RuntimeError"
 	excMsg := ""
+	useProxy := false
+	var ownerVM *VM
 	if exc.IsInstance() {
 		if t := exc.Type(); t != nil && t.Name != "" {
 			excType = t.Name
 			// Preserve exception semantics across the bridge: when the Go
-			// exception type has no CVM-native counterpart, use the first
-			// native type found along its MRO so `except OSError` & friends
-			// still match (e.g. io.UnsupportedOperation -> OSError).
+			// exception type has no CVM-native counterpart, wrap the Go
+			// exception as a proxy so raise/except matching delegates to
+			// the Go host (e.g. struct.error, io.UnsupportedOperation).
+			// Native-known types keep the plain C exception path.
 			cname := C.CString(t.Name)
 			known := C.cvm_exc_type_lookup(cvm, cname) != nil
 			C.free(unsafe.Pointer(cname))
 			if !known {
-				for _, base := range t.MRO {
-					if base == nil || base.Name == "" {
-						continue
-					}
-					bc := C.CString(base.Name)
-					found := C.cvm_exc_type_lookup(cvm, bc) != nil
-					C.free(unsafe.Pointer(bc))
-					if found {
-						excType = base.Name
-						break
+				vmRegMu.RLock()
+				ownerVM = vmReg[uint64(cvm.vm_id)]
+				vmRegMu.RUnlock()
+				if ownerVM != nil {
+					useProxy = true
+				} else {
+					// Fallback: first native type along the MRO.
+					for _, base := range t.MRO {
+						if base == nil || base.Name == "" {
+							continue
+						}
+						bc := C.CString(base.Name)
+						found := C.cvm_exc_type_lookup(cvm, bc) != nil
+						C.free(unsafe.Pointer(bc))
+						if found {
+							excType = base.Name
+							break
+						}
 					}
 				}
 			}
@@ -1190,6 +1211,15 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 		ctx.ClearException()
 	} else {
 		excMsg = exc.String()
+	}
+	if useProxy && ownerVM != nil {
+		pv := ownerVM.WrapGoValue(exc, "", "")
+		ct := C.CString(excType)
+		cm := C.CString(excMsg)
+		C.cvm_set_exception_val(cvm, pv, ct, cm)
+		C.free(unsafe.Pointer(ct))
+		C.free(unsafe.Pointer(cm))
+		return
 	}
 	setCvmException(cvm, excType, excMsg)
 }
@@ -1226,6 +1256,78 @@ func goTypeForCvmType(cvm *C.CvmVM, cls C.CvmValue) *val.PyType {
 		return val.ExceptionType
 	case cvm.type_base_exception:
 		return val.BaseExceptionType
+	case cvm.type_os_error:
+		return val.OSErrorType
+	case cvm.type_file_not_found_error:
+		return val.FileNotFoundErrorType
+	case cvm.type_permission_error:
+		return val.PermissionErrorType
+	case cvm.type_timeout_error:
+		return val.TimeoutErrorType
+	case cvm.type_key_error:
+		return val.KeyErrorType
+	case cvm.type_index_error:
+		return val.IndexErrorType
+	case cvm.type_lookup_error:
+		return val.LookupErrorType
+	case cvm.type_value_error:
+		return val.ValueErrorType
+	case cvm.type_type_error:
+		return val.TypeErrorType
+	case cvm.type_attribute_error:
+		return val.AttributeErrorType
+	case cvm.type_runtime_error:
+		return val.RuntimeErrorType
+	case cvm.type_import_error:
+		return val.ImportErrorType
+	case cvm.type_module_not_found_error:
+		return val.ModuleNotFoundErrorType
+	case cvm.type_name_error:
+		return val.NameErrorType
+	case cvm.type_unbound_local_error:
+		return val.UnboundLocalErrorType
+	case cvm.type_zero_division_error:
+		return val.ZeroDivisionErrorType
+	case cvm.type_overflow_error:
+		return val.OverflowErrorType
+	case cvm.type_arithmetic_error:
+		return val.ArithmeticErrorType
+	case cvm.type_floating_point_error:
+		return val.FloatingPointErrorType
+	case cvm.type_unicode_error:
+		return val.UnicodeErrorType
+	case cvm.type_unicode_decode_error:
+		return val.UnicodeDecodeErrorType
+	case cvm.type_unicode_encode_error:
+		return val.UnicodeEncodeErrorType
+	case cvm.type_unicode_translate_error:
+		return val.UnicodeTranslateErrorType
+	case cvm.type_syntax_error:
+		return val.SyntaxErrorType
+	case cvm.type_indentation_error:
+		return val.IndentationErrorType
+	case cvm.type_tab_error:
+		return val.TabErrorType
+	case cvm.type_eof_error:
+		return val.EOFErrorType
+	case cvm.type_memory_error:
+		return val.MemoryErrorType
+	case cvm.type_buffer_error:
+		return val.BufferErrorType
+	case cvm.type_reference_error:
+		return val.ReferenceErrorType
+	case cvm.type_system_error:
+		return val.SystemErrorType
+	case cvm.type_assertion_error:
+		return val.AssertionErrorType
+	case cvm.type_not_implemented_error:
+		return val.NotImplementedErrorType
+	case cvm.type_recursion_error:
+		return val.RecursionErrorType
+	case cvm.type_stop_iteration:
+		return val.StopIterationType
+	case cvm.type_generator_exit:
+		return val.GeneratorExitType
 	default:
 		return nil
 	}
@@ -1539,6 +1641,42 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		cmpOp := uint8(subOp) & 0x7F
 		reversed := (uint8(subOp) & 0x80) != 0
 		other := v.cvmValToGoVal(arg1, nil)
+		// Weakref equality by CVM-side referent (see PROXY_HASH note).
+		if pv.Kind() == val.KindWeakRef && other.Kind() == val.KindWeakRef &&
+			(cmpOp == 2 || cmpOp == 3) { // CVM_CMP_EQ / CVM_CMP_NE
+			ra := ctx.Call(pv, nil, nil)
+			if ctx.HasException() {
+				propagateGoCtxExcToCvm(v.cvm, ctx)
+				return -1
+			}
+			rb := ctx.Call(other, nil, nil)
+			if ctx.HasException() {
+				propagateGoCtxExcToCvm(v.cvm, ctx)
+				return -1
+			}
+			eq := false
+			if ra.IsNone() && rb.IsNone() {
+				eq = true
+			} else if !ra.IsNone() && !rb.IsNone() {
+				ca := v.goValToCvm(ra, "", "")
+				cb := v.goValToCvm(rb, "", "")
+				eq = bool(C.cvm_val_equal_vm(v.cvm, ca, cb))
+				C.cvm_decref(v.cvm, ca)
+				C.cvm_decref(v.cvm, cb)
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					C.cvm_clear_exception(v.cvm)
+				}
+			}
+			if cmpOp == 3 { // NE
+				eq = !eq
+			}
+			if eq {
+				*outRes = C.cvm_val_true()
+			} else {
+				*outRes = C.cvm_val_false()
+			}
+			return 0
+		}
 		a, b := pv, other
 		if reversed {
 			a, b = other, pv
@@ -1610,6 +1748,28 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		}
 		return 0
 
+	case C.CVM_PROXY_ISSUBCLASS:
+		// pv is the subclass candidate (a Go type), arg1 is the target type
+		// (native C type or another proxy type).
+		var matched bool
+		if pv.Kind() == val.KindType {
+			cand := pv.AsType()
+			if int(C.cvm_val_kind_go(arg1)) == int(C.CVM_OBJ_GO_PROXY) {
+				other := v.cvmValToGoVal(arg1, nil)
+				if other.Kind() == val.KindType {
+					matched = val.IsSubclass(cand, other.AsType())
+				}
+			} else if gt := goTypeForCvmType(v.cvm, arg1); gt != nil {
+				matched = val.IsSubclass(cand, gt)
+			}
+		}
+		if matched {
+			*outRes = C.cvm_val_true()
+		} else {
+			*outRes = C.cvm_val_false()
+		}
+		return 0
+
 	case C.CVM_PROXY_NEW_INSTANCE:
 		if pv.Kind() != val.KindType {
 			setCvmException(v.cvm, "TypeError", "new_instance target is not a type")
@@ -1619,10 +1779,13 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		var inst val.Value
 		newFn, _, ok := tp.LookupMRO(val.DunderNew)
 		if !ok || newFn.HeaderPtr() == val.ObjectNewBuiltin.HeaderPtr() {
-			// Default __new__: NewInstanceOfType would produce a malformed
-			// bundle for Go types with custom instance structs. Decline
-			// counterpart creation (caller falls back to no counterpart).
-			return -1
+			// Object-default __new__: plain-instance Go types (custom-struct
+			// types define their own __new__ and never reach here). Create
+			// the counterpart directly so delegated __init__/methods and
+			// property state (e.g. io.IOBase.closed) behave correctly.
+			inst = val.NewInstanceOfType(tp)
+			*outRes = v.WrapGoValue(inst, modName, symName)
+			return 0
 		}
 		inst = ctx.Call(newFn, []val.Value{val.TypeVal(tp)}, nil)
 		if ctx.HasException() {
@@ -1633,6 +1796,29 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		return 0
 
 	case C.CVM_PROXY_HASH:
+		// Weakrefs: Go-host counterparts of the referent are duplicated per
+		// bridge conversion, so Go identity hashes differ between two refs
+		// to the same CVM object. Hash by the CVM-side referent instead.
+		if pv.Kind() == val.KindWeakRef {
+			ref := ctx.Call(pv, nil, nil)
+			if ctx.HasException() {
+				propagateGoCtxExcToCvm(v.cvm, ctx)
+				return -1
+			}
+			if ref.IsNone() {
+				*outRes = C.cvm_int_from_i64(v.cvm, C.int64_t(int32(0x4e6f6e65)))
+				return 0
+			}
+			cref := v.goValToCvm(ref, "", "")
+			h := C.cvm_val_hash_vm(v.cvm, cref)
+			if C.cvm_vm_has_exc(v.cvm) != 0 {
+				C.cvm_clear_exception(v.cvm)
+				h = C.cvm_val_hash(cref)
+			}
+			C.cvm_decref(v.cvm, cref)
+			*outRes = C.cvm_int_from_i64(v.cvm, C.int64_t(int32(h)))
+			return 0
+		}
 		h, _, ok := val.TryHashValue(ctx, pv)
 		if !ok || ctx.HasException() {
 			if ctx.HasException() {

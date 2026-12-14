@@ -177,20 +177,7 @@ static bool sre_uni_is_space(uint32_t cp) {
 }
 
 static bool sre_uni_is_word(uint32_t cp) {
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
-        (cp >= '0' && cp <= '9') || cp == '_') return true;
-    if (cp < 0x80) return false;
-    if (sre_uni_is_space(cp) || sre_uni_is_digit(cp)) return sre_uni_is_digit(cp);
-    if (cp == 0xD7 || cp == 0xF7) return false;
-    if (cp >= 0x2000 && cp <= 0x206F) return false;
-    if (cp >= 0x2E00 && cp <= 0x2E7F) return false;
-    if (cp >= 0x3001 && cp <= 0x303F) return false;
-    if (cp >= 0xFF01 && cp <= 0xFF0F) return false;
-    if (cp >= 0xFF1A && cp <= 0xFF20) return false;
-    if (cp >= 0xFF3B && cp <= 0xFF40) return false;
-    if (cp >= 0xFF5B && cp <= 0xFF65) return false;
-    if (cp >= 0xFE30 && cp <= 0xFE6F) return false;
-    return true;
+    return cvm_uni_is_word(cp);
 }
 
 static bool sre_ascii_is_word(uint32_t cp) {

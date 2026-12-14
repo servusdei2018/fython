@@ -21,7 +21,13 @@ static CvmValue coro_m_send(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     bool exhausted = false;
     CvmValue r = cvm_gen_send(vm, (CvmGenerator *)cvm_as_obj(args[0]), args[1], &exhausted);
     if (exhausted && !vm->exc_pending) {
-        cvm_raise_stop_iteration(vm, CVM_NONE);
+        CvmValue rv;
+        if (cvm_gen_take_return((CvmGenerator *)cvm_as_obj(args[0]), &rv)) {
+            cvm_raise_stop_iteration(vm, rv);
+            cvm_decref(vm, rv);
+        } else {
+            cvm_raise_stop_iteration(vm, CVM_NONE);
+        }
         return CVM_UNBOUND;
     }
     return r;
@@ -36,7 +42,13 @@ static CvmValue coro_m_throw(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     bool exhausted = false;
     CvmValue r = cvm_gen_throw(vm, (CvmGenerator *)cvm_as_obj(args[0]), args[1], &exhausted);
     if (exhausted && !vm->exc_pending) {
-        cvm_raise_stop_iteration(vm, CVM_NONE);
+        CvmValue rv;
+        if (cvm_gen_take_return((CvmGenerator *)cvm_as_obj(args[0]), &rv)) {
+            cvm_raise_stop_iteration(vm, rv);
+            cvm_decref(vm, rv);
+        } else {
+            cvm_raise_stop_iteration(vm, CVM_NONE);
+        }
         return CVM_UNBOUND;
     }
     return r;
@@ -60,9 +72,16 @@ static CvmValue coro_m_close(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 CvmValue cvm_coro_run_sync(CvmVM *vm, CvmGenerator *coro) {
     CvmValue send_val = CVM_NONE;
     for (;;) {
-        CvmValue yielded = cvm_gen_resume_dispatch(vm, coro, send_val, false, CVM_NONE, NULL);
+        bool coro_exhausted = false;
+        CvmValue yielded = cvm_gen_resume_dispatch(vm, coro, send_val, false, CVM_NONE, &coro_exhausted);
         cvm_decref(vm, send_val);
         send_val = CVM_NONE;
+        if (coro_exhausted) {
+            /* Zero-StopIteration channel: coroutine return value direct. */
+            CvmValue rv;
+            if (cvm_gen_take_return(coro, &rv)) return rv;
+            return CVM_NONE;
+        }
 
         if (vm->exc_pending) {
             if (vm->exc_val != CVM_UNBOUND && cvm_is_obj(vm->exc_val) &&

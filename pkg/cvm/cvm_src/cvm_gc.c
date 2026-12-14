@@ -226,6 +226,11 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         }
         visit(gen->yield_from_sub, ctx);
         visit(gen->exc_stack_saved, ctx);
+        /* Entry 0 aliases the ref transferred to vm->active_exc at
+         * detach (still a valid visit); entries 1.. are owned here. */
+        for (uint32_t i = 1; i < gen->saved_exc_len; i++) {
+            if (gen->saved_exc_stack[i] != CVM_UNBOUND) visit(gen->saved_exc_stack[i], ctx);
+        }
         break;
     }
     case CVM_OBJ_EXC: {
@@ -844,4 +849,20 @@ uint64_t cvm_gc_collect(CvmVM *vm) {
 
 uint64_t cvm_live_objects(const CvmVM *vm) {
     return vm->alloc.live_objects;
+}
+
+/* gc.get_objects(): snapshot list of live GC objects. */
+CvmValue cvm_gc_m_get_objects(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)args; (void)argc; (void)kwargs;
+    CvmList *lst = cvm_list_new(vm, 64);
+    if (lst == NULL) return CVM_UNBOUND;
+    for (uint32_t g = 0; g < CVM_GC_NUM_GENS; g++) {
+        CvmGCHead *head = &vm->gc.gens[g].head;
+        for (CvmGCHead *node = head->gc_next; node != head; node = node->gc_next) {
+            CvmObjHeader *h = (CvmObjHeader *)((uint8_t *)node + sizeof(CvmGCHead));
+            if ((h->refcnt & CVM_OBJ_IMMORTAL) == 0 && h->refcnt == 0) continue;
+            cvm_list_append(vm, lst, cvm_from_obj(h));
+        }
+    }
+    return cvm_from_obj(lst);
 }

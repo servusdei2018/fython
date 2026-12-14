@@ -89,6 +89,10 @@ type VM struct {
 
 	sysGoExtrasOnce sync.Once
 
+	textIOWrapperOnce        sync.Once
+	textIOWrapperSub         *val.PyType
+	textIOWrapperUnsupported *val.PyType
+
 	cgoStats *cgoStatsCollector
 
 	pendingMu       sync.Mutex
@@ -440,6 +444,10 @@ func (v *VM) Exec(co *vm.CodeObject) (*Handle, error) {
 	v.drainDeadGoHandles()
 
 	if bool(v.cvm.exc_pending) {
+		if C.cvm_exc_is_system_exit_zero(v.cvm) != 0 {
+			C.cvm_clear_exception(v.cvm)
+			return v.wrapOwnedHandle(res), nil
+		}
 		excType := C.GoString(&v.cvm.exc_type[0])
 		excMsg := C.GoString(&v.cvm.exc_msg[0])
 		var tbBuf [192]C.char

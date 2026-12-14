@@ -180,6 +180,19 @@ CVM_COLD_HELPER bool cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p) {
     return res;
 }
 
+/* Richcmp with an explicit proxy value (for instances wrapping a proxy
+ * base_val, where the operand itself is not the proxy object). */
+CVM_COLD_HELPER CvmValue cvm_proxy_richcmp_p(CvmVM *vm, CvmValue pval, CvmValue other,
+                                             uint8_t cmp_op, bool proxy_is_a) {
+    CvmGoProxy *p = (CvmGoProxy *)cvm_as_obj(pval);
+    uint8_t sub = (uint8_t)(cmp_op | (proxy_is_a ? 0U : 0x80U));
+    CvmValue out = CVM_UNBOUND;
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_RICHCMP, sub, other, CVM_NONE, NULL, 0, NULL, &out);
+    if (rc == 1) return CVM_NOT_IMPL;
+    if (rc != 0) return CVM_UNBOUND;
+    return out;
+}
+
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
                                            uint8_t cmp_op, bool a_is_proxy) {
     CvmGoProxy *p = a_is_proxy ? (CvmGoProxy *)cvm_as_obj(a) : (CvmGoProxy *)cvm_as_obj(b);
@@ -251,6 +264,19 @@ CVM_COLD_HELPER int cvm_proxy_isinstance(CvmVM *vm, CvmValue obj, CvmValue cls) 
     return res;
 }
 
+/* issubclass check where cls is a Go-host type proxy: delegates to the Go
+ * host (sub=0: proxy is the subclass candidate, arg1 is the target). */
+CVM_COLD_HELPER int cvm_proxy_issubclass(CvmVM *vm, CvmValue cls, CvmValue target) {
+    if (!cvm_is_obj(cls) || cvm_as_obj(cls)->kind != CVM_OBJ_GO_PROXY) return 0;
+    CvmGoProxy *p = (CvmGoProxy *)cvm_as_obj(cls);
+    CvmValue out = CVM_FALSE;
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_ISSUBCLASS, 0, target, CVM_NONE, NULL, 0, NULL, &out);
+    if (rc != 0) return -1;
+    int res = (out == CVM_TRUE) ? 1 : 0;
+    cvm_decref(vm, out);
+    return res;
+}
+
 CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base) {
     CvmValue out = CVM_UNBOUND;
     int rc = cvm_proxy_dispatch(vm, base, CVM_PROXY_NEW_INSTANCE, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);
@@ -259,6 +285,7 @@ CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base) {
 }
 
 CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p) {
+    if (p->hash_valid) return (uint32_t)p->cached_hash;
     CvmValue out = CVM_NONE;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_HASH, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);
     if (rc != 0) {
@@ -267,6 +294,8 @@ CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p) {
     int64_t h = 0;
     cvm_val_as_i64(out, &h);
     cvm_decref(vm, out);
+    p->cached_hash = h;
+    p->hash_valid = 1;
     return (uint32_t)h;
 }
 

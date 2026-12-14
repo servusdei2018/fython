@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "../cvm_val.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -835,6 +836,12 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
             return cvm_from_smi((int64_t)(int32_t)h);
         }
         if (k == CVM_OBJ_INSTANCE) {
+            CvmValue prox = cvm_proxy_base_of(args[0]);
+            if (prox != CVM_UNBOUND) {
+                uint32_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(prox));
+                if (vm->exc_pending) return CVM_UNBOUND;
+                return cvm_from_smi((int64_t)(int32_t)h);
+            }
             CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
             CvmValue kh = cvm_string_new(vm, "__hash__", 8);
             CvmValue hfn = cvm_type_lookup_mro(inst->type, kh);
@@ -1367,11 +1374,60 @@ static CvmValue bi_callable(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     return CVM_FALSE;
 }
 
+/* Materialize the innermost Python frame's locals as a dict (owned ref).
+ * Optimized function frames keep locals in the fast array, so a snapshot
+ * dict is built from varnames (+ freevars); module/class-body frames
+ * return their live namespace dict. */
+static CvmDict *frame_locals_dict(CvmVM *vm) {
+    if (vm->fp == 0) {
+        cvm_incref(cvm_from_obj(vm->globals));
+        return vm->globals;
+    }
+    CvmCallFrame *f = &vm->frames[vm->fp - 1];
+    if (f->locals_dict != NULL) {
+        cvm_incref(cvm_from_obj(f->locals_dict));
+        return f->locals_dict;
+    }
+    const CvmCodeObject *code = f->code;
+    if (code == NULL || (code->co_flags & (CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS)) !=
+                             (CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS) ||
+        vm->active_locals == NULL) {
+        CvmDict *g = (f->globals != NULL) ? f->globals : vm->globals;
+        cvm_incref(cvm_from_obj(g));
+        return g;
+    }
+    CvmDict *d = cvm_dict_new(vm, 8);
+    uint32_t n = code->varnames_len;
+    if (code->num_locals > 0 && n > code->num_locals) n = code->num_locals;
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue v = vm->active_locals[i];
+        if (v == CVM_UNBOUND) continue;
+        cvm_dict_set(vm, d, code->varnames[i], v);
+        if (vm->exc_pending) {
+            cvm_clear_exception(vm);
+            break;
+        }
+    }
+    if (f->cells != NULL) {
+        for (uint32_t j = 0; j < code->freevars_len; j++) {
+            uint32_t idx = code->cellvars_len + j;
+            if (idx >= f->num_cells) break;
+            CvmValue v = f->cells[idx];
+            if (v == CVM_UNBOUND) continue;
+            cvm_dict_set(vm, d, code->freevars[j], v);
+            if (vm->exc_pending) {
+                cvm_clear_exception(vm);
+                break;
+            }
+        }
+    }
+    return d;
+}
+
 static CvmValue bi_vars(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc == 0) {
-        cvm_incref(cvm_from_obj(vm->globals));
-        return cvm_from_obj(vm->globals);
+        return cvm_from_obj(frame_locals_dict(vm));
     }
     if (argc == 1 && cvm_is_obj(args[0])) {
         CvmObjHeader *h = cvm_as_obj(args[0]);
@@ -1415,11 +1471,13 @@ static CvmValue bi_dir(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     (void)kw;
     CvmSet *names = cvm_set_new(vm, 16, false);
     if (argc == 0) {
-        uint32_t n = cvm_dict_nentries(vm->globals);
+        CvmDict *ld = frame_locals_dict(vm);
+        uint32_t n = cvm_dict_nentries(ld);
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
-            if (cvm_dict_entry_at_idx(vm->globals, i, &k, &v)) cvm_set_add(vm, names, k);
+            if (cvm_dict_entry_at_idx(ld, i, &k, &v)) cvm_set_add(vm, names, k);
         }
+        cvm_decref(vm, cvm_from_obj(ld));
     } else {
         CvmType *tp = cvm_val_type(vm, args[0]);
         if (tp != NULL && tp->mro != NULL) {
@@ -1853,7 +1911,31 @@ static CvmValue ctor_int(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
         }
         if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_FLOAT) {
             double d = ((const CvmFloat *)cvm_as_obj(args[0]))->val;
-            return cvm_bigint_from_i64(vm, (int64_t)d);
+            if (isnan(d)) {
+                cvm_set_exception(vm, "ValueError", "cannot convert float NaN to integer");
+                return CVM_UNBOUND;
+            }
+            if (isinf(d)) {
+                cvm_set_exception(vm, "OverflowError", "cannot convert float infinity to integer");
+                return CVM_UNBOUND;
+            }
+            if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+                return cvm_bigint_from_i64(vm, (int64_t)d);
+            }
+            /* Exact conversion for |d| >= 2^63: decompose d = m * 2^e with
+             * an integral 53-bit mantissa and shift into a bigint. */
+            int exp2 = 0;
+            double frac = frexp(d, &exp2);
+            uint64_t mant = (uint64_t)ldexp(frac < 0 ? -frac : frac, 53);
+            CvmValue base = cvm_bigint_from_u64(vm, mant, d < 0);
+            if (base == CVM_UNBOUND) return CVM_UNBOUND;
+            if (exp2 <= 53) {
+                return base;
+            }
+            CvmValue shift = cvm_from_smi((int64_t)(exp2 - 53));
+            CvmValue r = cvm_int_lshift(vm, base, shift);
+            cvm_decref(vm, base);
+            return r;
         }
         char tmp[8]; const char *p = NULL; uint32_t l = 0;
         if (cvm_str_view(args[0], tmp, &p, &l)) {
@@ -2639,12 +2721,7 @@ static CvmValue bi_sentinel(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue bi_locals(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)args; (void)argc; (void)kw;
-    if (vm->fp > 0 && vm->frames[vm->fp - 1].locals_dict != NULL) {
-        CvmDict *ld = vm->frames[vm->fp - 1].locals_dict;
-        cvm_incref(cvm_from_obj(ld));
-        return cvm_from_obj(ld);
-    }
-    return bi_globals(vm, args, argc, kw);
+    return cvm_from_obj(frame_locals_dict(vm));
 }
 
 static CvmValue int_m_from_bytes(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2954,6 +3031,7 @@ void cvm_builtins_init(CvmVM *vm) {
 
     /* Register hot builtin functions */
     reg_bi(vm, "len", bi_len);
+    vm->builtin_len_fn = bi_len;
     reg_bi(vm, "iter", bi_iter);
     reg_bi(vm, "next", bi_next);
     reg_bi(vm, "id", bi_id);

@@ -105,11 +105,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -788,6 +790,281 @@ func diskFallbackFycPath(filePath string, optimize int) string {
 	return filepath.Join(cvmStdlibFycDir, "sys", key+".fyc")
 }
 
+// textIOWrapperSubclass builds (once) a Go-host subclass of io.TextIOWrapper
+// adding seek/tell/truncate/seekable delegating to the wrapped binary buffer.
+// The Go-host TextIOWrapper lacks these methods (it inherits the raising
+// ioBase defaults), which breaks pytest capture (EncodedFile.seek) on CVM.
+func (v *VM) textIOWrapperSubclass(goMod *val.PyModule) *val.PyType {
+	v.textIOWrapperOnce.Do(func() {
+		tv, ok := goMod.Dict.Get(val.InternString("TextIOWrapper"))
+		if !ok || !tv.IsType() {
+			return
+		}
+		base := tv.AsType()
+		if uv, ok := goMod.Dict.Get(val.InternString("UnsupportedOperation")); ok && uv.IsType() {
+			v.textIOWrapperUnsupported = uv.AsType()
+		}
+		sub := val.MustNewType("TextIOWrapper", []*val.PyType{base}, nil)
+		sub.Dict.Set(val.InternString("__module__"), val.NewStringVal("io"))
+		sub.Dict.Set(val.InternString("__qualname__"), val.NewStringVal("TextIOWrapper"))
+		delegate := func(mname string) func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				unsupported := func() val.Value {
+					et := v.textIOWrapperUnsupported
+					if et == nil {
+						et = val.OSErrorType
+					}
+					ctx.Raise(val.NewException(et, mname))
+					return val.NoneVal()
+				}
+				if len(args) < 1 {
+					val.RaiseTypeError(ctx, mname+"() missing self")
+					return val.NoneVal()
+				}
+				buf := val.GetAttrCtx(ctx, args[0], val.InternString("buffer"))
+				if ctx.HasException() {
+					ctx.ClearException()
+					return unsupported()
+				}
+				fn := val.GetAttrCtx(ctx, buf, val.InternString(mname))
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				res := ctx.Call(fn, args[1:], kwnames)
+				if mname == "seekable" && ctx.HasException() {
+					ctx.ClearException()
+					return val.BoolVal(false)
+				}
+				return res
+			}
+		}
+		for _, mname := range []string{"seek", "tell", "seekable"} {
+			sub.Dict.Set(val.InternString(mname), val.NewBuiltinFuncVal(mname, delegate(mname)))
+		}
+		// truncate: delegate to the buffer when it supports it (BytesIO),
+		// otherwise resize the underlying file (Go FileIO has no truncate
+		// method; pytest capture relies on this in snap()). The fd is
+		// reopened by path first because Go-host os.NewFile wrappers
+		// created elsewhere for the same fd can be finalized (closing it)
+		// by the time we run.
+		sub.Dict.Set(val.InternString("truncate"), val.NewBuiltinFuncVal("truncate", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				val.RaiseTypeError(ctx, "truncate() missing self")
+				return val.NoneVal()
+			}
+			buf := val.GetAttrCtx(ctx, args[0], val.InternString("buffer"))
+			if ctx.HasException() {
+				ctx.ClearException()
+				et := v.textIOWrapperUnsupported
+				if et == nil {
+					et = val.OSErrorType
+				}
+				ctx.Raise(val.NewException(et, "truncate"))
+				return val.NoneVal()
+			}
+			if fn, ok := val.LookupAttrOptional(ctx, buf, val.InternString("truncate")); ok {
+				return ctx.Call(fn, args[1:], kwnames)
+			}
+			ctx.ClearException()
+			fdFn := val.GetAttrCtx(ctx, buf, val.InternString("fileno"))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			fdVal := ctx.Call(fdFn, nil, nil)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if !fdVal.IsInt64() {
+				val.RaiseTypeError(ctx, "fileno() returned non-int")
+				return val.NoneVal()
+			}
+			fd := fdVal.AsInt64()
+			size := int64(-1)
+			if len(args) > 1 && !args[1].IsNone() && args[1].IsInt64() {
+				size = args[1].AsInt64()
+			}
+			if size < 0 {
+				tellFn := val.GetAttrCtx(ctx, buf, val.InternString("tell"))
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				tv := ctx.Call(tellFn, nil, nil)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if tv.IsInt64() {
+					size = tv.AsInt64()
+				}
+			}
+			// The Go-host os layer assigns virtual fd numbers backed by a
+			// registry; the raw syscall fd differs. Resolve the real fd by
+			// matching (dev, ino) from os.fstat(virtual) against OS fds.
+			realfd := int(fd)
+			{
+				goVM, goCtx := v.ensureGoHost()
+				if osMod, err := goVM.ImportModule("os", 0, true, nil); err == nil {
+					if fsFn, ok := val.LookupAttrOptional(goCtx, osMod, val.InternString("fstat")); ok {
+						stVal := goCtx.Call(fsFn, []val.Value{fdVal}, nil)
+						if !goCtx.HasException() {
+							var ino, dev int64 = -1, -1
+							if stVal.IsTuple() {
+								items := stVal.AsTuple().Items
+								if len(items) > 2 && items[1].IsInt64() && items[2].IsInt64() {
+									ino = items[1].AsInt64()
+									dev = items[2].AsInt64()
+								}
+							} else {
+								if iv := val.GetAttrCtx(goCtx, stVal, val.InternString("st_ino")); iv.IsInt64() {
+									ino = iv.AsInt64()
+								}
+								if dv := val.GetAttrCtx(goCtx, stVal, val.InternString("st_dev")); dv.IsInt64() {
+									dev = dv.AsInt64()
+								}
+								goCtx.ClearException()
+							}
+							if ino >= 0 && dev >= 0 {
+								for cand := 0; cand < 1024; cand++ {
+									var cst syscall.Stat_t
+									if err := syscall.Fstat(cand, &cst); err != nil {
+										continue
+									}
+									if int64(cst.Ino) == ino && int64(cst.Dev) == dev {
+										realfd = cand
+										break
+									}
+								}
+							}
+						} else {
+							goCtx.ClearException()
+						}
+					}
+				}
+			}
+			if err := syscall.Ftruncate(realfd, size); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
+			return val.Int64Val(size)
+		}))
+		// The Go-host IOBase.readlines loop drives readline through an
+		// unbound lookup that returns empty on this subclass; drive the
+		// Python-level readline method instead.
+		sub.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+			if len(args) < 1 {
+				val.RaiseTypeError(ctx, "readlines() missing self")
+				return val.NoneVal()
+			}
+			self := args[0]
+			hint := int64(0)
+			if len(args) > 1 && args[1].IsInt64() {
+				hint = args[1].AsInt64()
+			}
+			rlFn := val.GetAttrCtx(ctx, self, val.InternString("readline"))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			var lines []val.Value
+			var total int64
+			for {
+				line := ctx.Call(rlFn, nil, nil)
+				if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if !line.IsAnyString() || len(line.AsString()) == 0 {
+					break
+				}
+				lines = append(lines, line)
+				total += int64(len(line.AsString()))
+				if hint > 0 && total >= hint {
+					break
+				}
+			}
+			return val.NewListVal(lines...)
+		}))
+		v.textIOWrapperSub = sub
+	})
+	return v.textIOWrapperSub
+}
+
+// mathIscloseValue provides math.isclose, which the Go-host math module lacks.
+func mathIscloseValue() val.Value {
+	return val.NewBuiltinFuncVal("isclose", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		toFloat := func(x val.Value) (float64, bool) {
+			switch {
+			case x.IsFloat64():
+				return x.AsFloat64(), true
+			case x.IsInt64():
+				return float64(x.AsInt64()), true
+			case x.IsBool():
+				if x.AsBool() {
+					return 1, true
+				}
+				return 0, true
+			}
+			return 0, false
+		}
+		nkw := len(kwnames)
+		if len(args) < nkw {
+			val.RaiseTypeError(ctx, "isclose() requires 2-4 arguments")
+			return val.NoneVal()
+		}
+		pos := args[:len(args)-nkw]
+		if len(pos) < 2 || len(pos) > 4 {
+			val.RaiseTypeError(ctx, "isclose() requires 2-4 arguments")
+			return val.NoneVal()
+		}
+		a, okA := toFloat(pos[0])
+		b, okB := toFloat(pos[1])
+		if !okA || !okB {
+			val.RaiseTypeError(ctx, "isclose() arguments must be numbers")
+			return val.NoneVal()
+		}
+		relTol, absTol := 1e-09, 0.0
+		if len(pos) > 2 {
+			rt, ok := toFloat(pos[2])
+			if !ok {
+				val.RaiseTypeError(ctx, "isclose() rel_tol must be a number")
+				return val.NoneVal()
+			}
+			relTol = rt
+		}
+		if len(pos) > 3 {
+			at, ok := toFloat(pos[3])
+			if !ok {
+				val.RaiseTypeError(ctx, "isclose() abs_tol must be a number")
+				return val.NoneVal()
+			}
+			absTol = at
+		}
+		for i, kw := range kwnames {
+			kv := args[len(pos)+i]
+			fv, ok := toFloat(kv)
+			if !ok {
+				val.RaiseTypeError(ctx, "isclose() arguments must be numbers")
+				return val.NoneVal()
+			}
+			switch kw.AsString() {
+			case "rel_tol":
+				relTol = fv
+			case "abs_tol":
+				absTol = fv
+			default:
+				val.RaiseTypeError(ctx, "isclose() got an unexpected keyword argument")
+				return val.NoneVal()
+			}
+		}
+		if a == b {
+			return val.BoolVal(true)
+		}
+		if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+			return val.BoolVal(false)
+		}
+		diff := math.Abs(a - b)
+		limit := math.Max(relTol*math.Max(math.Abs(a), math.Abs(b)), absTol)
+		return val.BoolVal(diff <= limit)
+	})
+}
+
 func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	v.ensureSysGoExtras()
 	goVM, _ := v.ensureGoHost()
@@ -851,6 +1128,35 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			val.RaiseAttributeErrorMsg(ctx, fmt.Sprintf("module '%s' has no attribute '%s'", name, attrName))
 			return val.NoneVal()
 		}
+		// CVM-side intercepts for Go-host gaps (see helpers below).
+		if name == "io" && attrName == "TextIOWrapper" {
+			if sub := v.textIOWrapperSubclass(goMod); sub != nil {
+				cv := v.goValToCvm(val.TypeVal(sub), name, attrName)
+				ck := C.CString(attrName)
+				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+				C.free(unsafe.Pointer(ck))
+				C.cvm_decref(v.cvm, cv)
+				return val.NoneVal()
+			}
+		}
+		if name == "gc" && attrName == "get_objects" {
+			an := v.newCvmString(attrName)
+			cv := C.cvm_gc_get_objects_builtin(v.cvm, an)
+			C.cvm_decref(v.cvm, an)
+			ck := C.CString(attrName)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+			C.free(unsafe.Pointer(ck))
+			C.cvm_decref(v.cvm, cv)
+			return val.NoneVal()
+		}
+		if name == "math" && attrName == "isclose" {
+			cv := v.goValToCvm(mathIscloseValue(), name, attrName)
+			ck := C.CString(attrName)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+			C.free(unsafe.Pointer(ck))
+			C.cvm_decref(v.cvm, cv)
+			return val.NoneVal()
+		}
 		gv, ok := goMod.Dict.Get(val.InternString(attrName))
 		if !ok {
 			val.RaiseAttributeErrorMsg(ctx, fmt.Sprintf("module '%s' has no attribute '%s'", name, attrName))
@@ -880,6 +1186,12 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			if skipAttr(attrName) {
 				continue
 			}
+			itemVal := item.Value
+			if name == "io" && attrName == "TextIOWrapper" {
+				if sub := v.textIOWrapperSubclass(goMod); sub != nil {
+					itemVal = val.TypeVal(sub)
+				}
+			}
 			ck := C.CString(attrName)
 			var exists C.int
 			existing := C.cvm_dict_get_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), &exists)
@@ -888,7 +1200,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 				C.free(unsafe.Pointer(ck))
 				continue
 			}
-			cv := v.goValToCvm(item.Value, name, attrName)
+			cv := v.goValToCvm(itemVal, name, attrName)
 			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
 			C.free(unsafe.Pointer(ck))
 			C.cvm_decref(v.cvm, cv)
@@ -1009,7 +1321,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 		setType("MemberDescriptorType", v.cvm.type_property)
 		setType("CellType", v.cvm.type_cell)
 		setType("SimpleNamespace", v.cvm.type_simple_namespace)
-		setType("CodeType", v.cvm.type_object)
+		setType("CodeType", v.cvm.type_code)
 	}
 	return C.cvm_module_as_val(cMod), nil
 }
@@ -1263,6 +1575,11 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 
 	// Fast check: already in sys.modules after relative resolution.
 	if existing, ok := v.lookupCachedModule(canonical); ok {
+		if existing == C.cvm_val_none() {
+			C.cvm_decref(v.cvm, existing)
+			setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("import of %s halted; None in sys.modules", canonical))
+			return -1
+		}
 		if returnLeaf != 0 || len(parts) == 1 {
 			*outMod = existing
 			return 0
@@ -1286,6 +1603,11 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		leaf := parts[i]
 
 		if existing, ok := v.lookupCachedModule(currName); ok {
+			if existing == C.cvm_val_none() {
+				C.cvm_decref(v.cvm, existing)
+				setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("import of %s halted; None in sys.modules", currName))
+				return -1
+			}
 			if i > 0 && parentVal != C.cvm_val_unbound() {
 				if pm := C.cvm_val_as_module(parentVal); pm != nil {
 					cl := C.CString(leaf)

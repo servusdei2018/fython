@@ -1,6 +1,7 @@
 //go:build cvm && cgo
 
 #include "../cvm_val.h"
+#include "../cvm_opcodes.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -366,9 +367,12 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     CvmValue eq_fn = CVM_UNBOUND;
     CvmValue ne_fn = CVM_UNBOUND;
     CvmValue hash_fn = CVM_UNBOUND;
+    CvmValue bool_fn = CVM_UNBOUND;
+    CvmValue len_fn = CVM_UNBOUND;
     bool seen_new = false, seen_str = false, seen_contains = false, seen_getitem = false;
     bool seen_lt = false, seen_le = false, seen_gt = false, seen_ge = false;
     bool seen_eq = false, seen_ne = false, seen_hash = false;
+    bool seen_bool = false, seen_len = false;
 
     if (t->mro != NULL) {
         uint16_t n = t->mro->hdr.aux;
@@ -444,6 +448,14 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
                 seen_hash = true;
                 hash_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
             }
+            if (!seen_bool && dict_get_cstr(vm, c->dict, "__bool__", &tmp)) {
+                seen_bool = true;
+                bool_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
+            if (!seen_len && dict_get_cstr(vm, c->dict, "__len__", &tmp)) {
+                seen_len = true;
+                len_fn = cvm_is_cacheable_dunder(tmp) ? tmp : CVM_NONE;
+            }
         }
     }
 
@@ -479,6 +491,8 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     t->cached_eq_fn = eq_fn;
     t->cached_ne_fn = ne_fn;
     t->cached_hash_fn = hash_fn;
+    t->cached_bool_fn = bool_fn;
+    t->cached_len_fn = len_fn;
 }
 
 void cvm_type_modified(CvmVM *vm, CvmType *t) {
@@ -549,6 +563,8 @@ void cvm_type_dealloc(CvmVM *vm, CvmType *t) {
     t->cached_eq_fn = CVM_UNBOUND;
     t->cached_ne_fn = CVM_UNBOUND;
     t->cached_hash_fn = CVM_UNBOUND;
+    t->cached_bool_fn = CVM_UNBOUND;
+    t->cached_len_fn = CVM_UNBOUND;
 }
 
 static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
@@ -860,6 +876,7 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
     case CVM_OBJ_CLASSMETHOD:  return vm->type_classmethod;
     case CVM_OBJ_EXC:       return ((const CvmException *)h)->exc_type;
     case CVM_OBJ_TRACEBACK: return vm->type_traceback;
+    case CVM_OBJ_CODE:      return (vm->type_code != NULL) ? vm->type_code : vm->type_object;
     case CVM_OBJ_INSTANCE:  return ((const CvmInstance *)h)->type;
     case CVM_OBJ_TYPE: {
         const CvmType *t = (const CvmType *)h;
@@ -1478,7 +1495,28 @@ static bool cvm_dunder_truthy(CvmVM *vm, CvmValue r) {
     return t;
 }
 
+/* The Go-proxy value backing v (itself, or an instance's base_val), or
+ * CVM_UNBOUND when v is not proxy-backed. Cold hash/eq delegation only. */
+CvmValue cvm_proxy_base_of(CvmValue v) {
+    if (!cvm_is_obj(v)) return CVM_UNBOUND;
+    const CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_GO_PROXY) return v;
+    if (h->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((const CvmInstance *)h)->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_GO_PROXY) return bv;
+    }
+    return CVM_UNBOUND;
+}
+
 uint32_t cvm_val_hash_vm(CvmVM *vm, CvmValue key) {
+    {
+        CvmValue prox = cvm_proxy_base_of(key);
+        if (prox != CVM_UNBOUND) {
+            uint32_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(prox));
+            if (!vm->exc_pending) return h;
+            cvm_clear_exception(vm);
+        }
+    }
     if (cvm_is_plain_instance(key)) {
         CvmInstance *inst = (CvmInstance *)cvm_as_obj(key);
         /* Cached per-type resolution (refreshed by cvm_type_modified):
@@ -1508,6 +1546,24 @@ uint32_t cvm_val_hash_vm(CvmVM *vm, CvmValue key) {
 
 bool cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b) {
     if (a == b) return true;
+    {
+        CvmValue pa = cvm_proxy_base_of(a);
+        CvmValue pb = cvm_proxy_base_of(b);
+        if (pa != CVM_UNBOUND || pb != CVM_UNBOUND) {
+            CvmValue r = (pa != CVM_UNBOUND)
+                             ? cvm_proxy_richcmp_p(vm, pa, b, CVM_CMP_EQ, true)
+                             : cvm_proxy_richcmp_p(vm, pb, a, CVM_CMP_EQ, false);
+            if (r == CVM_UNBOUND) {
+                cvm_clear_exception(vm);
+                return false;
+            }
+            if (r == CVM_NOT_IMPL) return false;
+            bool t = cvm_val_truthy(r);
+            cvm_decref(vm, r);
+            if (vm->exc_pending) cvm_clear_exception(vm);
+            return t;
+        }
+    }
     if (cvm_is_plain_instance(a) || cvm_is_plain_instance(b)) {
         CvmType *ta = cvm_val_type(vm, a);
         CvmValue fn = (ta != NULL) ? ta->cached_eq_fn : CVM_NONE;
@@ -1796,7 +1852,41 @@ static CvmValue code_m_co_positions(CvmVM *vm, const CvmValue *args, uint32_t ar
     return it;
 }
 
-CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
+/* Generic context-manager fallback for instances of Go-host proxy
+ * subclasses (e.g. zipfile._ZipWriteFile(io.IOBase)) whose mirrored Go
+ * base counterpart was declined: __enter__ returns self, __exit__ calls
+ * close() when present (io.IOBase semantics). */
+static CvmValue ctx_m_enter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "__enter__() missing self");
+        return CVM_UNBOUND;
+    }
+    cvm_incref(args[0]);
+    return args[0];
+}
+
+static CvmValue ctx_m_exit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "__exit__() missing self");
+        return CVM_UNBOUND;
+    }
+    CvmValue kc = make_cstr(vm, "close");
+    CvmValue close_fn = cvm_getattr(vm, args[0], kc);
+    cvm_decref(vm, kc);
+    if (close_fn == CVM_UNBOUND) {
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        return CVM_NONE;
+    }
+    CvmValue r = cvm_call_value(vm, close_fn, NULL, 0, NULL);
+    cvm_decref(vm, close_fn);
+    if (r == CVM_UNBOUND) return CVM_UNBOUND;
+    cvm_decref(vm, r);
+    return CVM_NONE;
+}
+
+static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool raw) {
     if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_GO_PROXY) {
         return cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(obj), name);
     }
@@ -1919,6 +2009,14 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
             if (cvm_dict_get_str(m->dict, name, &v)) {
                 cvm_incref(v);
                 return v;
+            }
+            /* Lazy __spec__/__loader__/__cached__ construction. */
+            if (val_eq_cstr(name, "__spec__") || val_eq_cstr(name, "__loader__") ||
+                val_eq_cstr(name, "__cached__")) {
+                if (cvm_module_make_spec(vm, m) && cvm_dict_get_str(m->dict, name, &v)) {
+                    cvm_incref(v);
+                    return v;
+                }
             }
             /* PEP 562: module-level __getattr__(name) */
             if (!val_eq_cstr(name, "__getattr__")) {
@@ -2252,6 +2350,9 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                 val_eq_cstr(name, "__closure__") || val_eq_cstr(name, "__dict__")) {
                 return cvm_getattr(vm, bm->func, name);
             }
+            /* Remaining attributes forward to the underlying function
+             * (CPython method_getattro semantics). */
+            return cvm_getattr(vm, bm->func, name);
         }
 
         if (h->kind == CVM_OBJ_CELL) {
@@ -2547,8 +2648,9 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                 }
             }
 
-            /* Custom __getattribute__ (skip object.__getattribute__ to avoid recursion) */
-            if ((tp->tp_flags & CVM_TPFLAG_DEFAULT_GETATTR) == 0) {
+            /* Custom __getattribute__ (skip object.__getattribute__ to avoid recursion);
+             * raw mode (object.__getattribute__ explicit call) bypasses it. */
+            if (!raw && (tp->tp_flags & CVM_TPFLAG_DEFAULT_GETATTR) == 0) {
                 CvmValue ga = lookup_mro_cstr(vm, tp, "__getattribute__");
                 if (ga != CVM_UNBOUND &&
                     !(cvm_is_obj(ga) && cvm_as_obj(ga)->kind == CVM_OBJ_METHOD_DESCR &&
@@ -2633,6 +2735,28 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                 cvm_clear_exception(vm);
             }
 
+            /* 3c. Context-manager protocol for Go-proxy subclass instances:
+             * return the Python instance itself (io.IOBase semantics),
+             * ahead of mirrored-counterpart delegation. */
+            if ((val_eq_cstr(name, "__enter__") || val_eq_cstr(name, "__exit__")) &&
+                tp->bases != NULL) {
+                bool has_proxy_base = false;
+                for (uint16_t i = 0; i < tp->bases->hdr.aux; i++) {
+                    CvmValue bv = tp->bases->items[i];
+                    if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_GO_PROXY) {
+                        has_proxy_base = true;
+                        break;
+                    }
+                }
+                if (has_proxy_base) {
+                    CvmNativeFn ctxfn = val_eq_cstr(name, "__enter__") ? ctx_m_enter : ctx_m_exit;
+                    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, ctxfn, name);
+                    CvmBoundMethod *bm = cvm_bound_method_new(vm, cvm_from_obj(bf), obj);
+                    cvm_decref(vm, cvm_from_obj(bf));
+                    return cvm_from_obj(bm);
+                }
+            }
+
             /* 3b. Mirrored Go base-class counterpart (base_val) */
             if (inst->base_val != CVM_UNBOUND && cvm_is_obj(inst->base_val) &&
                 cvm_as_obj(inst->base_val)->kind == CVM_OBJ_GO_PROXY) {
@@ -2640,6 +2764,62 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
                 if (pv != CVM_UNBOUND) return pv;
                 if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") != 0) return CVM_UNBOUND;
                 cvm_clear_exception(vm);
+            }
+
+            /* 3b2. Go-proxy base type attributes (methods/properties/plain
+             * class attrs) when mirrored-counterpart lookup missed. */
+            if (tp->bases != NULL) {
+                for (uint16_t i = 0; i < tp->bases->hdr.aux; i++) {
+                    CvmValue bv = tp->bases->items[i];
+                    if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_GO_PROXY) continue;
+                    CvmValue pv = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(bv), name);
+                    if (pv == CVM_UNBOUND) {
+                        if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") != 0) return CVM_UNBOUND;
+                        cvm_clear_exception(vm);
+                        continue;
+                    }
+                    /* Property? Evaluate via __get__(obj, type). */
+                    bool is_prop = false;
+                    {
+                        CvmValue kc = make_cstr(vm, "__class__");
+                        CvmValue pcls = cvm_getattr(vm, pv, kc);
+                        cvm_decref(vm, kc);
+                        if (pcls != CVM_UNBOUND) {
+                            CvmValue kn = make_cstr(vm, "__name__");
+                            CvmValue pn = cvm_getattr(vm, pcls, kn);
+                            cvm_decref(vm, kn);
+                            if (pn != CVM_UNBOUND) {
+                                is_prop = val_eq_cstr(pn, "property");
+                                cvm_decref(vm, pn);
+                            } else if (vm->exc_pending) {
+                                cvm_clear_exception(vm);
+                            }
+                            cvm_decref(vm, pcls);
+                        } else if (vm->exc_pending) {
+                            cvm_clear_exception(vm);
+                        }
+                    }
+                    if (is_prop) {
+                        CvmValue kg = make_cstr(vm, "__get__");
+                        CvmValue getfn = cvm_getattr(vm, pv, kg);
+                        cvm_decref(vm, kg);
+                        cvm_decref(vm, pv);
+                        if (getfn == CVM_UNBOUND) return CVM_UNBOUND;
+                        CvmValue gargs[2] = { obj, cvm_from_obj(tp) };
+                        CvmValue r = cvm_call_value(vm, getfn, gargs, 2, NULL);
+                        cvm_decref(vm, getfn);
+                        return r;
+                    }
+                    if (!cvm_is_obj(pv) || cvm_as_obj(pv)->kind != CVM_OBJ_GO_PROXY) {
+                        /* Plain class attribute value (e.g. IOBase.closed). */
+                        return pv;
+                    }
+                    {
+                        CvmBoundMethod *bm = cvm_bound_method_new(vm, pv, obj);
+                        cvm_decref(vm, pv);
+                        return cvm_from_obj(bm);
+                    }
+                }
             }
 
             /* 4. Custom __getattr__ fallback */
@@ -2697,6 +2877,16 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
         cvm_set_exception(vm, "AttributeError", "object has no such attribute");
     }
     return CVM_UNBOUND;
+}
+
+CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
+    return cvm_getattr_impl(vm, obj, name, false);
+}
+
+/* Raw attribute lookup bypassing a Python-level __getattribute__ override
+ * (CPython object.__getattribute__ semantics). */
+CvmValue cvm_getattr_raw(CvmVM *vm, CvmValue obj, CvmValue name) {
+    return cvm_getattr_impl(vm, obj, name, true);
 }
 
 bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
@@ -3971,6 +4161,24 @@ static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, Cvm
                     return ok;
                 }
             }
+            /* Slow path only (fast type/MRO check missed): honor a spoofed
+             * __class__ attribute (proxy/mock objects), per CPython. */
+            if (!vm->exc_pending && cvm_is_obj(obj)) {
+                CvmValue kc = make_cstr(vm, "__class__");
+                CvmValue cv = cvm_getattr(vm, obj, kc);
+                cvm_decref(vm, kc);
+                if (cv == CVM_UNBOUND) {
+                    if (vm->exc_pending) cvm_clear_exception(vm);
+                } else {
+                    bool ok = false;
+                    if (cvm_is_obj(cv) && cvm_as_obj(cv)->kind == CVM_OBJ_TYPE &&
+                        (CvmType *)cvm_as_obj(cv) != obj_type) {
+                        ok = cvm_type_is_subclass((const CvmType *)cvm_as_obj(cv), target);
+                    }
+                    cvm_decref(vm, cv);
+                    if (ok) return true;
+                }
+            }
             return false;
         }
     }
@@ -4009,10 +4217,16 @@ static CvmValue builtin_issubclass(CvmVM *vm, const CvmValue *args, uint32_t arg
                 cvm_decref(vm, r);
                 return cvm_from_bool(truth);
             }
-            return CVM_FALSE;
+            {
+                int pr = cvm_proxy_issubclass(vm, args[0], args[1]);
+                if (pr < 0) return CVM_UNBOUND;
+                return cvm_from_bool(pr != 0);
+            }
         }
         if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_GO_PROXY) {
-            return cvm_from_bool(args[0] == args[1]);
+            int pr = cvm_proxy_issubclass(vm, args[0], args[1]);
+            if (pr < 0) return CVM_UNBOUND;
+            return cvm_from_bool(pr != 0);
         }
         if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
             CvmTuple *tup = (CvmTuple *)cvm_as_obj(args[1]);
@@ -5986,7 +6200,7 @@ static CvmValue object_m_getattribute(CvmVM *vm, const CvmValue *args, uint32_t 
         cvm_set_exception(vm, "TypeError", "object.__getattribute__ expected 1 argument");
         return CVM_UNBOUND;
     }
-    return cvm_getattr(vm, args[0], args[1]);
+    return cvm_getattr_raw(vm, args[0], args[1]);
 }
 
 static CvmValue object_m_subclasshook(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -6349,6 +6563,7 @@ void cvm_types_init(CvmVM *vm) {
     vm->type_os_error             = make_builtin_type(vm, "OSError", vm->type_exception, exc_flags);
     vm->type_generator_exit       = make_builtin_type(vm, "GeneratorExit", vm->type_base_exception, exc_flags);
     vm->type_traceback            = make_builtin_type(vm, "traceback", vm->type_object, 0);
+    vm->type_code                 = make_builtin_type(vm, "code", vm->type_object, 0);
     vm->type_import_error         = make_builtin_type(vm, "ImportError", vm->type_exception, exc_flags);
     vm->type_module_not_found_error = make_builtin_type(vm, "ModuleNotFoundError", vm->type_import_error, exc_flags);
     vm->type_syntax_error         = make_builtin_type(vm, "SyntaxError", vm->type_exception, exc_flags);
@@ -6684,6 +6899,7 @@ void cvm_types_init(CvmVM *vm) {
     register_builtin_type(vm, "property", vm->type_property);
     register_builtin_fn(vm, "super", builtin_super);
     register_builtin_fn(vm, "isinstance", builtin_isinstance);
+    vm->builtin_isinstance_fn = builtin_isinstance;
     register_builtin_fn(vm, "issubclass", builtin_issubclass);
     register_builtin_fn(vm, "getattr", builtin_getattr);
     vm->builtin_getattr_fn = builtin_getattr;
@@ -6750,6 +6966,7 @@ void cvm_types_destroy(CvmVM *vm) {
     RELEASE_TYPE_SLOT(vm, type_bytearray);
     RELEASE_TYPE_SLOT(vm, type_bytes);
     RELEASE_TYPE_SLOT(vm, type_traceback);
+    RELEASE_TYPE_SLOT(vm, type_code);
     RELEASE_TYPE_SLOT(vm, type_generator_exit);
     RELEASE_TYPE_SLOT(vm, type_os_error);
     RELEASE_TYPE_SLOT(vm, type_assertion_error);
@@ -6874,7 +7091,7 @@ void cvm_immortalize_vm_singletons(CvmVM *vm) {
         vm->type_type_error, vm->type_value_error, vm->type_name_error,
         vm->type_unbound_local_error, vm->type_stop_iteration, vm->type_runtime_error,
         vm->type_recursion_error, vm->type_not_implemented_error, vm->type_assertion_error,
-        vm->type_os_error, vm->type_generator_exit, vm->type_traceback,
+        vm->type_os_error, vm->type_generator_exit, vm->type_traceback, vm->type_code,
         vm->type_import_error, vm->type_module_not_found_error, vm->type_syntax_error,
         vm->type_system_exit, vm->type_keyboard_interrupt, vm->type_eof_error,
         vm->type_memory_error, vm->type_unicode_error, vm->type_unicode_decode_error,

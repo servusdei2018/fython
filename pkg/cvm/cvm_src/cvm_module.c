@@ -47,6 +47,17 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
         /* 1. Fast path: exact match in vm->modules (0 CGO crossings). */
         CvmValue cached = CVM_UNBOUND;
         if (cvm_dict_get(vm->modules, name, &cached)) {
+            if (cached == CVM_NONE) {
+                char nbuf[160];
+                const char *pre = "import of ";
+                const char *post = " halted; None in sys.modules";
+                uint32_t nl = l < 96U ? l : 96U;
+                memcpy(nbuf, pre, 10);
+                memcpy(nbuf + 10, p, nl);
+                memcpy(nbuf + 10 + nl, post, strlen(post) + 1);
+                cvm_set_exception(vm, "ModuleNotFoundError", nbuf);
+                return CVM_UNBOUND;
+            }
             if (return_leaf) {
                 cvm_incref(cached);
                 return cached;
@@ -92,6 +103,122 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
     }
 
     return cvm_import_name(vm, name);
+}
+
+/* Lazily construct __spec__/__loader__/__cached__ for a module on first
+ * access (importlib.resources, packaging lazy globs). Uses the already
+ * loaded importlib.machinery classes; fails soft (returns false) when
+ * machinery is unavailable or the module has no __file__. */
+bool cvm_module_make_spec(CvmVM *vm, CvmModule *m) {
+    CvmValue mach = CVM_UNBOUND;
+    {
+        CvmValue k = cvm_string_new(vm, "importlib.machinery", 19);
+        bool ok = cvm_dict_get(vm->modules, k, &mach);
+        if (!ok) {
+            mach = cvm_import_name_ex(vm, k, 0, true, NULL);
+            if (vm->exc_pending) cvm_clear_exception(vm);
+        }
+        cvm_decref(vm, k);
+        if (mach == CVM_UNBOUND) return false;
+    }
+    if (!cvm_is_obj(mach) || cvm_as_obj(mach)->kind != CVM_OBJ_MODULE) {
+        cvm_decref(vm, mach);
+        return false;
+    }
+    bool made = false;
+    CvmValue filev = CVM_UNBOUND;
+    bool has_file = false;
+    bool is_pkg = false;
+    {
+        CvmValue kf = cvm_string_new(vm, "__file__", 8);
+        has_file = cvm_dict_get(m->dict, kf, &filev);
+        cvm_decref(vm, kf);
+        CvmValue kp2 = cvm_string_new(vm, "__path__", 8);
+        CvmValue pv = CVM_UNBOUND;
+        if (cvm_dict_get(m->dict, kp2, &pv)) {
+            is_pkg = true;
+            cvm_decref(vm, pv);
+        }
+        cvm_decref(vm, kp2);
+    }
+    CvmValue loader = CVM_UNBOUND;
+    CvmValue spec = CVM_UNBOUND;
+    if (has_file) {
+        CvmValue k_sfl = cvm_string_new(vm, "SourceFileLoader", 16);
+        CvmValue sfl = cvm_getattr(vm, mach, k_sfl);
+        cvm_decref(vm, k_sfl);
+        if (sfl != CVM_UNBOUND) {
+            CvmValue largs[2] = { m->name, filev };
+            loader = cvm_call_value(vm, sfl, largs, 2, NULL);
+            cvm_decref(vm, sfl);
+        }
+        if (loader != CVM_UNBOUND) {
+            CvmValue k_ms = cvm_string_new(vm, "ModuleSpec", 10);
+            CvmValue ms = cvm_getattr(vm, mach, k_ms);
+            cvm_decref(vm, k_ms);
+            if (ms != CVM_UNBOUND) {
+                CvmDict *kw = cvm_dict_new(vm, 4);
+                CvmValue ko = cvm_string_new(vm, "origin", 6);
+                cvm_dict_set(vm, kw, ko, filev);
+                cvm_decref(vm, ko);
+                CvmValue kp = cvm_string_new(vm, "is_package", 10);
+                cvm_dict_set(vm, kw, kp, is_pkg ? CVM_TRUE : CVM_FALSE);
+                cvm_decref(vm, kp);
+                CvmValue sargs[2] = { m->name, loader };
+                spec = cvm_call_value(vm, ms, sargs, 2, kw);
+                cvm_decref(vm, cvm_from_obj(kw));
+                cvm_decref(vm, ms);
+            }
+        }
+    }
+    if (spec != CVM_UNBOUND) {
+        if (is_pkg) {
+            char ftmp[8];
+            const char *fp = NULL;
+            uint32_t fl = 0;
+            CvmValue dirv = CVM_UNBOUND;
+            if (cvm_str_view(filev, ftmp, &fp, &fl)) {
+                const char *slash = NULL;
+                for (uint32_t i = 0; i < fl; i++) {
+                    if (fp[i] == '/') slash = fp + i;
+                }
+                if (slash != NULL) {
+                    dirv = cvm_string_new(vm, fp, (uint32_t)(slash - fp));
+                    if (dirv != CVM_UNBOUND && slash == fp) {
+                        cvm_decref(vm, dirv);
+                        dirv = cvm_string_new(vm, "/", 1);
+                    }
+                }
+                if (dirv == CVM_UNBOUND) dirv = cvm_string_new(vm, ".", 1);
+            }
+            if (dirv != CVM_UNBOUND) {
+                CvmList *locs = cvm_list_new(vm, 1);
+                cvm_list_append(vm, locs, dirv);
+                cvm_decref(vm, dirv);
+                CvmValue ka = cvm_string_new(vm, "submodule_search_locations", 24);
+                cvm_setattr(vm, spec, ka, cvm_from_obj(locs));
+                cvm_decref(vm, ka);
+                cvm_decref(vm, cvm_from_obj(locs));
+                if (vm->exc_pending) cvm_clear_exception(vm);
+            }
+        }
+        CvmValue ks = cvm_string_new(vm, "__spec__", 8);
+        cvm_dict_set(vm, m->dict, ks, spec);
+        cvm_decref(vm, ks);
+        CvmValue kl = cvm_string_new(vm, "__loader__", 10);
+        cvm_dict_set(vm, m->dict, kl, loader);
+        cvm_decref(vm, kl);
+        CvmValue kc = cvm_string_new(vm, "__cached__", 10);
+        cvm_dict_set(vm, m->dict, kc, filev);
+        cvm_decref(vm, kc);
+        made = true;
+    }
+    if (spec != CVM_UNBOUND) cvm_decref(vm, spec);
+    if (loader != CVM_UNBOUND) cvm_decref(vm, loader);
+    if (has_file) cvm_decref(vm, filev);
+    cvm_decref(vm, mach);
+    if (vm->exc_pending) cvm_clear_exception(vm);
+    return made;
 }
 
 CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *globals) {

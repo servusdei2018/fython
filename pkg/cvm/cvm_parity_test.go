@@ -685,6 +685,99 @@ except ValueError as e2:
 `)
 }
 
+// TestStep15BExceptionOwnership covers exception-context ownership across
+// frame exits without per-call snapshots: return-from-except, nested calls
+// inside except blocks, generator yield/yield-from inside except (detach
+// on suspend, reattach on resume at a possibly different depth), close of
+// a generator suspended in except, and repeated frame-slot reuse after
+// unwinding.
+func TestStep15BExceptionOwnership(t *testing.T) {
+	runParityCase(t, `
+def ret_in_except():
+    try:
+        raise ValueError("in")
+    except ValueError:
+        return "ret"
+print(ret_in_except())
+try:
+    raise KeyError("after")
+except KeyError as e:
+    print("ctx:", e.__context__)
+def inner():
+    try:
+        raise TypeError("t")
+    except TypeError:
+        raise RuntimeError("r")
+try:
+    raise ValueError("outer")
+except ValueError:
+    try:
+        inner()
+    except RuntimeError as e:
+        print(type(e).__name__, type(e.__context__).__name__ if e.__context__ else None)
+    try:
+        raise
+    except ValueError:
+        print("bare ValueError")
+def gen():
+    try:
+        raise ValueError("g")
+    except ValueError:
+        yield 1
+        try:
+            raise
+        except ValueError:
+            yield 2
+        yield 3
+g = gen()
+print(next(g))
+def plain():
+    try:
+        raise KeyError("p")
+    except KeyError:
+        return "plain-ok"
+print(plain())
+print(next(g))
+print(next(g))
+try:
+    next(g)
+except StopIteration:
+    print("done")
+def sub():
+    try:
+        raise ValueError("s")
+    except ValueError:
+        yield 10
+        yield 11
+def outer():
+    try:
+        raise KeyError("o")
+    except KeyError:
+        yield from sub()
+        yield 12
+o = outer()
+print(next(o))
+o.close()
+print("closed")
+def boom(n):
+    try:
+        raise ValueError(str(n))
+    except ValueError:
+        if n == 0:
+            raise RuntimeError("deep")
+        return boom(n - 1)
+for i in range(3):
+    try:
+        boom(2)
+    except RuntimeError as e:
+        print("caught", e.__context__ is not None)
+try:
+    raise IndexError("z")
+except IndexError as e:
+    print("final ctx", e.__context__)
+`)
+}
+
 // TestStep15Complex covers the native complex type: construction (incl.
 // string form), repr, arithmetic, real/imag, conjugate, abs, bool, eq.
 func TestStep15Complex(t *testing.T) {
@@ -718,5 +811,389 @@ class M(types.SimpleNamespace):
 mm = M(module="foo", attr="bar")
 print(",".join(k + "=" + str(v) for k, v in sorted(vars(mm).items())), mm.module, mm.attr)
 print(isinstance(ns, types.SimpleNamespace))
+`)
+}
+
+// TestStep16ProxyExceptions covers Go-host proxy exception types
+// (struct.error): except matching in both directions, raising the proxy
+// class and instances, and generator throw with a proxy exception.
+func TestStep16ProxyExceptions(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import struct
+try:
+    struct.pack("b", 1000)
+    print("no-raise")
+except struct.error:
+    print("caught-struct")
+try:
+    try:
+        struct.pack("b", 1000)
+    except Exception as e:
+        print("isinstance-struct", isinstance(e, struct.error), isinstance(e, Exception))
+except BaseException:
+    print("outer")
+try:
+    raise struct.error
+except struct.error:
+    print("raise-class-caught")
+def gen():
+    try:
+        yield 1
+    except struct.error:
+        yield 2
+g = gen()
+next(g)
+print("gen-throw", g.throw(struct.error("x")))
+print("issubclass", issubclass(struct.error, BaseException))
+`)
+}
+
+// TestStep16IsinstanceClassSpoof covers the slow-path __class__ fallback
+// in isinstance for proxy-style objects.
+func TestStep16IsinstanceClassSpoof(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Spoof:
+    @property
+    def __class__(self):
+        return int
+s = Spoof()
+print(isinstance(s, int), isinstance(s, str), isinstance(s, Spoof))
+print(isinstance(42, int), isinstance("x", str))
+`)
+}
+
+// TestStep16FrameLocals covers locals()/vars()/dir() materialization in
+// function, method, class-body, and module scopes.
+func TestStep16FrameLocals(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def f(self, x=1):
+    y = 2
+    a = sorted(locals().keys())
+    b = sorted(vars().keys())
+    print(a)
+    print(b)
+f(object())
+class C:
+    a = 1
+    here = sorted(locals().keys())
+print("a" in C.here, "here" in C.here)
+mod_locals = locals()
+print("f" in mod_locals, "C" in mod_locals)
+def g():
+    z = 9
+    print("z" in dir(), "g" in dir())
+g()
+`)
+}
+
+// TestStep16DictMissingBound covers __missing__ dispatch through bound
+// dict.__getitem__ (subscript, direct call, map) and defaultdict.
+func TestStep16DictMissingBound(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class D(dict):
+    def __missing__(self, k):
+        v = k * 10
+        self[k] = v
+        return v
+d = D()
+print(d[3], d.__getitem__(4), list(map(d.__getitem__, [5, 6])), d.get(99, -1))
+from collections import defaultdict
+dd = defaultdict(int)
+print(dd.__getitem__("x"), dd["y"])
+`)
+}
+
+// TestStep16IntFloatConversion covers int(float) overflow semantics:
+// inf/nan errors and exact big-float conversion.
+func TestStep16IntFloatConversion(t *testing.T) {
+	runParityCaseNoLeak(t, `
+for expr in ("float('inf')", "float('-inf')", "float('nan')"):
+    try:
+        int(eval(expr))
+        print(expr, "no-raise")
+    except BaseException as e:
+        print(expr, type(e).__name__)
+print(int(1e30))
+print(int(-1e30))
+print(int(3.99), int(-3.99))
+`)
+}
+
+// TestStep16FormatMap covers str.format_map against dicts and
+// defaultdicts (missing-key __missing__ participation).
+func TestStep16FormatMap(t *testing.T) {
+	runParityCaseNoLeak(t, `
+print("{a} and {b[x]}".format_map({"a": 1, "b": {"x": 2}}))
+import types as _types
+print("{b.x}".format_map({"b": _types.SimpleNamespace(x=3)}))
+try:
+    "{missing}".format_map({})
+except KeyError:
+    print("key-error")
+from collections import defaultdict
+print("{k}".format_map(defaultdict(lambda: "DEF")))
+print("{{literal}}".format_map({}))
+`)
+}
+
+// TestStep16UnaryNotDunderBool covers `not` dispatching __bool__/__len__
+// (including exceptions raised by __bool__).
+func TestStep16UnaryNotDunderBool(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class F:
+    def __bool__(self):
+        return False
+class Z:
+    def __len__(self):
+        return 0
+class Boom:
+    def __bool__(self):
+        raise ValueError("boom")
+print(not F(), not Z(), not not F())
+try:
+    not Boom()
+    print("no-raise")
+except ValueError:
+    print("boom-caught")
+`)
+}
+
+// TestStep17GenReturnChannel covers the zero-StopIteration return
+// channel: yield-from delegation values, direct send()/next()
+// StopIteration.value, throw-into-subgenerator returns, and coroutine
+// await results.
+func TestStep17GenReturnChannel(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def sub():
+    yield 1
+    yield 2
+    return 99
+def outer():
+    r = yield from sub()
+    yield r
+    return r + 1
+o = outer()
+print(next(o), next(o), next(o))
+try:
+    next(o)
+except StopIteration:
+    print("stop")
+g = sub()
+print(next(g))
+try:
+    g.send(5)
+    print(next(g))
+except StopIteration:
+    print("send-stop")
+def sub2():
+    try:
+        yield 10
+    except ValueError:
+        return 55
+    return 66
+def outer2():
+    r = yield from sub2()
+    yield r
+code = None
+o2 = outer2()
+print(next(o2))
+print("throw-yield", o2.throw(ValueError))
+try:
+    next(o2)
+except StopIteration as e:
+    print("throw-stop", e.value)
+async def coro():
+    return 123
+c = coro()
+try:
+    c.send(None)
+except StopIteration as e:
+    print("coro-stop", e.value)
+import asyncio
+async def main():
+    print("awaited", await coro())
+asyncio.run(main())
+`)
+}
+
+// TestStep17QuickenedBuiltins covers the CALL_LEN / CALL_ISINSTANCE
+// quickened handlers and the type(x) fast limb: plain-container lens,
+// ASCII/non-ASCII strings, exact-type isinstance, ABCMeta dispatch
+// falling back cold, and shadowed builtin globals dequickening.
+func TestStep17QuickenedBuiltins(t *testing.T) {
+	runParityCaseNoLeak(t, `
+print(len([1, 2, 3]), len((1, 2)), len({"a": 1}), len({1, 2}), len(b"abc"), len("héllo"), len("abcd"))
+print(len("héllo") == 5, len("") == 0)
+for _ in range(3):
+    print(len([0] * 4), isinstance(1, int), isinstance("s", str), isinstance(1, str))
+class Sub(int):
+    pass
+print(isinstance(Sub(1), int), isinstance(Sub(1), Sub))
+print(type(1) is int, type("s") is str, type([1]) is list, type(None) is type(None))
+try:
+    type()
+except TypeError:
+    print("type0")
+from abc import ABC, abstractmethod
+class Shape(ABC):
+    @abstractmethod
+    def area(self):
+        pass
+class Square(Shape):
+    def area(self):
+        return 1
+print(isinstance(Square(), Shape), isinstance(1, Shape))
+print(isinstance(1, (str, int)), isinstance(1.5, (str, int)))
+real_len = len
+try:
+    print(len({"x": 1}))
+finally:
+    len = lambda v: 999
+print(len([1, 2]))
+len = real_len
+print(len([1, 2]))
+`)
+}
+
+// TestStep16BoundMethodAttrs covers attribute forwarding from bound
+// methods to the underlying function.
+func TestStep16BoundMethodAttrs(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Svc:
+    def method(self):
+        return 7
+Svc.method.custom = 99
+s = Svc()
+print(s.method.custom, s.method.__name__, s.method())
+def f():
+    return 1
+f.jinja_pass_arg = "CTX"
+class Holder:
+    pass
+h = Holder()
+h.cb = f
+print(h.cb.jinja_pass_arg, h.cb())
+`)
+}
+
+// TestStep16WeakrefKeys covers weakref hash/equality delegation to the
+// referent (dict/tuple key stability across distinct weakref objects).
+func TestStep16WeakrefKeys(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import weakref
+class Obj:
+    pass
+o = Obj()
+w1 = weakref.ref(o)
+w2 = weakref.ref(o)
+print(w1 == w2, hash(w1) == hash(w2) == hash(o))
+print({(w1, "a"): 1}[(w2, "a")])
+print((w1, "a") == (w2, "a"))
+class EqObj:
+    def __hash__(self):
+        return 42
+    def __eq__(self, other):
+        return isinstance(other, EqObj)
+e = EqObj()
+print({(weakref.ref(e), "x"): 7}[(weakref.ref(e), "x")])
+`)
+}
+
+// TestStep16TextIOSeek covers TextIOWrapper seek/tell/truncate/seekable
+// delegation to the binary buffer, including Python subclasses.
+func TestStep16TextIOSeek(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io, tempfile
+f = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+f.write("hello")
+print(f.tell(), f.seekable())
+f.seek(0)
+print(f.read())
+f.truncate(2)
+f.seek(0)
+print(repr(f.read()))
+class MyText(io.TextIOWrapper):
+    pass
+g = MyText(io.BytesIO(), encoding="utf-8", write_through=True)
+g.write("data")
+g.seek(0)
+print(g.read())
+raw = tempfile.TemporaryFile(buffering=0)
+enc = io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="", write_through=True)
+enc.write("payload")
+enc.seek(0)
+print(enc.read())
+print(len(enc.readlines()))
+`)
+}
+
+// TestStep16ModuleSpec covers __spec__/__loader__ population on
+// pure-Python modules loaded from disk.
+func TestStep16ModuleSpec(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import os, sys
+path = "/tmp/fython_cvm_spec_src.py"
+with open(path, "w") as fh:
+    fh.write("VALUE = 42\n")
+sys.path.insert(0, "/tmp")
+import fython_cvm_spec_src as mod
+print(mod.VALUE)
+print(mod.__spec__ is not None, mod.__spec__.name == "fython_cvm_spec_src")
+print(mod.__spec__.origin == path)
+print(mod.__loader__ is not None, len(mod.__loader__.get_data(path)) > 0)
+print(mod.__spec__.submodule_search_locations)
+os.unlink(path)
+`)
+}
+
+// TestStep16SysModulesNone covers the halted-import error when
+// sys.modules[name] is None.
+func TestStep16SysModulesNone(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sys
+sys.modules["definitely_missing_mod_xyz"] = None
+try:
+    import definitely_missing_mod_xyz
+    print("no-raise")
+except ModuleNotFoundError:
+    print("halted")
+del sys.modules["definitely_missing_mod_xyz"]
+`)
+}
+
+// TestStep16UnicodeIdentifiers covers str.isidentifier and the sre \w
+// category on astral and Mongolian/letterlike codepoints.
+func TestStep16UnicodeIdentifiers(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re
+cases = ["foo", "föö", "き", "_", "1a", "a-", "🐍a", "a🐍", "·", "a·", "ª", "℘", "℮", "᠅", "᠆", "‛", "a‛", "\u1885", "\u1886", "a\u1885"]
+for s in cases:
+    print(repr(s), s.isidentifier(), re.match(r"[^\W\d]\w*", s) is not None)
+print(bool(re.match(r"\w", "🐍")), bool(re.match(r"\w", "·")), bool(re.match(r"\w", "℘")))
+`)
+}
+
+// TestStep16MiscColdPaths covers math.isclose intercept,
+// object.__getattribute__ raw semantics, struct_time slicing, and the
+// native code type exposed as types.CodeType.
+func TestStep16MiscColdPaths(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import math, time, types
+print(math.isclose(1.0, 1.0), math.isclose(1.0, 1.1), math.isclose(0.0, 0.0, abs_tol=0.1))
+class A:
+    def __getattribute__(self, name):
+        if name == "x":
+            return object.__getattribute__(self, "_x")
+        return object.__getattribute__(self, name)
+a = A()
+object.__setattr__(a, "_x", 42)
+object.__setattr__(a, "y", 7)
+print(a.x, a.y)
+lt = time.localtime()
+print(len(lt[:6]), lt[0] == lt[:6][0], tuple(lt)[:1] == lt[:1])
+def f():
+    pass
+print(type(f.__code__) is types.CodeType, isinstance(f.__code__, types.CodeType))
+print(isinstance(42, types.CodeType), isinstance(f, types.FunctionType))
 `)
 }

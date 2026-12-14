@@ -17,6 +17,42 @@ static inline CvmValue cvm_val_not_impl(void) { return CVM_NOT_IMPL; }
 static inline CvmValue cvm_val_ellipsis(void) { return CVM_ELLIPSIS; }
 static inline CvmValue cvm_val_unbound(void)  { return CVM_UNBOUND; }
 
+static inline void cvm_slice_parts(CvmValue v, CvmValue *start, CvmValue *stop, CvmValue *step) {
+    const CvmSlice *s = (const CvmSlice *)cvm_as_obj(v);
+    *start = s->start;
+    *stop = s->stop;
+    *step = s->step;
+}
+
+static inline CvmValue cvm_gc_get_objects_builtin(CvmVM *vm, CvmValue name) {
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, cvm_gc_m_get_objects, name);
+    return cvm_from_obj(bf);
+}
+
+/* True when the pending exception is SystemExit with code None/0
+ * (successful interpreter exit, not an error). */
+static inline int cvm_exc_is_system_exit_zero(CvmVM *vm) {
+    if (!vm->exc_pending || vm->exc_val == CVM_UNBOUND || !cvm_is_obj(vm->exc_val)) return 0;
+    const CvmObjHeader *h = cvm_as_obj(vm->exc_val);
+    if (h->kind != CVM_OBJ_EXC) return 0;
+    const CvmException *e = (const CvmException *)h;
+    if (e->exc_type == NULL) return 0;
+    {
+        char tmp[8];
+        const char *p = NULL;
+        uint32_t l = 0;
+        if (!cvm_str_view(e->exc_type->name, tmp, &p, &l)) return 0;
+        if (!(l == 10 && memcmp(p, "SystemExit", 10) == 0)) return 0;
+    }
+    if (e->args == NULL || e->args->hdr.aux == 0) return 1;
+    {
+        CvmValue a = e->args->items[0];
+        int64_t code = -1;
+        if (a == CVM_NONE) return 1;
+        return (cvm_val_as_i64(a, &code) && code == 0) ? 1 : 0;
+    }
+}
+
 static inline int cvm_val_kind_go(CvmValue v) {
     if (cvm_is_smi(v))  return 100;
     if (cvm_is_sstr(v)) return 101;

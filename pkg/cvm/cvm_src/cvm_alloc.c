@@ -263,6 +263,10 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         return;
     }
 
+    /* Snapshot flags before untrack clears GC_TRACKED: the tuple fast
+     * release below must distinguish tracked-at-entry tuples (always
+     * walk items) from born-unlisted immediate-only tuples. */
+    uint8_t entry_flags = h->flags;
     if ((h->flags & CVM_FLAG_GC_TRACKED) != 0) {
         cvm_gc_untrack(vm, h);
     }
@@ -271,6 +275,13 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     if (kind == CVM_OBJ_TUPLE) {
         CvmTuple *t = (CvmTuple *)h;
         uint16_t n = h->aux;
+        /* Untracked tuples with no owned heap items hold immediates only:
+         * the decref loop is provably empty. GC-listed tuples (incl. ones
+         * never finalized) always walk items. */
+        if ((entry_flags & (CVM_FLAG_GC_TRACKED | CVM_FLAG_HAS_OBJ_ITEMS)) == 0) {
+            cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
+            return;
+        }
         for (uint16_t i = 0; i < n; i++) {
             CvmValue item = t->items[i];
             if (cvm_is_obj(item)) {
@@ -912,16 +923,51 @@ CvmTuple *cvm_tuple_new(CvmVM *vm, uint16_t len) {
     return t;
 }
 
+/* Items-aware constructor: computes GC participation once from the final
+ * items (which are never mutated after publication) instead of the
+ * list/unlist churn of cvm_tuple_new + cvm_tuple_finalize_gc.
+ * Steals the item references. */
+CvmTuple *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint16_t len) {
+    size_t total = sizeof(CvmGCHead) + sizeof(CvmTuple) + (size_t)len * sizeof(CvmValue);
+    uint8_t cls = 0;
+    CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
+    gc->gc_next = NULL;
+    gc->gc_prev_gen = 0;
+    CvmTuple *t = (CvmTuple *)cvm_gc_to_obj(gc);
+    bool has_obj = false;
+    bool needs_gc = false;
+    for (uint16_t i = 0; i < len; i++) {
+        CvmValue it = items[i];
+        t->items[i] = it;
+        if (cvm_is_obj(it)) {
+            has_obj = true;
+            if (!cvm_value_is_gc_leaf(it)) needs_gc = true;
+        }
+    }
+    uint8_t flags = 0;
+    if (has_obj) flags |= (uint8_t)CVM_FLAG_HAS_OBJ_ITEMS;
+    cvm_hdr_init(&t->hdr, CVM_OBJ_TUPLE, flags, cls, len);
+    if (needs_gc) {
+        cvm_gc_track(vm, &t->hdr); /* sets GC_TRACKED and links the GC head */
+    }
+    return t;
+}
+
 bool cvm_value_is_gc_leaf(CvmValue v) {
     if (!cvm_is_obj(v)) {
         return true; /* SMI / singleton / inline short string */
     }
     switch ((CvmObjKind)cvm_as_obj(v)->kind) {
     case CVM_OBJ_FLOAT:
+    case CVM_OBJ_INT64:
     case CVM_OBJ_BIGINT:
     case CVM_OBJ_STRING:
     case CVM_OBJ_BYTES:
         return true;
+    case CVM_OBJ_TUPLE:
+        /* A GC-unlisted tuple is acyclic by construction invariant (tuples
+         * are immutable after publication), so it is a GC leaf. */
+        return (cvm_as_obj(v)->flags & CVM_FLAG_GC_TRACKED) == 0;
     default:
         return false;
     }

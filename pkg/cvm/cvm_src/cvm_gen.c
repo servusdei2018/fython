@@ -114,6 +114,8 @@ CvmGenerator *cvm_gen_new(CvmVM *vm, CvmFunc *fn, const CvmValue *bound_locals,
     gen->cells = cells;
     gen->num_cells = num_cells;
     gen->yield_from_sub = CVM_NONE;
+    gen->gen_return_val = CVM_NONE;
+    gen->has_return_val = 0;
     gen->exc_stack_saved = CVM_NONE;
     gen->saved_ip = 0;
     gen->state = CVM_GEN_CREATED;
@@ -147,9 +149,26 @@ void cvm_gen_clear(CvmVM *vm, CvmGenerator *gen) {
     gen->yield_from_sub = CVM_NONE;
     cvm_decref(vm, sub);
 
+    if (gen->has_return_val) {
+        gen->has_return_val = 0;
+        CvmValue rv = gen->gen_return_val;
+        gen->gen_return_val = CVM_NONE;
+        cvm_decref(vm, rv);
+    }
+
     CvmValue es = gen->exc_stack_saved;
     gen->exc_stack_saved = CVM_NONE;
     cvm_decref(vm, es);
+    /* Detached exc entries 1..n-1 still own their refs here; entry 0's
+     * ref was transferred to vm->active_exc at detach and is accounted
+     * by the VM exc_stack/active teardown, so it is not decref'd. */
+    for (uint32_t i = 1; i < gen->saved_exc_len; i++) {
+        cvm_decref(vm, gen->saved_exc_stack[i]);
+    }
+    free(gen->saved_exc_stack);
+    gen->saved_exc_stack = NULL;
+    gen->saved_exc_len = 0;
+    gen->saved_exc_cap = 0;
 
     CvmDict *g = gen->globals;
     gen->globals = NULL;
@@ -169,6 +188,14 @@ void cvm_gen_dealloc(CvmVM *vm, CvmGenerator *gen) {
         gen->code = NULL;
         cvm_decref(vm, cvm_from_obj(co));
     }
+}
+
+bool cvm_gen_take_return(CvmGenerator *gen, CvmValue *out) {
+    if (!gen->has_return_val) return false;
+    gen->has_return_val = 0;
+    *out = gen->gen_return_val; /* transfers the owned reference */
+    gen->gen_return_val = CVM_NONE;
+    return true;
 }
 
 CvmValue cvm_gen_send(CvmVM *vm, CvmGenerator *gen, CvmValue send_val, bool *exhausted) {

@@ -227,6 +227,18 @@ void cvm_set_exception(CvmVM *vm, const char *exc_type, const char *msg) {
     copy_cstr_trunc(vm->exc_msg, sizeof(vm->exc_msg), msg);
 }
 
+/* Set a pending exception from an already-built exception value (owned ref
+ * transferred), used for Go-host proxy exceptions with no native type. */
+void cvm_set_exception_val(CvmVM *vm, CvmValue exc_val, const char *exc_type, const char *msg) {
+    CvmValue old = vm->exc_val;
+    vm->exc_val = CVM_UNBOUND;
+    if (old != CVM_UNBOUND) cvm_decref(vm, old);
+    vm->exc_val = exc_val;
+    vm->exc_pending = true;
+    copy_cstr_trunc(vm->exc_type, sizeof(vm->exc_type), exc_type);
+    copy_cstr_trunc(vm->exc_msg, sizeof(vm->exc_msg), msg);
+}
+
 bool cvm_instance_exc_chain(CvmVM *vm, CvmValue obj, CvmValue active, bool is_cause) {
     if (!cvm_is_obj(obj) || cvm_as_obj(obj)->kind != CVM_OBJ_INSTANCE) return false;
     if (active == CVM_UNBOUND || active == CVM_NONE || active == obj) return false;
@@ -250,7 +262,25 @@ bool cvm_instance_exc_chain(CvmVM *vm, CvmValue obj, CvmValue active, bool is_ca
 void cvm_raise_exc(CvmVM *vm, CvmValue exc_obj) {
     CvmValue obj = exc_obj;
     bool owned = false;
-    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_TYPE) {
+    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_GO_PROXY) {
+        /* Go-host proxy exception class or instance: validate by delegating
+         * the subclass/instance check to the Go host (cold path only). */
+        CvmValue base = cvm_from_obj(vm->type_base_exception);
+        int r = cvm_proxy_issubclass(vm, obj, base);
+        if (r < 0) return;
+        if (r > 0) {
+            obj = cvm_call_value(vm, obj, NULL, 0, NULL);
+            if (obj == CVM_UNBOUND) return;
+            owned = true;
+        } else {
+            r = cvm_proxy_isinstance(vm, obj, base);
+            if (r < 0) return;
+            if (r == 0) {
+                cvm_set_exception(vm, "TypeError", "exceptions must derive from BaseException");
+                return;
+            }
+        }
+    } else if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_TYPE) {
         CvmType *tp = (CvmType *)cvm_as_obj(obj);
         if ((tp->tp_flags & CVM_TPFLAG_IS_EXC) == 0 &&
             !cvm_type_is_subclass(tp, vm->type_base_exception)) {
@@ -336,6 +366,20 @@ bool cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target) {
     if (CVM_UNLIKELY(exc_tp == NULL)) return false;
     if (CVM_LIKELY(cvm_is_obj(target))) {
         CvmObjHeader *th = cvm_as_obj(target);
+        /* Go-host proxy exceptions / targets: delegate to the Go host.
+         * Gated strictly on CVM_OBJ_GO_PROXY so native exceptions pay
+         * zero overhead (tuple targets fall through to the loop below,
+         * which recurses per element). */
+        if (th->kind != CVM_OBJ_TUPLE &&
+            ((cvm_is_obj(exc_val) && cvm_as_obj(exc_val)->kind == CVM_OBJ_GO_PROXY) ||
+             th->kind == CVM_OBJ_GO_PROXY)) {
+            int r = cvm_proxy_isinstance(vm, exc_val, target);
+            if (r < 0) {
+                cvm_clear_exception(vm);
+                return false;
+            }
+            return r != 0;
+        }
         if (th->kind == CVM_OBJ_TYPE) {
             const CvmType *ttp = (const CvmType *)th;
             return (exc_tp == ttp) || cvm_type_is_subclass(exc_tp, ttp);
@@ -364,50 +408,138 @@ bool cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target) {
     return false;
 }
 
-void cvm_exc_push_info(CvmVM *vm, CvmValue exc_val) {
+static void cvm_exc_stack_push_raw(CvmVM *vm, CvmValue val, uint32_t owner_fp) {
     if (vm->exc_stack_len == vm->exc_stack_cap) {
         uint32_t new_cap = (vm->exc_stack_cap == 0) ? 16U : (vm->exc_stack_cap * 2U);
-        CvmValue *nb = (CvmValue *)realloc(vm->exc_stack, (size_t)new_cap * sizeof(CvmValue));
+        CvmExcStackEntry *nb = (CvmExcStackEntry *)realloc(vm->exc_stack,
+                                                           (size_t)new_cap * sizeof(CvmExcStackEntry));
         if (!nb) abort();
         vm->exc_stack = nb;
         vm->exc_stack_cap = new_cap;
     }
-    /* Move current active_exc onto exc_stack (steals ownership). */
-    vm->exc_stack[vm->exc_stack_len++] = vm->active_exc;
-    cvm_incref(exc_val);
-    vm->active_exc = exc_val;
+    vm->exc_stack[vm->exc_stack_len].val = val;
+    vm->exc_stack[vm->exc_stack_len].owner_fp = owner_fp;
+    vm->exc_stack[vm->exc_stack_len].pad = 0;
+    vm->exc_stack_len++;
+    vm->exc_top_fp = owner_fp;
 }
 
-/* cvm_exc_snapshot_frame is static inline in cvm_val.h (hot call paths). */
+static void cvm_exc_stack_recompute_top(CvmVM *vm) {
+    vm->exc_top_fp = (vm->exc_stack_len > 0)
+        ? vm->exc_stack[vm->exc_stack_len - 1].owner_fp : 0;
+}
 
-/* Restore exc_stack/active_exc to the frame-entry snapshot. Used when a
- * frame is popped by exception unwinding (where POP_EXCEPT never ran for
- * except blocks active in the dying frame) and on cold returns. Truncated
- * stack entries are stolen references owned by the exc_stack slots. */
-void cvm_exc_restore_frame(CvmVM *vm, CvmCallFrame *f) {
-    while (vm->exc_stack_len > f->exc_stack_len) {
-        CvmValue v = vm->exc_stack[--vm->exc_stack_len];
-        if (v != CVM_UNBOUND) cvm_decref(vm, v);
-    }
-    if (vm->active_exc != f->exc_active_saved) {
-        if (vm->active_exc != CVM_UNBOUND) cvm_decref(vm, vm->active_exc);
-        vm->active_exc = f->exc_active_saved; /* transfer snapshot ref */
-    } else if (f->exc_active_saved != CVM_UNBOUND) {
-        cvm_decref(vm, f->exc_active_saved);
-    }
-    f->exc_active_saved = CVM_UNBOUND;
+void cvm_exc_push_info(CvmVM *vm, CvmValue exc_val) {
+    /* Move current active_exc onto exc_stack (steals ownership), tagged
+     * with the executing frame's 1-based fp. */
+    cvm_exc_stack_push_raw(vm, vm->active_exc, vm->fp);
+    cvm_incref(exc_val);
+    vm->active_exc = exc_val;
 }
 
 void cvm_exc_pop_info(CvmVM *vm) {
     CvmValue discarded = vm->active_exc;
     if (vm->exc_stack_len > 0) {
-        vm->active_exc = vm->exc_stack[--vm->exc_stack_len];
+        vm->active_exc = vm->exc_stack[--vm->exc_stack_len].val;
     } else {
         vm->active_exc = CVM_UNBOUND;
     }
+    cvm_exc_stack_recompute_top(vm);
     if (discarded != CVM_UNBOUND) {
         cvm_decref(vm, discarded);
     }
+}
+
+/* Pop every exc_stack entry owned by frame_no or deeper. Each pop_info
+ * decrefs the discarded active and restores the previous one, so after
+ * the loop active_exc is exactly the value live at frame entry -- the
+ * same net effect as the old per-frame snapshot/restore, with no
+ * snapshot incref ever taken. Used on cold return and on unwind past a
+ * frame whose POP_EXCEPT never ran. */
+void cvm_exc_pop_owned(CvmVM *vm, uint32_t frame_no) {
+    while (vm->exc_stack_len > 0 && vm->exc_top_fp >= frame_no) {
+        cvm_exc_pop_info(vm);
+    }
+}
+
+/* Generator suspend (yield): move the top contiguous segment of entries
+ * owned by the yielding frame into generator-owned storage (refs
+ * transferred, no decref) so the resumer runs with a clean stack.
+ * Refcounts: entry refs move slot->storage; storage takes one new incref
+ * on active_exc; vm->active_exc becomes the deepest transferred entry
+ * (its ref moves storage->active, storage keeps no copy). */
+void cvm_gen_exc_detach(CvmVM *vm, CvmGenerator *gen) {
+    uint32_t fp = vm->fp;
+    uint32_t n = 0;
+    while (n < vm->exc_stack_len &&
+           vm->exc_stack[vm->exc_stack_len - 1U - n].owner_fp == fp) {
+        n++;
+    }
+    if (n == 0 && vm->active_exc == CVM_UNBOUND) {
+        /* Common suspend (await/yield outside any except): no exception
+         * state to save; exc_stack_saved stays CVM_NONE so reattach is
+         * a no-op. */
+        gen->saved_exc_len = 0;
+        return;
+    }
+    cvm_incref(vm->active_exc);
+    gen->exc_stack_saved = vm->active_exc;
+    if (n == 0) {
+        gen->saved_exc_len = 0;
+        return;
+    }
+    if (gen->saved_exc_cap < n) {
+        CvmValue *nb = (CvmValue *)realloc(gen->saved_exc_stack, (size_t)n * sizeof(CvmValue));
+        if (!nb) abort();
+        gen->saved_exc_stack = nb;
+        gen->saved_exc_cap = n;
+    }
+    uint32_t base = vm->exc_stack_len - n;
+    for (uint32_t i = 0; i < n; i++) {
+        gen->saved_exc_stack[i] = vm->exc_stack[base + i].val;
+    }
+    gen->saved_exc_len = n;
+    {
+        CvmValue old_active = gen->exc_stack_saved;
+        vm->active_exc = gen->saved_exc_stack[0];
+        /* Storage took its own incref above; the pre-detach active ref
+         * (from push_info) is orphaned by the active_exc replacement. */
+        if (old_active != CVM_UNBOUND && old_active != CVM_NONE &&
+            old_active != gen->saved_exc_stack[0]) {
+            cvm_decref(vm, old_active);
+        }
+    }
+    vm->exc_stack_len = base;
+    cvm_exc_stack_recompute_top(vm);
+}
+
+/* Generator resume: inverse of detach, at the (possibly different) resume
+ * depth. Entry 0 is synthesized from the resumer's current active_exc
+ * (ref transferred into the slot; the stored yield-time entry 0 owns no
+ * ref -- it was transferred to vm->active_exc at detach), entries 1..n-1
+ * and the stored active transfer back. With n == 0 a single synthetic
+ * entry still rebases active_exc so the generator's exit pop_owned
+ * restores the resumer's active. */
+void cvm_gen_exc_reattach(CvmVM *vm, CvmGenerator *gen, uint32_t frame_no) {
+    if (gen->exc_stack_saved == CVM_NONE) {
+        return; /* never detached (fresh or already reattached) */
+    }
+    CvmValue saved_active = gen->exc_stack_saved;
+    gen->exc_stack_saved = CVM_NONE;
+    uint32_t n = gen->saved_exc_len;
+    cvm_exc_stack_push_raw(vm, vm->active_exc, frame_no);
+    if (n > 0) {
+        /* Entry 0's ref was transferred to vm->active_exc at detach, so
+         * the stored copy owns nothing; just drop it (no decref). */
+        for (uint32_t i = 1; i < n; i++) {
+            cvm_exc_stack_push_raw(vm, gen->saved_exc_stack[i], frame_no);
+        }
+    }
+    vm->active_exc = saved_active;
+    free(gen->saved_exc_stack);
+    gen->saved_exc_stack = NULL;
+    gen->saved_exc_len = 0;
+    gen->saved_exc_cap = 0;
 }
 
 void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc) {
@@ -657,7 +789,14 @@ bool cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_
         cvm_set_exception(vm, "TypeError", "expected an exception group");
         return false;
     }
-    if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TYPE) {
+    if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_GO_PROXY) {
+        int r = cvm_proxy_issubclass(vm, cond, cvm_from_obj(vm->type_base_exception));
+        if (r < 0) return false;
+        if (r == 0) {
+            cvm_set_exception(vm, "TypeError", "expected a BaseException subclass");
+            return false;
+        }
+    } else if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TYPE) {
         if (!cvm_type_is_subclass((CvmType *)cvm_as_obj(cond), vm->type_base_exception)) {
             cvm_set_exception(vm, "TypeError", "expected a BaseException subclass");
             return false;
@@ -666,8 +805,15 @@ bool cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(cond);
         for (uint32_t i = 0; i < tup->hdr.aux; i++) {
             CvmValue it = tup->items[i];
-            if (!cvm_is_obj(it) || cvm_as_obj(it)->kind != CVM_OBJ_TYPE ||
-                !cvm_type_is_subclass((CvmType *)cvm_as_obj(it), vm->type_base_exception)) {
+            bool ok_it = false;
+            if (cvm_is_obj(it) && cvm_as_obj(it)->kind == CVM_OBJ_TYPE) {
+                ok_it = cvm_type_is_subclass((CvmType *)cvm_as_obj(it), vm->type_base_exception);
+            } else if (cvm_is_obj(it) && cvm_as_obj(it)->kind == CVM_OBJ_GO_PROXY) {
+                int rr = cvm_proxy_issubclass(vm, it, cvm_from_obj(vm->type_base_exception));
+                if (rr < 0) return false;
+                ok_it = rr != 0;
+            }
+            if (!ok_it) {
                 cvm_set_exception(vm, "TypeError", "expected a tuple of BaseException subclasses");
                 return false;
             }
@@ -1127,13 +1273,6 @@ bool cvm_tier_a_check_attr_miss(CvmVM *vm, CvmCodeObject *co, uint32_t pc,
 }
 
 void cvm_exc_destroy(CvmVM *vm) {
-    for (uint32_t i = 0; i < vm->max_frames; i++) {
-        CvmValue sv = vm->frames[i].exc_active_saved;
-        if (sv != CVM_UNBOUND && sv != 0) {
-            vm->frames[i].exc_active_saved = CVM_UNBOUND;
-            cvm_decref(vm, sv);
-        }
-    }
     cvm_clear_exception(vm);
     if (vm->active_exc != CVM_UNBOUND) {
         CvmValue old = vm->active_exc;
@@ -1142,13 +1281,14 @@ void cvm_exc_destroy(CvmVM *vm) {
     }
     if (vm->exc_stack != NULL) {
         for (uint32_t i = 0; i < vm->exc_stack_len; i++) {
-            if (vm->exc_stack[i] != CVM_UNBOUND) {
-                cvm_decref(vm, vm->exc_stack[i]);
+            if (vm->exc_stack[i].val != CVM_UNBOUND) {
+                cvm_decref(vm, vm->exc_stack[i].val);
             }
         }
         free(vm->exc_stack);
         vm->exc_stack = NULL;
         vm->exc_stack_len = 0;
         vm->exc_stack_cap = 0;
+        vm->exc_top_fp = 0;
     }
 }
