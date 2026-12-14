@@ -1810,6 +1810,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 	if topMod, ok := v.lookupCachedModule(parts[0]); ok {
 		if parentVal != C.cvm_val_unbound() {
 			C.cvm_decref(v.cvm, parentVal)
+			parentVal = C.cvm_val_unbound() // released; keep the deferred decref from firing again
 		}
 		*outMod = topMod
 		return 0

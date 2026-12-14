@@ -392,8 +392,10 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     if (kind == CVM_OBJ_SRE_MATCH) {
         CvmSreMatch *m = (CvmSreMatch *)h;
         free(m->spans);
-        if (cvm_is_obj(m->pattern)) cvm_decref(vm, m->pattern);
-        if (cvm_is_obj(m->string)) cvm_decref(vm, m->string);
+        CvmValue mp = m->pattern; m->pattern = CVM_UNBOUND;
+        CvmValue ms = m->string; m->string = CVM_UNBOUND;
+        if (cvm_is_obj(mp)) cvm_decref(vm, mp);
+        if (cvm_is_obj(ms)) cvm_decref(vm, ms);
         cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
         return;
     }
@@ -417,10 +419,10 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         break;
     case CVM_OBJ_GO_PROXY: {
         CvmGoProxy *gp = (CvmGoProxy *)h;
-        if (gp->cached_name != CVM_UNBOUND) cvm_decref(vm, gp->cached_name);
-        if (gp->cached_result != CVM_UNBOUND) cvm_decref(vm, gp->cached_result);
-        gp->cached_name = CVM_UNBOUND;
-        gp->cached_result = CVM_UNBOUND;
+        CvmValue cn = gp->cached_name; gp->cached_name = CVM_UNBOUND;
+        CvmValue cr = gp->cached_result; gp->cached_result = CVM_UNBOUND;
+        if (cn != CVM_UNBOUND) cvm_decref(vm, cn);
+        if (cr != CVM_UNBOUND) cvm_decref(vm, cr);
         cvm_push_dead_go_handle(vm, gp->handle_id);
         break;
     }
@@ -430,28 +432,42 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         free(p->info_prefix);
         free(p->info_overlap);
         free(p->info_charset);
-        if (p->pattern_str != CVM_UNBOUND) cvm_decref(vm, p->pattern_str);
-        if (p->groupindex != CVM_UNBOUND) cvm_decref(vm, p->groupindex);
-        if (p->indexgroup != CVM_UNBOUND) cvm_decref(vm, p->indexgroup);
+        {
+            CvmValue ps = p->pattern_str; p->pattern_str = CVM_UNBOUND;
+            CvmValue gi = p->groupindex; p->groupindex = CVM_UNBOUND;
+            CvmValue ig = p->indexgroup; p->indexgroup = CVM_UNBOUND;
+            if (ps != CVM_UNBOUND) cvm_decref(vm, ps);
+            if (gi != CVM_UNBOUND) cvm_decref(vm, gi);
+            if (ig != CVM_UNBOUND) cvm_decref(vm, ig);
+        }
         break;
     }
     case CVM_OBJ_SRE_MATCH: {
         CvmSreMatch *m = (CvmSreMatch *)h;
         free(m->spans);
-        if (m->pattern != CVM_UNBOUND) cvm_decref(vm, m->pattern);
-        if (m->string != CVM_UNBOUND) cvm_decref(vm, m->string);
+        {
+            CvmValue mp = m->pattern; m->pattern = CVM_UNBOUND;
+            CvmValue ms = m->string; m->string = CVM_UNBOUND;
+            if (mp != CVM_UNBOUND) cvm_decref(vm, mp);
+            if (ms != CVM_UNBOUND) cvm_decref(vm, ms);
+        }
         break;
     }
     case CVM_OBJ_SRE_SCANNER: {
         CvmSreScanner *s = (CvmSreScanner *)h;
-        if (s->pattern != CVM_UNBOUND) cvm_decref(vm, s->pattern);
-        if (s->string != CVM_UNBOUND) cvm_decref(vm, s->string);
+        CvmValue sp = s->pattern; s->pattern = CVM_UNBOUND;
+        CvmValue ss = s->string; s->string = CVM_UNBOUND;
+        if (sp != CVM_UNBOUND) cvm_decref(vm, sp);
+        if (ss != CVM_UNBOUND) cvm_decref(vm, ss);
         break;
     }
     case CVM_OBJ_JSON_SCANNER: {
         CvmJsonScanner *s = (CvmJsonScanner *)h;
         CvmValue vals[] = { s->context, s->object_hook, s->object_pairs_hook,
                             s->parse_int, s->parse_float, s->parse_constant, s->memo };
+        s->context = CVM_UNBOUND; s->object_hook = CVM_UNBOUND; s->object_pairs_hook = CVM_UNBOUND;
+        s->parse_int = CVM_UNBOUND; s->parse_float = CVM_UNBOUND; s->parse_constant = CVM_UNBOUND;
+        s->memo = CVM_UNBOUND;
         for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
             if (vals[i] != CVM_UNBOUND) cvm_decref(vm, vals[i]);
         }
@@ -460,6 +476,8 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     case CVM_OBJ_JSON_ENCODER: {
         CvmJsonEncoder *e = (CvmJsonEncoder *)h;
         CvmValue vals[] = { e->default_fn, e->encoder_fn, e->indent, e->key_sep, e->item_sep };
+        e->default_fn = CVM_UNBOUND; e->encoder_fn = CVM_UNBOUND; e->indent = CVM_UNBOUND;
+        e->key_sep = CVM_UNBOUND; e->item_sep = CVM_UNBOUND;
         for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
             if (vals[i] != CVM_UNBOUND) cvm_decref(vm, vals[i]);
         }

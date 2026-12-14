@@ -293,6 +293,19 @@ print("ok")
 `)
 }
 
+// TestDottedImportTeardown covers VM destroy after a dotted import: the
+// child module is owned by both sys.modules and the parent package dict,
+// and teardown must settle to zero live objects.
+func TestDottedImportTeardown(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import importlib.machinery
+import json.decoder
+print(importlib.machinery.SourceFileLoader.__name__)
+print(json.decoder.JSONDecoder.__name__)
+print("ok")
+`)
+}
+
 // TestSignatureCodeMetadataParity covers CPython-exact code metadata
 // through the real inspect.py running on CVM objects: canonical
 // co_varnames order, co_argcount including posonly, annotation name

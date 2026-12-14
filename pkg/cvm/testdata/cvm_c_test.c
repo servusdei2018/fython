@@ -1090,7 +1090,9 @@ static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
     CvmDict *d = cvm_dict_new(vm, 0);
     assert((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0);
     uint8_t orig_cls = cvm_hdr_size_cls(&d->hdr);
+#ifndef CVM_ASAN_MALLOC
     assert(orig_cls < CVM_SLAB_NUM_CLASSES);
+#endif
     assert(d->keys == &((CvmSmallDict *)d)->inline_keys);
     assert(d->keys->dk_inline == 1);
 
@@ -1143,7 +1145,9 @@ static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
     assert((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) == 0);
     assert(cvm_hdr_size_cls(&d->hdr) == orig_cls);
     assert(d->keys->dk_inline == 0);
+#ifndef CVM_ASAN_MALLOC
     assert(d->keys->dk_slab_cls < CVM_SLAB_NUM_CLASSES);
+#endif
     assert(cvm_dict_get_str(d, k6, &out) && cvm_as_smi(out) == 606);
 
     /* Grow past 128 slots to exercise signed int16_t compact index reads */
@@ -1192,9 +1196,14 @@ static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
         cvm_string_new(vm, "/index", 6),
     };
     CvmDictKeys *sdk = cvm_dict_keys_new_split(vm, skeys, 3);
-    assert(sdk != NULL && sdk->dk_slab_cls < CVM_SLAB_NUM_CLASSES);
+    assert(sdk != NULL);
+#ifndef CVM_ASAN_MALLOC
+    assert(sdk->dk_slab_cls < CVM_SLAB_NUM_CLASSES);
+#endif
     CvmDict *sd = cvm_dict_new_split(vm, sdk, svals);
+#ifndef CVM_ASAN_MALLOC
     assert((uint8_t)sd->hdr.aux < CVM_SLAB_NUM_CLASSES);
+#endif
     assert(cvm_dict_get_str(sd, skeys[2], &out) && cvm_val_equal(out, svals[2]));
     CvmValue extra_k = cvm_string_new(vm, "extra_key", 9);
     cvm_dict_set_str(vm, sd, extra_k, cvm_from_smi(99));
@@ -1210,11 +1219,16 @@ static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
 
     /* 4. Slab-backed CvmList: create -> grow within slab -> grow to heap -> clear -> cycle GC */
     CvmList *lst = cvm_list_new(vm, 4);
+#ifndef CVM_ASAN_MALLOC
     assert(cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+#endif
     for (int i = 0; i < 16; i++) {
         cvm_list_append(vm, lst, cvm_from_smi(i));
     }
-    assert(lst->len == 16 && lst->cap <= 32 && cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+    assert(lst->len == 16 && lst->cap <= 32);
+#ifndef CVM_ASAN_MALLOC
+    assert(cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+#endif
     for (int i = 16; i < 40; i++) {
         cvm_list_append(vm, lst, cvm_from_smi(i));
     }
@@ -1225,7 +1239,10 @@ static void test_fused_small_dict_and_slab_list(CvmVM *vm) {
     cvm_list_clear(vm, lst);
     assert(lst->len == 0 && lst->cap == 0 && lst->items == NULL);
     cvm_list_append(vm, lst, cvm_from_smi(123));
-    assert(lst->len == 1 && cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+    assert(lst->len == 1);
+#ifndef CVM_ASAN_MALLOC
+    assert(cvm_list_buf_cls(lst) < CVM_SLAB_NUM_CLASSES);
+#endif
     cvm_list_append(vm, lst, cvm_from_obj(lst)); /* self cycle */
     cvm_decref(vm, cvm_from_obj(lst));
     assert(cvm_gc_collect(vm) >= 1);
@@ -1643,6 +1660,57 @@ static void test_module_make_spec_borrowed_refs(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+static void test_gc_teardown_borrowed_owner(CvmVM *vm) {
+    /* Reap any unreachable garbage left by earlier cases so the snapshot
+     * below measures only this scenario. */
+    while (cvm_gc_collect(vm) > 0) {}
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Mirrors the sys.modules shape at VM destroy: a modules dict and a
+     * parent package dict both own the child module, and the child dict
+     * points back at the modules dict, closing an unreachable cycle once
+     * the creator references are dropped. */
+    CvmDict *modules = cvm_dict_new(vm, 64);
+    CvmValue pname = cvm_string_new(vm, "pkg", 3);
+    CvmModule *parent = cvm_module_new(vm, pname);
+    cvm_decref(vm, pname);
+    CvmValue cname = cvm_string_new(vm, "pkg.child", 9);
+    CvmModule *child = cvm_module_new(vm, cname);
+    cvm_decref(vm, cname);
+
+    CvmValue kchild = cvm_string_new(vm, "pkg.child", 9);
+    cvm_dict_set(vm, modules, kchild, cvm_from_obj(child));
+    cvm_decref(vm, kchild);
+    CvmValue kpkg = cvm_string_new(vm, "pkg", 3);
+    cvm_dict_set(vm, modules, kpkg, cvm_from_obj(parent));
+    cvm_decref(vm, kpkg);
+    CvmValue kattr = cvm_string_new(vm, "child", 5);
+    cvm_dict_set(vm, parent->dict, kattr, cvm_from_obj(child));
+    cvm_decref(vm, kattr);
+    CvmValue kmod = cvm_string_new(vm, "modules", 7);
+    cvm_dict_set(vm, child->dict, kmod, cvm_from_obj(modules));
+    cvm_decref(vm, kmod);
+    CvmValue kself = cvm_string_new(vm, "parent", 6);
+    cvm_dict_set(vm, child->dict, kself, cvm_from_obj(parent));
+    cvm_decref(vm, kself);
+
+    /* Drop creator references; the cycle keeps every member alive. */
+    cvm_decref(vm, cvm_from_obj(modules));
+    cvm_decref(vm, cvm_from_obj(parent));
+    cvm_decref(vm, cvm_from_obj(child));
+    assert(cvm_as_obj(cvm_from_obj(child))->refcnt == 2);
+
+    /* Simulate one owner holding the child through a borrowed store: the
+     * refcount now covers only one of the two owning dicts. The clear
+     * pass must still not free the child before its own clear runs
+     * (heap-use-after-free under CVM_ASAN_MALLOC on the old pin). */
+    cvm_decref(vm, cvm_from_obj(child));
+    assert(cvm_as_obj(cvm_from_obj(child))->refcnt == 1);
+
+    assert(cvm_gc_collect(vm) >= 5);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1678,6 +1746,7 @@ int main(void) {
     test_complex_and_code_replace(&vm);
     test_unicode_classification_and_code_type(&vm);
     test_module_make_spec_borrowed_refs(&vm);
+    test_gc_teardown_borrowed_owner(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

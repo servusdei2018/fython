@@ -225,6 +225,7 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
             }
         }
         visit(gen->yield_from_sub, ctx);
+        if (gen->has_return_val) visit(gen->gen_return_val, ctx);
         visit(gen->exc_stack_saved, ctx);
         /* Entry 0 aliases the ref transferred to vm->active_exc at
          * detach (still a valid visit); entries 1.. are owned here. */
@@ -597,10 +598,10 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
     }
     case CVM_OBJ_GO_PROXY: {
         CvmGoProxy *p = (CvmGoProxy *)h;
-        if (p->cached_name != CVM_UNBOUND) cvm_decref(vm, p->cached_name);
-        if (p->cached_result != CVM_UNBOUND) cvm_decref(vm, p->cached_result);
-        p->cached_name = CVM_UNBOUND;
-        p->cached_result = CVM_UNBOUND;
+        CvmValue cn = p->cached_name; p->cached_name = CVM_UNBOUND;
+        CvmValue cr = p->cached_result; p->cached_result = CVM_UNBOUND;
+        if (cn != CVM_UNBOUND) cvm_decref(vm, cn);
+        if (cr != CVM_UNBOUND) cvm_decref(vm, cr);
         break;
     }
     case CVM_OBJ_SRE_PATTERN: {
@@ -609,47 +610,55 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         free(p->info_prefix); p->info_prefix = NULL;
         free(p->info_overlap); p->info_overlap = NULL;
         free(p->info_charset); p->info_charset = NULL;
-        if (p->pattern_str != CVM_UNBOUND) cvm_decref(vm, p->pattern_str);
-        if (p->groupindex != CVM_UNBOUND) cvm_decref(vm, p->groupindex);
-        if (p->indexgroup != CVM_UNBOUND) cvm_decref(vm, p->indexgroup);
-        p->pattern_str = CVM_UNBOUND;
-        p->groupindex = CVM_UNBOUND;
-        p->indexgroup = CVM_UNBOUND;
+        CvmValue ps = p->pattern_str; p->pattern_str = CVM_UNBOUND;
+        CvmValue gi = p->groupindex; p->groupindex = CVM_UNBOUND;
+        CvmValue ig = p->indexgroup; p->indexgroup = CVM_UNBOUND;
+        if (ps != CVM_UNBOUND) cvm_decref(vm, ps);
+        if (gi != CVM_UNBOUND) cvm_decref(vm, gi);
+        if (ig != CVM_UNBOUND) cvm_decref(vm, ig);
         break;
     }
     case CVM_OBJ_SRE_MATCH: {
         CvmSreMatch *m = (CvmSreMatch *)h;
         free(m->spans); m->spans = NULL;
-        if (m->pattern != CVM_UNBOUND) cvm_decref(vm, m->pattern);
-        if (m->string != CVM_UNBOUND) cvm_decref(vm, m->string);
-        m->pattern = CVM_UNBOUND;
-        m->string = CVM_UNBOUND;
+        CvmValue mp = m->pattern; m->pattern = CVM_UNBOUND;
+        CvmValue ms = m->string; m->string = CVM_UNBOUND;
+        if (mp != CVM_UNBOUND) cvm_decref(vm, mp);
+        if (ms != CVM_UNBOUND) cvm_decref(vm, ms);
         break;
     }
     case CVM_OBJ_SRE_SCANNER: {
         CvmSreScanner *s = (CvmSreScanner *)h;
-        if (s->pattern != CVM_UNBOUND) cvm_decref(vm, s->pattern);
-        if (s->string != CVM_UNBOUND) cvm_decref(vm, s->string);
-        s->pattern = CVM_UNBOUND;
-        s->string = CVM_UNBOUND;
+        CvmValue sp = s->pattern; s->pattern = CVM_UNBOUND;
+        CvmValue ss = s->string; s->string = CVM_UNBOUND;
+        if (sp != CVM_UNBOUND) cvm_decref(vm, sp);
+        if (ss != CVM_UNBOUND) cvm_decref(vm, ss);
         break;
     }
     case CVM_OBJ_JSON_SCANNER: {
         CvmJsonScanner *s = (CvmJsonScanner *)h;
         CvmValue *vals[] = { &s->context, &s->object_hook, &s->object_pairs_hook,
                              &s->parse_int, &s->parse_float, &s->parse_constant, &s->memo };
+        CvmValue held[sizeof(vals) / sizeof(vals[0])];
         for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
-            if (*vals[i] != CVM_UNBOUND) cvm_decref(vm, *vals[i]);
+            held[i] = *vals[i];
             *vals[i] = CVM_UNBOUND;
+        }
+        for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
+            if (held[i] != CVM_UNBOUND) cvm_decref(vm, held[i]);
         }
         break;
     }
     case CVM_OBJ_JSON_ENCODER: {
         CvmJsonEncoder *e = (CvmJsonEncoder *)h;
         CvmValue *vals[] = { &e->default_fn, &e->encoder_fn, &e->indent, &e->key_sep, &e->item_sep };
+        CvmValue held[sizeof(vals) / sizeof(vals[0])];
         for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
-            if (*vals[i] != CVM_UNBOUND) cvm_decref(vm, *vals[i]);
+            held[i] = *vals[i];
             *vals[i] = CVM_UNBOUND;
+        }
+        for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
+            if (held[i] != CVM_UNBOUND) cvm_decref(vm, held[i]);
         }
         break;
     }
@@ -705,6 +714,23 @@ static void visit_subtract(CvmValue child, void *ctx) {
     }
 }
 
+/* Pin bump for teardown: one extra ref per traversed edge arriving from an
+ * unreachable holder, so the clear pass cannot free an unreachable sibling
+ * before its own tp_clear, even if an owner stored it without an incref
+ * (refcnt below the internal edge count). Refcounts are reset to 1 before
+ * the final decref pass, so over-bumping cannot leak. */
+static void visit_pin_unreachable(CvmValue child, void *ctx) {
+    (void)ctx;
+    if (!cvm_is_obj(child) || child == 0) {
+        return;
+    }
+    CvmObjHeader *ch = cvm_as_obj(child);
+    if ((ch->flags & CVM_FLAG_GC_UNREACHABLE) != 0 &&
+        (ch->refcnt & CVM_OBJ_IMMORTAL) == 0) {
+        ch->refcnt++;
+    }
+}
+
 typedef struct MarkCtx {
     CvmObjHeader **queue;
     uint32_t      *qtail;
@@ -722,7 +748,7 @@ static void visit_mark_reachable(CvmValue child, void *ctx) {
     }
 }
 
-static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
+static uint64_t collect_generation_impl(CvmVM *vm, uint32_t max_gen, bool force_all) {
     if (vm->gc.collecting) {
         return 0;
     }
@@ -770,24 +796,38 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
         tp_traverse(objs[i], visit_subtract, NULL);
     }
 
-    /* Mark roots (gc_refs > 0 or immortal) and transitive closure as reachable. */
+    /* Mark roots (gc_refs > 0 or immortal) and transitive closure as reachable.
+     * force_all (VM destroy sweep) skips marking: every candidate is
+     * treated as unreachable so the pinned clear pass dismantles the
+     * whole remaining graph instead of decref-ing arbitrary members. */
     uint32_t qhead = 0, qtail = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        CvmObjHeader *h = objs[i];
-        if (cvm_obj_to_gc(h)->gc_refs > 0 || (h->refcnt & CVM_OBJ_IMMORTAL) != 0) {
-            h->flags &= (uint8_t)~CVM_FLAG_GC_UNREACHABLE;
-            queue[qtail++] = h;
+    if (!force_all) {
+        for (uint32_t i = 0; i < n; i++) {
+            CvmObjHeader *h = objs[i];
+            if (cvm_obj_to_gc(h)->gc_refs > 0 || (h->refcnt & CVM_OBJ_IMMORTAL) != 0) {
+                h->flags &= (uint8_t)~CVM_FLAG_GC_UNREACHABLE;
+                queue[qtail++] = h;
+            }
+        }
+        MarkCtx mctx = { .queue = queue, .qtail = &qtail };
+        while (qhead < qtail) {
+            tp_traverse(queue[qhead++], visit_mark_reachable, &mctx);
         }
     }
-    MarkCtx mctx = { .queue = queue, .qtail = &qtail };
-    while (qhead < qtail) {
-        tp_traverse(queue[qhead++], visit_mark_reachable, &mctx);
+
+    /* Bump refcounts by one per internal edge from unreachable holders
+     * (flags still describe the unreachable set at this point), so no
+     * unreachable object can reach zero during the clear pass below. */
+    for (uint32_t i = 0; i < n; i++) {
+        if ((objs[i]->flags & CVM_FLAG_GC_UNREACHABLE) != 0) {
+            tp_traverse(objs[i], visit_pin_unreachable, NULL);
+        }
     }
 
     /* Partition BEFORE any tp_clear:
      *   - Re-link ALL survivors into target_gen (restoring gc_prev_gen).
      *   - Clear CVM_FLAG_GC_UNREACHABLE and CVM_FLAG_GC_TRACKED on ALL unreachable
-     *     objects, zero their GC links, and pin their refcounts.
+     *     objects and zero their GC links (refcounts were pinned above).
      * This guarantees no recursive dealloc/untrack during tp_clear ever reads
      * gc_refs as a gc_prev_gen pointer. */
     uint32_t target_gen = (max_gen + 1 < CVM_GC_NUM_GENS) ? (max_gen + 1) : (CVM_GC_NUM_GENS - 1);
@@ -808,7 +848,7 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
             h->flags &= (uint8_t)~(CVM_FLAG_GC_UNREACHABLE | CVM_FLAG_GC_TRACKED);
             node->gc_next = NULL;
             node->gc_prev_gen = 0;
-            h->refcnt++; /* pin */
+            h->refcnt++; /* pin: absorb the clear-pass decrefs plus the final decref */
             queue[unreach_cnt++] = h;
         }
     }
@@ -824,6 +864,11 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
         }
         for (uint32_t i = 0; i < unreach_cnt; i++) {
             tp_clear(vm, queue[i]);
+        }
+        /* All internal edges are severed; normalize the pin bumps away so
+         * the final decref frees each unreachable object exactly once. */
+        for (uint32_t i = 0; i < unreach_cnt; i++) {
+            queue[i]->refcnt = 1U | (queue[i]->refcnt & CVM_OBJ_IMMORTAL);
         }
         for (uint32_t i = 0; i < unreach_cnt; i++) {
             cvm_decref(vm, cvm_from_obj(queue[i]));
@@ -843,8 +888,22 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
     return (uint64_t)unreach_cnt;
 }
 
+static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
+    return collect_generation_impl(vm, max_gen, false);
+}
+
 uint64_t cvm_gc_collect(CvmVM *vm) {
     return collect_generation(vm, CVM_GC_NUM_GENS - 1);
+}
+
+/* Destroy-time sweep: dismantle every remaining GC-list object through
+ * the pinned clear pass. Used instead of decref-ing arbitrary gen-list
+ * members, which can free an owned child (e.g. a type's bases tuple)
+ * while its owner still points at it. */
+void cvm_gc_force_collect_all(CvmVM *vm) {
+    if (collect_generation_impl(vm, CVM_GC_NUM_GENS - 1, true) > 0) {
+        collect_generation_impl(vm, CVM_GC_NUM_GENS - 1, true);
+    }
 }
 
 uint64_t cvm_live_objects(const CvmVM *vm) {

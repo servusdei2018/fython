@@ -1,4 +1,4 @@
-.PHONY: all build build-cvm build-cvm-pgo test-cvm pgo-profile build-pgo test lint format clean shim test-extensions loop-metrics loop-metrics-bin loop-metrics-pgo
+.PHONY: all build build-cvm build-cvm-pgo test-cvm test-cvm-asan pgo-profile build-pgo test lint format clean shim test-extensions loop-metrics loop-metrics-bin loop-metrics-pgo
 
 export GOTOOLCHAIN ?= go1.27.0
 
@@ -52,6 +52,11 @@ build-cvm-pgo:
 
 test-cvm:
 	CGO_ENABLED=1 CC=clang GOTOOLCHAIN=go1.27.0 CGO_CPPFLAGS="-DCVM_UNITY_HASH=$(CVM_UNITY_HASH)" go test -tags cvm -count=1 ./pkg/cvm
+
+test-cvm-asan:
+	@mkdir -p /tmp/opencode/step19-asan
+	clang -std=c23 -O1 -g -Wall -Wextra -Werror -DCVM_ASAN_MALLOC -fsanitize=address,undefined -fno-sanitize-recover=all pkg/cvm/cvm_unity.c pkg/cvm/testdata/cvm_c_test.c -lm -o /tmp/opencode/step19-asan/cvm_san_asanmalloc
+	@rc=0; ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 /tmp/opencode/step19-asan/cvm_san_asanmalloc || rc=$$?; rm -f /tmp/opencode/step19-asan/cvm_san_asanmalloc; exit $$rc
 
 pgo-profile: build
 	python3 benchmarks/gen_pgo.py --binary $(BINARY) --output $(PGO_PROFILE)

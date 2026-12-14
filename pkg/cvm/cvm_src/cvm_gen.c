@@ -161,14 +161,20 @@ void cvm_gen_clear(CvmVM *vm, CvmGenerator *gen) {
     cvm_decref(vm, es);
     /* Detached exc entries 1..n-1 still own their refs here; entry 0's
      * ref was transferred to vm->active_exc at detach and is accounted
-     * by the VM exc_stack/active teardown, so it is not decref'd. */
-    for (uint32_t i = 1; i < gen->saved_exc_len; i++) {
-        cvm_decref(vm, gen->saved_exc_stack[i]);
+     * by the VM exc_stack/active teardown, so it is not decref'd.
+     * Detach the array into locals first: a decref below can cascade
+     * back into this generator, so gen fields must not be read again. */
+    {
+        CvmValue *exc_stack = gen->saved_exc_stack;
+        uint32_t exc_len = gen->saved_exc_len;
+        gen->saved_exc_stack = NULL;
+        gen->saved_exc_len = 0;
+        gen->saved_exc_cap = 0;
+        for (uint32_t i = 1; i < exc_len; i++) {
+            if (exc_stack[i] != CVM_UNBOUND) cvm_decref(vm, exc_stack[i]);
+        }
+        free(exc_stack);
     }
-    free(gen->saved_exc_stack);
-    gen->saved_exc_stack = NULL;
-    gen->saved_exc_len = 0;
-    gen->saved_exc_cap = 0;
 
     CvmDict *g = gen->globals;
     gen->globals = NULL;

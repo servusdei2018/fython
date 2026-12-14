@@ -1622,6 +1622,7 @@ void      cvm_gc_init(CvmVM *vm);
 void      cvm_gc_track(CvmVM *vm, CvmObjHeader *h);
 void      cvm_gc_untrack(CvmVM *vm, CvmObjHeader *h);
 uint64_t  cvm_gc_collect(CvmVM *vm);
+void      cvm_gc_force_collect_all(CvmVM *vm);
 uint64_t  cvm_live_objects(const CvmVM *vm);
 CvmValue cvm_gc_m_get_objects(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
 void      cvm_debug_dump_live(CvmVM *vm);
