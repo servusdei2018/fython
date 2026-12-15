@@ -42,10 +42,17 @@ build-cvm-pgo:
 	@rm -f /tmp/fython-cvm-pgo/*.profraw /tmp/fython-cvm-pgo/cvm.profdata
 	CGO_ENABLED=1 CC=clang CGO_CFLAGS="-march=native -fprofile-instr-generate -DCVM_PGO_GEN" CGO_CPPFLAGS="-DCVM_UNITY_HASH=$(CVM_UNITY_HASH)" CGO_LDFLAGS="-fprofile-instr-generate" GOTOOLCHAIN=go1.27.0 go build -tags cvm -o /tmp/fython-cvm-pgo/fython-cvm-gen $(SRC)
 	@SITE_PKGS=$$(echo benchmarks/.venv/lib/python*/site-packages); \
-	for s in benchmarks/bench_jinja.py benchmarks/bench_web_asgi.py benchmarks/bench_etl_validation.py benchmarks/bench_rich_lex.py benchmarks/bench_packaging_resolve.py benchmarks/bench_nqueens.py benchmarks/bench_binary.py; do \
-		PYTHONPATH="$$SITE_PKGS" LLVM_PROFILE_FILE="/tmp/fython-cvm-pgo/cvm-%p-%m.profraw" /tmp/fython-cvm-pgo/fython-cvm-gen "$$s" > /dev/null; \
+	for spec in "benchmarks/bench_jinja.py 3" "benchmarks/bench_web_asgi.py 3" "benchmarks/bench_etl_validation.py 5" "benchmarks/bench_rich_lex.py 3" "benchmarks/bench_packaging_resolve.py 2" "benchmarks/bench_nqueens.py 10" "benchmarks/bench_binary.py 10"; do \
+		set -- $$spec; s="$$1"; n="$$2"; \
+		i=0; while [ $$i -lt $$n ]; do \
+			PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$$SITE_PKGS" LLVM_PROFILE_FILE="/tmp/fython-cvm-pgo/cvm-%p-%m.profraw" /tmp/fython-cvm-pgo/fython-cvm-gen "$$s" > /dev/null; \
+			i=$$((i + 1)); \
+		done; \
 	done; \
-	PYTHONPATH="$$SITE_PKGS" LLVM_PROFILE_FILE="/tmp/fython-cvm-pgo/cvm-%p-%m.profraw" /tmp/fython-cvm-pgo/fython-cvm-gen -c "import jinja2, rich, packaging"
+	i=0; while [ $$i -lt 3 ]; do \
+		PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$$SITE_PKGS" LLVM_PROFILE_FILE="/tmp/fython-cvm-pgo/cvm-%p-%m.profraw" /tmp/fython-cvm-pgo/fython-cvm-gen -c "import jinja2, rich, packaging"; \
+		i=$$((i + 1)); \
+	done
 	llvm-profdata merge -output=/tmp/fython-cvm-pgo/cvm.profdata /tmp/fython-cvm-pgo/*.profraw
 	CGO_ENABLED=1 CC=clang CGO_CFLAGS="-march=native -fprofile-instr-use=/tmp/fython-cvm-pgo/cvm.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date" CGO_CPPFLAGS="-DCVM_UNITY_HASH=$(CVM_UNITY_HASH)" GOTOOLCHAIN=go1.27.0 go build -tags cvm -o $(BIN_DIR)/fython-cvm-pgo $(SRC)
 	@rm -rf /tmp/fython-cvm-pgo

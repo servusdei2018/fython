@@ -127,7 +127,15 @@ static uint32_t sre_uni_upper(uint32_t cp) {
     return cp;
 }
 
+/* ASCII bit tests for cp < 128 (unicode semantics coincide there:
+ * word = [A-Za-z0-9_], digit = [0-9], uni space adds 0x1c..0x1f).
+ * Non-ASCII codepoints always take the full unicode tables below. */
+static inline bool sre_ascii_bit(const uint64_t lo, const uint64_t hi, uint32_t cp) {
+    return cp < 64 ? ((lo >> cp) & 1U) != 0 : ((hi >> (cp - 64U)) & 1U) != 0;
+}
+
 static bool sre_uni_is_digit(uint32_t cp) {
+    if (cp < 128U) return sre_ascii_bit(0x3FF000000000000ULL, 0ULL, cp);
     if (cp >= '0' && cp <= '9') return true;
     if (cp >= 0xFF10 && cp <= 0xFF19) return true;
     if (cp >= 0x660 && cp <= 0x669) return true;
@@ -168,6 +176,7 @@ static bool sre_uni_is_digit(uint32_t cp) {
 }
 
 static bool sre_uni_is_space(uint32_t cp) {
+    if (cp < 128U) return sre_ascii_bit(0x1F0003E00ULL, 0ULL, cp);
     if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v') return true;
     if (cp >= 0x1C && cp <= 0x1F) return true;
     if (cp == 0x85 || cp == 0xA0 || cp == 0x1680) return true;
@@ -177,6 +186,7 @@ static bool sre_uni_is_space(uint32_t cp) {
 }
 
 static bool sre_uni_is_word(uint32_t cp) {
+    if (cp < 128U) return sre_ascii_bit(0x3FF000000000000ULL, 0x7FFFFFE87FFFFFEULL, cp);
     return cvm_uni_is_word(cp);
 }
 
@@ -1145,7 +1155,11 @@ static bool sre_prefix_check(CvmSrePattern *pat, SreText *text, int32_t pos) {
 static bool sre_charset_check(CvmSrePattern *pat, SreText *text, int32_t pos) {
     if (pat->info_charset == NULL || pat->info_lo == 0) return true;
     if (pos < 0 || pos >= (int32_t)text->ncps) return false;
-    return sre_charset_test_one(pat->info_charset, sre_text_at(text, (uint32_t)pos));
+    uint32_t cp = sre_text_at(text, (uint32_t)pos);
+    if (cp < 128U && pat->info_ascii_bits_valid != 0) {
+        return ((pat->info_ascii_bits[cp >> 6] >> (cp & 63U)) & 1U) != 0;
+    }
+    return sre_charset_test_one(pat->info_charset, cp);
 }
 
 /* Search from pos_from; mode 0=search 1=match(at pos_from) 2=fullmatch */
@@ -1176,8 +1190,52 @@ static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int3
     if (endpos > (int32_t)text.ncps) endpos = (int32_t)text.ncps;
     CvmValue result = CVM_NONE;
     if (endpos >= pos_from) {
+        /* memchr-backed literal-prefix scan for ASCII/bytes search:
+         * any start position passing sre_prefix_check has the prefix's
+         * first byte at pos+offset, so memchr enumerates every candidate
+         * the slow loop below would accept, within [pos_from, endpos). */
+        bool scan_done = false;
+        if (mode == 0 && text.cps == NULL && pat->info_prefix != NULL &&
+            pat->info_prefix_len > 0 && pat->info_prefix_skip <= pat->info_prefix_len) {
+            bool all_ascii = true;
+            for (uint32_t i = 0; i < pat->info_prefix_len; i++) {
+                if (pat->info_prefix[i] >= 128U) { all_ascii = false; break; }
+            }
+            if (all_ascii) {
+                scan_done = true;
+                int32_t offset = (pat->info_prefix_skip == pat->info_prefix_len)
+                                     ? 0
+                                     : (int32_t)pat->info_prefix_skip;
+                int32_t at_min = pos_from + offset;
+                int32_t at_max = endpos - (int32_t)pat->info_prefix_len;
+                if (at_max >= at_min && at_min >= 0) {
+                    uint32_t cur = (uint32_t)at_min;
+                    uint8_t first = (uint8_t)pat->info_prefix[0];
+                    while (cur <= (uint32_t)at_max) {
+                        const char *hit = (const char *)memchr(
+                            text.bytes + cur, (int)first,
+                            (size_t)((uint32_t)at_max - cur + 1U));
+                        if (hit == NULL) break;
+                        int32_t at = (int32_t)(hit - text.bytes);
+                        int32_t p = at - offset;
+                        cur = (uint32_t)at + 1U;
+                        if (pat->info_lo > 0 && (uint32_t)(endpos - p) < pat->info_lo) break;
+                        if (!sre_charset_check(pat, &text, p)) continue;
+                        if (!sre_prefix_check(pat, &text, p)) continue;
+                        SreRunResult res;
+                        if (sre_try_at(vm, pat, &text, p, endpos, -1, &res)) {
+                            result = sre_match_new(vm, pat, pat_val, subject, res.marks,
+                                                   res.lastindex, pos_from, endpos, p, res.end_sp);
+                            free(res.marks);
+                            break;
+                        }
+                        if (vm->exc_pending) break;
+                    }
+                }
+            }
+        }
         int32_t last_try = (mode == 0) ? endpos : pos_from;
-        for (int32_t p = pos_from; p <= last_try; p++) {
+        for (int32_t p = pos_from; !scan_done && p <= last_try; p++) {
             if (pat->info_lo > 0 && (uint32_t)(endpos - p) < pat->info_lo) break;
             if (pat->info_hi != 0xFFFFFFFFu && pat->info_hi > 0 &&
                 (uint32_t)(endpos - p) < pat->info_lo) break;
@@ -2440,6 +2498,12 @@ static CvmValue sre_fn_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, C
             if (pat->info_charset) {
                 memcpy(pat->info_charset, code + 5, clen * sizeof(uint32_t));
                 pat->info_charset_len = clen;
+                for (uint32_t cp = 0; cp < 256U; cp++) {
+                    if (sre_charset_test_one(pat->info_charset, cp)) {
+                        pat->info_ascii_bits[cp >> 6] |= 1ULL << (cp & 63U);
+                    }
+                }
+                pat->info_ascii_bits_valid = 1;
             }
         }
     }

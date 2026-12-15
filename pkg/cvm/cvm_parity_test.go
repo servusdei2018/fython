@@ -1231,3 +1231,102 @@ print(type(f.__code__) is types.CodeType, isinstance(f.__code__, types.CodeType)
 print(isinstance(42, types.CodeType), isinstance(f, types.FunctionType))
 `)
 }
+
+// TestStep21QuickenedBuiltins covers getattr/hasattr hit, miss, property,
+// data-descriptor and custom-__getattr__ semantics, shadowing, and the
+// str/int cold limbs in cvm_op_call_cold.
+func TestStep21QuickenedBuiltins(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class P:
+    def __init__(self):
+        self.alpha = 1
+        self.beta = 2
+    @property
+    def prop(self):
+        return 42
+    def meth(self):
+        return 7
+class DataDesc:
+    def __get__(self, obj, t=None):
+        return 99
+    def __set__(self, obj, v):
+        pass
+class Q:
+    d = DataDesc()
+    plain = 5
+    def __init__(self):
+        self.d = 1
+class Custom:
+    def __getattribute__(self, name):
+        if name == "alpha":
+            return 111
+        return object.__getattribute__(self, name)
+    def __getattr__(self, name):
+        return 222
+    def __init__(self):
+        self.alpha = 1
+class GA:
+    def __getattr__(self, name):
+        return "ga:" + name
+p = P(); q = Q(); c = Custom(); g = GA()
+for _ in range(3):
+    print(getattr(p, "alpha"), getattr(p, "prop"), getattr(p, "meth")(), hasattr(p, "alpha"), hasattr(p, "nope"), getattr(p, "nope", -1))
+    print(getattr(q, "d"), q.plain, hasattr(q, "d"))
+    print(getattr(c, "alpha"), getattr(c, "zzz"), hasattr(c, "zzz"))
+    print(getattr(g, "anything"), hasattr(g, "anything"))
+real_getattr = getattr
+print(getattr(p, "alpha"))
+getattr = lambda o, n, d=None: "shadow:" + n
+print(getattr(p, "alpha"))
+getattr = real_getattr
+print(getattr(p, "alpha"))
+print(getattr("abc", "upper")(), hasattr("abc", "upper"))
+print(hasattr(1, "nope"), getattr(None, "x", "d"))
+class S:
+    __slots__ = ("x",)
+    def __init__(self):
+        self.x = 3
+s = S()
+print(getattr(s, "x"), hasattr(s, "y"), getattr(s, "y", 9))
+print(str(123), str(-456))
+x = "hello"
+print(str(x) is x, int("123"), int("-9223372036854775808"), int("  +1_000\t"), int(7))
+print(int("9223372036854775807"))
+for bad in ["", " ", "+", "12a"]:
+    try:
+        int(bad)
+        print(bad, "no-error")
+    except ValueError:
+        print("ValueError")
+class SS(str):
+    pass
+class II(int):
+    pass
+print(type(str(SS("x"))) is str, int(II(5)), type(int(II(5))) is int)
+`)
+}
+
+// TestStep21SreFastPaths covers the ASCII charset bitmap, memchr literal
+// prefix scan, and cp<128 unicode-category bit tests against CPython,
+// including non-ASCII fallback and bytes subjects.
+func TestStep21SreFastPaths(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re
+print(re.search(r"result = \(x \* \d+\)", "xx result = (x * 42) yy").group(0))
+print(re.compile(r"result").search("xxresult result", 5).start())
+print(re.compile(r"result").search("xxresult", 0, 5))
+print(re.findall(r"\b\w+\b", "héllo wörld_1"))
+print(re.findall(r"[a-z]+", "ABCdef123ghi"))
+print([ord(c) for c in re.findall(r"\s", "a\x1cb c\t")])
+print(re.findall(r"\d+", "a١٢3b45"))
+print(re.search(r"RESULT", "xx result", re.I).group(0))
+print(re.search(r"result", "xx RESULT", re.I).group(0))
+print(list(re.search(rb"\xff\xfeabc", b"\x00\xff\xfeabc").group(0)))
+print([list(x) for x in re.findall(rb"\w+", b"cafe_1 na\xc3\xafve")])
+print(re.compile(r"func_\d+").search("x" * 100 + "func_99y", 10).group(0))
+print(re.compile(r"func_\d+").search("x" * 100 + "func_99y", 0, 50))
+print(re.findall(r"[^\w\s]", "héllo, wörld!"))
+print(re.fullmatch(r"[a-z_][a-z0-9_]*", "ok_name1") is not None)
+print(re.match(r"\w+", "café").group(0))
+`)
+}

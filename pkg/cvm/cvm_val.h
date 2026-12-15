@@ -448,6 +448,9 @@ typedef struct CvmSrePattern {
     int32_t     *info_overlap;    /* malloc'd, prefix_len entries */
     uint32_t    *info_charset;    /* copied charset program, malloc'd */
     uint32_t     info_charset_len;
+    uint64_t     info_ascii_bits[4]; /* precomputed info_charset test for cp < 256 */
+    uint8_t      info_ascii_bits_valid;
+    uint8_t      info_pad[7];
 } CvmSrePattern;
 
 /* Native _sre match (also used for scanner with code==NULL pattern refs). */

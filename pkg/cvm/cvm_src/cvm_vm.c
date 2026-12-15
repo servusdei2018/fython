@@ -6981,6 +6981,86 @@ CVM_OP_CC static CvmValue cvm_op_call_cold(CvmVM *vm, const uint32_t *ip, CvmVal
                 sp = ret_slot + 1;
                 CVM_DISPATCH_NEXT();
             }
+            if (argc == 1 && tp == vm->type_str) {
+                /* str(x): identity for exact str values. */
+                CvmValue arg = arg_base[0];
+                if (cvm_is_sstr(arg) ||
+                    (cvm_is_obj(arg) && cvm_as_obj(arg)->kind == CVM_OBJ_STRING)) {
+                    cvm_incref(arg);
+                    cvm_decref(vm, arg);
+                    if (callee_on_stack) cvm_decref(vm, callee);
+                    *ret_slot = arg;
+                    sp = ret_slot + 1;
+                    CVM_DISPATCH_NEXT();
+                }
+            }
+            if (argc == 1 && tp == vm->type_int) {
+                /* int(x): identity for SMI, guarded short ASCII decimal parse. */
+                CvmValue arg = arg_base[0];
+                CvmValue res = CVM_UNBOUND;
+                bool handled = false;
+                if (cvm_is_smi(arg)) {
+                    cvm_incref(arg);
+                    res = arg;
+                    handled = true;
+                } else {
+                    char tmp[8];
+                    const char *p = NULL;
+                    uint32_t l = 0;
+                    if (cvm_str_view(arg, tmp, &p, &l) && l <= 24U) {
+                        uint32_t i = 0;
+                        while (i < l && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' ||
+                                        p[i] == '\r' || p[i] == '\f' || p[i] == '\v')) i++;
+                        uint32_t j = l;
+                        while (j > i && (p[j - 1] == ' ' || p[j - 1] == '\t' || p[j - 1] == '\n' ||
+                                         p[j - 1] == '\r' || p[j - 1] == '\f' || p[j - 1] == '\v')) j--;
+                        bool neg = false;
+                        if (i < j && (p[i] == '+' || p[i] == '-')) {
+                            neg = p[i] == '-';
+                            i++;
+                        }
+                        uint64_t mag = 0;
+                        uint32_t ndig = 0;
+                        bool ok = i < j;
+                        bool prev_digit = false;
+                        for (; ok && i < j; i++) {
+                            char c = p[i];
+                            if (c >= '0' && c <= '9') {
+                                if (mag > (UINT64_MAX - 9U) / 10U) { ok = false; break; }
+                                mag = mag * 10U + (uint64_t)(c - '0');
+                                ndig++;
+                                prev_digit = true;
+                            } else if (c == '_' && prev_digit && i + 1 < j &&
+                                       p[i + 1] >= '0' && p[i + 1] <= '9') {
+                                prev_digit = false;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if (ok && ndig > 0 && prev_digit) {
+                            int64_t v;
+                            if (!neg) v = (int64_t)mag;
+                            else if (mag == (uint64_t)INT64_MAX + 1U) v = INT64_MIN;
+                            else v = -(int64_t)mag;
+                            if ((!neg && mag <= (uint64_t)INT64_MAX) ||
+                                (neg && mag <= (uint64_t)INT64_MAX + 1U)) {
+                                res = cvm_bigint_from_i64(vm, v);
+                                handled = true;
+                            }
+                        }
+                    }
+                }
+                if (handled) {
+                    cvm_decref(vm, arg);
+                    if (callee_on_stack) cvm_decref(vm, callee);
+                    if (CVM_UNLIKELY(res == CVM_UNBOUND && vm->exc_pending)) {
+                        [[clang::musttail]] return cvm_unwind_exception(vm, ip, ret_slot, locals, consts, 0U);
+                    }
+                    *ret_slot = res;
+                    sp = ret_slot + 1;
+                    CVM_DISPATCH_NEXT();
+                }
+            }
             CvmValue *prev_sp = vm->sp_cursor;
             CvmValue *prev_loc = vm->active_locals;
             vm->sp_cursor = sp;
