@@ -868,6 +868,9 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
     }
     case CVM_OBJ_CELL:      return vm->type_cell;
     case CVM_OBJ_MAPPINGPROXY: return (vm->type_mappingproxy != NULL) ? vm->type_mappingproxy : vm->type_object;
+    case CVM_OBJ_DEQUE:       return (vm->type_deque != NULL) ? vm->type_deque : vm->type_object;
+    case CVM_OBJ_STRINGIO:    return (vm->type_stringio != NULL) ? vm->type_stringio : vm->type_object;
+    case CVM_OBJ_BYTESIO:     return (vm->type_bytesio != NULL) ? vm->type_bytesio : vm->type_object;
     case CVM_OBJ_GEN:       return vm->type_generator;
     case CVM_OBJ_COROUTINE: return vm->type_coroutine;
     case CVM_OBJ_ASYNC_GEN: return vm->type_async_gen;
@@ -2003,6 +2006,20 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                     memcmp(mp2, "_collections", 12) == 0) {
                     cvm_incref(cvm_from_obj(vm->type_defaultdict));
                     return cvm_from_obj(vm->type_defaultdict);
+                }
+            }
+            /* _collections.deque / collections.deque: return the native
+             * type (same zero-leak intercept pattern as defaultdict:
+             * never stored in the module dict). */
+            if (vm->type_deque != NULL && val_eq_cstr(name, "deque")) {
+                char mtmp3[16];
+                const char *mp3 = NULL;
+                uint32_t ml3 = 0;
+                if (cvm_str_view(m->name, mtmp3, &mp3, &ml3) &&
+                    ((ml3 == 12 && memcmp(mp3, "_collections", 12) == 0) ||
+                     (ml3 == 11 && memcmp(mp3, "collections", 11) == 0))) {
+                    cvm_incref(cvm_from_obj(vm->type_deque));
+                    return cvm_from_obj(vm->type_deque);
                 }
             }
             CvmValue v = CVM_UNBOUND;
@@ -6151,6 +6168,18 @@ static CvmValue object_m_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     return cvm_from_smi((int64_t)(int32_t)cvm_val_hash_vm(vm, args[0]));
 }
 
+/* __call__ slot wrapper for callable values (functions, bound methods,
+ * builtin functions, method descriptors): CPython exposes a
+ * method-wrapper __call__ on these types, and mock's _callable() helper
+ * probes getattr(obj, '__call__', None). Forwards to the value itself. */
+static CvmValue callable_m_call(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "__call__ expected at least 1 argument");
+        return CVM_UNBOUND;
+    }
+    return cvm_call_value(vm, args[0], args + 1, argc - 1, kw);
+}
+
 static CvmValue object_m_setattr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 3) {
@@ -6176,6 +6205,19 @@ static CvmValue object_m_setattr(CvmVM *vm, const CvmValue *args, uint32_t argc,
                 inst->hdr.aux = new_tp->root_shape->shape_id;
             }
             return CVM_NONE;
+        }
+        /* CPython object.__setattr__ bypasses a type's custom __setattr__
+         * but still invokes data descriptors (property setters and
+         * __set__ descriptors); mock's side_effect property relies on
+         * this (NonCallableMock.__setattr__ forwards allowed names here).
+         * Mirrors cvm_setattr's descriptor step without its dispatch. */
+        {
+            CvmValue cls_attr = cvm_type_lookup_mro(inst->type, name);
+            if (cls_attr != CVM_UNBOUND) {
+                bool handled = false;
+                bool ok = descr_set(vm, cls_attr, obj, val, &handled);
+                if (handled) return ok ? CVM_NONE : CVM_UNBOUND;
+            }
         }
         if (!cvm_instance_set_slot(vm, inst, name, val, NULL, NULL)) return CVM_UNBOUND;
         return CVM_NONE;
@@ -6464,6 +6506,33 @@ void cvm_types_init(CvmVM *vm) {
     vm->type_defaultdict = make_builtin_type(vm, "defaultdict", vm->type_dict, CVM_TPFLAG_BASETYPE);
     vm->type_dict_view   = vm->type_dict_keys;
     vm->type_defaultdict->tp_call = ctor_defaultdict;
+    vm->type_deque = make_builtin_type(vm, "deque", vm->type_object, CVM_TPFLAG_BASETYPE);
+    vm->type_deque->tp_call = ctor_deque;
+    {
+        CvmValue k = make_cstr(vm, "__module__");
+        CvmValue v = make_cstr(vm, "collections");
+        cvm_dict_set(vm, vm->type_deque->dict, k, v);
+        cvm_decref(vm, k);
+        cvm_decref(vm, v);
+    }
+    vm->type_iobase         = make_builtin_type(vm, "_IOBase", vm->type_object, CVM_TPFLAG_BASETYPE);
+    vm->type_textiobase     = make_builtin_type(vm, "_TextIOBase", vm->type_iobase, CVM_TPFLAG_BASETYPE);
+    vm->type_bufferediobase = make_builtin_type(vm, "_BufferedIOBase", vm->type_iobase, CVM_TPFLAG_BASETYPE);
+    vm->type_stringio = make_builtin_type(vm, "StringIO", vm->type_textiobase, CVM_TPFLAG_BASETYPE);
+    vm->type_stringio->tp_call = ctor_stringio;
+    vm->type_bytesio = make_builtin_type(vm, "BytesIO", vm->type_bufferediobase, CVM_TPFLAG_BASETYPE);
+    vm->type_bytesio->tp_call = ctor_bytesio;
+    {
+        CvmType *io_types[5] = { vm->type_iobase, vm->type_textiobase, vm->type_bufferediobase,
+                                 vm->type_stringio, vm->type_bytesio };
+        for (uint32_t i = 0; i < 5; i++) {
+            CvmValue k = make_cstr(vm, "__module__");
+            CvmValue v = make_cstr(vm, "_io");
+            cvm_dict_set(vm, io_types[i]->dict, k, v);
+            cvm_decref(vm, k);
+            cvm_decref(vm, v);
+        }
+    }
     vm->type_iter      = make_builtin_type(vm, "iterator", vm->type_object, 0);
     vm->type_module    = make_builtin_type(vm, "module", vm->type_object, 0);
     vm->type_bytes     = make_builtin_type(vm, "bytes", vm->type_object, CVM_TPFLAG_BASETYPE);
@@ -6821,8 +6890,15 @@ void cvm_types_init(CvmVM *vm) {
     reg_type_new(vm, vm->type_list, builtin_list_new);
     reg_type_new(vm, vm->type_dict, builtin_dict_new);
     reg_type_new(vm, vm->type_defaultdict, builtin_dict_new);
+    reg_type_new(vm, vm->type_deque, builtin_deque_new);
+    reg_type_new(vm, vm->type_stringio, builtin_stringio_new);
+    reg_type_new(vm, vm->type_bytesio, builtin_bytesio_new);
     reg_type_new(vm, vm->type_property, builtin_property_new);
     reg_obj_meth(vm, vm->type_function, "__get__", descr_m_get);
+    reg_obj_meth(vm, vm->type_function, "__call__", callable_m_call);
+    reg_obj_meth(vm, vm->type_bound_method, "__call__", callable_m_call);
+    reg_obj_meth(vm, vm->type_builtin_function, "__call__", callable_m_call);
+    reg_obj_meth(vm, vm->type_method_descriptor, "__call__", callable_m_call);
     reg_obj_meth(vm, vm->type_method_descriptor, "__get__", descr_m_get);
     reg_obj_meth(vm, vm->type_staticmethod, "__get__", descr_m_get);
     reg_obj_meth(vm, vm->type_classmethod, "__get__", descr_m_get);
@@ -7021,6 +7097,12 @@ void cvm_types_destroy(CvmVM *vm) {
     RELEASE_TYPE_SLOT(vm, type_module);
     RELEASE_TYPE_SLOT(vm, type_iter);
     RELEASE_TYPE_SLOT(vm, type_defaultdict);
+    RELEASE_TYPE_SLOT(vm, type_deque);
+    RELEASE_TYPE_SLOT(vm, type_bytesio);
+    RELEASE_TYPE_SLOT(vm, type_stringio);
+    RELEASE_TYPE_SLOT(vm, type_bufferediobase);
+    RELEASE_TYPE_SLOT(vm, type_textiobase);
+    RELEASE_TYPE_SLOT(vm, type_iobase);
     RELEASE_TYPE_SLOT(vm, type_simple_namespace);
     RELEASE_TYPE_SLOT(vm, type_dict_items);
     RELEASE_TYPE_SLOT(vm, type_dict_values);
@@ -7073,6 +7155,8 @@ void cvm_immortalize_vm_singletons(CvmVM *vm) {
         vm->type_dict, vm->type_set, vm->type_frozenset, vm->type_function,
         vm->type_generator, vm->type_none, vm->type_range, vm->type_slice,
         vm->type_dict_keys, vm->type_dict_values, vm->type_dict_items, vm->type_defaultdict,
+        vm->type_deque, vm->type_iobase, vm->type_textiobase, vm->type_bufferediobase,
+        vm->type_stringio, vm->type_bytesio,
         vm->type_iter, vm->type_module, vm->type_bytes,
         vm->type_bytearray, vm->type_memoryview, vm->type_coroutine, vm->type_async_gen,
         vm->type_sre_pattern, vm->type_sre_match, vm->type_sre_scanner,

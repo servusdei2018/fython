@@ -2252,6 +2252,81 @@ static void test_fyc_direct_loader(CvmVM *vm) {
     cvm_decref(vm, cvm_from_obj(co));
 }
 
+static void test_deque_and_io_native(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* deque: ctor with iterable + maxlen, snapshot truncation */
+    {
+        CvmList *lst = cvm_list_new(vm, 4);
+        for (int i = 1; i <= 4; i++) {
+            cvm_list_append(vm, lst, cvm_from_smi(i));
+        }
+        CvmValue args[2] = { cvm_from_obj(lst), cvm_from_smi(3) };
+        CvmValue obj = ctor_deque(vm, cvm_from_obj(vm->type_deque), args, 2, NULL);
+        assert(obj != CVM_UNBOUND && !vm->exc_pending);
+        cvm_decref(vm, cvm_from_obj(lst));
+        CvmValue *items = NULL;
+        uint32_t n = 0;
+        int64_t maxlen = 0;
+        assert(cvm_deque_snapshot_items(vm, obj, &items, &n, &maxlen));
+        assert(maxlen == 3 && n == 3);
+        assert(cvm_as_smi(items[0]) == 2 && cvm_as_smi(items[1]) == 3 && cvm_as_smi(items[2]) == 4);
+        for (uint32_t i = 0; i < n; i++) cvm_decref(vm, items[i]);
+        free(items);
+        /* push_owned beyond maxlen drops the leftmost */
+        cvm_deque_push_owned(vm, obj, cvm_from_smi(5));
+        assert(cvm_deque_snapshot_items(vm, obj, &items, &n, &maxlen));
+        assert(n == 3 && cvm_as_smi(items[0]) == 3 && cvm_as_smi(items[2]) == 5);
+        for (uint32_t i = 0; i < n; i++) cvm_decref(vm, items[i]);
+        free(items);
+        cvm_decref(vm, obj);
+    }
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* deque self-cycle is collected by GC (traverse/clear coverage) */
+    {
+        CvmValue inst = cvm_deque_empty_instance(vm, -1);
+        cvm_incref(inst); /* owned ref transferred to the deque by push_owned */
+        cvm_deque_push_owned(vm, inst, inst);
+        cvm_decref(vm, inst);
+        uint64_t before = cvm_live_objects(vm);
+        assert(before > base_live);
+        cvm_gc_collect(vm);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+
+    /* StringIO snapshot round-trip (UTF-8 bytes + char position) */
+    {
+        const char *txt = "héllo";
+        uint32_t tlen = 6; /* h + é(2) + l + l + o */
+        CvmValue obj = cvm_stringio_from_snapshot(vm, (const uint8_t *)txt, tlen, 2);
+        uint8_t *buf = NULL;
+        uint32_t n = 0;
+        int64_t charpos = -1;
+        assert(cvm_stringio_snapshot(vm, obj, &buf, &n, &charpos));
+        assert(n == tlen && charpos == 2);
+        assert(memcmp(buf, txt, tlen) == 0);
+        free(buf);
+        cvm_decref(vm, obj);
+    }
+    assert(cvm_live_objects(vm) == base_live);
+
+    /* BytesIO snapshot round-trip */
+    {
+        const uint8_t data[5] = { 0, 1, 2, 250, 255 };
+        CvmValue obj = cvm_bytesio_from_snapshot(vm, data, 5, 3);
+        uint8_t *buf = NULL;
+        uint32_t n = 0;
+        int64_t pos = -1;
+        assert(cvm_bytesio_snapshot(vm, obj, &buf, &n, &pos));
+        assert(n == 5 && pos == 3);
+        assert(memcmp(buf, data, 5) == 0);
+        free(buf);
+        cvm_decref(vm, obj);
+    }
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -2292,6 +2367,7 @@ int main(void) {
     test_gc_teardown_borrowed_owner(&vm);
     test_flat_code_unaligned_reads(&vm);
     test_fyc_direct_loader(&vm);
+    test_deque_and_io_native(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

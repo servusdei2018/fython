@@ -41,7 +41,7 @@ static void gc_list_remove(CvmGCHead *node) {
 static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen);
 
 void cvm_gc_init(CvmVM *vm) {
-    static const uint32_t kThresholds[CVM_GC_NUM_GENS] = { 2500, 10, 10 };
+    static const uint32_t kThresholds[CVM_GC_NUM_GENS] = { 2500, 40, 10 };
     vm->gc.collecting = false;
     vm->gc.enabled = false; /* enabled by cvm_vm_init once fully built */
     vm->gc.pending0 = 0;
@@ -122,6 +122,13 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         CvmList *lst = (CvmList *)h;
         for (uint32_t i = 0; i < lst->len; i++) {
             visit(lst->items[i], ctx);
+        }
+        break;
+    }
+    case CVM_OBJ_DEQUE: {
+        CvmDeque *dq = (CvmDeque *)h;
+        for (uint32_t i = 0; i < dq->len; i++) {
+            visit(dq->buf[(dq->head + i) % dq->cap], ctx);
         }
         break;
     }
@@ -403,6 +410,20 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
             cvm_decref(vm, items[i]);
         }
         cvm_slab_free_buf(vm, items, bcls);
+        break;
+    }
+    case CVM_OBJ_DEQUE: {
+        CvmDeque *dq = (CvmDeque *)h;
+        CvmValue *buf = dq->buf;
+        uint32_t len = dq->len, cap = dq->cap, head = dq->head;
+        dq->buf = NULL;
+        dq->len = 0;
+        dq->cap = 0;
+        dq->head = 0;
+        for (uint32_t i = 0; i < len; i++) {
+            cvm_decref(vm, buf[(head + i) % cap]);
+        }
+        free(buf);
         break;
     }
     case CVM_OBJ_DICT: {

@@ -560,6 +560,16 @@ void cvm_bytes_dealloc(CvmVM *vm, CvmObjHeader *h) {
         ba->cap = 0;
     } else if (h->kind == CVM_OBJ_MEMORYVIEW) {
         CvmMemoryView *mv = (CvmMemoryView *)h;
+        /* Release a BytesIO getbuffer() export so the owner may resize
+         * again (release() already decremented via mv->released). */
+        if (!mv->released && cvm_is_obj(mv->owner) &&
+            cvm_as_obj(mv->owner)->kind == CVM_OBJ_INSTANCE) {
+            CvmValue bv = ((CvmInstance *)cvm_as_obj(mv->owner))->base_val;
+            if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_BYTESIO) {
+                CvmBytesIO *bio = (CvmBytesIO *)cvm_as_obj(bv);
+                if (bio->exports > 0) bio->exports--;
+            }
+        }
         if (mv->owner != CVM_UNBOUND && mv->owner != CVM_NONE) {
             cvm_decref(vm, mv->owner);
             mv->owner = CVM_NONE;
@@ -611,6 +621,20 @@ static CvmValue bytes_m_decode(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     return cvm_bytes_decode_val_errs(vm, p, len, enc, errs);
 }
 
+__attribute__((noinline)) static bool cvm_str_is_pure_ascii(const uint8_t *data, uint32_t len) {
+    uint32_t ai = 0;
+    while (ai + 8U <= len) {
+        uint64_t w;
+        memcpy(&w, data + ai, 8);
+        if ((w & 0x8080808080808080ULL) != 0) return false;
+        ai += 8U;
+    }
+    for (; ai < len; ai++) {
+        if (data[ai] >= 0x80U) return false;
+    }
+    return true;
+}
+
 static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     char tmp[8];
     const char *sp = NULL;
@@ -657,6 +681,12 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         return r;
     }
     if (!is_ascii && !is_latin1) {
+        /* Pure-ASCII input encodes verbatim under every error handler
+         * (the stored form is already UTF-8; lone surrogates only ever
+         * appear as >= 0x80 WTF-8 units, which disqualify the scan). */
+        if (cvm_str_is_pure_ascii(data, sl)) {
+            return cvm_from_obj(cvm_bytes_new(vm, data, sl));
+        }
         /* utf-8 walk: the stored form is UTF-8 bytes except that lone
          * surrogates are stored as WTF-8 units, which strict-family error
          * handlers must reject/replace/escape exactly like CPython
@@ -1531,6 +1561,13 @@ static CvmValue mv_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         mv->released = 1;
         mv->ptr = NULL;
         mv->len = 0;
+        if (cvm_is_obj(mv->owner) && cvm_as_obj(mv->owner)->kind == CVM_OBJ_INSTANCE) {
+            CvmValue bv = ((CvmInstance *)cvm_as_obj(mv->owner))->base_val;
+            if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_BYTESIO) {
+                CvmBytesIO *bio = (CvmBytesIO *)cvm_as_obj(bv);
+                if (bio->exports > 0) bio->exports--;
+            }
+        }
         if (mv->owner != CVM_UNBOUND && mv->owner != CVM_NONE) {
             cvm_decref(vm, mv->owner);
             mv->owner = CVM_NONE;
@@ -1559,6 +1596,11 @@ static CvmValue construct_bytes_like(CvmVM *vm, const CvmValue *args, uint32_t a
         CvmBytes *b = cvm_bytes_new(vm, NULL, (uint32_t)n);
         if (n > 0) memset(b->data, 0, (size_t)n);
         return cvm_from_obj(b);
+    }
+    if (cvm_is_obj(arg) && cvm_as_obj(arg)->kind == CVM_OBJ_MEMORYVIEW &&
+        ((CvmMemoryView *)cvm_as_obj(arg))->released) {
+        cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
+        return CVM_UNBOUND;
     }
     const uint8_t *bp = NULL;
     uint32_t blen = 0;

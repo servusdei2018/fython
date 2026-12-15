@@ -454,6 +454,25 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 			return src
 		}
 	}
+	// Go-host deque/StringIO/BytesIO values convert to the native CVM
+	// types by snapshot (content + position), matching the C2Go
+	// direction: crossing the bridge copies, CVM-side use is native.
+	if pv.Kind() == val.KindInstance && pv.Type() != nil {
+		switch pv.Type() {
+		case vm.DequeType:
+			if cv := v.goToNativeDeque(pv, modName, symName); cv != C.cvm_val_unbound() {
+				return cv
+			}
+		case vm.StringIOType:
+			if cv := v.goToNativeStringIO(pv, modName, symName); cv != C.cvm_val_unbound() {
+				return cv
+			}
+		case vm.BytesIOType:
+			if cv := v.goToNativeBytesIO(pv, modName, symName); cv != C.cvm_val_unbound() {
+				return cv
+			}
+		}
+	}
 	switch pv.Kind() {
 	case val.KindNone:
 		return C.cvm_val_none()
@@ -733,6 +752,25 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		C.cvm_decref(v.cvm, drained)
 		return val.NewListVal(items...)
 	case C.CVM_OBJ_INSTANCE:
+		// Native deque/StringIO/BytesIO cross as delegating mirrors when
+		// possible so Go consumers that dispatch methods generically
+		// (e.g. TextIOWrapper over a BytesIO buffer) share the CVM
+		// backing store and identity round-trips via the mirror
+		// backref. Falls back to a content snapshot otherwise.
+		switch int(C.cvm_native_backing_kind(cv)) {
+		case int(C.CVM_OBJ_DEQUE), int(C.CVM_OBJ_STRINGIO), int(C.CVM_OBJ_BYTESIO):
+			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+				return mr
+			}
+		}
+		switch int(C.cvm_native_backing_kind(cv)) {
+		case int(C.CVM_OBJ_DEQUE):
+			return v.nativeDequeToGo(cv, syncs)
+		case int(C.CVM_OBJ_STRINGIO):
+			return v.nativeStringIOToGo(cv)
+		case int(C.CVM_OBJ_BYTESIO):
+			return v.nativeBytesIOToGo(cv)
+		}
 		if C.cvm_is_union_instance(v.cvm, cv) != 0 {
 			argsT := C.cvm_union_args_tuple(v.cvm, cv)
 			if argsT != C.cvm_val_unbound() {
@@ -1035,6 +1073,202 @@ func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (va
 	v.mirrorActive.Store(true)
 	v.pendingMu.Unlock()
 	return inst, true
+}
+
+// nativeDequeToGo snapshots a native C deque into a Go-host deque.
+func (v *VM) nativeDequeToGo(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
+	var items *C.CvmValue
+	var n C.uint32_t
+	var maxlen C.int64_t
+	if !bool(C.cvm_deque_snapshot_items(v.cvm, cv, &items, &n, &maxlen)) {
+		return val.NoneVal()
+	}
+	var goItems []val.Value
+	if items != nil {
+		arr := unsafe.Slice((*C.CvmValue)(items), int(n))
+		goItems = make([]val.Value, 0, n)
+		for _, it := range arr {
+			goItems = append(goItems, v.cvmValToGoVal(it, syncs))
+		}
+		for _, it := range arr {
+			C.cvm_decref(v.cvm, it)
+		}
+		C.free(unsafe.Pointer(items))
+	}
+	goVM, goCtx := v.ensureGoHost()
+	collMod, err := goVM.ImportModule("_collections", 0, true, nil)
+	if err != nil {
+		return val.NoneVal()
+	}
+	dqVal, ok := collMod.AsModule().Dict.Get(val.InternString("deque"))
+	if !ok {
+		return val.NoneVal()
+	}
+	listVal := val.NewListVal(goItems...)
+	var out val.Value
+	if maxlen >= 0 {
+		out = goCtx.Call(dqVal, []val.Value{listVal, val.Int64Val(int64(maxlen))}, []val.Value{val.InternString("maxlen")})
+	} else {
+		out = goCtx.Call(dqVal, []val.Value{listVal}, nil)
+	}
+	if goCtx.HasException() {
+		goCtx.ClearException()
+		return val.NoneVal()
+	}
+	return out
+}
+
+func (v *VM) nativeStringIOToGo(cv C.CvmValue) val.Value {
+	var buf *C.uint8_t
+	var ln C.uint32_t
+	var charpos C.int64_t
+	if !bool(C.cvm_stringio_snapshot(v.cvm, cv, &buf, &ln, &charpos)) {
+		return val.NoneVal()
+	}
+	s := ""
+	if ln > 0 && buf != nil {
+		s = string(unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(ln)))
+	}
+	C.free(unsafe.Pointer(buf))
+	goVM, goCtx := v.ensureGoHost()
+	ioMod, err := goVM.ImportModule("io", 0, true, nil)
+	if err != nil {
+		return val.NoneVal()
+	}
+	tv, ok := ioMod.AsModule().Dict.Get(val.InternString("StringIO"))
+	if !ok {
+		return val.NoneVal()
+	}
+	inst := goCtx.Call(tv, []val.Value{val.NewStringVal(s)}, nil)
+	if goCtx.HasException() {
+		goCtx.ClearException()
+		return val.NoneVal()
+	}
+	if charpos != 0 {
+		if seekFn, ok2 := val.LookupAttrOptional(goCtx, inst, val.InternString("seek")); ok2 {
+			goCtx.Call(seekFn, []val.Value{val.Int64Val(int64(charpos))}, nil)
+			if goCtx.HasException() {
+				goCtx.ClearException()
+			}
+		}
+	}
+	return inst
+}
+
+func (v *VM) nativeBytesIOToGo(cv C.CvmValue) val.Value {
+	var buf *C.uint8_t
+	var ln C.uint32_t
+	var pos C.int64_t
+	if !bool(C.cvm_bytesio_snapshot(v.cvm, cv, &buf, &ln, &pos)) {
+		return val.NoneVal()
+	}
+	data := []byte{}
+	if ln > 0 && buf != nil {
+		data = append(data, unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(ln))...)
+	}
+	C.free(unsafe.Pointer(buf))
+	goVM, goCtx := v.ensureGoHost()
+	ioMod, err := goVM.ImportModule("io", 0, true, nil)
+	if err != nil {
+		return val.NoneVal()
+	}
+	tv, ok := ioMod.AsModule().Dict.Get(val.InternString("BytesIO"))
+	if !ok {
+		return val.NoneVal()
+	}
+	inst := goCtx.Call(tv, []val.Value{val.NewBytesVal(data)}, nil)
+	if goCtx.HasException() {
+		goCtx.ClearException()
+		return val.NoneVal()
+	}
+	if pos != 0 {
+		if seekFn, ok2 := val.LookupAttrOptional(goCtx, inst, val.InternString("seek")); ok2 {
+			goCtx.Call(seekFn, []val.Value{val.Int64Val(int64(pos))}, nil)
+			if goCtx.HasException() {
+				goCtx.ClearException()
+			}
+		}
+	}
+	return inst
+}
+
+func (v *VM) goToNativeDeque(pv val.Value, modName, symName string) C.CvmValue {
+	proxy := v.WrapGoValue(pv, modName, symName)
+	it := C.cvm_get_iter(v.cvm, proxy)
+	C.cvm_decref(v.cvm, proxy)
+	if it == C.cvm_val_unbound() {
+		C.cvm_clear_exception(v.cvm)
+		return C.cvm_val_unbound()
+	}
+	out := C.cvm_deque_empty_instance(v.cvm, -1)
+	for {
+		var ex C.bool
+		item := C.cvm_iter_next(v.cvm, it, &ex)
+		if ex {
+			break
+		}
+		if item == C.cvm_val_unbound() {
+			C.cvm_decref(v.cvm, it)
+			C.cvm_decref(v.cvm, out)
+			C.cvm_clear_exception(v.cvm)
+			return C.cvm_val_unbound()
+		}
+		C.cvm_deque_push_owned(v.cvm, out, item)
+	}
+	C.cvm_decref(v.cvm, it)
+	return out
+}
+
+func (v *VM) goToNativeStringIO(pv val.Value, modName, symName string) C.CvmValue {
+	_, goCtx := v.ensureGoHost()
+	gvFn, ok := val.LookupAttrOptional(goCtx, pv, val.InternString("getvalue"))
+	if !ok {
+		return C.cvm_val_unbound()
+	}
+	gv := goCtx.Call(gvFn, nil, nil)
+	if goCtx.HasException() || !gv.IsAnyString() {
+		goCtx.ClearException()
+		return C.cvm_val_unbound()
+	}
+	s := gv.AsString()
+	var charpos int64
+	if tellFn, ok2 := val.LookupAttrOptional(goCtx, pv, val.InternString("tell")); ok2 {
+		tv := goCtx.Call(tellFn, nil, nil)
+		if !goCtx.HasException() && tv.IsInt64() {
+			charpos = tv.AsInt64()
+		}
+		goCtx.ClearException()
+	}
+	if len(s) == 0 {
+		return C.cvm_stringio_from_snapshot(v.cvm, nil, 0, C.int64_t(charpos))
+	}
+	return C.cvm_stringio_from_snapshot(v.cvm, (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(s))), C.uint32_t(len(s)), C.int64_t(charpos))
+}
+
+func (v *VM) goToNativeBytesIO(pv val.Value, modName, symName string) C.CvmValue {
+	_, goCtx := v.ensureGoHost()
+	gvFn, ok := val.LookupAttrOptional(goCtx, pv, val.InternString("getvalue"))
+	if !ok {
+		return C.cvm_val_unbound()
+	}
+	gv := goCtx.Call(gvFn, nil, nil)
+	if goCtx.HasException() || !gv.IsBytes() {
+		goCtx.ClearException()
+		return C.cvm_val_unbound()
+	}
+	data := gv.AsBytes().Data
+	var pos int64
+	if tellFn, ok2 := val.LookupAttrOptional(goCtx, pv, val.InternString("tell")); ok2 {
+		tv := goCtx.Call(tellFn, nil, nil)
+		if !goCtx.HasException() && tv.IsInt64() {
+			pos = tv.AsInt64()
+		}
+		goCtx.ClearException()
+	}
+	if len(data) == 0 {
+		return C.cvm_bytesio_from_snapshot(v.cvm, nil, 0, C.int64_t(pos))
+	}
+	return C.cvm_bytesio_from_snapshot(v.cvm, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.uint32_t(len(data)), C.int64_t(pos))
 }
 
 // wrapCvmCallableForGo wraps a CVM callable in a Go val.BuiltinFunc holding an owned *Handle

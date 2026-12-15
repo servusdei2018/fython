@@ -69,6 +69,10 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
     case CVM_OBJ_GEN:
         cvm_incref(obj);
         return obj;
+    case CVM_OBJ_DEQUE: {
+        const CvmDeque *dq = (const CvmDeque *)h;
+        return cvm_from_obj(iter_alloc(vm, CVM_ITER_DEQUE, 0, obj, CVM_NONE, 0, (int64_t)dq->version, 1));
+    }
     case CVM_OBJ_LIST:
         return cvm_from_obj(iter_alloc(vm, CVM_ITER_LIST, 0, obj, CVM_NONE, 0, 0, 1));
     case CVM_OBJ_TUPLE:
@@ -148,6 +152,19 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
         cvm_set_exception(vm, "TypeError", msg);
     }
     return CVM_UNBOUND;
+}
+
+CvmValue cvm_deque_iter(CvmVM *vm, CvmValue selfv, bool reversed) {
+    CvmValue backing = selfv;
+    if (cvm_is_obj(selfv) && cvm_as_obj(selfv)->kind == CVM_OBJ_INSTANCE) {
+        backing = ((CvmInstance *)cvm_as_obj(selfv))->base_val;
+    }
+    if (!cvm_is_obj(backing) || cvm_as_obj(backing)->kind != CVM_OBJ_DEQUE) {
+        cvm_set_exception(vm, "TypeError", "descriptor requires a 'deque' object");
+        return CVM_UNBOUND;
+    }
+    const CvmDeque *dq = (const CvmDeque *)cvm_as_obj(backing);
+    return cvm_from_obj(iter_alloc(vm, CVM_ITER_DEQUE, reversed ? 1 : 0, backing, CVM_NONE, 0, (int64_t)dq->version, 1));
 }
 
 static CvmValue iter_m_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -303,6 +320,24 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
             return CVM_UNBOUND;
         }
         CvmValue v = lst->items[it->index++];
+        cvm_incref(v);
+        return v;
+    }
+    case CVM_ITER_DEQUE: {
+        const CvmDeque *dq = (const CvmDeque *)cvm_as_obj(it->target);
+        if (dq->version != (uint32_t)it->stop) {
+            cvm_set_exception(vm, "RuntimeError", "deque mutated during iteration");
+            return CVM_UNBOUND;
+        }
+        if (it->index >= (int64_t)dq->len) {
+            *exhausted = true;
+            return CVM_UNBOUND;
+        }
+        uint32_t logical = (sub_kind == 1)
+            ? (dq->len - 1U - (uint32_t)it->index)
+            : (uint32_t)it->index;
+        it->index++;
+        CvmValue v = dq->buf[(dq->head + logical) % dq->cap];
         cvm_incref(v);
         return v;
     }
@@ -803,11 +838,26 @@ static CvmValue bi_next(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
     bool ex = false;
     CvmValue v = cvm_iter_next(vm, args[0], &ex);
     if (ex) {
+        /* Direct next() must preserve StopIteration.value: the exhausted
+         * protocol leaves the generator's parked return value in place,
+         * so take it here and materialize a real StopIteration carrying
+         * it (matching CPython; send() already does this). */
+        CvmValue rv = CVM_UNBOUND;
+        bool has_rv = false;
+        if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_GEN) {
+            has_rv = cvm_gen_take_return((CvmGenerator *)cvm_as_obj(args[0]), &rv);
+        }
         if (argc == 2) {
+            if (has_rv) cvm_decref(vm, rv);
             cvm_incref(args[1]);
             return args[1];
         }
-        cvm_set_exception(vm, "StopIteration", "");
+        if (has_rv) {
+            cvm_raise_stop_iteration(vm, rv);
+            cvm_decref(vm, rv);
+        } else {
+            cvm_set_exception(vm, "StopIteration", "");
+        }
         return CVM_UNBOUND;
     }
     return v;
@@ -1592,6 +1642,9 @@ static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         if (inst->base_val != CVM_UNBOUND) {
             obj = inst->base_val;
         }
+    }
+    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_DEQUE) {
+        return cvm_deque_iter(vm, obj, true);
     }
     int64_t len = 0;
     if (cvm_is_sstr(obj)) {
@@ -2605,30 +2658,133 @@ static CvmValue bi_print(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict
     const char *end = "\n";
     uint32_t end_len = 1;
     char stmp[8], etmp[8];
-    CvmValue sep_v = CVM_UNBOUND, end_v = CVM_UNBOUND;
+    CvmValue sep_v = CVM_UNBOUND, end_v = CVM_UNBOUND, file_v = CVM_UNBOUND;
+    bool flush_wanted = false;
     if (kw != NULL) {
-        CvmValue ks = cvm_string_new(vm, "sep", 3);
-        if (cvm_dict_get(kw, ks, &sep_v) && sep_v != CVM_NONE) {
+        uint32_t nkw = cvm_dict_nentries(kw);
+        for (uint32_t i = 0; i < nkw; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(kw, i, &k, &v)) continue;
+            char ktmp[8];
+            const char *kp = NULL;
+            uint32_t kl = 0;
+            bool is_sep = cvm_str_view(k, ktmp, &kp, &kl) && kl == 3 && memcmp(kp, "sep", 3) == 0;
+            bool is_end = false, is_file = false, is_flush = false;
+            if (!is_sep && cvm_str_view(k, ktmp, &kp, &kl)) {
+                is_end = (kl == 3 && memcmp(kp, "end", 3) == 0);
+                is_file = (kl == 4 && memcmp(kp, "file", 4) == 0);
+                is_flush = (kl == 5 && memcmp(kp, "flush", 5) == 0);
+            }
+            if (is_sep) {
+                sep_v = v;
+            } else if (is_end) {
+                end_v = v;
+            } else if (is_file) {
+                file_v = v;
+            } else if (is_flush) {
+                flush_wanted = cvm_val_truthy(v);
+            } else {
+                char ktmp2[8];
+                const char *kp2 = NULL;
+                uint32_t kl2 = 0;
+                char buf[128];
+                if (cvm_str_view(k, ktmp2, &kp2, &kl2)) {
+                    snprintf(buf, sizeof(buf), "print() got an unexpected keyword argument '%.*s'",
+                             (int)(kl2 < 60 ? kl2 : 60), kp2);
+                } else {
+                    snprintf(buf, sizeof(buf), "print() got an unexpected keyword argument");
+                }
+                cvm_set_exception(vm, "TypeError", buf);
+                return CVM_UNBOUND;
+            }
+        }
+        if (sep_v != CVM_UNBOUND && sep_v != CVM_NONE) {
             cvm_str_view(sep_v, stmp, &sep, &sep_len);
         }
-        cvm_decref(vm, ks);
-        CvmValue ke = cvm_string_new(vm, "end", 3);
-        if (cvm_dict_get(kw, ke, &end_v) && end_v != CVM_NONE) {
+        if (end_v != CVM_UNBOUND && end_v != CVM_NONE) {
             cvm_str_view(end_v, etmp, &end, &end_len);
         }
-        cvm_decref(vm, ke);
     }
-    for (uint32_t i = 0; i < argc; i++) {
-        if (i > 0 && sep_len > 0) fwrite(sep, 1, sep_len, stdout);
+    /* Resolve the output target: explicit file= wins, otherwise the
+     * current sys.stdout (looked up per call so redirect_stdout and
+     * pytest capture replacements are honored). The default Go-host
+     * stdout (a GO_PROXY) keeps the zero-crossing fwrite fast path. */
+    CvmValue target = CVM_UNBOUND;
+    bool explicit_file = false;
+    if (file_v != CVM_UNBOUND && file_v != CVM_NONE) {
+        target = file_v;
+        explicit_file = true;
+    } else if (vm->modules != NULL) {
+        CvmValue ksys = cvm_string_new(vm, "sys", 3);
+        CvmValue sysmod = CVM_UNBOUND;
+        bool found = cvm_dict_get(vm->modules, ksys, &sysmod);
+        cvm_decref(vm, ksys);
+        if (found && cvm_is_obj(sysmod) && cvm_as_obj(sysmod)->kind == CVM_OBJ_MODULE) {
+            CvmValue kout = cvm_string_new(vm, "stdout", 6);
+            CvmValue out = CVM_UNBOUND;
+            bool has_out = cvm_dict_get(((CvmModule *)cvm_as_obj(sysmod))->dict, kout, &out);
+            cvm_decref(vm, kout);
+            if (has_out) target = out;
+        }
+    }
+    bool use_write_path = target != CVM_UNBOUND &&
+        (explicit_file || !cvm_is_obj(target) || cvm_as_obj(target)->kind != CVM_OBJ_GO_PROXY);
+    if (!use_write_path) {
+        for (uint32_t i = 0; i < argc; i++) {
+            if (i > 0 && sep_len > 0) fwrite(sep, 1, sep_len, stdout);
+            CvmValue sv = cvm_val_to_str(vm, args[i]);
+            if (sv == CVM_UNBOUND && vm->exc_pending) return CVM_UNBOUND;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
+            if (cvm_str_view(sv, tmp, &p, &l) && l > 0) fwrite(p, 1, l, stdout);
+            cvm_decref(vm, sv);
+        }
+        if (end_len > 0) fwrite(end, 1, end_len, stdout);
+        fflush(stdout);
+        return CVM_NONE;
+    }
+    /* Write path: call target.write(str) per piece (CPython semantics). */
+    CvmValue kwkey = cvm_string_new(vm, "write", 5);
+    CvmValue write_fn = cvm_getattr(vm, target, kwkey);
+    cvm_decref(vm, kwkey);
+    if (write_fn == CVM_UNBOUND) return CVM_UNBOUND;
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < argc; i++) {
+        if (i > 0 && sep_len > 0) {
+            CvmValue piece = cvm_string_new(vm, sep, sep_len);
+            CvmValue r = cvm_call_value(vm, write_fn, &piece, 1, NULL);
+            cvm_decref(vm, piece);
+            if (r == CVM_UNBOUND) { ok = false; break; }
+            cvm_decref(vm, r);
+        }
         CvmValue sv = cvm_val_to_str(vm, args[i]);
-        if (sv == CVM_UNBOUND && vm->exc_pending) return CVM_UNBOUND;
-        char tmp[8]; const char *p = NULL; uint32_t l = 0;
-        if (cvm_str_view(sv, tmp, &p, &l) && l > 0) fwrite(p, 1, l, stdout);
+        if (sv == CVM_UNBOUND && vm->exc_pending) { ok = false; break; }
+        CvmValue r = cvm_call_value(vm, write_fn, &sv, 1, NULL);
         cvm_decref(vm, sv);
+        if (r == CVM_UNBOUND) { ok = false; break; }
+        cvm_decref(vm, r);
     }
-    if (end_len > 0) fwrite(end, 1, end_len, stdout);
-    fflush(stdout);
-    return CVM_NONE;
+    if (ok && end_len > 0) {
+        CvmValue piece = cvm_string_new(vm, end, end_len);
+        CvmValue r = cvm_call_value(vm, write_fn, &piece, 1, NULL);
+        cvm_decref(vm, piece);
+        if (r == CVM_UNBOUND) ok = false;
+        else cvm_decref(vm, r);
+    }
+    if (ok && flush_wanted) {
+        CvmValue kfl = cvm_string_new(vm, "flush", 5);
+        CvmValue flush_fn = cvm_getattr(vm, target, kfl);
+        cvm_decref(vm, kfl);
+        if (flush_fn == CVM_UNBOUND) {
+            ok = false;
+        } else {
+            CvmValue r = cvm_call_value(vm, flush_fn, NULL, 0, NULL);
+            cvm_decref(vm, flush_fn);
+            if (r == CVM_UNBOUND) ok = false;
+            else cvm_decref(vm, r);
+        }
+    }
+    cvm_decref(vm, write_fn);
+    return ok ? CVM_NONE : CVM_UNBOUND;
 }
 
 static CvmValue ctor_slice(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2991,6 +3147,7 @@ void cvm_builtins_init(CvmVM *vm) {
     cvm_dict_register_methods(vm);
     cvm_str_register_methods(vm);
     cvm_seq_register_methods(vm);
+    cvm_io_register_methods(vm);
     reg_contains_on(vm, vm->type_set);
     reg_contains_on(vm, vm->type_frozenset);
     reg_contains_on(vm, vm->type_dict);

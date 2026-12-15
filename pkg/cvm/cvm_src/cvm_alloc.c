@@ -223,6 +223,9 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_JSON_ENCODER: return gc_pad + sizeof(CvmJsonEncoder);
     case CVM_OBJ_PARTIAL:      return gc_pad + sizeof(CvmPartial);
     case CVM_OBJ_LRU_CACHE:    return gc_pad + sizeof(CvmLRUCache);
+    case CVM_OBJ_DEQUE:        return gc_pad + sizeof(CvmDeque);
+    case CVM_OBJ_STRINGIO:     return gc_pad + sizeof(CvmStringIO);
+    case CVM_OBJ_BYTESIO:      return gc_pad + sizeof(CvmBytesIO);
     case CVM_OBJ_EXC:          return gc_pad + sizeof(CvmException);
     case CVM_OBJ_TRACEBACK:    return gc_pad + sizeof(CvmTraceback);
     default:                   return gc_pad + sizeof(CvmObjHeader);
@@ -543,6 +546,15 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     case CVM_OBJ_BYTEARRAY:
     case CVM_OBJ_MEMORYVIEW:
         cvm_bytes_dealloc(vm, h);
+        break;
+    case CVM_OBJ_DEQUE:
+        cvm_deque_dealloc(vm, (CvmDeque *)h);
+        break;
+    case CVM_OBJ_STRINGIO:
+        cvm_stringio_dealloc(vm, (CvmStringIO *)h);
+        break;
+    case CVM_OBJ_BYTESIO:
+        cvm_bytesio_dealloc(vm, (CvmBytesIO *)h);
         break;
     case CVM_OBJ_CODE:
         cvm_code_dealloc(vm, (CvmCodeObject *)h);
@@ -1392,6 +1404,7 @@ bool cvm_val_truthy(CvmValue v) {
         return true;
     case CVM_OBJ_TUPLE:     return ((const CvmTuple *)h)->len != 0;
     case CVM_OBJ_LIST:      return ((const CvmList *)h)->len != 0;
+    case CVM_OBJ_DEQUE:     return ((const CvmDeque *)h)->len != 0;
     case CVM_OBJ_DICT:      return ((const CvmDict *)h)->count != 0;
     case CVM_OBJ_DICT_VIEW: return ((const CvmDictView *)h)->dict->count != 0;
     case CVM_OBJ_SET:

@@ -30,4 +30,5 @@
 #include "cvm_src/cvm_functools.c"
 #include "cvm_src/cvm_ast.c"
 #include "cvm_src/cvm_ffi.c"
+#include "cvm_src/cvm_io.c"
 #include "cvm_src/cvm_vm.c"

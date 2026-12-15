@@ -1129,6 +1129,31 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			return val.NoneVal()
 		}
 		// CVM-side intercepts for Go-host gaps (see helpers below).
+		if name == "io" {
+			which := -1
+			switch attrName {
+			case "StringIO":
+				which = 0
+			case "BytesIO":
+				which = 1
+			case "TextIOBase":
+				which = 2
+			case "IOBase":
+				which = 3
+			case "BufferedIOBase":
+				which = 4
+			}
+			if which >= 0 {
+				cv := C.cvm_native_io_type_val(v.cvm, C.int(which))
+				if cv != C.cvm_val_unbound() {
+					ck := C.CString(attrName)
+					C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+					C.free(unsafe.Pointer(ck))
+					C.cvm_decref(v.cvm, cv)
+					return val.NoneVal()
+				}
+			}
+		}
 		if name == "io" && attrName == "TextIOWrapper" {
 			if sub := v.textIOWrapperSubclass(goMod); sub != nil {
 				cv := v.goValToCvm(val.TypeVal(sub), name, attrName)
@@ -1200,7 +1225,31 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 				C.free(unsafe.Pointer(ck))
 				continue
 			}
-			cv := v.goValToCvm(itemVal, name, attrName)
+			var cv C.CvmValue
+			nativeWhich := -1
+			if name == "io" {
+				switch attrName {
+				case "StringIO":
+					nativeWhich = 0
+				case "BytesIO":
+					nativeWhich = 1
+				case "TextIOBase":
+					nativeWhich = 2
+				case "IOBase":
+					nativeWhich = 3
+				case "BufferedIOBase":
+					nativeWhich = 4
+				}
+			}
+			if nativeWhich >= 0 {
+				cv = C.cvm_native_io_type_val(v.cvm, C.int(nativeWhich))
+				if cv == C.cvm_val_unbound() {
+					C.free(unsafe.Pointer(ck))
+					continue
+				}
+			} else {
+				cv = v.goValToCvm(itemVal, name, attrName)
+			}
 			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
 			C.free(unsafe.Pointer(ck))
 			C.cvm_decref(v.cvm, cv)

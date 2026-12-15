@@ -1581,3 +1581,172 @@ _long = "a-long-constant-string-value-beyond-inline-capacity"
 		t.Fatalf("empty-cache fallback = %q, want %q", got, "from-py")
 	}
 }
+
+// TestStep24DequeNative covers the native C collections.deque: ring
+// buffer semantics, maxlen, subclassing, pickle/copy identity, and the
+// collections/_collections identity intercept.
+func TestStep24DequeNative(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import collections, _collections, copy, pickle
+from collections import deque
+print(deque is _collections.deque)
+d = deque([1, 2, 3], maxlen=3)
+d.append(4); d.appendleft(0)
+print(list(d), d.pop(), d.popleft(), list(d))
+d.extendleft([7, 8])
+print(list(d))
+d.rotate(-1)
+print(list(d), repr(d))
+print(d.count(8), d.index(8), 8 in d)
+d.remove(8); d.insert(1, 99); d.reverse()
+print(list(d), d[0], d[-1])
+print(list(reversed(d)))
+print(deque([1, 2]) == deque([1, 2]), deque([1]) == [1])
+print(list(deque([1, 2]) * 2), list(2 * deque([1])))
+print(list(deque([1, 2], maxlen=3) + deque([3])))
+class DQ(deque):
+    pass
+dq = DQ([1, 2], maxlen=4)
+print(type(dq).__name__, isinstance(dq, deque), repr(dq))
+print(type(dq.copy()).__name__, type(copy.copy(dq)).__name__)
+d2 = pickle.loads(pickle.dumps(dq))
+print(type(d2).__name__, list(d2), d2.maxlen)
+try:
+    deque().pop()
+except IndexError as e:
+    print(type(e).__name__, str(e))
+try:
+    iter(deque([1, 2])).__next__()
+    d3 = deque([1, 2])
+    for x in d3:
+        d3.append(9)
+except RuntimeError as e:
+    print(type(e).__name__, str(e))
+print(bool(deque()), bool(deque([0])))
+print(deque([1, 2]).__reduce__()[1] == (), deque([1], maxlen=2).__reduce__()[1] == ((), 2))
+`)
+}
+
+// TestStep24StringIOBytesIO covers native io.StringIO/io.BytesIO
+// semantics incl. subclassing and getbuffer exports.
+func TestStep24StringIOBytesIO(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io
+s = io.StringIO("ab\ncd")
+print(s.read(2), s.tell())
+s.seek(0)
+print(s.readline().strip(), s.getvalue())
+class S(io.StringIO):
+    pass
+ss = S("hi")
+ss.write("!")
+ss.extra = 7
+print(ss.extra, type(ss).__name__, isinstance(ss, io.TextIOBase))
+b = io.BytesIO(b"hello")
+print(b.read(2).decode(), b.tell())
+b.seek(0)
+mv = b.getbuffer()
+mv[0] = 72
+print(b.getvalue().decode())
+try:
+    b.write(b"!")
+except BufferError as e:
+    print(type(e).__name__, str(e))
+mv.release()
+b.seek(0)
+b.write(b"J")
+print(b.getvalue().decode())
+print(type(b).__name__, b.closed, b.seekable())
+try:
+    mv2 = b.getbuffer()
+    mv2.release()
+    bytes(mv2)
+except ValueError as e:
+    print(type(e).__name__, str(e))
+`)
+}
+
+// TestStep24CaptureIOBuffer covers the TextIOWrapper subclass buffer
+// attribute surviving repeated method-frame access (ATTR_MISS PIC must
+// not cache misses for proxy-backed instances).
+func TestStep24CaptureIOBuffer(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io
+class Cap(io.TextIOWrapper):
+    def __init__(self):
+        super().__init__(io.BytesIO(), encoding="utf-8", write_through=True)
+    def getvalue(self):
+        return self.buffer.getvalue().decode("UTF-8")
+c = Cap()
+for i in range(3):
+    c.write(str(i))
+    print(c.getvalue(), c.buffer.getvalue().decode())
+buf = io.BytesIO()
+t = io.TextIOWrapper(buf, encoding="utf-8", write_through=True)
+t.write("xy")
+print(t.buffer is buf, buf.getvalue().decode())
+`)
+}
+
+// TestStep24NextStopValue covers direct next() StopIteration.value.
+func TestStep24NextStopValue(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def gen():
+    yield 1
+    return 42
+g = gen()
+print(next(g))
+try:
+    next(g)
+except StopIteration as e:
+    print(e.value, list(e.args))
+try:
+    next(g)
+except StopIteration as e:
+    print(e.value, list(e.args))
+def gen2():
+    x = yield
+    return x
+g2 = gen2()
+next(g2)
+try:
+    g2.send(7)
+except StopIteration as e:
+    print(e.value)
+print(next(gen(), "fallback") if False else next(iter([]), "fallback"))
+`)
+}
+
+// TestStep24NaNIdentityTuple covers identity-before-equality for
+// container elements while bare NaN equality stays False.
+func TestStep24NaNIdentityTuple(t *testing.T) {
+	runParityCaseNoLeak(t, `
+n = float("nan")
+print(n == n)
+print((n,) == (n,), [n] == [n], (n,) != (n,))
+print((float("nan"),) == (float("nan"),))
+print(((n,),) == ((n,),))
+print(n in (n,), (n, 1) < (n, 2))
+`)
+}
+
+// TestStep24MockSideEffect covers MagicMock call dispatch: the
+// side_effect property setter must run through object.__setattr__
+// descriptor dispatch, and callable() probing via __call__ attribute
+// presence must classify plain functions as callable.
+func TestStep24MockSideEffect(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from unittest.mock import MagicMock, patch
+m = MagicMock(side_effect=lambda a: a * 2)
+print(m(21), m.side_effect(3))
+class R:
+    def _resolve(self, a, b):
+        return (a, b)
+r = R()
+with patch.object(R, "_resolve", side_effect=r._resolve) as spy:
+    print(list(r._resolve("leaf", "root")))
+    spy.assert_any_call("leaf", "root")
+    print("spy ok", len(spy.mock_calls))
+print(callable(m), callable(lambda: 1))
+`)
+}

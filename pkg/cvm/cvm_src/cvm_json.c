@@ -746,11 +746,32 @@ static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uin
      * disqualify, matching the escape rules of the loop below. */
     {
         bool clean = true;
-        for (uint32_t ci = 0; ci < len; ci++) {
-            unsigned char c = (unsigned char)p[ci];
-            if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80 || (ascii_only && c == 0x7F)) {
-                clean = false;
-                break;
+        uint32_t ci = 0;
+        const uint8_t *pu = (const uint8_t *)p;
+        while (ci + 8U <= len) {
+            uint64_t w;
+            memcpy(&w, pu + ci, 8);
+            if ((w & 0x8080808080808080ULL) != 0) { clean = false; break; }
+            if ((((w - 0x2020202020202020ULL) & ~w) & 0x8080808080808080ULL) != 0) { clean = false; break; }
+            {
+                uint64_t x = w ^ 0x2222222222222222ULL;
+                if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
+                x = w ^ 0x5C5C5C5C5C5C5C5CULL;
+                if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
+                if (ascii_only) {
+                    x = w ^ 0x7F7F7F7F7F7F7F7FULL;
+                    if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
+                }
+            }
+            ci += 8U;
+        }
+        if (clean) {
+            for (; ci < len; ci++) {
+                unsigned char c = pu[ci];
+                if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80 || (ascii_only && c == 0x7F)) {
+                    clean = false;
+                    break;
+                }
             }
         }
         if (clean) {

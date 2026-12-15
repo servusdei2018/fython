@@ -109,6 +109,9 @@ typedef enum : uint8_t {
     CVM_OBJ_PARTIAL      = 44,
     CVM_OBJ_LRU_CACHE    = 45,
     CVM_OBJ_MAPPINGPROXY = 46,
+    CVM_OBJ_DEQUE        = 47,
+    CVM_OBJ_STRINGIO     = 48,
+    CVM_OBJ_BYTESIO      = 49,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -619,6 +622,48 @@ typedef struct CvmList {
 
 static_assert(sizeof(CvmList) == 24, "CvmList must remain 24 bytes");
 
+/* Native collections.deque backing store (ring buffer). The Python-visible
+ * object is a CvmInstance of type_deque (or a subclass) holding this in
+ * base_val, mirroring the defaultdict pattern. hdr.aux bit 0 is the
+ * repr recursion guard. */
+typedef struct CvmDeque {
+    CvmObjHeader hdr;
+    CvmValue    *buf;
+    uint32_t     cap;
+    uint32_t     head; /* slot of logical element 0 */
+    uint32_t     len;
+    uint32_t     version; /* bumped on mutation (iteration guard) */
+    int64_t      maxlen;  /* -1 = unbounded */
+} CvmDeque;
+
+/* Native io.StringIO backing store: UTF-8 bytes with a byte-offset pos.
+ * newline_mode: 0 = "\n" (default, no translation), 1 = "" (universal
+ * split, no translation), 2 = None (universal-newline translation),
+ * 3 = "\r", 4 = "\r\n" (write translation). */
+typedef struct CvmStringIO {
+    CvmObjHeader hdr;
+    uint8_t     *buf;
+    uint32_t     len;
+    uint32_t     cap;
+    int64_t      pos; /* byte offset */
+    uint8_t      newline_mode;
+    uint8_t      closed;
+    uint8_t      pad[2];
+} CvmStringIO;
+
+/* Native io.BytesIO backing store. exports counts live memoryview
+ * exports from getbuffer(); resizing while exports > 0 is a BufferError. */
+typedef struct CvmBytesIO {
+    CvmObjHeader hdr;
+    uint8_t     *buf;
+    uint32_t     len;
+    uint32_t     cap;
+    int64_t      pos;
+    uint32_t     exports;
+    uint8_t      closed;
+    uint8_t      pad[3];
+} CvmBytesIO;
+
 static inline uint8_t cvm_list_buf_cls(const CvmList *lst) {
     return (uint8_t)lst->hdr.aux;
 }
@@ -722,6 +767,7 @@ typedef enum : uint8_t {
     CVM_ITER_SEQPROTO   = 13,
     CVM_ITER_ISLICE     = 14,
     CVM_ITER_DICT_VIEW_REV = 15,
+    CVM_ITER_DEQUE      = 16,
 } CvmIterKind;
 
 struct CvmIter {
@@ -1088,6 +1134,12 @@ struct CvmVM {
     CvmType           *type_dict_values;
     CvmType           *type_dict_items;
     CvmType           *type_defaultdict;
+    CvmType           *type_deque;
+    CvmType           *type_iobase;
+    CvmType           *type_textiobase;
+    CvmType           *type_bufferediobase;
+    CvmType           *type_stringio;
+    CvmType           *type_bytesio;
     CvmType           *type_simple_namespace;
     CvmType           *type_complex;
     CvmType           *type_builtin_function;
@@ -1481,6 +1533,29 @@ CvmValue     cvm_tuple_repeat(CvmVM *vm, CvmTuple *a, int64_t n);
 CvmValue     cvm_tuple_slice(CvmVM *vm, CvmTuple *a, CvmValue start, CvmValue stop, CvmValue step);
 int          cvm_tuple_richcmp(CvmVM *vm, const CvmTuple *a, const CvmTuple *b, bool *err);
 int          cvm_list_richcmp(CvmVM *vm, const CvmList *a, const CvmList *b, bool *err);
+bool         cvm_seq_equal_identity_aware(CvmValue a, CvmValue b);
+CvmDeque    *cvm_deque_new(CvmVM *vm, int64_t maxlen);
+void         cvm_deque_dealloc(CvmVM *vm, CvmDeque *dq);
+CvmValue     ctor_deque(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw);
+CvmValue     builtin_deque_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
+CvmStringIO *cvm_stringio_new(CvmVM *vm);
+void         cvm_stringio_dealloc(CvmVM *vm, CvmStringIO *sio);
+CvmValue     ctor_stringio(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw);
+CvmValue     builtin_stringio_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
+CvmBytesIO  *cvm_bytesio_new(CvmVM *vm);
+void         cvm_bytesio_dealloc(CvmVM *vm, CvmBytesIO *bio);
+CvmValue     ctor_bytesio(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw);
+CvmValue     builtin_bytesio_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
+void         cvm_io_register_methods(CvmVM *vm);
+CvmValue     cvm_deque_iter(CvmVM *vm, CvmValue selfv, bool reversed);
+int          cvm_native_backing_kind(CvmValue v);
+CvmValue     cvm_deque_empty_instance(CvmVM *vm, int64_t maxlen);
+void         cvm_deque_push_owned(CvmVM *vm, CvmValue inst, CvmValue item_owned);
+bool         cvm_deque_snapshot_items(CvmVM *vm, CvmValue inst, CvmValue **out_items, uint32_t *out_n, int64_t *out_maxlen);
+CvmValue     cvm_stringio_from_snapshot(CvmVM *vm, const uint8_t *buf, uint32_t len, int64_t charpos);
+bool         cvm_stringio_snapshot(CvmVM *vm, CvmValue inst, uint8_t **out_buf, uint32_t *out_len, int64_t *out_charpos);
+CvmValue     cvm_bytesio_from_snapshot(CvmVM *vm, const uint8_t *buf, uint32_t len, int64_t pos);
+bool         cvm_bytesio_snapshot(CvmVM *vm, CvmValue inst, uint8_t **out_buf, uint32_t *out_len, int64_t *out_pos);
 uint32_t     cvm_tuple_hash(const CvmTuple *t);
 uint32_t     cvm_tuple_hash_vm(CvmVM *vm, const CvmTuple *t);
 CvmSet      *cvm_set_new(CvmVM *vm, uint32_t cap, bool is_frozen);

@@ -1172,7 +1172,13 @@ static bool cvm_val_equal_fast_or_vm(CvmVM *vm, CvmValue a, CvmValue b) {
         cvm_seq_has_proxy_shallow(a) || cvm_seq_has_proxy_shallow(b)) {
         return cvm_val_equal_vm(vm, a, b);
     }
-    if (!cvm_seq_has_plain_instance_d(a, 4) && !cvm_seq_has_plain_instance_d(b, 4)) return false;
+    if (!cvm_seq_has_plain_instance_d(a, 4) && !cvm_seq_has_plain_instance_d(b, 4)) {
+        /* Identity-before-equality fallback (cold mismatch path only):
+         * structurally-equal containers holding identical elements
+         * (e.g. the same NaN object) compare equal in CPython even
+         * though cvm_val_equal's value comparison rejected them. */
+        return cvm_seq_equal_identity_aware(a, b);
+    }
     return cvm_val_equal_vm(vm, a, b);
 }
 
@@ -2000,6 +2006,65 @@ CVM_COLD_HELPER static bool cvm_store_subscr_slow(CvmVM *vm, CvmValue val, CvmVa
                 cvm_decref(vm, key);
                 return true;
             }
+        } else if (h->kind == CVM_OBJ_MEMORYVIEW) {
+            CvmMemoryView *mv = (CvmMemoryView *)h;
+            if (mv->released) {
+                cvm_decref(vm, val); cvm_decref(vm, cont); cvm_decref(vm, key);
+                cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
+                return false;
+            }
+            if (mv->readonly) {
+                cvm_decref(vm, val); cvm_decref(vm, cont); cvm_decref(vm, key);
+                cvm_set_exception(vm, "TypeError", "cannot modify read-only memory");
+                return false;
+            }
+            int64_t idx = 0;
+            if (cvm_val_as_i64(key, &idx)) {
+                if (idx < 0) idx += mv->len;
+                int64_t byte_val = 0;
+                bool val_ok = cvm_val_as_i64(val, &byte_val);
+                cvm_decref(vm, key);
+                if (!val_ok) {
+                    cvm_decref(vm, val); cvm_decref(vm, cont);
+                    cvm_set_exception(vm, "TypeError", "memoryview: invalid type for format 'B'");
+                    return false;
+                }
+                if (idx < 0 || idx >= mv->len) {
+                    cvm_decref(vm, val); cvm_decref(vm, cont);
+                    cvm_set_exception(vm, "IndexError", "memoryview assignment index out of range");
+                    return false;
+                }
+                if (byte_val < 0 || byte_val > 255) {
+                    cvm_decref(vm, val); cvm_decref(vm, cont);
+                    cvm_set_exception(vm, "ValueError", "memoryview: invalid value for format 'B'");
+                    return false;
+                }
+                mv->ptr[idx * mv->stride] = (uint8_t)byte_val;
+                cvm_decref(vm, val); cvm_decref(vm, cont);
+                return true;
+            }
+            if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_SLICE) {
+                CvmSlice *sl = (CvmSlice *)cvm_as_obj(key);
+                const uint8_t *src = NULL;
+                uint32_t src_len = 0;
+                int64_t start = 0, stop = 0, step = 0, slicelen = 0;
+                bool ok = cvm_bytes_view(val, &src, &src_len);
+                if (ok && cvm_normalize_slice(vm, sl->start, sl->stop, sl->step, mv->len, &start, &stop, &step, &slicelen) &&
+                    src_len == (uint32_t)slicelen) {
+                    for (int64_t i = 0; i < slicelen; i++) {
+                        mv->ptr[(start + i * step) * mv->stride] = src[i];
+                    }
+                    cvm_decref(vm, val); cvm_decref(vm, cont); cvm_decref(vm, key);
+                    return true;
+                }
+                cvm_decref(vm, val); cvm_decref(vm, cont); cvm_decref(vm, key);
+                if (vm->exc_pending) return false;
+                cvm_set_exception(vm, "ValueError", "memoryview assignment: lvalue and rvalue have different structures");
+                return false;
+            }
+            cvm_decref(vm, val); cvm_decref(vm, cont); cvm_decref(vm, key);
+            cvm_set_exception(vm, "TypeError", "memoryview indices must be integers or slices");
+            return false;
         } else if (h->kind == CVM_OBJ_INSTANCE || h->kind == CVM_OBJ_BYTEARRAY) {
             CvmInstance *inst = (h->kind == CVM_OBJ_INSTANCE) ? (CvmInstance *)h : NULL;
             CvmType *tp = (inst != NULL) ? inst->type : vm->type_bytearray;
@@ -2951,6 +3016,12 @@ static CvmValue cvm_unwrap_descr_self(CvmVM *vm, CvmValue fn, CvmValue self) {
         cvm_decref(vm, km);
         if (mfn != CVM_UNBOUND) return self;
     }
+    /* deque/StringIO/BytesIO methods unwrap base_val themselves and
+     * must observe the Python-visible instance (subclass type drives
+     * copy/add/mul/repr/reduce result types). */
+    if (owner == vm->type_deque || owner == vm->type_stringio || owner == vm->type_bytesio) {
+        return self;
+    }
     CvmValue bv = ((CvmInstance *)cvm_as_obj(self))->base_val;
     if (bv == CVM_UNBOUND || !cvm_is_obj(bv)) return self;
     return (cvm_val_type(vm, bv) == owner) ? bv : self;
@@ -3081,6 +3152,34 @@ static CvmMethodPICEntry *ensure_method_pic(CvmCodeObject *co) {
 
 static inline uint16_t cvm_builtin_method_recv_key(CvmValue receiver);
 
+/* True when instances of tp may resolve attributes through a Go-host
+ * mirror (a GO_PROXY base type anywhere in the direct base graph, or a
+ * proxy-backed base_val). Such attributes are invisible to the CVM-side
+ * MRO lookup, so caching an ATTR_MISS for them is unsound: the mirror
+ * would resolve the attribute (e.g. TextIOWrapper.buffer on pytest
+ * CaptureIO subclasses) while the PIC hit raises AttributeError. */
+static bool cvm_type_has_proxy_base(CvmType *tp) {
+    CvmType *stack[32];
+    uint32_t sp = 0;
+    uint32_t visited = 0;
+    if (tp != NULL) stack[sp++] = tp;
+    while (sp > 0 && visited < 64U) {
+        CvmType *t = stack[--sp];
+        visited++;
+        if (t->bases == NULL) continue;
+        for (uint32_t i = 0; i < t->bases->len; i++) {
+            CvmValue bv = t->bases->items[i];
+            if (!cvm_is_obj(bv)) continue;
+            uint8_t bk = cvm_as_obj(bv)->kind;
+            if (bk == CVM_OBJ_GO_PROXY) return true;
+            if (bk == CVM_OBJ_TYPE && sp < 32U) {
+                stack[sp++] = (CvmType *)cvm_as_obj(bv);
+            }
+        }
+    }
+    return false;
+}
+
 CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmValue *locals,
                                                    CvmValue obj, CvmValue name,
                                                    CvmCodeObject *co, uint32_t pc,
@@ -3180,6 +3279,8 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                 if (e->kind == CVM_IC_ATTR_MISS &&
                     e->shape_id == inst->hdr.aux &&
                     inst->dict == NULL &&
+                    cvm_proxy_base_of(obj) == CVM_UNBOUND &&
+                    !cvm_type_has_proxy_base(tp) &&
                     (tp->tp_flags & CVM_TPFLAG_DEFAULT_GETATTR) != 0) {
                     if (decref_obj) cvm_decref(vm, obj);
                     {
@@ -3259,7 +3360,9 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                     e->type_ver = tp->type_version;
                     e->shape_id = inst->hdr.aux;
                     e->cached_val = cls_attr; /* borrowed, guarded by type_ver */
-                } else if (cls_attr == CVM_UNBOUND && inst->dict == NULL) {
+                } else if (cls_attr == CVM_UNBOUND && inst->dict == NULL &&
+                           cvm_proxy_base_of(obj) == CVM_UNBOUND &&
+                           !cvm_type_has_proxy_base(tp)) {
                     e->kind = CVM_IC_ATTR_MISS;
                     e->type_ver = tp->type_version;
                     e->shape_id = inst->hdr.aux;

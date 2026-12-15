@@ -260,6 +260,26 @@ static inline void cvm_instance_set_slot_c(CvmVM *vm, CvmInstance *inst,
     cvm_decref(vm, k);
 }
 
+/* Native io type values for the CVM-side io module intercept.
+ * which: 0=StringIO 1=BytesIO 2=TextIOBase 3=IOBase 4=BufferedIOBase 5=deque.
+ * Returns an owned (incref'd) type value or CVM_UNBOUND. */
+static inline CvmValue cvm_native_io_type_val(CvmVM *vm, int which) {
+    CvmType *t = NULL;
+    switch (which) {
+    case 0: t = vm->type_stringio; break;
+    case 1: t = vm->type_bytesio; break;
+    case 2: t = vm->type_textiobase; break;
+    case 3: t = vm->type_iobase; break;
+    case 4: t = vm->type_bufferediobase; break;
+    case 5: t = vm->type_deque; break;
+    default: break;
+    }
+    if (t == NULL) return CVM_UNBOUND;
+    CvmValue v = cvm_from_obj(t);
+    cvm_incref(v);
+    return v;
+}
+
 static inline int cvm_instance_mirror_needed(CvmValue v) {
     if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return 0;
     const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
