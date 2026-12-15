@@ -1306,6 +1306,104 @@ print(type(str(SS("x"))) is str, int(II(5)), type(int(II(5))) is int)
 `)
 }
 
+// TestStep22GeneratorFinalize covers suspended-generator finalization on
+// refcount drop: loop break, nested yield-from, exception unwinding past
+// the loop (outer exception must survive a raising finally), and
+// contextmanager early exit.
+func TestStep22GeneratorFinalize(t *testing.T) {
+	runParityCaseNoLeak(t, `
+out = []
+def gen():
+    try:
+        yield 1
+        yield 2
+    finally:
+        out.append("FIN")
+for x in gen():
+    break
+print(out)
+
+def inner():
+    try:
+        yield 1
+        yield 2
+    finally:
+        out.append("INNER")
+def outer():
+    try:
+        yield from inner()
+    finally:
+        out.append("OUTER")
+for x in outer():
+    break
+print(out)
+
+out2 = []
+def gen2():
+    try:
+        yield 1
+        yield 2
+    finally:
+        out2.append("FIN2")
+try:
+    for x in gen2():
+        raise ValueError("boom")
+except ValueError as e:
+    print("caught", e.args[0], out2)
+
+def gen3():
+    try:
+        yield 1
+    finally:
+        raise RuntimeError("from finally")
+try:
+    for x in gen3():
+        raise KeyError("outer")
+except KeyError as e:
+    print("caught key", e.args[0])
+
+from contextlib import contextmanager
+out3 = []
+@contextmanager
+def cm():
+    try:
+        yield 1
+    finally:
+        out3.append("CMFIN")
+c = cm()
+c.__enter__()
+del c
+print(out3)
+
+@contextmanager
+def cm2():
+    try:
+        yield 1
+    finally:
+        out3.append("CM2FIN")
+with cm2():
+    pass
+print(out3)
+`)
+}
+
+// TestStep22LargeTuple covers tuple lengths past the old 16-bit ceiling:
+// construction from range, indexing at the boundary, negative index,
+// equality, and slicing.
+func TestStep22LargeTuple(t *testing.T) {
+	runParityCaseNoLeak(t, `
+t = tuple(range(70000))
+print(len(t), t[0], t[65535], t[65536], t[-1])
+print(t == tuple(range(70000)), t != tuple(range(69999)))
+sl = t[65535:65538]
+print(len(t[60000:70000]), sl[0], sl[1], sl[2], type(sl) is tuple)
+print(len(t + t), (t + t)[70000], len(t * 2))
+print(t[0], t[1], t[-2], t[-1], type(t[:2]) is tuple)
+big = tuple(range(65535))
+print(len(big), big[-1])
+`)
+}
+
 // TestStep21SreFastPaths covers the ASCII charset bitmap, memchr literal
 // prefix scan, and cp<128 unicode-category bit tests against CPython,
 // including non-ASCII fallback and bytes subjects.

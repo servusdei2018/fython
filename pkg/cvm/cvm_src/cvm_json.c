@@ -1304,7 +1304,7 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
         } else if (k == CVM_OBJ_TUPLE) {
             CvmTuple *t = (CvmTuple *)cvm_as_obj(v);
             cvm_incref(v);
-            ok = enc_encode_seq(c, b, v, level, t->items, t->hdr.aux);
+            ok = enc_encode_seq(c, b, v, level, t->items, t->len);
             cvm_decref(vm, v);
         } else if (k == CVM_OBJ_DICT) {
             cvm_incref(v);

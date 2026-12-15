@@ -95,6 +95,11 @@ type VM struct {
 
 	cgoStats *cgoStatsCollector
 
+	// flatScratch is reused across lowerCodeObject calls (single owner
+	// thread; the C lowering copies the bytes synchronously and retains
+	// no pointer into the buffer).
+	flatScratch []byte
+
 	pendingMu       sync.Mutex
 	pendingDecref   []C.CvmValue
 	callbackHandles []*Handle

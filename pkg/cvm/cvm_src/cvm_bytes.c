@@ -769,7 +769,7 @@ static CvmValue bytes_m_startswith(CvmVM *vm, const CvmValue *args, uint32_t arg
     uint32_t sl = (end > start) ? (uint32_t)(end - start) : 0U;
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
-        for (uint32_t i = 0; i < t->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {
             const uint8_t *sub = NULL; uint32_t slen = 0;
             if (!cvm_bytes_view(t->items[i], &sub, &slen)) {
                 cvm_set_exception(vm, "TypeError", "startswith tuple elements must be bytes");
@@ -811,7 +811,7 @@ static CvmValue bytes_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc,
     uint32_t sl = (end > start) ? (uint32_t)(end - start) : 0U;
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
-        for (uint32_t i = 0; i < t->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {
             const uint8_t *sub = NULL; uint32_t slen = 0;
             if (!cvm_bytes_view(t->items[i], &sub, &slen)) {
                 cvm_set_exception(vm, "TypeError", "endswith tuple elements must be bytes");

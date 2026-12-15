@@ -44,7 +44,7 @@ static inline int cvm_exc_is_system_exit_zero(CvmVM *vm) {
         if (!cvm_str_view(e->exc_type->name, tmp, &p, &l)) return 0;
         if (!(l == 10 && memcmp(p, "SystemExit", 10) == 0)) return 0;
     }
-    if (e->args == NULL || e->args->hdr.aux == 0) return 1;
+    if (e->args == NULL || e->args->len == 0) return 1;
     {
         CvmValue a = e->args->items[0];
         int64_t code = -1;
@@ -88,7 +88,7 @@ static inline uint32_t cvm_str_extract(CvmValue v, char *buf, uint32_t cap) {
 }
 
 static inline uint32_t cvm_tuple_len(CvmValue v) {
-    return (uint32_t)cvm_as_obj(v)->aux;
+    return ((const CvmTuple *)cvm_as_obj(v))->len;
 }
 
 static inline CvmValue cvm_tuple_item(CvmValue v, uint32_t idx) {
@@ -269,8 +269,8 @@ static inline int cvm_instance_mirror_needed(CvmValue v) {
     }
     const CvmType *t = inst->type;
     if (t == NULL || t->mro == NULL) return 0;
-    uint16_t n = t->mro->hdr.aux;
-    for (uint16_t i = 0; i < n; i++) {
+    uint32_t n = t->mro->len;
+    for (uint32_t i = 0; i < n; i++) {
         CvmValue b = t->mro->items[i];
         if (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_GO_PROXY) return 1;
     }

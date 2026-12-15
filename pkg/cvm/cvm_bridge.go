@@ -43,7 +43,7 @@ static inline uint32_t cvm_go_proxy_flags(CvmValue v) {
     return ((const CvmGoProxy *)cvm_as_obj(v))->proxy_flags;
 }
 
-static inline void cvm_tuple_put_steal(CvmTuple *t, uint16_t idx, CvmValue v) {
+static inline void cvm_tuple_put_steal(CvmTuple *t, uint32_t idx, CvmValue v) {
     t->items[idx] = v;
 }
 
@@ -494,12 +494,9 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 			return v.WrapGoValue(pv, modName, symName)
 		}
 		items := pv.AsTuple().Items
-		if len(items) > 0xFFFF {
-			return v.WrapGoValue(pv, modName, symName)
-		}
-		t := C.cvm_tuple_new(v.cvm, C.uint16_t(len(items)))
+		t := C.cvm_tuple_new(v.cvm, C.uint32_t(len(items)))
 		for i, item := range items {
-			C.cvm_tuple_put_steal(t, C.uint16_t(i), v.goValToCvm(item, modName, symName))
+			C.cvm_tuple_put_steal(t, C.uint32_t(i), v.goValToCvm(item, modName, symName))
 		}
 		C.cvm_tuple_finalize_gc(v.cvm, t)
 		return C.cvm_from_obj(unsafe.Pointer(t))

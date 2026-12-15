@@ -254,7 +254,7 @@ static inline bool dt_base_tuple(CvmValue v, uint16_t want, const CvmTuple **out
     if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return false;
     CvmValue bv = ((const CvmInstance *)cvm_as_obj(v))->base_val;
     if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_TUPLE) return false;
-    if (cvm_as_obj(bv)->aux != want) return false;
+    if (((const CvmTuple *)cvm_as_obj(bv))->len != want) return false;
     *out = (const CvmTuple *)cvm_as_obj(bv);
     return true;
 }
@@ -2017,7 +2017,7 @@ static void dt_set_attr(CvmVM *vm, CvmDict *d, const char *name, CvmValue val) {
 static CvmValue dt_reduce_pack(CvmVM *vm, CvmType *tp, const uint8_t *buf, uint32_t n,
                                CvmValue x1, CvmValue x2, uint32_t n_extra) {
     CvmBytes *b = cvm_bytes_new(vm, buf, n);
-    CvmTuple *rargs = cvm_tuple_new(vm, (uint16_t)(1 + n_extra));
+    CvmTuple *rargs = cvm_tuple_new(vm, (1 + n_extra));
     rargs->items[0] = cvm_from_obj(b);
     if (n_extra > 0) { cvm_incref(x1); rargs->items[1] = x1; }
     if (n_extra > 1) { cvm_incref(x2); rargs->items[2] = x2; }

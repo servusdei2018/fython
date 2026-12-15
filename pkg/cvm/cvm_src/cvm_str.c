@@ -584,9 +584,9 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     }
     case CVM_OBJ_TUPLE: {
         const CvmTuple *t = (const CvmTuple *)h;
-        uint16_t n = t->hdr.aux;
+        uint32_t n = t->len;
         sb_append_char(sb, '(');
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i < n; i++) {
             if (i > 0) sb_append(sb, ", ", 2);
             append_repr(vm, sb, t->items[i], depth + 1);
         }
@@ -754,7 +754,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         }
         sb_append_char(sb, '(');
         if (exc->args != NULL) {
-            for (uint16_t i = 0; i < exc->args->hdr.aux; i++) {
+            for (uint32_t i = 0; i < exc->args->len; i++) {
                 if (i > 0) sb_append_cstr(sb, ", ");
                 append_repr(vm, sb, exc->args->items[i], depth + 1);
             }
@@ -864,10 +864,10 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
     }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_EXC) {
         const CvmException *exc = (const CvmException *)cvm_as_obj(v);
-        if (exc->args == NULL || exc->args->hdr.aux == 0) {
+        if (exc->args == NULL || exc->args->len == 0) {
             return cvm_string_new(vm, "", 0);
         }
-        if (exc->args->hdr.aux == 1) {
+        if (exc->args->len == 1) {
             /* KeyError.__str__ is repr(args[0]) for a single argument. */
             if (exc->exc_type != NULL && vm->type_key_error != NULL &&
                 cvm_type_is_subclass(exc->exc_type, vm->type_key_error)) {
@@ -1102,7 +1102,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
         if (k == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)cvm_as_obj(eff_arg);
             args = t->items;
-            nargs = t->hdr.aux;
+            nargs = t->len;
         } else if (k == CVM_OBJ_DICT) {
             mapping = (CvmDict *)cvm_as_obj(eff_arg);
         }
@@ -1406,7 +1406,7 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
             } else if (h->kind == CVM_OBJ_TUPLE) {
                 const CvmTuple *t = (const CvmTuple *)h;
                 items = t->items;
-                nitems = h->aux;
+                nitems = t->len;
             }
         }
         if (items != NULL) {
@@ -1848,7 +1848,7 @@ static CvmValue str_m_startswith(CvmVM *vm, const CvmValue *args, uint32_t argc,
     clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
-        for (uint16_t i = 0; i < t->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {
             if (match_prefix_single(ps, start, end, t->items[i])) return CVM_TRUE;
         }
         return CVM_FALSE;
@@ -1864,7 +1864,7 @@ static CvmValue str_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
-        for (uint16_t i = 0; i < t->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {
             if (match_suffix_single(ps, start, end, t->items[i])) return CVM_TRUE;
         }
         return CVM_FALSE;

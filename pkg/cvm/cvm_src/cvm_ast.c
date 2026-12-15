@@ -195,7 +195,7 @@ static CvmValue ast_node_init(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         if (fields_v != CVM_UNBOUND && cvm_is_obj(fields_v) &&
             cvm_as_obj(fields_v)->kind == CVM_OBJ_TUPLE) {
             CvmTuple *ft = (CvmTuple *)cvm_as_obj(fields_v);
-            if (npos > (uint32_t)ft->hdr.aux) {
+            if (npos > (uint32_t)ft->len) {
                 cvm_set_exception(vm, "TypeError", "AST constructor takes at most _fields positional arguments");
                 return CVM_UNBOUND;
             }

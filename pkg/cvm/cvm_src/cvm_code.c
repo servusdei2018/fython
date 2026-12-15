@@ -431,10 +431,10 @@ static CvmValue flat_read_val(CvmVM *vm, FlatReader *r) {
         return cvm_from_obj(cvm_bytes_new(vm, bs, n));
     }
     case FLAT_TAG_TUPLE: {
-        uint16_t n = flat_u16(r);
+        uint32_t n = flat_u32(r);
         if (r->err) return CVM_UNBOUND;
         CvmTuple *t = cvm_tuple_new(vm, n);
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i < n; i++) {
             CvmValue elem = flat_read_val(vm, r);
             if (r->err) {
                 cvm_decref(vm, cvm_from_obj(t));
@@ -507,8 +507,8 @@ static bool cvm_immortalize_const_leaf(CvmVM *vm, CvmValue v) {
         return (h->refcnt & CVM_OBJ_IMMORTAL) != 0;
     case CVM_OBJ_TUPLE: {
         CvmTuple *t = (CvmTuple *)h;
-        uint16_t n = h->aux;
-        for (uint16_t i = 0; i < n; i++) {
+        uint32_t n = ((const CvmTuple *)h)->len;
+        for (uint32_t i = 0; i < n; i++) {
             t->items[i] = cvm_intern_const_str_take(vm, t->items[i], 64U);
             if (!cvm_immortalize_const_leaf(vm, t->items[i])) {
                 return false;

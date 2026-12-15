@@ -178,10 +178,10 @@ static CvmValue ft_partial_new(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     if (cvm_is_obj(func) && cvm_as_obj(func)->kind == CVM_OBJ_PARTIAL) {
         /* Flatten nested partial: merge inner args + outer args, inner keywords + outer keywords. */
         CvmPartial *inner = (CvmPartial *)cvm_as_obj(func);
-        uint32_t in_len = (inner->args != NULL) ? (uint32_t)inner->args->hdr.aux : 0U;
+        uint32_t in_len = (inner->args != NULL) ? (uint32_t)inner->args->len : 0U;
         if (inner->phcount == 0U || pargc == 0U) {
             uint32_t total = in_len + pargc;
-            merged_args = cvm_tuple_new(vm, (uint16_t)total);
+            merged_args = cvm_tuple_new(vm, total);
             for (uint32_t i = 0; i < in_len; i++) {
                 CvmValue v = inner->args->items[i];
                 cvm_incref(v);
@@ -196,7 +196,7 @@ static CvmValue ft_partial_new(CvmVM *vm, const CvmValue *args, uint32_t argc, C
             /* Fill inner placeholders with outer pargs in order, then append surplus pargs. */
             uint32_t extra = (pargc > inner->phcount) ? (pargc - inner->phcount) : 0U;
             uint32_t total = in_len + extra;
-            merged_args = cvm_tuple_new(vm, (uint16_t)total);
+            merged_args = cvm_tuple_new(vm, total);
             uint32_t p_idx = 0;
             for (uint32_t i = 0; i < in_len; i++) {
                 CvmValue v = inner->args->items[i];
@@ -212,7 +212,7 @@ static CvmValue ft_partial_new(CvmVM *vm, const CvmValue *args, uint32_t argc, C
                 merged_args->items[in_len + i] = v;
             }
         }
-        phcount = ft_count_placeholders(vm, merged_args->items, (uint32_t)merged_args->hdr.aux);
+        phcount = ft_count_placeholders(vm, merged_args->items, (uint32_t)merged_args->len);
 
         merged_kw = (inner->keywords != NULL && inner->keywords->count > 0)
                         ? cvm_dict_copy(vm, inner->keywords)
@@ -228,7 +228,7 @@ static CvmValue ft_partial_new(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         }
         func = inner->func;
     } else {
-        merged_args = cvm_tuple_new(vm, (uint16_t)pargc);
+        merged_args = cvm_tuple_new(vm, pargc);
         for (uint32_t i = 0; i < pargc; i++) {
             cvm_incref(pargs[i]);
             merged_args->items[i] = pargs[i];
@@ -245,7 +245,7 @@ static CvmValue ft_partial_new(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 
 CvmValue cvm_partial_call(CvmVM *vm, CvmPartial *p, const CvmValue *args, uint32_t argc,
                           CvmDict *kwargs) {
-    uint32_t bound_len = (p->args != NULL) ? (uint32_t)p->args->hdr.aux : 0U;
+    uint32_t bound_len = (p->args != NULL) ? (uint32_t)p->args->len : 0U;
     CvmValue arg_buf[16];
     CvmValue *call_args = NULL;
     uint32_t total_argc = 0;
@@ -387,8 +387,8 @@ static CvmValue ft_partial_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc
     cvm_decref(vm, fr);
 
     if (p->args != NULL) {
-        uint16_t nargs = p->args->hdr.aux;
-        for (uint16_t i = 0; i < nargs; i++) {
+        uint32_t nargs = p->args->len;
+        for (uint32_t i = 0; i < nargs; i++) {
             FT_APPEND(", ", 2);
             CvmValue ar = cvm_val_to_repr(vm, p->args->items[i]);
             if (ar == CVM_UNBOUND) { free(buf); return CVM_UNBOUND; }
@@ -481,9 +481,9 @@ static CvmValue ft_partial_m_setstate(CvmVM *vm, const CvmValue *args, uint32_t 
         return CVM_UNBOUND;
     }
     CvmTuple *t = (CvmTuple *)cvm_as_obj(st);
-    if (t->hdr.aux != 4) {
+    if (t->len != 4) {
         char msg[64];
-        snprintf(msg, sizeof(msg), "expected 4 items in state, got %u", (unsigned)t->hdr.aux);
+        snprintf(msg, sizeof(msg), "expected 4 items in state, got %u", (unsigned)t->len);
         cvm_set_exception(vm, "TypeError", msg);
         return CVM_UNBOUND;
     }
@@ -499,11 +499,11 @@ static CvmValue ft_partial_m_setstate(CvmVM *vm, const CvmValue *args, uint32_t 
         return CVM_UNBOUND;
     }
     CvmTuple *atup = (CvmTuple *)cvm_as_obj(a);
-    if (atup->hdr.aux > 0 && ft_is_placeholder(vm, atup->items[atup->hdr.aux - 1U])) {
+    if (atup->len > 0 && ft_is_placeholder(vm, atup->items[atup->len - 1U])) {
         cvm_set_exception(vm, "TypeError", "trailing Placeholders are not allowed");
         return CVM_UNBOUND;
     }
-    uint32_t ph = ft_count_placeholders(vm, atup->items, (uint32_t)atup->hdr.aux);
+    uint32_t ph = ft_count_placeholders(vm, atup->items, (uint32_t)atup->len);
 
     CvmValue old_fn = p->func;
     CvmTuple *old_args = p->args;
@@ -726,7 +726,7 @@ static bool ft_check_hashable(CvmVM *vm, CvmValue v) {
         return false;
     case CVM_OBJ_TUPLE: {
         const CvmTuple *t = (const CvmTuple *)h;
-        for (uint16_t i = 0; i < t->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {
             if (!ft_check_hashable(vm, t->items[i])) return false;
         }
         return true;
@@ -792,7 +792,7 @@ static CvmValue ft_lru_make_key(CvmVM *vm, const CvmValue *args, uint32_t argc,
     if (has_kw) total += 1U + 2U * kw_count;
     if (typed) total += argc + kw_count;
 
-    CvmTuple *tup = cvm_tuple_new(vm, (uint16_t)total);
+    CvmTuple *tup = cvm_tuple_new(vm, total);
     uint32_t pos = 0;
     for (uint32_t i = 0; i < argc; i++) {
         cvm_incref(args[i]);

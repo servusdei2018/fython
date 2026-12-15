@@ -1444,7 +1444,7 @@ CvmValue cvm_sre_match_getattr(CvmVM *vm, CvmSreMatch *m, CvmValue name) {
             return CVM_NONE;
         }
         CvmTuple *t = (CvmTuple *)cvm_as_obj(pat->indexgroup);
-        if ((uint32_t)m->lastindex < t->hdr.aux) {
+        if ((uint32_t)m->lastindex < t->len) {
             CvmValue gn = t->items[m->lastindex];
             if (gn != CVM_NONE && gn != CVM_UNBOUND) {
                 cvm_incref(gn);
@@ -1567,7 +1567,7 @@ static bool sre_findall_cb(CvmVM *vm, CvmValue match, void *vctx) {
                             : cvm_string_new(vm, "", 0);
         }
     } else {
-        CvmTuple *t = cvm_tuple_new(vm, (uint16_t)c->pat->ngroups);
+        CvmTuple *t = cvm_tuple_new(vm, c->pat->ngroups);
         for (uint32_t g = 1; g <= c->pat->ngroups; g++) {
             CvmValue gv = sre_group_slice(vm, m, g, bytes, nbytes, is_bytes, is_ascii);
             if (gv == CVM_NONE) {
@@ -2210,7 +2210,7 @@ static CvmValue sre_m_group(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         if (!sre_group_index(vm, pat, args[1], &gidx)) return CVM_UNBOUND;
         return sre_group_slice(vm, m, gidx, bytes, nbytes, is_bytes, is_ascii);
     }
-    CvmTuple *t = cvm_tuple_new(vm, (uint16_t)(argc - 1));
+    CvmTuple *t = cvm_tuple_new(vm, (argc - 1));
     for (uint32_t i = 1; i < argc; i++) {
         uint32_t gidx = 0;
         if (!sre_group_index(vm, pat, args[i], &gidx)) {
@@ -2233,7 +2233,7 @@ static CvmValue sre_m_groups(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     uint32_t nbytes = 0;
     int is_ascii = 1, is_bytes = 0;
     if (!sre_match_subject(m, tmp, &bytes, &nbytes, &is_ascii, &is_bytes)) return CVM_NONE;
-    CvmTuple *t = cvm_tuple_new(vm, (uint16_t)pat->ngroups);
+    CvmTuple *t = cvm_tuple_new(vm, pat->ngroups);
     for (uint32_t g = 1; g <= pat->ngroups; g++) {
         CvmValue gv = sre_group_slice(vm, m, g, bytes, nbytes, is_bytes, is_ascii);
         if (gv == CVM_NONE) {

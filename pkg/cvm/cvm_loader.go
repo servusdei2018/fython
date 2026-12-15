@@ -356,7 +356,7 @@ func appendFlatVal(dst []byte, c val.Value) ([]byte, error) {
 	case val.KindTuple:
 		elems := c.AsTuple().Items
 		dst = append(dst, flatTagTuple)
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(elems)))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(elems)))
 		var err error
 		for _, elem := range elems {
 			dst, err = appendFlatVal(dst, elem)
@@ -532,9 +532,13 @@ func (v *VM) lowerCodeObject(co *vm.CodeObject) (*C.CvmCodeObject, error) {
 	if co == nil {
 		return nil, fmt.Errorf("nil CodeObject")
 	}
-	buf := make([]byte, 0, 4096)
+	buf := v.flatScratch[:0]
+	if cap(buf) == 0 {
+		buf = make([]byte, 0, 4096)
+	}
 	var err error
 	buf, err = appendFlatCode(buf, co)
+	v.flatScratch = buf
 	if err != nil {
 		return nil, err
 	}

@@ -191,7 +191,7 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_BYTES:        return sizeof(CvmBytes) + (size_t)((const CvmBytes *)h)->len + 1U;
     case CVM_OBJ_BYTEARRAY:    return sizeof(CvmByteArray);
     case CVM_OBJ_MEMORYVIEW:   return sizeof(CvmMemoryView);
-    case CVM_OBJ_TUPLE:        return gc_pad + sizeof(CvmTuple) + (size_t)h->aux * sizeof(CvmValue);
+    case CVM_OBJ_TUPLE:        return gc_pad + sizeof(CvmTuple) + (size_t)((const CvmTuple *)h)->len * sizeof(CvmValue);
     case CVM_OBJ_LIST:         return gc_pad + sizeof(CvmList);
     case CVM_OBJ_DICT:
         return gc_pad + (((h->flags & CVM_FLAG_DICT_INLINE_KEYS) != 0) ? sizeof(CvmSmallDict) : sizeof(CvmDict));
@@ -244,6 +244,109 @@ static inline void cvm_slab_free_fast(CvmSlabAlloc *a, void *raw_ptr, uint8_t cl
     free(raw_ptr);
 }
 
+/* Run gen.close() for a suspended generator whose refcount reached 0.
+ * The caller (deferred-finalize queue) holds one pin reference, so close
+ * cannot re-entrantly free the generator; that pin is released at the end
+ * via decref, which frees the object unless finally resurrected it.
+ * The caller's exception state, exc_stack, frame depth, and stack cursors
+ * are deep-snapshotted and restored so a decref issued mid-opcode or
+ * mid-unwind cannot be clobbered by close (or by a raising finally). */
+static void cvm_gen_finalize_suspended(CvmVM *vm, CvmGenerator *gen) {
+    const bool saved_pending = vm->exc_pending;
+    CvmValue saved_exc_val = vm->exc_val;
+    cvm_incref(saved_exc_val);
+    CvmValue saved_active = vm->active_exc;
+    cvm_incref(saved_active);
+    char saved_type[64];
+    char saved_msg[256];
+    memcpy(saved_type, vm->exc_type, sizeof(saved_type));
+    memcpy(saved_msg, vm->exc_msg, sizeof(saved_msg));
+    const uint32_t saved_fp = vm->fp;
+    CvmValue *saved_sp = vm->sp_cursor;
+    CvmValue *saved_locals = vm->active_locals;
+    const uint32_t saved_len = vm->exc_stack_len;
+    const uint32_t saved_top_fp = vm->exc_top_fp;
+    CvmExcStackEntry *saved_entries = NULL;
+    if (saved_len > 0) {
+        saved_entries = (CvmExcStackEntry *)malloc((size_t)saved_len * sizeof(CvmExcStackEntry));
+        if (saved_entries == NULL) abort();
+        memcpy(saved_entries, vm->exc_stack, (size_t)saved_len * sizeof(CvmExcStackEntry));
+        for (uint32_t i = 0; i < saved_len; i++) {
+            cvm_incref(saved_entries[i].val);
+        }
+    }
+
+    (void)cvm_gen_close(vm, gen);
+
+    /* close() runs a nested dispatch that saves/restores sp_cursor and
+     * active_locals itself; restore them here as well so the caller's
+     * frame cursors are exactly as they were on entry. */
+    vm->sp_cursor = saved_sp;
+    vm->active_locals = saved_locals;
+    vm->fp = saved_fp;
+
+    /* Drop whatever exception state close left behind, then restore the
+     * caller's snapshot (transferring the snapshot references). */
+    if (vm->exc_pending && vm->exc_val != CVM_UNBOUND) {
+        cvm_decref(vm, vm->exc_val);
+    }
+    vm->exc_val = CVM_UNBOUND;
+    vm->exc_pending = false;
+    for (uint32_t i = 0; i < vm->exc_stack_len; i++) {
+        cvm_decref(vm, vm->exc_stack[i].val);
+    }
+    if (vm->exc_stack_cap < saved_len) {
+        CvmExcStackEntry *nb = (CvmExcStackEntry *)realloc(
+            vm->exc_stack, (size_t)saved_len * sizeof(CvmExcStackEntry));
+        if (nb == NULL) abort();
+        vm->exc_stack = nb;
+        vm->exc_stack_cap = saved_len;
+    }
+    if (saved_len > 0) {
+        memcpy(vm->exc_stack, saved_entries, (size_t)saved_len * sizeof(CvmExcStackEntry));
+    }
+    free(saved_entries);
+    vm->exc_stack_len = saved_len;
+    vm->exc_top_fp = saved_top_fp;
+    {
+        CvmValue cur_active = vm->active_exc;
+        vm->active_exc = saved_active;
+        if (cur_active != CVM_UNBOUND) {
+            cvm_decref(vm, cur_active);
+        }
+    }
+    vm->exc_val = saved_exc_val;
+    vm->exc_pending = saved_pending;
+    memcpy(vm->exc_type, saved_type, sizeof(saved_type));
+    memcpy(vm->exc_msg, saved_msg, sizeof(saved_msg));
+
+    /* One close attempt only: if close left the generator suspended (it
+     * yielded in response to GeneratorExit, or failed to start), force it
+     * closed so the pin release below cannot re-queue it. */
+    if (gen->state == CVM_GEN_SUSPENDED) {
+        gen->state = CVM_GEN_CLOSED;
+    }
+    cvm_decref(vm, cvm_from_obj(gen)); /* release the queue pin */
+}
+
+/* Drain the deferred-finalize queue: close each queued generator. Runs
+ * only at dispatch-safe boundaries (the dispatch loop syncs sp_cursor
+ * first; exec entry/exit and GC collect run outside handlers) because a
+ * mid-opcode decref can fire while handler sp/locals live in registers
+ * and vm->sp_cursor is stale. Re-entrant calls (a finally dropping
+ * another generator) just enqueue; the outer loop picks them up. */
+void cvm_gen_finalize_drain(CvmVM *vm) {
+    if (vm->fin_draining || vm->fin_len == 0) {
+        return;
+    }
+    vm->fin_draining = true;
+    while (vm->fin_len > 0) {
+        CvmGenerator *gen = vm->fin_queue[--vm->fin_len];
+        cvm_gen_finalize_suspended(vm, gen);
+    }
+    vm->fin_draining = false;
+}
+
 CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     uint8_t kind = h->kind;
     uint8_t cls = cvm_hdr_size_cls(h);
@@ -263,6 +366,33 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         return;
     }
 
+    /* Suspended generator reaching refcount 0 outside VM teardown: pin
+     * it in the deferred-finalize queue so gen.close() runs its finally
+     * blocks at the next dispatch-safe boundary. Running close inline
+     * here is unsafe mid-opcode (handler sp/locals may live in registers
+     * while vm->sp_cursor is stale, and the generator frame would be
+     * written over the caller's live operand stack). The pin keeps the
+     * object retained and alive until the drain releases it. */
+    if (kind == CVM_OBJ_GEN && !vm->destroying) {
+        CvmGenerator *gen = (CvmGenerator *)h;
+        if (gen->state == CVM_GEN_SUSPENDED) {
+            gen->hdr.refcnt = 1U; /* queue pin */
+            if (vm->fin_len == vm->fin_cap) {
+                uint32_t new_cap = (vm->fin_cap == 0) ? 16U : vm->fin_cap * 2U;
+                CvmGenerator **nb = (CvmGenerator **)realloc(
+                    vm->fin_queue, (size_t)new_cap * sizeof(CvmGenerator *));
+                if (nb == NULL) abort();
+                vm->fin_queue = nb;
+                vm->fin_cap = new_cap;
+            }
+            vm->fin_queue[vm->fin_len++] = gen;
+            if (vm->fp == 0) {
+                cvm_gen_finalize_drain(vm);
+            }
+            return;
+        }
+    }
+
     /* Snapshot flags before untrack clears GC_TRACKED: the tuple fast
      * release below must distinguish tracked-at-entry tuples (always
      * walk items) from born-unlisted immediate-only tuples. */
@@ -274,7 +404,7 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
 
     if (kind == CVM_OBJ_TUPLE) {
         CvmTuple *t = (CvmTuple *)h;
-        uint16_t n = h->aux;
+        uint32_t n = ((const CvmTuple *)h)->len;
         /* Untracked tuples with no owned heap items hold immediates only:
          * the decref loop is provably empty. GC-listed tuples (incl. ones
          * never finalized) always walk items. */
@@ -282,7 +412,7 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
             cvm_slab_free_fast(&vm->alloc, raw_ptr, cls, h);
             return;
         }
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i < n; i++) {
             CvmValue item = t->items[i];
             if (cvm_is_obj(item)) {
                 cvm_decref(vm, item);
@@ -530,8 +660,8 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         break;
     case CVM_OBJ_TUPLE: {
         CvmTuple *t = (CvmTuple *)h;
-        uint16_t n = h->aux;
-        for (uint16_t i = 0; i < n; i++) {
+        uint32_t n = ((const CvmTuple *)h)->len;
+        for (uint32_t i = 0; i < n; i++) {
             cvm_decref(vm, t->items[i]);
         }
         break;
@@ -923,15 +1053,16 @@ CvmValue cvm_string_concat(CvmVM *vm, CvmValue a, CvmValue b) {
     return cvm_from_obj(ps);
 }
 
-CvmTuple *cvm_tuple_new(CvmVM *vm, uint16_t len) {
+CvmTuple *cvm_tuple_new(CvmVM *vm, uint32_t len) {
     size_t total = sizeof(CvmGCHead) + sizeof(CvmTuple) + (size_t)len * sizeof(CvmValue);
     uint8_t cls = 0;
     CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
     gc->gc_next = NULL;
     gc->gc_prev_gen = 0;
     CvmTuple *t = (CvmTuple *)cvm_gc_to_obj(gc);
-    cvm_hdr_init(&t->hdr, CVM_OBJ_TUPLE, 0, cls, len);
-    for (uint16_t i = 0; i < len; i++) {
+    cvm_hdr_init(&t->hdr, CVM_OBJ_TUPLE, 0, cls, 0);
+    t->len = len;
+    for (uint32_t i = 0; i < len; i++) {
         t->items[i] = CVM_NONE;
     }
     /* An empty tuple is trivially atomic: it can never close a cycle. */
@@ -945,7 +1076,7 @@ CvmTuple *cvm_tuple_new(CvmVM *vm, uint16_t len) {
  * items (which are never mutated after publication) instead of the
  * list/unlist churn of cvm_tuple_new + cvm_tuple_finalize_gc.
  * Steals the item references. */
-CvmTuple *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint16_t len) {
+CvmTuple *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint32_t len) {
     size_t total = sizeof(CvmGCHead) + sizeof(CvmTuple) + (size_t)len * sizeof(CvmValue);
     uint8_t cls = 0;
     CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
@@ -954,7 +1085,7 @@ CvmTuple *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint16_t len) {
     CvmTuple *t = (CvmTuple *)cvm_gc_to_obj(gc);
     bool has_obj = false;
     bool needs_gc = false;
-    for (uint16_t i = 0; i < len; i++) {
+    for (uint32_t i = 0; i < len; i++) {
         CvmValue it = items[i];
         t->items[i] = it;
         if (cvm_is_obj(it)) {
@@ -964,7 +1095,8 @@ CvmTuple *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint16_t len) {
     }
     uint8_t flags = 0;
     if (has_obj) flags |= (uint8_t)CVM_FLAG_HAS_OBJ_ITEMS;
-    cvm_hdr_init(&t->hdr, CVM_OBJ_TUPLE, flags, cls, len);
+    cvm_hdr_init(&t->hdr, CVM_OBJ_TUPLE, flags, cls, 0);
+    t->len = len;
     if (needs_gc) {
         cvm_gc_track(vm, &t->hdr); /* sets GC_TRACKED and links the GC head */
     }
@@ -995,9 +1127,9 @@ void cvm_tuple_finalize_gc(CvmVM *vm, CvmTuple *t) {
     if ((t->hdr.flags & CVM_FLAG_GC_TRACKED) == 0) {
         return;
     }
-    uint16_t n = t->hdr.aux;
+    uint32_t n = t->len;
     bool has_obj = false;
-    for (uint16_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         CvmValue item = t->items[i];
         if (cvm_is_obj(item)) {
             if (!cvm_value_is_gc_leaf(item)) {
@@ -1205,8 +1337,8 @@ bool cvm_val_equal(CvmValue a, CvmValue b) {
         if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t1 = (const CvmTuple *)ha;
             const CvmTuple *t2 = (const CvmTuple *)hb;
-            if (t1->hdr.aux != t2->hdr.aux) return false;
-            for (uint16_t i = 0; i < t1->hdr.aux; i++) {
+            if (t1->len != t2->len) return false;
+            for (uint32_t i = 0; i < t1->len; i++) {
                 if (!cvm_val_equal(t1->items[i], t2->items[i])) return false;
             }
             return true;
@@ -1258,7 +1390,7 @@ bool cvm_val_truthy(CvmValue v) {
             return cvm_val_truthy(((const CvmInstance *)h)->base_val);
         }
         return true;
-    case CVM_OBJ_TUPLE:     return h->aux != 0;
+    case CVM_OBJ_TUPLE:     return ((const CvmTuple *)h)->len != 0;
     case CVM_OBJ_LIST:      return ((const CvmList *)h)->len != 0;
     case CVM_OBJ_DICT:      return ((const CvmDict *)h)->count != 0;
     case CVM_OBJ_DICT_VIEW: return ((const CvmDictView *)h)->dict->count != 0;
@@ -1387,8 +1519,8 @@ void cvm_immortals_release_refs(CvmVM *vm) {
             break;
         case CVM_OBJ_TUPLE: {
             CvmTuple *t = (CvmTuple *)h;
-            uint16_t len = h->aux;
-            for (uint16_t j = 0; j < len; j++) {
+            uint32_t len = ((const CvmTuple *)h)->len;
+            for (uint32_t j = 0; j < len; j++) {
                 CvmValue v = t->items[j];
                 t->items[j] = CVM_NONE;
                 if (cvm_is_obj(v)) {

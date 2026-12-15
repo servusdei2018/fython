@@ -605,7 +605,8 @@ enum : uint16_t {
 
 /* Cycle-capable container structs (allocated with 16 B CvmGCHead immediately preceding hdr) */
 typedef struct CvmTuple {
-    CvmObjHeader hdr; /* hdr.aux holds tuple length */
+    CvmObjHeader hdr;
+    uint32_t     len; /* element count (hdr.aux unused for tuples) */
     CvmValue     items[];
 } CvmTuple;
 
@@ -1231,7 +1232,15 @@ struct CvmVM {
     uint32_t           intern_cap;
     uint32_t           intern_len;
 
+    /* Deferred generator finalization queue (refcount-0 suspended gens
+     * pinned here until a dispatch-safe boundary runs their close()). */
+    CvmGenerator      **fin_queue;
+    uint32_t           fin_len;
+    uint32_t           fin_cap;
+    bool               fin_draining;
+
     /* Exception state */
+    bool               destroying;      /* cvm_vm_destroy in progress: no generator finalization */
     bool               exc_pending;
     CvmValue           exc_val;         /* pending CvmException* (owned) or CVM_UNBOUND */
     CvmValue           active_exc;      /* currently handled exception for bare raise / __context__ */
@@ -1370,8 +1379,8 @@ void      cvm_string_finalize(CvmValue v);
 void      cvm_str_cp_index_remove(CvmVM *vm, const CvmString *s);
 void      cvm_str_cp_index_destroy(CvmVM *vm);
 
-CvmTuple    *cvm_tuple_new(CvmVM *vm, uint16_t len);
-CvmTuple    *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint16_t len);
+CvmTuple    *cvm_tuple_new(CvmVM *vm, uint32_t len);
+CvmTuple    *cvm_tuple_new_items(CvmVM *vm, const CvmValue *items, uint32_t len);
 /* Untrack a tuple once fully populated if every item is a non-GC leaf
  * (immediates or CvmFloat/CvmBigInt/CvmString/CvmBytes). Such a tuple can
  * never participate in a reference cycle, so the cycle collector may skip it. */
@@ -1705,6 +1714,7 @@ bool          cvm_gen_take_return(CvmGenerator *gen, CvmValue *out);
 CvmValue      cvm_gen_send(CvmVM *vm, CvmGenerator *gen, CvmValue send_val, bool *exhausted);
 CvmValue      cvm_gen_throw(CvmVM *vm, CvmGenerator *gen, CvmValue exc_val, bool *exhausted);
 bool          cvm_gen_close(CvmVM *vm, CvmGenerator *gen);
+void          cvm_gen_finalize_drain(CvmVM *vm);
 void          cvm_gen_dealloc(CvmVM *vm, CvmGenerator *gen);
 void          cvm_gen_clear(CvmVM *vm, CvmGenerator *gen);
 void          cvm_gen_release_frame_buf(CvmVM *vm, CvmGenerator *gen);

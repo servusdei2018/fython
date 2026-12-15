@@ -119,7 +119,7 @@ static void test_type_c3_mro_and_version_propagation(CvmVM *vm) {
     CvmType *D = make_test_class(vm, "D", b_BC, 2);
     assert(D != NULL);
 
-    assert(D->mro != NULL && D->mro->hdr.aux == 5);
+    assert(D->mro != NULL && D->mro->len == 5);
     assert(D->mro->items[0] == cvm_from_obj(D));
     assert(D->mro->items[1] == cvm_from_obj(B));
     assert(D->mro->items[2] == cvm_from_obj(C));
@@ -535,6 +535,96 @@ static void test_generator_frame_pool_and_cleanup(CvmVM *vm) {
 
     cvm_decref(vm, cvm_from_obj(fn));
     cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+/* Large tuple past the old uint16_t length ceiling: build, index,
+ * compare, slice, and free a 70,000-element tuple. */
+static void test_large_tuple_over_64k(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    const uint32_t n = 70000;
+    CvmTuple *t = cvm_tuple_new(vm, n);
+    assert(t->len == n);
+    for (uint32_t i = 0; i < n; i++) {
+        t->items[i] = cvm_from_smi((int64_t)i);
+    }
+    cvm_tuple_finalize_gc(vm, t);
+    assert(t->len == n);
+    assert(cvm_as_smi(t->items[0]) == 0);
+    assert(cvm_as_smi(t->items[65535]) == 65535);
+    assert(cvm_as_smi(t->items[65536]) == 65536);
+    assert(cvm_as_smi(t->items[n - 1]) == (int64_t)(n - 1));
+
+    CvmTuple *t2 = cvm_tuple_new(vm, n);
+    for (uint32_t i = 0; i < n; i++) {
+        t2->items[i] = cvm_from_smi((int64_t)i);
+    }
+    cvm_tuple_finalize_gc(vm, t2);
+    bool err = false;
+    assert(cvm_tuple_richcmp(vm, t, t2, &err) == 0 && !err);
+    cvm_decref(vm, cvm_from_obj(t2));
+
+    CvmValue sl = cvm_tuple_slice(vm, t, cvm_from_smi(60000), CVM_NONE, CVM_NONE);
+    assert(cvm_is_obj(sl) && cvm_as_obj(sl)->kind == CVM_OBJ_TUPLE);
+    CvmTuple *st = (CvmTuple *)cvm_as_obj(sl);
+    assert(st->len == 10000);
+    assert(cvm_as_smi(st->items[0]) == 60000);
+    assert(cvm_as_smi(st->items[st->len - 1]) == 69999);
+    cvm_decref(vm, sl);
+    cvm_decref(vm, cvm_from_obj(t));
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+/* Suspended generator dropped to refcount 0 (outside dispatch) must run
+ * its finally handler via the deferred-finalize drain. Bytecode:
+ *   0 LOAD_CONST 0 (10)   1 YIELD_VALUE   2 POP_TOP
+ *   3 LOAD_CONST 1 (99)   4 RETURN
+ *   5 LOAD_CONST 2 (77)   6 STORE_GLOBAL 3 ("finmark")  7 LOAD_CONST 1 (99)  8 RETURN
+ * exc entry [0,5) -> target 5 (finally body stores 77 to globals). */
+static void test_generator_finalize_on_decref(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    uint32_t bc[9] = {
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 0U,
+        ((uint32_t)CVM_OP_YIELD_VALUE << 24),
+        ((uint32_t)CVM_OP_POP_TOP << 24),
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 1U,
+        ((uint32_t)CVM_OP_RETURN << 24),
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 2U,
+        ((uint32_t)CVM_OP_STORE_GLOBAL << 24) | 3U,
+        ((uint32_t)CVM_OP_LOAD_CONST << 24) | 1U,
+        ((uint32_t)CVM_OP_RETURN << 24),
+    };
+    CvmValue gname = cvm_string_new(vm, "gen_fin", 7);
+    CvmCodeObject *co = cvm_code_new(vm, bc, 9, 4, 0, 1, 0, 1, 0, 16, 1, CVM_CO_GENERATOR, gname);
+    cvm_code_set_const(vm, co, 0, cvm_from_smi(10));
+    cvm_code_set_const(vm, co, 1, cvm_from_smi(99));
+    cvm_code_set_const(vm, co, 2, cvm_from_smi(77));
+    cvm_code_set_const(vm, co, 3, cvm_string_new(vm, "finmark", 7));
+    cvm_code_set_exc(co, 0, 0, 5, 5, 0, 0);
+    CvmFunc *fn = cvm_func_new(vm, co, vm->globals, gname);
+    cvm_decref(vm, cvm_from_obj(co));
+    cvm_decref(vm, gname);
+
+    CvmValue g_v = cvm_call_value(vm, cvm_from_obj(fn), NULL, 0, NULL);
+    assert(cvm_is_obj(g_v) && cvm_as_obj(g_v)->kind == CVM_OBJ_GEN);
+    CvmGenerator *g = (CvmGenerator *)cvm_as_obj(g_v);
+    CvmValue y = cvm_gen_send(vm, g, CVM_NONE, NULL);
+    assert(cvm_is_smi(y) && cvm_as_smi(y) == 10);
+    assert(g->state == CVM_GEN_SUSPENDED);
+
+    cvm_decref(vm, g_v); /* refcount 0 at fp==0: drain runs close() now */
+    assert(!vm->exc_pending);
+    CvmValue mark_key = cvm_string_new(vm, "finmark", 7);
+    CvmValue mark = CVM_UNBOUND;
+    assert(cvm_dict_get(vm->globals, mark_key, &mark));
+    assert(cvm_is_smi(mark) && cvm_as_smi(mark) == 77);
+    cvm_decref(vm, mark_key);
+    cvm_decref(vm, cvm_from_obj(fn));
+    {
+        CvmValue k2 = cvm_string_new(vm, "finmark", 7);
+        assert(cvm_dict_del(vm, vm->globals, k2));
+        cvm_decref(vm, k2);
+    }
     assert(cvm_live_objects(vm) == base_live);
 }
 
@@ -1381,7 +1471,7 @@ static void test_excgroup_and_template_types(CvmVM *vm) {
     CvmValue got_i = cvm_getattr(vm, tpl, k_i);
     cvm_decref(vm, k_i);
     assert(cvm_is_obj(got_i) && cvm_as_obj(got_i)->kind == CVM_OBJ_TUPLE);
-    assert(((CvmTuple *)cvm_as_obj(got_i))->hdr.aux == 1);
+    assert(((CvmTuple *)cvm_as_obj(got_i))->len == 1);
     cvm_decref(vm, got_i);
     cvm_decref(vm, interp);
     cvm_decref(vm, tpl);
@@ -1436,7 +1526,7 @@ static void test_mappingproxy_and_code_metadata(CvmVM *vm) {
     cvm_decref(vm, k_vn);
     assert(cvm_is_obj(v_vn) && cvm_as_obj(v_vn)->kind == CVM_OBJ_TUPLE);
     CvmTuple *vt = (CvmTuple *)cvm_as_obj(v_vn);
-    assert(vt->hdr.aux == 7);
+    assert(vt->len == 7);
     const char *want_names[7] = { "a", "b", "c", "args", "kw", "x", "y" };
     for (uint32_t i = 0; i < 7; i++) {
         assert(c_test_str_eq(vt->items[i], want_names[i]));
@@ -1866,6 +1956,8 @@ int main(void) {
     test_set_and_frozenset_cycles_and_hash(&vm);
     test_cell_closure_cycles(&vm);
     test_generator_frame_pool_and_cleanup(&vm);
+    test_large_tuple_over_64k(&vm);
+    test_generator_finalize_on_decref(&vm);
     test_atomic_tuple_untracking(&vm);
     test_items_aware_tuple(&vm);
     test_finalized_tuple_cycle(&vm);

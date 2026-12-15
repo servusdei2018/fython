@@ -53,7 +53,7 @@ CvmException *cvm_exception_new(CvmVM *vm, CvmType *exc_type, CvmTuple *args) {
     exc->context = CVM_NONE;
     exc->stop_val = CVM_NONE;
     exc->suppress_context = 0;
-    if (exc_type == vm->type_stop_iteration && exc->args != NULL && exc->args->hdr.aux > 0) {
+    if (exc_type == vm->type_stop_iteration && exc->args != NULL && exc->args->len > 0) {
         exc->stop_val = exc->args->items[0];
         cvm_incref(exc->stop_val);
     }
@@ -192,7 +192,7 @@ static void sync_exc_strings(CvmVM *vm, CvmValue exc_obj) {
     vm->exc_msg[0] = '\0';
     if (cvm_is_obj(exc_obj) && cvm_as_obj(exc_obj)->kind == CVM_OBJ_EXC) {
         CvmException *e = (CvmException *)cvm_as_obj(exc_obj);
-        if (e->args != NULL && e->args->hdr.aux > 0) {
+        if (e->args != NULL && e->args->len > 0) {
             CvmValue msg_v = cvm_val_to_str(vm, e->args->items[0]);
             char tmp[8];
             const char *p = NULL;
@@ -386,7 +386,7 @@ bool cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target) {
         }
         if (th->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)th;
-            for (uint16_t i = 0; i < t->hdr.aux; i++) {
+            for (uint32_t i = 0; i < t->len; i++) {
                 CvmValue elem = t->items[i];
                 if (cvm_is_obj(elem)) {
                     CvmObjHeader *eh = cvm_as_obj(elem);
@@ -577,7 +577,7 @@ bool cvm_excgroup_is_group(CvmVM *vm, CvmValue v) {
 
 CvmValue cvm_excgroup_new(CvmVM *vm, CvmType *cls, CvmValue msg, const CvmValue *items, uint32_t n) {
     if (cls == NULL) cls = vm->type_excgroup;
-    CvmTuple *excs = cvm_tuple_new(vm, (uint16_t)n);
+    CvmTuple *excs = cvm_tuple_new(vm, n);
     for (uint32_t i = 0; i < n; i++) {
         cvm_incref(items[i]);
         excs->items[i] = items[i];
@@ -625,7 +625,7 @@ CvmValue cvm_excgroup_tp_call(CvmVM *vm, CvmValue callable, const CvmValue *args
     } else if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(args[1]);
         items = tup->items;
-        n = tup->hdr.aux;
+        n = tup->len;
     } else {
         cvm_set_exception(vm, "TypeError", "second argument (exceptions) must be a sequence");
         return CVM_UNBOUND;
@@ -664,7 +664,7 @@ static bool excgroup_pred(CvmVM *vm, CvmValue cond, CvmValue exc, bool *out) {
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(cond);
         CvmType *et = cvm_val_type(vm, exc);
         if (et == NULL) return true;
-        for (uint32_t i = 0; i < tup->hdr.aux; i++) {
+        for (uint32_t i = 0; i < tup->len; i++) {
             CvmValue it = tup->items[i];
             if (cvm_is_obj(it) && cvm_as_obj(it)->kind == CVM_OBJ_TYPE &&
                 cvm_type_is_subclass(et, (CvmType *)cvm_as_obj(it))) {
@@ -730,7 +730,7 @@ static bool excgroup_partition(CvmVM *vm, CvmValue cond, const CvmValue *items, 
                                  cvm_as_obj(sub->args->items[1])->kind == CVM_OBJ_TUPLE
                                      ? (CvmTuple *)cvm_as_obj(sub->args->items[1]) : NULL;
             bool ok = sub_excs != NULL &&
-                        excgroup_partition(vm, cond, sub_excs->items, sub_excs->hdr.aux,
+                        excgroup_partition(vm, cond, sub_excs->items, sub_excs->len,
                                            &sm, &nsm, &sr, &nsr);
             if (!ok) {
                 for (uint32_t j = 0; j < nmatch; j++) cvm_decref(vm, match[j]);
@@ -803,7 +803,7 @@ bool cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_
         }
     } else if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TUPLE) {
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(cond);
-        for (uint32_t i = 0; i < tup->hdr.aux; i++) {
+        for (uint32_t i = 0; i < tup->len; i++) {
             CvmValue it = tup->items[i];
             bool ok_it = false;
             if (cvm_is_obj(it) && cvm_as_obj(it)->kind == CVM_OBJ_TYPE) {
@@ -818,7 +818,7 @@ bool cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_
                 return false;
             }
         }
-        if (tup->hdr.aux == 0) {
+        if (tup->len == 0) {
             cvm_set_exception(vm, "TypeError", "expected a tuple of BaseException subclasses");
             return false;
         }
@@ -835,7 +835,7 @@ bool cvm_excgroup_split(CvmVM *vm, CvmValue group, CvmValue cond, CvmValue *out_
     CvmTuple *excs = (CvmTuple *)cvm_as_obj(exc->args->items[1]);
     CvmValue *match = NULL, *rest = NULL;
     uint32_t nmatch = 0, nrest = 0;
-    if (!excgroup_partition(vm, cond, excs->items, excs->hdr.aux, &match, &nmatch, &rest, &nrest)) {
+    if (!excgroup_partition(vm, cond, excs->items, excs->len, &match, &nmatch, &rest, &nrest)) {
         return false;
     }
     if (nmatch > 0) {
@@ -985,7 +985,7 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
         return cvm_from_bool(exc->suppress_context != 0);
     }
     if (exc->exc_type != NULL && cvm_type_is_subclass(exc->exc_type, vm->type_base_excgroup) &&
-        exc->args != NULL && exc->args->hdr.aux >= 2) {
+        exc->args != NULL && exc->args->len >= 2) {
         if (val_eq_cstr_exc(name, "message")) {
             cvm_incref(exc->args->items[0]);
             return exc->args->items[0];
@@ -1017,7 +1017,7 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
             return CVM_NONE;
         }
         if (val_eq_cstr_exc(name, "msg")) {
-            if (exc->args != NULL && exc->args->hdr.aux >= 1) {
+            if (exc->args != NULL && exc->args->len >= 1) {
                 cvm_incref(exc->args->items[0]);
                 return exc->args->items[0];
             }

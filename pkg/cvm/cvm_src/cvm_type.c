@@ -197,8 +197,8 @@ static void type_unregister_subclass(CvmType *base, CvmType *sub) {
 
 void cvm_type_unregister_from_bases(CvmType *t) {
     if (t == NULL || t->bases == NULL) return;
-    uint16_t n = t->bases->hdr.aux;
-    for (uint16_t i = 0; i < n; i++) {
+    uint32_t n = t->bases->len;
+    for (uint32_t i = 0; i < n; i++) {
         CvmValue bv = t->bases->items[i];
         if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TYPE) {
             type_unregister_subclass((CvmType *)cvm_as_obj(bv), t);
@@ -209,7 +209,7 @@ void cvm_type_unregister_from_bases(CvmType *t) {
 /* --- C3 MRO Linearization --- */
 
 bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
-    uint16_t nbases = (t->bases != NULL) ? t->bases->hdr.aux : 0;
+    uint32_t nbases = (t->bases != NULL) ? t->bases->len : 0;
     if (nbases == 0) {
         CvmTuple *mro = cvm_tuple_new(vm, 1);
         cvm_incref(cvm_from_obj(t));
@@ -228,7 +228,7 @@ bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
     CvmType **real_bases = (CvmType **)malloc((size_t)nbases * sizeof(CvmType *));
     if (!real_bases) abort();
     uint16_t nreal = 0;
-    for (uint16_t i = 0; i < nbases; i++) {
+    for (uint32_t i = 0; i < nbases; i++) {
         CvmValue bv = t->bases->items[i];
         if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TYPE) {
             real_bases[nreal++] = (CvmType *)cvm_as_obj(bv);
@@ -259,7 +259,7 @@ bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
     uint32_t max_out = 1;
     for (uint16_t i = 0; i < nreal; i++) {
         CvmType *b = real_bases[i];
-        uint32_t blen = (b->mro != NULL) ? (uint32_t)b->mro->hdr.aux : 1U;
+        uint32_t blen = (b->mro != NULL) ? (uint32_t)b->mro->len : 1U;
         seqs[i] = (CvmType **)malloc((size_t)blen * sizeof(CvmType *));
         if (!seqs[i]) abort();
         if (b->mro != NULL) {
@@ -322,7 +322,7 @@ bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
     }
 
     if (ok) {
-        CvmTuple *mro = cvm_tuple_new(vm, (uint16_t)out_len);
+        CvmTuple *mro = cvm_tuple_new(vm, out_len);
         for (uint32_t i = 0; i < out_len; i++) {
             cvm_incref(cvm_from_obj(out[i]));
             mro->items[i] = cvm_from_obj(out[i]);
@@ -375,8 +375,8 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     bool seen_bool = false, seen_len = false;
 
     if (t->mro != NULL) {
-        uint16_t n = t->mro->hdr.aux;
-        for (uint16_t i = 0; i < n; i++) {
+        uint32_t n = t->mro->len;
+        for (uint32_t i = 0; i < n; i++) {
             CvmType *c = (CvmType *)cvm_as_obj(t->mro->items[i]);
             if (c == vm->type_object) continue;
             if (c == vm->type_str || c == vm->type_int || c == vm->type_tuple ||
@@ -568,7 +568,7 @@ void cvm_type_dealloc(CvmVM *vm, CvmType *t) {
 }
 
 static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
-    uint16_t count = 0;
+    uint32_t count = 0;
     CvmValue *names = NULL;
 
     if (cvm_is_sstr(slots_val) || (cvm_is_obj(slots_val) && cvm_as_obj(slots_val)->kind == CVM_OBJ_STRING)) {
@@ -579,22 +579,22 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
         names[0] = slots_val;
     } else if (cvm_is_obj(slots_val) && cvm_as_obj(slots_val)->kind == CVM_OBJ_TUPLE) {
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(slots_val);
-        count = tup->hdr.aux;
+        count = tup->len;
         if (count > 0) {
             names = (CvmValue *)malloc((size_t)count * sizeof(CvmValue));
             if (!names) abort();
-            for (uint16_t i = 0; i < count; i++) {
+            for (uint32_t i = 0; i < count; i++) {
                 cvm_incref(tup->items[i]);
                 names[i] = tup->items[i];
             }
         }
     } else if (cvm_is_obj(slots_val) && cvm_as_obj(slots_val)->kind == CVM_OBJ_LIST) {
         CvmList *lst = (CvmList *)cvm_as_obj(slots_val);
-        count = (uint16_t)lst->len;
+        count = lst->len;
         if (count > 0) {
             names = (CvmValue *)malloc((size_t)count * sizeof(CvmValue));
             if (!names) abort();
-            for (uint16_t i = 0; i < count; i++) {
+            for (uint32_t i = 0; i < count; i++) {
                 cvm_incref(lst->items[i]);
                 names[i] = lst->items[i];
             }
@@ -607,11 +607,11 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
     /* Collect inherited slots from MRO bases (e.g., KeysView(__slots__=()) inheriting MappingView._mapping). */
     uint16_t inherited = 0;
     bool has_dict_slot = false;
-    for (uint16_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         if (val_eq_cstr(names[i], "__dict__")) has_dict_slot = true;
     }
     if (t->mro != NULL) {
-        for (uint16_t m = 1; m < t->mro->hdr.aux; m++) {
+        for (uint32_t m = 1; m < t->mro->len; m++) {
             CvmValue mv = t->mro->items[m];
             if (!cvm_is_obj(mv) || cvm_as_obj(mv)->kind != CVM_OBJ_TYPE) continue;
             const CvmType *base = (const CvmType *)cvm_as_obj(mv);
@@ -625,7 +625,7 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
         CvmValue *merged = (CvmValue *)malloc((size_t)total * sizeof(CvmValue));
         if (!merged) abort();
         uint16_t pos = 0;
-        for (uint16_t m = 1; m < t->mro->hdr.aux; m++) {
+        for (uint32_t m = 1; m < t->mro->len; m++) {
             CvmValue mv = t->mro->items[m];
             if (!cvm_is_obj(mv) || cvm_as_obj(mv)->kind != CVM_OBJ_TYPE) continue;
             const CvmType *base = (const CvmType *)cvm_as_obj(mv);
@@ -636,7 +636,7 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
                 }
             }
         }
-        for (uint16_t i = 0; i < count; i++) {
+        for (uint32_t i = 0; i < count; i++) {
             merged[pos++] = names[i];
         }
         free(names);
@@ -675,7 +675,7 @@ CvmType *cvm_type_new(CvmVM *vm, CvmValue name, CvmTuple *bases, CvmDict *dict,
     if (bases != NULL) {
         t->bases = bases;
         cvm_incref(cvm_from_obj(bases));
-        if (t->bases->hdr.aux > 0 && cvm_is_obj(t->bases->items[0]) &&
+        if (t->bases->len > 0 && cvm_is_obj(t->bases->items[0]) &&
             cvm_as_obj(t->bases->items[0])->kind == CVM_OBJ_TYPE) {
             t->base = (CvmType *)cvm_as_obj(t->bases->items[0]);
             cvm_incref(cvm_from_obj(t->base));
@@ -720,7 +720,7 @@ CvmType *cvm_type_new(CvmVM *vm, CvmValue name, CvmTuple *bases, CvmDict *dict,
 
     /* Inherit CVM_TPFLAG_IS_EXC if any base is an exception type. */
     if (t->bases != NULL) {
-        for (uint16_t i = 0; i < t->bases->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->bases->len; i++) {
             CvmValue bv = t->bases->items[i];
             if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_TYPE) continue;
             CvmType *b = (CvmType *)cvm_as_obj(bv);
@@ -737,7 +737,7 @@ CvmType *cvm_type_new(CvmVM *vm, CvmValue name, CvmTuple *bases, CvmDict *dict,
      * classmethod would wrap the origin as an opaque callback). */
     if (t->bases != NULL && (tp_flags & CVM_TPFLAG_HEAPTYPE) != 0) {
         bool want_cgi = false;
-        for (uint16_t i = 0; i < t->bases->hdr.aux && !want_cgi; i++) {
+        for (uint32_t i = 0; i < t->bases->len && !want_cgi; i++) {
             CvmValue bv = t->bases->items[i];
             if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_GO_PROXY) continue;
             CvmValue kn = make_cstr(vm, "__name__");
@@ -797,8 +797,8 @@ bool cvm_type_is_subclass(const CvmType *sub, const CvmType *base) {
     if (sub == NULL || base == NULL) return false;
     if (sub == base) return true;
     if (sub->mro != NULL) {
-        uint16_t n = sub->mro->hdr.aux;
-        for (uint16_t i = 0; i < n; i++) {
+        uint32_t n = sub->mro->len;
+        for (uint32_t i = 0; i < n; i++) {
             if (cvm_as_obj(sub->mro->items[i]) == &base->hdr) {
                 return true;
             }
@@ -888,8 +888,8 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
 
 CvmValue cvm_type_lookup_mro(const CvmType *t, CvmValue name) {
     if (t == NULL || t->mro == NULL) return CVM_UNBOUND;
-    uint16_t n = t->mro->hdr.aux;
-    for (uint16_t i = 0; i < n; i++) {
+    uint32_t n = t->mro->len;
+    for (uint32_t i = 0; i < n; i++) {
         const CvmType *c = (const CvmType *)cvm_as_obj(t->mro->items[i]);
         if (c->dict != NULL) {
             CvmValue found = CVM_UNBOUND;
@@ -1156,7 +1156,7 @@ static bool cvm_complex_parts(CvmVM *vm, CvmValue v, double *re, double *im) {
         }
         if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TUPLE) {
             CvmTuple *t = (CvmTuple *)cvm_as_obj(bv);
-            if (t->hdr.aux != 2) return false;
+            if (t->len != 2) return false;
             double r2 = 0.0, i2 = 0.0;
             if (!cvm_complex_parts(vm, t->items[0], &r2, &i2) || i2 != 0.0) return false;
             if (!cvm_complex_parts(vm, t->items[1], &r2, &i2)) return false;
@@ -1613,8 +1613,8 @@ bool cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b) {
         if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t1 = (const CvmTuple *)ha;
             const CvmTuple *t2 = (const CvmTuple *)hb;
-            if (t1->hdr.aux != t2->hdr.aux) return false;
-            for (uint16_t i = 0; i < t1->hdr.aux; i++) {
+            if (t1->len != t2->len) return false;
+            for (uint32_t i = 0; i < t1->len; i++) {
                 if (!cvm_val_equal_vm(vm, t1->items[i], t2->items[i])) return false;
             }
             return true;
@@ -1694,15 +1694,15 @@ static CvmValue super_getattr(CvmVM *vm, CvmSuper *sup, CvmValue name) {
         return CVM_UNBOUND;
     }
     CvmTuple *mro = sup->obj_type->mro;
-    uint16_t n = mro->hdr.aux;
-    uint16_t start = n;
-    for (uint16_t i = 0; i < n; i++) {
+    uint16_t n = mro->len;
+    uint32_t start = n;
+    for (uint32_t i = 0; i < n; i++) {
         if ((CvmType *)cvm_as_obj(mro->items[i]) == sup->this_class) {
-            start = (uint16_t)(i + 1U);
+            start = i + 1U;
             break;
         }
     }
-    for (uint16_t i = start; i < n; i++) {
+    for (uint32_t i = start; i < n; i++) {
         CvmType *c = (CvmType *)cvm_as_obj(mro->items[i]);
         if (c == vm->type_object && cvm_is_obj(sup->obj) &&
             cvm_as_obj(sup->obj)->kind == CVM_OBJ_INSTANCE) {
@@ -1837,7 +1837,7 @@ static CvmValue code_m_co_positions(CvmVM *vm, const CvmValue *args, uint32_t ar
         return CVM_UNBOUND;
     }
     CvmCodeObject *co = (CvmCodeObject *)cvm_as_obj(args[0]);
-    CvmTuple *outer = cvm_tuple_new(vm, (uint16_t)co->code_len);
+    CvmTuple *outer = cvm_tuple_new(vm, co->code_len);
     for (uint32_t i = 0; i < co->code_len; i++) {
         int64_t ln = (int64_t)cvm_code_ip_to_lineno(co, i);
         CvmTuple *pos = cvm_tuple_new(vm, 4);
@@ -2407,7 +2407,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                 uint32_t kw_start = pos + (has_args ? 1U : 0U);
                 uint32_t kw_end = kw_start + kwonly;
                 uint32_t rest = kw_end + (has_kw ? 1U : 0U);
-                CvmTuple *t = cvm_tuple_new(vm, (uint16_t)co->varnames_len);
+                CvmTuple *t = cvm_tuple_new(vm, co->varnames_len);
                 uint32_t out = 0;
                 if (pos <= co->varnames_len && kw_end <= co->varnames_len) {
                     for (uint32_t i = 0; i < pos; i++, out++) {
@@ -2439,7 +2439,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                 return cvm_from_obj(t);
             }
             if (val_eq_cstr(name, "co_freevars")) {
-                CvmTuple *t = cvm_tuple_new(vm, (uint16_t)co->freevars_len);
+                CvmTuple *t = cvm_tuple_new(vm, co->freevars_len);
                 for (uint32_t i = 0; i < co->freevars_len; i++) {
                     cvm_incref(co->freevars[i]);
                     t->items[i] = co->freevars[i];
@@ -2447,7 +2447,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                 return cvm_from_obj(t);
             }
             if (val_eq_cstr(name, "co_cellvars")) {
-                CvmTuple *t = cvm_tuple_new(vm, (uint16_t)co->cellvars_len);
+                CvmTuple *t = cvm_tuple_new(vm, co->cellvars_len);
                 for (uint32_t i = 0; i < co->cellvars_len; i++) {
                     cvm_incref(co->cellvars[i]);
                     t->items[i] = co->cellvars[i];
@@ -2455,7 +2455,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                 return cvm_from_obj(t);
             }
             if (val_eq_cstr(name, "co_consts")) {
-                CvmTuple *t = cvm_tuple_new(vm, (uint16_t)co->consts_len);
+                CvmTuple *t = cvm_tuple_new(vm, co->consts_len);
                 for (uint32_t i = 0; i < co->consts_len; i++) {
                     cvm_incref(co->consts[i]);
                     t->items[i] = co->consts[i];
@@ -2570,16 +2570,16 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                      * type is a Go-mirrored type (bases contain a proxy). */
                     bool go_mirrored = false;
                     if (t->bases != NULL) {
-                        for (uint16_t bi = 0; bi < t->bases->hdr.aux; bi++) {
+                        for (uint32_t bi = 0; bi < t->bases->len; bi++) {
                             CvmValue bv2 = t->bases->items[bi];
                             if (cvm_is_obj(bv2) && cvm_as_obj(bv2)->kind == CVM_OBJ_GO_PROXY) { go_mirrored = true; break; }
                         }
                     }
                     if (!go_mirrored && t->mro != NULL) {
-                        for (uint16_t mi = 0; mi < t->mro->hdr.aux && !go_mirrored; mi++) {
+                        for (uint32_t mi = 0; mi < t->mro->len && !go_mirrored; mi++) {
                             const CvmType *mc = (const CvmType *)cvm_as_obj(t->mro->items[mi]);
                             if (mc->bases != NULL) {
-                                for (uint16_t bi = 0; bi < mc->bases->hdr.aux; bi++) {
+                                for (uint32_t bi = 0; bi < mc->bases->len; bi++) {
                                     CvmValue bv2 = mc->bases->items[bi];
                                     if (cvm_is_obj(bv2) && cvm_as_obj(bv2)->kind == CVM_OBJ_GO_PROXY) { go_mirrored = true; break; }
                                 }
@@ -2741,7 +2741,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
             if ((val_eq_cstr(name, "__enter__") || val_eq_cstr(name, "__exit__")) &&
                 tp->bases != NULL) {
                 bool has_proxy_base = false;
-                for (uint16_t i = 0; i < tp->bases->hdr.aux; i++) {
+                for (uint32_t i = 0; i < tp->bases->len; i++) {
                     CvmValue bv = tp->bases->items[i];
                     if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_GO_PROXY) {
                         has_proxy_base = true;
@@ -2769,7 +2769,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
             /* 3b2. Go-proxy base type attributes (methods/properties/plain
              * class attrs) when mirrored-counterpart lookup missed. */
             if (tp->bases != NULL) {
-                for (uint16_t i = 0; i < tp->bases->hdr.aux; i++) {
+                for (uint32_t i = 0; i < tp->bases->len; i++) {
                     CvmValue bv = tp->bases->items[i];
                     if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_GO_PROXY) continue;
                     CvmValue pv = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(bv), name);
@@ -3290,7 +3290,7 @@ CvmValue cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t arg
             }
             CvmTuple *bases = (CvmTuple *)cvm_as_obj(args[1]);
             CvmType *winner = vm->type_type;
-            for (uint16_t i = 0; i < bases->hdr.aux; i++) {
+            for (uint32_t i = 0; i < bases->len; i++) {
                 CvmValue bv = bases->items[i];
                 if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TYPE) {
                     CvmType *bm = ((CvmType *)cvm_as_obj(bv))->metaclass;
@@ -3364,7 +3364,7 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
         CvmInstance *inst = cvm_instance_new(vm, t);
         CvmValue obj = cvm_from_obj(inst);
         if (inst->base_val == CVM_UNBOUND && t->bases != NULL) {
-            for (uint16_t i = 0; i < t->bases->hdr.aux; i++) {
+            for (uint32_t i = 0; i < t->bases->len; i++) {
                 CvmValue bv = t->bases->items[i];
                 if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TYPE &&
                     (CvmType *)cvm_as_obj(bv) == vm->type_property) {
@@ -3441,7 +3441,7 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     }
 
     if ((t->tp_flags & CVM_TPFLAG_IS_EXC) != 0 && (t->tp_flags & CVM_TPFLAG_HEAPTYPE) == 0) {
-        CvmTuple *arg_tup = cvm_tuple_new(vm, (uint16_t)argc);
+        CvmTuple *arg_tup = cvm_tuple_new(vm, argc);
         for (uint32_t i = 0; i < argc; i++) {
             cvm_incref(args[i]);
             arg_tup->items[i] = args[i];
@@ -3510,7 +3510,7 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     }
     if ((t->tp_flags & CVM_TPFLAG_IS_EXC) != 0 && cvm_is_obj(obj) &&
         cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE) {
-        CvmTuple *arg_tup = cvm_tuple_new(vm, (uint16_t)argc);
+        CvmTuple *arg_tup = cvm_tuple_new(vm, argc);
         for (uint32_t i = 0; i < argc; i++) {
             cvm_incref(args[i]);
             arg_tup->items[i] = args[i];
@@ -3528,7 +3528,7 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE && t->bases != NULL) {
         CvmInstance *inst = (CvmInstance *)cvm_as_obj(obj);
         if (inst->base_val == CVM_UNBOUND) {
-            for (uint16_t i = 0; i < t->bases->hdr.aux; i++) {
+            for (uint32_t i = 0; i < t->bases->len; i++) {
                 CvmValue bv = t->bases->items[i];
                 if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_GO_PROXY) {
                     CvmValue nb = cvm_proxy_new_instance(vm, (CvmGoProxy *)cvm_as_obj(bv));
@@ -3618,7 +3618,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
         cvm_incref(bases_val);
     } else if (cvm_is_obj(bases_val) && cvm_as_obj(bases_val)->kind == CVM_OBJ_LIST) {
         CvmList *lst = (CvmList *)cvm_as_obj(bases_val);
-        bases_tup = cvm_tuple_new(vm, (uint16_t)lst->len);
+        bases_tup = cvm_tuple_new(vm, lst->len);
         for (uint32_t i = 0; i < lst->len; i++) {
             cvm_incref(lst->items[i]);
             bases_tup->items[i] = lst->items[i];
@@ -3633,9 +3633,9 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
 
     /* Expand __mro_entries__ (PEP 560: Generic[T], NamedTuple, etc.) and normalize proxy bases */
     CvmValue orig_bases_val = CVM_UNBOUND;
-    if (bases_tup->hdr.aux > 0) {
-        CvmList *resolved = cvm_list_new(vm, bases_tup->hdr.aux);
-        for (uint16_t i = 0; i < bases_tup->hdr.aux; i++) {
+    if (bases_tup->len > 0) {
+        CvmList *resolved = cvm_list_new(vm, bases_tup->len);
+        for (uint32_t i = 0; i < bases_tup->len; i++) {
             CvmValue bv = bases_tup->items[i];
             if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TYPE) {
                 cvm_list_append(vm, resolved, bv);
@@ -3708,7 +3708,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                 cvm_list_append(vm, resolved, bv);
             }
         }
-        CvmTuple *new_bases = cvm_tuple_new(vm, (uint16_t)resolved->len);
+        CvmTuple *new_bases = cvm_tuple_new(vm, resolved->len);
         for (uint32_t i = 0; i < resolved->len; i++) {
             cvm_incref(resolved->items[i]);
             new_bases->items[i] = resolved->items[i];
@@ -3740,7 +3740,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
     }
 
     /* Pick most-derived metaclass among bases */
-    for (uint16_t i = 0; i < bases_tup->hdr.aux; i++) {
+    for (uint32_t i = 0; i < bases_tup->len; i++) {
         CvmValue bv = bases_tup->items[i];
         if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TYPE) {
             CvmType *bm = ((CvmType *)cvm_as_obj(bv))->metaclass;
@@ -3751,7 +3751,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
     }
 
     /* Default base is (object,) only for plain type (custom metaclasses receive empty bases=()) */
-    if (bases_tup->hdr.aux == 0 && meta == vm->type_type) {
+    if (bases_tup->len == 0 && meta == vm->type_type) {
         cvm_decref(vm, cvm_from_obj(bases_tup));
         bases_tup = cvm_tuple_new(vm, 1);
         cvm_incref(cvm_from_obj(vm->type_object));
@@ -3933,8 +3933,8 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
     }
 
     /* Invoke __init_subclass__(cls, **init_sub_kw) on first base in mro[1:] that defines it */
-    if (cls->mro != NULL && cls->mro->hdr.aux > 1) {
-        for (uint16_t i = 1; i < cls->mro->hdr.aux; i++) {
+    if (cls->mro != NULL && cls->mro->len > 1) {
+        for (uint32_t i = 1; i < cls->mro->len; i++) {
             CvmType *base = (CvmType *)cvm_as_obj(cls->mro->items[i]);
             CvmValue isub = CVM_UNBOUND;
             if (base->dict != NULL && dict_get_cstr(vm, base->dict, "__init_subclass__", &isub)) {
@@ -4088,10 +4088,10 @@ static bool isinstance_check(CvmVM *vm, CvmType *obj_type, CvmValue cls_arg) {
         }
         if (h->kind == CVM_OBJ_GO_PROXY) {
             if (obj_type->mro != NULL) {
-                for (uint16_t i = 0; i < obj_type->mro->hdr.aux; i++) {
+                for (uint32_t i = 0; i < obj_type->mro->len; i++) {
                     CvmType *c = (CvmType *)cvm_as_obj(obj_type->mro->items[i]);
                     if (c->bases != NULL) {
-                        for (uint16_t j = 0; j < c->bases->hdr.aux; j++) {
+                        for (uint32_t j = 0; j < c->bases->len; j++) {
                             if (cvm_val_equal(c->bases->items[j], cls_arg)) return true;
                         }
                     }
@@ -4110,7 +4110,7 @@ static bool isinstance_check(CvmVM *vm, CvmType *obj_type, CvmValue cls_arg) {
         }
         if (h->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)h;
-            for (uint16_t i = 0; i < t->hdr.aux; i++) {
+            for (uint32_t i = 0; i < t->len; i++) {
                 if (isinstance_check(vm, obj_type, t->items[i])) return true;
                 if (vm->exc_pending) return false;
             }
@@ -4126,7 +4126,7 @@ static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, Cvm
         CvmObjHeader *h = cvm_as_obj(cls_arg);
         if (h->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)h;
-            for (uint16_t i = 0; i < t->hdr.aux; i++) {
+            for (uint32_t i = 0; i < t->len; i++) {
                 if (isinstance_check_val(vm, obj, obj_type, t->items[i])) return true;
                 if (vm->exc_pending) return false;
             }
@@ -4230,7 +4230,7 @@ static CvmValue builtin_issubclass(CvmVM *vm, const CvmValue *args, uint32_t arg
         }
         if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
             CvmTuple *tup = (CvmTuple *)cvm_as_obj(args[1]);
-            for (uint16_t i = 0; i < tup->hdr.aux; i++) {
+            for (uint32_t i = 0; i < tup->len; i++) {
                 CvmValue sub_args[2] = { args[0], tup->items[i] };
                 CvmValue r = builtin_issubclass(vm, sub_args, 2, NULL);
                 if (r == CVM_UNBOUND) return CVM_UNBOUND;
@@ -4395,7 +4395,7 @@ static CvmValue type_m_mro(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     CvmType *tp = (CvmType *)cvm_as_obj(args[0]);
     CvmList *res = cvm_list_new(vm, 8);
     if (tp->mro != NULL) {
-        uint32_t n = tp->mro->hdr.aux;
+        uint32_t n = tp->mro->len;
         for (uint32_t i = 0; i < n; i++) {
             cvm_list_append(vm, res, tp->mro->items[i]);
         }
@@ -4509,7 +4509,7 @@ static CvmValue builtin_type_new(CvmVM *vm, const CvmValue *args, uint32_t argc,
     CvmTuple *bases_arg = (CvmTuple *)cvm_as_obj(args[2]);
     CvmTuple *eff_bases = bases_arg;
     bool owned_bases = false;
-    if (bases_arg->hdr.aux == 0) {
+    if (bases_arg->len == 0) {
         eff_bases = cvm_tuple_new(vm, 1);
         cvm_incref(cvm_from_obj(vm->type_object));
         eff_bases->items[0] = cvm_from_obj(vm->type_object);
@@ -4555,8 +4555,8 @@ static CvmValue builtin_type_new(CvmVM *vm, const CvmValue *args, uint32_t argc,
     }
 
     /* Invoke __init_subclass__(nt, **kwargs) on first base in mro[1:] that defines it */
-    if (nt->mro != NULL && nt->mro->hdr.aux > 1) {
-        for (uint16_t i = 1; i < nt->mro->hdr.aux; i++) {
+    if (nt->mro != NULL && nt->mro->len > 1) {
+        for (uint32_t i = 1; i < nt->mro->len; i++) {
             CvmType *base = (CvmType *)cvm_as_obj(nt->mro->items[i]);
             CvmValue isub = CVM_UNBOUND;
             if (base->dict != NULL && dict_get_cstr(vm, base->dict, "__init_subclass__", &isub)) {
@@ -5053,7 +5053,7 @@ static CvmValue mp_snapshot_dict(CvmVM *vm, CvmValue target) {
         if (pair == CVM_UNBOUND) break;
         if (cvm_is_obj(pair) && cvm_as_obj(pair)->kind == CVM_OBJ_TUPLE) {
             CvmTuple *t = (CvmTuple *)cvm_as_obj(pair);
-            if (t->hdr.aux >= 2) {
+            if (t->len >= 2) {
                 cvm_dict_set(vm, d, t->items[0], t->items[1]);
             }
         }
@@ -5540,7 +5540,7 @@ static void union_collect(CvmVM *vm, CvmValue v, CvmValue k_args,
         if (cvm_instance_get_slot((CvmInstance *)cvm_as_obj(v), k_args, &av, NULL) &&
             cvm_is_obj(av) && cvm_as_obj(av)->kind == CVM_OBJ_TUPLE) {
             CvmTuple *t = (CvmTuple *)cvm_as_obj(av);
-            for (uint32_t i = 0; i < t->hdr.aux; i++) {
+            for (uint32_t i = 0; i < t->len; i++) {
                 union_collect(vm, t->items[i], k_args, items_io, n_io, cap_io);
             }
             return;
@@ -5574,7 +5574,7 @@ CvmValue cvm_make_union2(CvmVM *vm, CvmValue x, CvmValue y) {
         return r;
     }
     CvmInstance *u = cvm_instance_new(vm, vm->type_union);
-    CvmTuple *args_t = cvm_tuple_new(vm, (uint16_t)n);
+    CvmTuple *args_t = cvm_tuple_new(vm, n);
     for (uint32_t i = 0; i < n; i++) {
         cvm_incref(items[i]);
         args_t->items[i] = items[i];
@@ -5880,8 +5880,8 @@ static CvmValue template_m_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, 
                        ? (CvmTuple *)cvm_as_obj(strs) : NULL;
     CvmTuple *it = (interps != CVM_UNBOUND && cvm_is_obj(interps) && cvm_as_obj(interps)->kind == CVM_OBJ_TUPLE)
                        ? (CvmTuple *)cvm_as_obj(interps) : NULL;
-    uint32_t ns = st ? st->hdr.aux : 0;
-    uint32_t ni = it ? it->hdr.aux : 0;
+    uint32_t ns = st ? st->len : 0;
+    uint32_t ni = it ? it->len : 0;
     uint32_t cap = ns + ni;
     CvmValue *parts = (CvmValue *)malloc((size_t)(cap ? cap : 1) * sizeof(CvmValue));
     if (!parts) abort();
@@ -6008,7 +6008,7 @@ static CvmValue baseexc_m_init(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     (void)kw;
     if (argc < 1) return CVM_NONE;
     CvmValue self = args[0];
-    CvmTuple *t = cvm_tuple_new(vm, (uint16_t)(argc - 1));
+    CvmTuple *t = cvm_tuple_new(vm, (argc - 1));
     for (uint32_t i = 1; i < argc; i++) {
         cvm_incref(args[i]);
         t->items[i - 1] = args[i];
@@ -6046,11 +6046,11 @@ static CvmValue baseexc_m_str(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         return r;
     }
     CvmTuple *t = (CvmTuple *)cvm_as_obj(av);
-    if (t->hdr.aux == 0) {
+    if (t->len == 0) {
         cvm_decref(vm, av);
         return cvm_string_new(vm, "", 0);
     }
-    if (t->hdr.aux == 1) {
+    if (t->len == 1) {
         /* KeyError.__str__ is repr(args[0]) for a single argument. */
         CvmType *et = cvm_val_type(vm, args[0]);
         bool is_key_error = et != NULL && vm->type_key_error != NULL &&
@@ -6084,7 +6084,7 @@ static CvmValue baseexc_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     cvm_decref(vm, k);
     if (av != CVM_UNBOUND && cvm_is_obj(av) && cvm_as_obj(av)->kind == CVM_OBJ_TUPLE) {
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(av);
-        for (uint16_t i = 0; i < tup->hdr.aux; i++) {
+        for (uint32_t i = 0; i < tup->len; i++) {
             if (i > 0) {
                 CvmValue comma = cvm_string_new(vm, ", ", 2);
                 CvmValue nr2 = cvm_string_concat(vm, res, comma);
@@ -6326,7 +6326,7 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
             CvmValue r = cvm_call_value(vm, fex, &self, 1, NULL);
             if (r == CVM_UNBOUND) return CVM_UNBOUND;
             if (cvm_is_obj(r) && cvm_as_obj(r)->kind == CVM_OBJ_TUPLE &&
-                ((const CvmTuple *)cvm_as_obj(r))->hdr.aux == 2) {
+                ((const CvmTuple *)cvm_as_obj(r))->len == 2) {
                 CvmTuple *rt = (CvmTuple *)cvm_as_obj(r);
                 extra_args = rt->items[0];
                 extra_kwargs = rt->items[1];
@@ -6351,15 +6351,15 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
             }
         }
     }
-    uint16_t n_extra = 0;
+    uint32_t n_extra = 0;
     if (extra_args != CVM_UNBOUND && cvm_is_obj(extra_args) &&
         cvm_as_obj(extra_args)->kind == CVM_OBJ_TUPLE) {
-        n_extra = ((const CvmTuple *)cvm_as_obj(extra_args))->hdr.aux;
+        n_extra = ((const CvmTuple *)cvm_as_obj(extra_args))->len;
     }
-    CvmTuple *cls_args = cvm_tuple_new(vm, (uint16_t)(1 + n_extra));
+    CvmTuple *cls_args = cvm_tuple_new(vm, (1 + n_extra));
     cvm_incref(cvm_from_obj(tp));
     cls_args->items[0] = cvm_from_obj(tp);
-    for (uint16_t i = 0; i < n_extra; i++) {
+    for (uint32_t i = 0; i < n_extra; i++) {
         CvmValue v = ((const CvmTuple *)cvm_as_obj(extra_args))->items[i];
         cvm_incref(v);
         cls_args->items[1 + i] = v;

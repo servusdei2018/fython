@@ -90,6 +90,16 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
 }
 
 void cvm_vm_destroy(CvmVM *vm) {
+    vm->destroying = true;
+    /* Release deferred-finalize pins without closing (teardown path:
+     * dealloc_slow skips finalization while destroying is set). */
+    while (vm->fin_len > 0) {
+        CvmGenerator *gen = vm->fin_queue[--vm->fin_len];
+        cvm_decref(vm, cvm_from_obj(gen));
+    }
+    free(vm->fin_queue);
+    vm->fin_queue = NULL;
+    vm->fin_cap = 0;
     cvm_exc_destroy(vm);
     if (vm->globals != NULL) {
         cvm_decref(vm, cvm_from_obj(vm->globals));

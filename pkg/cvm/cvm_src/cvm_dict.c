@@ -583,7 +583,7 @@ bool dict_key_unhashable(CvmValue key) {
     if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET || k == CVM_OBJ_DICT_VIEW) return true;
     if (k == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(key);
-        for (uint16_t i = 0; i < t->hdr.aux; i++) {
+        for (uint32_t i = 0; i < t->len; i++) {
             if (dict_key_unhashable(t->items[i])) return true;
         }
     }
@@ -1317,7 +1317,7 @@ static bool dv_contains(CvmVM *vm, CvmValue view, CvmValue item) {
         }
         return false;
     }
-    if (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_TUPLE && cvm_as_obj(item)->aux == 2) {
+    if (cvm_is_obj(item) && cvm_as_obj(item)->kind == CVM_OBJ_TUPLE && ((const CvmTuple *)cvm_as_obj(item))->len == 2) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(item);
         CvmValue v = CVM_UNBOUND;
         if (!cvm_dict_get(dv->dict, t->items[0], &v)) return false;

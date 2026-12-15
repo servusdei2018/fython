@@ -1876,7 +1876,7 @@ func (v *VM) lowerGoAstValue(gv val.Value) C.CvmValue {
 		return C.cvm_from_obj(unsafe.Pointer(cLst))
 	case val.KindTuple:
 		items := gv.AsTuple().Items
-		cTup := C.cvm_tuple_new(v.cvm, C.uint16_t(len(items)))
+		cTup := C.cvm_tuple_new(v.cvm, C.uint32_t(len(items)))
 		for idx, item := range items {
 			cv := v.lowerGoAstValue(item)
 			C.cvm_tuple_set_item(cTup, C.uint32_t(idx), cv)

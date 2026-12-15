@@ -112,8 +112,8 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_TUPLE: {
         CvmTuple *t = (CvmTuple *)h;
-        uint16_t n = h->aux;
-        for (uint16_t i = 0; i < n; i++) {
+        uint32_t n = ((const CvmTuple *)h)->len;
+        for (uint32_t i = 0; i < n; i++) {
             visit(t->items[i], ctx);
         }
         break;
@@ -382,8 +382,8 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
     switch ((CvmObjKind)h->kind) {
     case CVM_OBJ_TUPLE: {
         CvmTuple *t = (CvmTuple *)h;
-        uint16_t n = h->aux;
-        for (uint16_t i = 0; i < n; i++) {
+        uint32_t n = ((const CvmTuple *)h)->len;
+        for (uint32_t i = 0; i < n; i++) {
             CvmValue v = t->items[i];
             t->items[i] = CVM_NONE;
             cvm_decref(vm, v);
@@ -893,6 +893,12 @@ static uint64_t collect_generation(CvmVM *vm, uint32_t max_gen) {
 }
 
 uint64_t cvm_gc_collect(CvmVM *vm) {
+    /* Queued generators are pinned (refcnt 1) and retained; finalize them
+     * before partitioning so tp_clear never sees a pinned-clear target.
+     * Cyclic generators still skip close() (disclosed limitation). */
+    if (!vm->destroying) {
+        cvm_gen_finalize_drain(vm);
+    }
     return collect_generation(vm, CVM_GC_NUM_GENS - 1);
 }
 

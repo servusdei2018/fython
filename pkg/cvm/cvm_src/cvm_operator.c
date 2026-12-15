@@ -388,7 +388,7 @@ static CvmValue attrgetter_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, u
         cvm_incref(args[0]);
         inst->base_val = args[0];
     } else {
-        CvmTuple *t = cvm_tuple_new(vm, (uint16_t)argc);
+        CvmTuple *t = cvm_tuple_new(vm, argc);
         for (uint32_t i = 0; i < argc; i++) {
             cvm_incref(args[i]);
             t->items[i] = args[i];
@@ -415,9 +415,9 @@ static CvmValue attrgetter_call(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         return attrgetter_resolve_one(vm, obj, cfg);
     }
     CvmTuple *attrs = (CvmTuple *)cvm_as_obj(cfg);
-    uint16_t n = attrs->hdr.aux;
+    uint32_t n = attrs->len;
     CvmTuple *out = cvm_tuple_new(vm, n);
-    for (uint16_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         CvmValue v = attrgetter_resolve_one(vm, obj, attrs->items[i]);
         if (v == CVM_UNBOUND) {
             cvm_decref(vm, cvm_from_obj(out));
@@ -443,7 +443,7 @@ static CvmValue itemgetter_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, u
     CvmType *tp = (CvmType *)cvm_as_obj(cls);
     CvmInstance *inst = cvm_instance_new(vm, tp);
     /* Always wrap in a 1-or-N tuple so a single tuple key isn't confused with multi-key. */
-    CvmTuple *t = cvm_tuple_new(vm, (uint16_t)argc);
+    CvmTuple *t = cvm_tuple_new(vm, argc);
     for (uint32_t i = 0; i < argc; i++) {
         cvm_incref(args[i]);
         t->items[i] = args[i];
@@ -465,12 +465,12 @@ static CvmValue itemgetter_call(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     CvmInstance *self = (CvmInstance *)cvm_as_obj(args[0]);
     CvmValue obj = args[1];
     CvmTuple *keys = (CvmTuple *)cvm_as_obj(self->base_val);
-    uint16_t n = keys->hdr.aux;
+    uint32_t n = keys->len;
     if (n == 1) {
         return cvm_vm_subscr_get(vm, obj, keys->items[0]);
     }
     CvmTuple *out = cvm_tuple_new(vm, n);
-    for (uint16_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         CvmValue v = cvm_vm_subscr_get(vm, obj, keys->items[i]);
         if (v == CVM_UNBOUND) {
             cvm_decref(vm, cvm_from_obj(out));
@@ -500,7 +500,7 @@ static CvmValue methodcaller_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args,
     CvmTuple *cfg = cvm_tuple_new(vm, 3);
     cvm_incref(args[0]);
     cfg->items[0] = args[0];
-    CvmTuple *call_args = cvm_tuple_new(vm, (uint16_t)(argc - 1U));
+    CvmTuple *call_args = cvm_tuple_new(vm, (argc - 1U));
     for (uint32_t i = 1; i < argc; i++) {
         cvm_incref(args[i]);
         call_args->items[i - 1U] = args[i];
@@ -539,7 +539,7 @@ static CvmValue methodcaller_call(CvmVM *vm, const CvmValue *args, uint32_t argc
     if (meth == CVM_UNBOUND) return CVM_UNBOUND;
     CvmTuple *call_args = (CvmTuple *)cvm_as_obj(cfg->items[1]);
     CvmDict *call_kw = (cfg->items[2] != CVM_NONE) ? (CvmDict *)cvm_as_obj(cfg->items[2]) : NULL;
-    CvmValue res = cvm_call_value(vm, meth, call_args->items, call_args->hdr.aux, call_kw);
+    CvmValue res = cvm_call_value(vm, meth, call_args->items, call_args->len, call_kw);
     cvm_decref(vm, meth);
     return res;
 }
