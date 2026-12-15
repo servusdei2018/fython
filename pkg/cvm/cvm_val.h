@@ -1629,7 +1629,7 @@ void      cvm_debug_dump_live(CvmVM *vm);
 
 /* CodeObject API */
 CvmCodeObject *cvm_code_clone(CvmVM *vm, const CvmCodeObject *src);
-CvmCodeObject *cvm_code_new(CvmVM *vm, const uint32_t *code, uint32_t code_len,
+CvmCodeObject *cvm_code_new(CvmVM *vm, const void *code, uint32_t code_len,
                             uint32_t consts_len, uint32_t varnames_len,
                             uint32_t exc_len, uint32_t line_len,
                             uint16_t num_locals, uint16_t num_params,

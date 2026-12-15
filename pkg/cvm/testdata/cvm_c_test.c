@@ -1711,6 +1711,145 @@ static void test_gc_teardown_borrowed_owner(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+/* Flat-buffer helpers mirroring appendFlatCode / flat_read_code layout. */
+static size_t flat_put_u8(uint8_t *dst, uint8_t v) { memcpy(dst, &v, 1); return 1; }
+static size_t flat_put_u16(uint8_t *dst, uint16_t v) { memcpy(dst, &v, 2); return 2; }
+static size_t flat_put_i16(uint8_t *dst, int16_t v) { memcpy(dst, &v, 2); return 2; }
+static size_t flat_put_u32(uint8_t *dst, uint32_t v) { memcpy(dst, &v, 4); return 4; }
+static size_t flat_put_i32(uint8_t *dst, int32_t v) { memcpy(dst, &v, 4); return 4; }
+static size_t flat_put_i64(uint8_t *dst, int64_t v) { memcpy(dst, &v, 8); return 8; }
+static size_t flat_put_f64(uint8_t *dst, double v) { memcpy(dst, &v, 8); return 8; }
+static size_t flat_put_str(uint8_t *dst, const char *s, uint32_t n) {
+    size_t o = flat_put_u32(dst, n);
+    memcpy(dst + o, s, n);
+    return o + n;
+}
+
+static const uint32_t kFlatWords[3] = { 0xF1010203U, 0xF2A0B0C0U, 0xF30BADF0U };
+
+static size_t build_flat_code(uint8_t *dst, const char *name, uint32_t name_len,
+                              const char *file, uint32_t file_len,
+                              const char *qual, uint32_t qual_len) {
+    size_t o = 0;
+    o += flat_put_str(dst + o, name, name_len);
+    o += flat_put_str(dst + o, file, file_len);
+    o += flat_put_str(dst + o, qual, qual_len);
+    o += flat_put_u32(dst + o, 3); /* code_len */
+    o += flat_put_u32(dst + o, 3); /* consts_len */
+    o += flat_put_u32(dst + o, 1); /* varnames_len */
+    o += flat_put_u32(dst + o, 1); /* exc_len */
+    o += flat_put_u32(dst + o, 1); /* line_len */
+    o += flat_put_u32(dst + o, 0); /* param_names_len */
+    o += flat_put_u32(dst + o, 0); /* cellvars_len */
+    o += flat_put_u32(dst + o, 0); /* freevars_len */
+    o += flat_put_u32(dst + o, 1); /* cell_param_len */
+    o += flat_put_u16(dst + o, 1);  /* num_locals */
+    o += flat_put_u16(dst + o, 0);  /* num_params */
+    o += flat_put_u16(dst + o, 16); /* max_stack */
+    o += flat_put_u16(dst + o, 1);  /* first_lineno */
+    o += flat_put_u32(dst + o, 0);  /* co_flags */
+    o += flat_put_u16(dst + o, 0);  /* posonly */
+    o += flat_put_u16(dst + o, 0);  /* kwonly */
+    o += flat_put_u16(dst + o, 0);  /* pos_param_cnt */
+    o += flat_put_u16(dst + o, 0);  /* dc_base */
+    o += flat_put_u16(dst + o, 0);  /* dc_cnt */
+    o += flat_put_i16(dst + o, -1); /* varargs_idx */
+    o += flat_put_i16(dst + o, -1); /* varkw_idx */
+    for (uint32_t i = 0; i < 3; i++) {
+        o += flat_put_u32(dst + o, kFlatWords[i]);
+    }
+    /* exc entry: start=0 end=1 target=2 depth=0 push_lasti=0 */
+    o += flat_put_i32(dst + o, 0);
+    o += flat_put_i32(dst + o, 1);
+    o += flat_put_i32(dst + o, 2);
+    o += flat_put_i32(dst + o, 0);
+    o += flat_put_u8(dst + o, 0);
+    /* line entry: start=0 end=3 line=1 col=0 */
+    o += flat_put_u32(dst + o, 0);
+    o += flat_put_u32(dst + o, 3);
+    o += flat_put_u32(dst + o, 1);
+    o += flat_put_u32(dst + o, 0);
+    /* cell_param_indices[0] = -1 */
+    o += flat_put_i32(dst + o, -1);
+    /* varnames[0]: STRING "loc" */
+    o += flat_put_u8(dst + o, 8);
+    o += flat_put_str(dst + o, "loc", 3);
+    /* consts[0]: INT64 -1234567890123 */
+    o += flat_put_u8(dst + o, 5);
+    o += flat_put_i64(dst + o, (int64_t)-1234567890123LL);
+    /* consts[1]: FLOAT64 2.5 */
+    o += flat_put_u8(dst + o, 7);
+    o += flat_put_f64(dst + o, 2.5);
+    /* consts[2]: STRING "oddstr!" */
+    o += flat_put_u8(dst + o, 8);
+    o += flat_put_str(dst + o, "oddstr!", 7);
+    return o;
+}
+
+static void test_flat_code_unaligned_reads(CvmVM *vm) {
+    /* String-length sums steer the code array to byte offsets 1 and 3
+     * (mod 4) inside the flat buffer; an extra placement pad of 1 shifts
+     * the absolute address too. Reading the code words, header fields and
+     * constants must stay free of alignment UB (regression coverage for
+     * the misaligned uint32_t read in cvm_code_new). */
+    static const struct {
+        const char *name; uint32_t name_len;
+        const char *file; uint32_t file_len;
+        const char *qual; uint32_t qual_len;
+        size_t pad;
+    } cases[] = {
+        { "mod", 3, "f.py", 4, "m.fx", 4, 0 },
+        { "mod", 3, "f.py", 4, "mod.fx", 6, 0 },
+        { "mod", 3, "f.py", 4, "m.fx", 4, 1 },
+    };
+    uint8_t storage[512];
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        memset(storage, 0, sizeof(storage));
+        size_t len = build_flat_code(storage + cases[c].pad, cases[c].name, cases[c].name_len,
+                                     cases[c].file, cases[c].file_len,
+                                     cases[c].qual, cases[c].qual_len);
+        CvmCodeObject *co = cvm_lower_code_flat(vm, storage + cases[c].pad, len);
+        assert(co != NULL);
+        assert(co->code_len == 3);
+        for (uint32_t i = 0; i < 3; i++) {
+            assert(co->code[i] == kFlatWords[i]);
+        }
+        assert(co->exc_len == 1 && co->exc_table[0].target_ip == 2);
+        assert(co->line_len == 1 && co->line_table[0].line == 1);
+        int64_t ival = 0;
+        assert(cvm_val_as_i64(co->consts[0], &ival));
+        assert(ival == (int64_t)-1234567890123LL);
+        assert(cvm_is_obj(co->consts[1]));
+        assert(((CvmFloat *)cvm_as_obj(co->consts[1]))->val == 2.5);
+        char stmp[8];
+        const char *sptr = NULL;
+        uint32_t slen = 0;
+        assert(cvm_str_view(co->consts[2], stmp, &sptr, &slen));
+        assert(slen == 7 && memcmp(sptr, "oddstr!", 7) == 0);
+        cvm_decref(vm, cvm_from_obj(co));
+    }
+
+    /* Direct cvm_code_new from a deliberately misaligned byte source. */
+    uint8_t raw[16];
+    memset(raw, 0, sizeof(raw));
+    memcpy(raw + 1, &kFlatWords[0], sizeof(kFlatWords));
+    CvmValue nm = cvm_string_new(vm, "unaligned", 9);
+    CvmCodeObject *co = cvm_code_new(vm, raw + 1, 3, 0, 0, 0, 0, 0, 0, 16, 1, 0, nm);
+    cvm_decref(vm, nm);
+    assert(co != NULL && co->code_len == 3);
+    for (uint32_t i = 0; i < 3; i++) {
+        assert(co->code[i] == kFlatWords[i]);
+    }
+    cvm_decref(vm, cvm_from_obj(co));
+
+    /* Empty code object: no copy is performed for a NULL source. */
+    CvmValue enm = cvm_string_new(vm, "empty", 5);
+    CvmCodeObject *eco = cvm_code_new(vm, NULL, 0, 0, 0, 0, 0, 0, 0, 16, 1, 0, enm);
+    cvm_decref(vm, enm);
+    assert(eco != NULL && eco->code_len == 0 && eco->code == NULL);
+    cvm_decref(vm, cvm_from_obj(eco));
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1747,6 +1886,7 @@ int main(void) {
     test_unicode_classification_and_code_type(&vm);
     test_module_make_spec_borrowed_refs(&vm);
     test_gc_teardown_borrowed_owner(&vm);
+    test_flat_code_unaligned_reads(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

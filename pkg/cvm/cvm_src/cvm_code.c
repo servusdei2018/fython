@@ -4,7 +4,7 @@
 
 #include <stdlib.h>
 
-CvmCodeObject *cvm_code_new(CvmVM *vm, const uint32_t *code, uint32_t code_len,
+CvmCodeObject *cvm_code_new(CvmVM *vm, const void *code, uint32_t code_len,
                             uint32_t consts_len, uint32_t varnames_len,
                             uint32_t exc_len, uint32_t line_len,
                             uint16_t num_locals, uint16_t num_params,
@@ -556,7 +556,10 @@ static CvmCodeObject *flat_read_code(CvmVM *vm, FlatReader *r) {
         if (qual != CVM_UNBOUND) cvm_decref(vm, qual);
         return NULL;
     }
-    const uint32_t *code_ptr = (code_len > 0) ? (const uint32_t *)r->p : NULL;
+    /* r->p is only byte-aligned here; keep it a void pointer so the copy in
+     * cvm_code_new never forms a misaligned uint32_t pointer from the flat
+     * buffer. */
+    const void *code_ptr = (code_len > 0) ? (const void *)r->p : NULL;
     r->p += code_bytes;
 
     CvmCodeObject *co = cvm_code_new(vm, code_ptr, code_len, consts_len, varnames_len,
