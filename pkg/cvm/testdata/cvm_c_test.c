@@ -1940,6 +1940,318 @@ static void test_flat_code_unaligned_reads(CvmVM *vm) {
     cvm_decref(vm, cvm_from_obj(eco));
 }
 
+/* Direct .fyc v14 builder mirroring pkg/vm/fyc.go wire layout. */
+static const char *const kFycStrings[] = {
+    "mod", "m.py", "a", "*args", "**kw", "loc", "cell_a", "free_a",
+    "hello-const-string", "inner", "inner.py",
+};
+enum { FYC_STR_COUNT = 11 };
+
+static size_t fyc_put_u32(uint8_t *dst, uint32_t v) { memcpy(dst, &v, 4); return 4; }
+static size_t fyc_put_i64(uint8_t *dst, int64_t v) { memcpy(dst, &v, 8); return 8; }
+static size_t fyc_put_f64(uint8_t *dst, double v) { memcpy(dst, &v, 8); return 8; }
+
+static void fyc_write_header(uint8_t *dst, uint32_t version, uint64_t src_size,
+                             int64_t src_mtime, const uint8_t *src_hash) {
+    uint32_t magic = 0x48545946U;
+    memcpy(dst + 0, &magic, 4);
+    memcpy(dst + 4, &version, 4);
+    uint32_t zeros = 0;
+    memcpy(dst + 8, &zeros, 4);   /* flags */
+    uint32_t hsz = 64;
+    memcpy(dst + 12, &hsz, 4);
+    memcpy(dst + 16, &src_size, 8);
+    memcpy(dst + 24, &src_mtime, 8);
+    memcpy(dst + 32, src_hash, 32);
+}
+
+enum {
+    FYC_VAR_VALID = 0,
+    FYC_VAR_BAD_TAG = 1,
+    FYC_VAR_BAD_STRIDX = 2,
+    FYC_VAR_HUGE_CONSTS = 3,
+    FYC_VAR_DEEP_NEST = 4,
+};
+
+/* Builds one payload; returns total length. Variant selects the defect
+ * injected for the rejection cases (FYC_VAR_VALID builds the good tree). */
+static size_t build_fyc_payload(uint8_t *dst, int variant) {
+    static const uint8_t kHash[32] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    };
+    size_t o = 0;
+    fyc_write_header(dst + o, 14, 1234, 999, kHash);
+    o += 64;
+    /* string table */
+    uint32_t blob_size = 0;
+    for (uint32_t i = 0; i < (uint32_t)FYC_STR_COUNT; i++) blob_size += (uint32_t)strlen(kFycStrings[i]);
+    o += fyc_put_u32(dst + o, (uint32_t)FYC_STR_COUNT);
+    o += fyc_put_u32(dst + o, blob_size);
+    for (uint32_t i = 0; i < (uint32_t)FYC_STR_COUNT; i++) {
+        o += fyc_put_u32(dst + o, (uint32_t)strlen(kFycStrings[i]));
+    }
+    for (uint32_t i = 0; i < (uint32_t)FYC_STR_COUNT; i++) {
+        size_t n = strlen(kFycStrings[i]);
+        memcpy(dst + o, kFycStrings[i], n);
+        o += n;
+    }
+    if (variant == FYC_VAR_DEEP_NEST) {
+        /* root code object whose single const nests tuples 300 deep */
+        o += fyc_put_u32(dst + o, 0); /* name idx */
+        o += fyc_put_u32(dst + o, 0); /* qual idx */
+        o += fyc_put_u32(dst + o, 1); /* file idx */
+        o += fyc_put_u32(dst + o, 1); /* first line */
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 1); /* num locals */
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 16); /* max stack */
+        o += fyc_put_u32(dst + o, 0);  /* flags */
+        dst[o++] = 0;                  /* doc None */
+        o += fyc_put_u32(dst + o, 1);
+        o += fyc_put_u32(dst + o, kFlatWords[0]);
+        o += fyc_put_u32(dst + o, 1); /* consts len */
+        for (int d = 0; d < 300; d++) {
+            dst[o++] = 6; /* tuple tag */
+            o += fyc_put_u32(dst + o, 1);
+        }
+        dst[o++] = 0; /* innermost None */
+        o += fyc_put_u32(dst + o, 0); /* params */
+        o += fyc_put_u32(dst + o, 0); /* vars */
+        o += fyc_put_u32(dst + o, 0); /* cells */
+        o += fyc_put_u32(dst + o, 0); /* frees */
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0); /* exc */
+        o += fyc_put_u32(dst + o, 0); /* lines */
+        return o;
+    }
+    /* root code object */
+    o += fyc_put_u32(dst + o, 0); /* name "mod" */
+    o += fyc_put_u32(dst + o, 0); /* qual "mod" */
+    o += fyc_put_u32(dst + o, 1); /* file "m.py" */
+    o += fyc_put_u32(dst + o, 1); /* first line */
+    o += fyc_put_u32(dst + o, 0); /* posonly */
+    o += fyc_put_u32(dst + o, 0); /* kwonly */
+    o += fyc_put_u32(dst + o, 3); /* num locals */
+    o += fyc_put_u32(dst + o, 3); /* num params */
+    o += fyc_put_u32(dst + o, 4); /* max stack (clamps to 16) */
+    o += fyc_put_u32(dst + o, 0); /* flags */
+    dst[o++] = 0;                 /* doc None */
+    o += fyc_put_u32(dst + o, 3);
+    for (uint32_t i = 0; i < 3; i++) o += fyc_put_u32(dst + o, kFlatWords[i]);
+    o += fyc_put_u32(dst + o, (variant == FYC_VAR_HUGE_CONSTS) ? 0xFFFFFFF0U : 8U);
+    if (variant != FYC_VAR_HUGE_CONSTS) {
+        /* const 0: int64 */
+        dst[o++] = (variant == FYC_VAR_BAD_TAG) ? 99 : 3;
+        o += fyc_put_i64(dst + o, (int64_t)-1234567890123LL);
+        /* const 1: float */
+        dst[o++] = 4;
+        o += fyc_put_f64(dst + o, 2.5);
+        /* const 2: string idx 8 */
+        dst[o++] = 5;
+        o += fyc_put_u32(dst + o, (variant == FYC_VAR_BAD_STRIDX) ? 999U : 8U);
+        /* const 3: tuple(string idx 8, int64 42) */
+        dst[o++] = 6;
+        o += fyc_put_u32(dst + o, 2);
+        dst[o++] = 5;
+        o += fyc_put_u32(dst + o, 8);
+        dst[o++] = 3;
+        o += fyc_put_i64(dst + o, 42);
+        /* const 4: bytes B,0,C */
+        dst[o++] = 8;
+        o += fyc_put_u32(dst + o, 3);
+        dst[o++] = 'B'; dst[o++] = 0; dst[o++] = 'C';
+        /* const 5: complex 1.5-2.5j */
+        dst[o++] = 9;
+        o += fyc_put_f64(dst + o, 1.5);
+        o += fyc_put_f64(dst + o, -2.5);
+        /* const 6: frozenset {7} */
+        dst[o++] = 11;
+        o += fyc_put_u32(dst + o, 1);
+        dst[o++] = 3;
+        o += fyc_put_i64(dst + o, 7);
+        /* const 7: nested code object */
+        dst[o++] = 7;
+        o += fyc_put_u32(dst + o, 9);  /* name "inner" */
+        o += fyc_put_u32(dst + o, 9);  /* qual */
+        o += fyc_put_u32(dst + o, 10); /* file "inner.py" */
+        o += fyc_put_u32(dst + o, 2);
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 1);
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 4);
+        o += fyc_put_u32(dst + o, 0);
+        dst[o++] = 0; /* doc */
+        o += fyc_put_u32(dst + o, 1);
+        o += fyc_put_u32(dst + o, kFlatWords[0]);
+        o += fyc_put_u32(dst + o, 1); /* consts: string idx 0 */
+        dst[o++] = 5;
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0); /* params */
+        o += fyc_put_u32(dst + o, 1); /* vars */
+        o += fyc_put_u32(dst + o, 5); /* "loc" */
+        o += fyc_put_u32(dst + o, 0); /* cells */
+        o += fyc_put_u32(dst + o, 0); /* frees */
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0);
+        o += fyc_put_u32(dst + o, 0); /* exc */
+        o += fyc_put_u32(dst + o, 0); /* lines */
+    }
+    /* params: a, *args, **kw */
+    o += fyc_put_u32(dst + o, 3);
+    o += fyc_put_u32(dst + o, 2);
+    o += fyc_put_u32(dst + o, 3);
+    o += fyc_put_u32(dst + o, 4);
+    /* vars: loc */
+    o += fyc_put_u32(dst + o, 1);
+    o += fyc_put_u32(dst + o, 5);
+    /* cells: a (param 0) */
+    o += fyc_put_u32(dst + o, 1);
+    o += fyc_put_u32(dst + o, 2);
+    /* frees: free_a */
+    o += fyc_put_u32(dst + o, 1);
+    o += fyc_put_u32(dst + o, 7);
+    o += fyc_put_u32(dst + o, 0); /* dc base */
+    o += fyc_put_u32(dst + o, 0); /* dc count */
+    /* exc: one entry start0 end2 target3 depth1 push1 */
+    o += fyc_put_u32(dst + o, 1);
+    o += fyc_put_u32(dst + o, 0);
+    o += fyc_put_u32(dst + o, 2);
+    o += fyc_put_u32(dst + o, 3);
+    o += fyc_put_u32(dst + o, 1);
+    dst[o++] = 1;
+    /* lines: one entry 0,3,5,2 */
+    o += fyc_put_u32(dst + o, 1);
+    o += fyc_put_u32(dst + o, 0);
+    o += fyc_put_u32(dst + o, 3);
+    o += fyc_put_u32(dst + o, 5);
+    o += fyc_put_u32(dst + o, 2);
+    return o;
+}
+
+static bool c_test_str_eq2(CvmValue v, const char *want, uint32_t want_len) {
+    char tmp[8];
+    const char *p = NULL;
+    uint32_t len = 0;
+    return cvm_str_view(v, tmp, &p, &len) && len == want_len && memcmp(p, want, len) == 0;
+}
+
+static void test_fyc_direct_loader(CvmVM *vm) {
+    static const uint8_t kHash[32] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    };
+    uint64_t base_live = cvm_live_objects(vm);
+    static uint8_t buf[8192];
+    size_t len = build_fyc_payload(buf, FYC_VAR_VALID);
+    assert(len > 64 && len <= sizeof(buf));
+
+    /* Rejection cases first: every one must return NULL with the live
+     * count untouched (finalize runs only after a clean decode). */
+    static const size_t truncs[] = { 10, 63, 64, 100 };
+    for (size_t i = 0; i < sizeof(truncs) / sizeof(truncs[0]); i++) {
+        assert(cvm_load_fyc_bytes(vm, buf, truncs[i], kHash, 32, 999, 1234) == NULL);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+    assert(cvm_load_fyc_bytes(vm, buf, len - 1, kHash, 32, 999, 1234) == NULL);
+    assert(cvm_live_objects(vm) == base_live);
+    assert(cvm_load_fyc_bytes(vm, buf, len / 2, kHash, 32, 999, 1234) == NULL);
+    assert(cvm_live_objects(vm) == base_live);
+
+    uint8_t scratch[8192];
+    memcpy(scratch, buf, len);
+    scratch[0] ^= 0xFF; /* bad magic */
+    assert(cvm_load_fyc_bytes(vm, scratch, len, kHash, 32, 999, 1234) == NULL);
+    assert(cvm_live_objects(vm) == base_live);
+    memcpy(scratch, buf, len);
+    uint32_t ver13 = 13;
+    memcpy(scratch + 4, &ver13, 4);
+    assert(cvm_load_fyc_bytes(vm, scratch, len, kHash, 32, 999, 1234) == NULL);
+    assert(cvm_live_objects(vm) == base_live);
+
+    assert(cvm_load_fyc_bytes(vm, buf, len, kHash, 32, 999, 1235) == NULL); /* size */
+    assert(cvm_load_fyc_bytes(vm, buf, len, kHash, 32, 1000, 1234) == NULL); /* mtime */
+    uint8_t bad_hash[32];
+    memset(bad_hash, 0xAA, sizeof(bad_hash));
+    assert(cvm_load_fyc_bytes(vm, buf, len, bad_hash, 32, 999, 1234) == NULL);
+    assert(cvm_live_objects(vm) == base_live);
+
+    static const int bad_variants[] = { FYC_VAR_BAD_TAG, FYC_VAR_BAD_STRIDX, FYC_VAR_HUGE_CONSTS, FYC_VAR_DEEP_NEST };
+    for (size_t i = 0; i < sizeof(bad_variants) / sizeof(bad_variants[0]); i++) {
+        size_t blen = build_fyc_payload(scratch, bad_variants[i]);
+        assert(cvm_load_fyc_bytes(vm, scratch, blen, kHash, 32, 999, 1234) == NULL);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+
+    /* Valid payload: full field and constant checks. */
+    CvmCodeObject *co = cvm_load_fyc_bytes(vm, buf, len, kHash, 32, 999, 1234);
+    assert(co != NULL);
+    assert(c_test_str_eq2(co->name, "mod", 3));
+    assert(c_test_str_eq2(co->qualname, "mod", 3));
+    assert(c_test_str_eq2(co->filename, "m.py", 4));
+    assert(co->code_len == 3);
+    for (uint32_t i = 0; i < 3; i++) assert(co->code[i] == kFlatWords[i]);
+    assert(co->max_stack == 16); /* wire value 4 clamps to 16 */
+    assert(co->num_locals == 3 && co->num_params == 3);
+    assert(co->pos_param_count == 1);
+    assert(co->varargs_idx == 1 && co->varkw_idx == 2);
+    assert(co->param_names_len == 3);
+    assert(c_test_str_eq2(co->param_names[0], "a", 1));
+    assert(c_test_str_eq2(co->param_names[1], "*args", 5));
+    assert(c_test_str_eq2(co->param_names[2], "**kw", 4));
+    assert(co->varnames_len == 1 && c_test_str_eq2(co->varnames[0], "loc", 3));
+    assert(co->cellvars_len == 1 && c_test_str_eq2(co->cellvars[0], "a", 1));
+    assert(co->cell_param_indices_len == 1 && co->cell_param_indices[0] == 0);
+    assert(co->freevars_len == 1 && c_test_str_eq2(co->freevars[0], "free_a", 6));
+    assert(co->exc_len == 1);
+    assert(co->exc_table[0].start_ip == 0 && co->exc_table[0].end_ip == 2);
+    assert(co->exc_table[0].target_ip == 3 && co->exc_table[0].target_stack_depth == 1);
+    assert(co->exc_table[0].push_lasti == 1);
+    assert(co->line_len == 1 && co->line_table[0].line == 5 && co->line_table[0].col == 2);
+
+    assert(co->consts_len == 8);
+    int64_t ival = 0;
+    assert(cvm_val_as_i64(co->consts[0], &ival) && ival == (int64_t)-1234567890123LL);
+    assert(cvm_is_obj(co->consts[1]) && ((CvmFloat *)cvm_as_obj(co->consts[1]))->val == 2.5);
+    assert(c_test_str_eq2(co->consts[2], "hello-const-string", 18));
+    assert(cvm_is_obj(co->consts[3]) && cvm_as_obj(co->consts[3])->kind == CVM_OBJ_TUPLE);
+    {
+        CvmTuple *tup = (CvmTuple *)cvm_as_obj(co->consts[3]);
+        assert(tup->len == 2);
+        assert(c_test_str_eq2(tup->items[0], "hello-const-string", 18));
+        assert(cvm_val_as_i64(tup->items[1], &ival) && ival == 42);
+    }
+    assert(cvm_is_obj(co->consts[4]) && cvm_as_obj(co->consts[4])->kind == CVM_OBJ_BYTES);
+    {
+        CvmBytes *bs = (CvmBytes *)cvm_as_obj(co->consts[4]);
+        assert(bs->len == 3 && bs->data[0] == 'B' && bs->data[1] == 0 && bs->data[2] == 'C');
+    }
+    assert(cvm_is_obj(co->consts[5]) && cvm_as_obj(co->consts[5])->kind == CVM_OBJ_INSTANCE);
+    {
+        CvmInstance *inst = (CvmInstance *)cvm_as_obj(co->consts[5]);
+        assert(inst->base_val != CVM_UNBOUND && cvm_is_obj(inst->base_val));
+        CvmTuple *parts = (CvmTuple *)cvm_as_obj(inst->base_val);
+        assert(parts->len == 2);
+        assert(((CvmFloat *)cvm_as_obj(parts->items[0]))->val == 1.5);
+        assert(((CvmFloat *)cvm_as_obj(parts->items[1]))->val == -2.5);
+    }
+    assert(cvm_is_obj(co->consts[6]) && cvm_as_obj(co->consts[6])->kind == CVM_OBJ_FROZENSET);
+    assert(cvm_set_contains((CvmSet *)cvm_as_obj(co->consts[6]), cvm_from_smi(7)));
+    assert(cvm_is_obj(co->consts[7]) && cvm_as_obj(co->consts[7])->kind == CVM_OBJ_CODE);
+    {
+        CvmCodeObject *sub = (CvmCodeObject *)cvm_as_obj(co->consts[7]);
+        assert(c_test_str_eq2(sub->name, "inner", 5));
+        assert(c_test_str_eq2(sub->filename, "inner.py", 8));
+        assert(sub->consts_len == 1 && c_test_str_eq2(sub->consts[0], "mod", 3));
+        assert(sub->varnames_len == 1 && c_test_str_eq2(sub->varnames[0], "loc", 3));
+        assert(sub->max_stack == 16);
+    }
+    cvm_decref(vm, cvm_from_obj(co));
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -1979,6 +2291,7 @@ int main(void) {
     test_module_make_spec_borrowed_refs(&vm);
     test_gc_teardown_borrowed_owner(&vm);
     test_flat_code_unaligned_reads(&vm);
+    test_fyc_direct_loader(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);

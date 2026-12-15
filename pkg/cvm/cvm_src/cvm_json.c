@@ -22,22 +22,37 @@ typedef struct {
     char *data;
     size_t len;
     size_t cap;
+    char inline_buf[4096];
 } JBuf;
 
 static void jb_init(JBuf *b) {
-    b->cap = 128;
+    b->data = b->inline_buf;
+    b->cap = sizeof(b->inline_buf);
     b->len = 0;
-    b->data = (char *)malloc(b->cap);
-    if (!b->data) abort();
-    b->data[0] = '\0';
+    b->inline_buf[0] = '\0';
+}
+
+static void jb_dispose(JBuf *b) {
+    if (b->data != b->inline_buf) free(b->data);
+    b->data = b->inline_buf;
+    b->cap = sizeof(b->inline_buf);
+    b->len = 0;
+    b->inline_buf[0] = '\0';
 }
 
 static void jb_grow(JBuf *b, size_t extra) {
     if (b->len + extra + 1 > b->cap) {
         size_t ncap = b->cap;
         while (ncap < b->len + extra + 1) ncap *= 2;
-        char *nd = (char *)realloc(b->data, ncap);
-        if (!nd) abort();
+        char *nd;
+        if (b->data == b->inline_buf) {
+            nd = (char *)malloc(ncap);
+            if (!nd) abort();
+            memcpy(nd, b->data, b->len);
+        } else {
+            nd = (char *)realloc(b->data, ncap);
+            if (!nd) abort();
+        }
         b->data = nd;
         b->cap = ncap;
     }
@@ -312,7 +327,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
     }
     for (;;) {
         if (js->byte_pos >= js->len) {
-            free(b.data);
+            jb_dispose(&b);
             json_raise_error(vm, "Unterminated string starting at", js->doc, start_cp);
             return CVM_UNBOUND;
         }
@@ -328,7 +343,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
             js->byte_pos += adv;
             js->cp_pos++;
             if (js->byte_pos >= js->len) {
-                free(b.data);
+                jb_dispose(&b);
                 json_raise_error(vm, "Unterminated string starting at", js->doc, start_cp);
                 return CVM_UNBOUND;
             }
@@ -346,7 +361,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
             case 't': jb_putc(&b, '\t'); break;
             case 'u': {
                 if (js->byte_pos + 4 > js->len) {
-                    free(b.data);
+                    jb_dispose(&b);
                     json_raise_error(vm, "Invalid \\uXXXX escape", js->doc, esc_cp);
                     return CVM_UNBOUND;
                 }
@@ -355,7 +370,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
                 int v2 = hexval(js->s[js->byte_pos + 2]);
                 int v3 = hexval(js->s[js->byte_pos + 3]);
                 if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
-                    free(b.data);
+                    jb_dispose(&b);
                     json_raise_error(vm, "Invalid \\uXXXX escape", js->doc, esc_cp);
                     return CVM_UNBOUND;
                 }
@@ -384,7 +399,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
                 break;
             }
             default:
-                free(b.data);
+                jb_dispose(&b);
                 json_raise_error(vm, "Invalid \\escape", js->doc, esc_cp);
                 return CVM_UNBOUND;
             }
@@ -392,7 +407,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
         }
         if (cp < 0x20) {
             if (strict) {
-                free(b.data);
+                jb_dispose(&b);
                 json_raise_error(vm, "Invalid control character at", js->doc, js->cp_pos);
                 return CVM_UNBOUND;
             }
@@ -402,7 +417,7 @@ static CvmValue json_parse_string_content(JScan *js, bool strict, uint32_t start
         js->cp_pos++;
     }
     CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
-    free(b.data);
+    jb_dispose(&b);
     return res;
 }
 
@@ -725,6 +740,28 @@ static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uin
     }
     JBuf b;
     jb_init(&b);
+    /* Clean-ASCII fast path: when no byte needs escaping, emit the
+     * whole string with one bulk copy instead of per-codepoint
+     * decode/append steps. Bytes >= 0x80 (and 0x7F under ascii_only)
+     * disqualify, matching the escape rules of the loop below. */
+    {
+        bool clean = true;
+        for (uint32_t ci = 0; ci < len; ci++) {
+            unsigned char c = (unsigned char)p[ci];
+            if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80 || (ascii_only && c == 0x7F)) {
+                clean = false;
+                break;
+            }
+        }
+        if (clean) {
+            jb_putc(&b, '"');
+            jb_putn(&b, p, len);
+            jb_putc(&b, '"');
+            CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
+            jb_dispose(&b);
+            return res;
+        }
+    }
     jb_putc(&b, '"');
     uint32_t i = 0;
     while (i < len) {
@@ -760,7 +797,7 @@ static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uin
     }
     jb_putc(&b, '"');
     CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
-    free(b.data);
+    jb_dispose(&b);
     return res;
 }
 
@@ -1344,11 +1381,11 @@ CvmValue cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *a
     bool ok = enc_encode(&ctx, &b, args[0], 0);
     free(ctx.active);
     if (!ok) {
-        free(b.data);
+        jb_dispose(&b);
         return CVM_UNBOUND;
     }
     CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
-    free(b.data);
+    jb_dispose(&b);
     /* Return a 1-element list [res] matching CPython's _json.Encoder.__call__ contract,
      * so Lib/json/encoder.py skips list(chunks) char-by-char iteration and str.join
      * returns res directly with 0 copy. */

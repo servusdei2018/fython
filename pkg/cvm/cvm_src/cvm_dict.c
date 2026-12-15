@@ -355,6 +355,51 @@ bool cvm_dict_get_str(CvmDict *d, CvmValue key, CvmValue *out_val) {
     if (CVM_UNLIKELY(d == NULL || d->count == 0 || d->keys == NULL)) {
         return false;
     }
+    /* Small inline dicts (entries held in the allocation itself): for an
+     * inline-string or interned lookup key, a direct pointer scan over
+     * the entry array avoids the hash, mask, and index-table load. The
+     * scan is exact for hits (word equality is content equality for
+     * inline strings and canonical identity for interned strings). On a
+     * miss it proves absence only when every live entry is also an
+     * inline or interned string of a length that cannot content-match;
+     * anything else falls through to the hashed probe below. */
+    if ((d->hdr.flags & CVM_FLAG_DICT_INLINE_KEYS) != 0) {
+        bool key_eligible = cvm_is_sstr(key) ||
+            (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_STRING &&
+             (cvm_as_obj(key)->flags & CVM_FLAG_INTERNED) != 0);
+        if (key_eligible) {
+            const CvmDictKeys *dk0 = d->keys;
+            const CvmDictKeyEntry *entries0 = dk0->dk_entries;
+            uint32_t n0 = dk0->dk_nentries;
+            bool may_match = false;
+            for (uint32_t ei = 0; ei < n0; ei++) {
+                CvmValue ek = entries0[ei].key;
+                if (ek == key) {
+                    CvmValue v = (d->values != NULL) ? d->values[ei] : entries0[ei].val;
+                    if (CVM_UNLIKELY(v == CVM_UNBOUND)) return false;
+                    *out_val = v;
+                    return true;
+                }
+                if (ek == CVM_UNBOUND) continue;
+                if (cvm_is_sstr(ek)) {
+                    if (cvm_is_obj(key) &&
+                        cvm_sstr_len(ek) == ((const CvmString *)cvm_as_obj(key))->len) {
+                        may_match = true;
+                    }
+                } else if (cvm_is_obj(ek) && cvm_as_obj(ek)->kind == CVM_OBJ_STRING) {
+                    if ((cvm_as_obj(ek)->flags & CVM_FLAG_INTERNED) == 0) {
+                        may_match = true;
+                    } else if (cvm_is_sstr(key) &&
+                               ((const CvmString *)cvm_as_obj(ek))->len == cvm_sstr_len(key)) {
+                        may_match = true;
+                    }
+                } else {
+                    may_match = true;
+                }
+            }
+            if (!may_match) return false;
+        }
+    }
     uint32_t h = dict_str_hash_fast(key);
     const CvmDictKeys *dk = d->keys;
     uint32_t mask = dk->dk_size - 1U;

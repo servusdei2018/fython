@@ -1669,6 +1669,17 @@ void cvm_code_finalize_flags(CvmCodeObject *co);
 void cvm_code_fuse_peephole(CvmCodeObject *co);
 void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co);
 CvmCodeObject *cvm_lower_code_flat(CvmVM *vm, const uint8_t *buf, size_t len);
+/* Direct .fyc v14 deserializer: validates magic/version/source fields and
+ * every length against the caller-supplied buffer, then decodes the full
+ * code-object tree. Returns NULL (with no live-object delta and no partial
+ * state retained) on any mismatch, truncation, or unsupported tag so the
+ * caller can fall back to the Go loader or a fresh compile. Header source
+ * size/mtime must match expected_size/expected_mtime exactly; when
+ * hash_len is 32 the header hash must match expected_hash unless either
+ * side is all-zero (mirroring vm.ValidateFyc). */
+CvmCodeObject *cvm_load_fyc_bytes(CvmVM *vm, const uint8_t *buf, size_t len,
+                                  const uint8_t *expected_hash, size_t hash_len,
+                                  int64_t expected_mtime, int64_t expected_size);
 
 /* Exception, Traceback & Tier A Fast Path API (cvm_exc.c) */
 CvmException *cvm_exception_new(CvmVM *vm, CvmType *exc_type, CvmTuple *args);

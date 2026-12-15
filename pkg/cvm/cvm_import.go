@@ -1404,6 +1404,81 @@ func (v *VM) loadOrCompileStdlibPy(vfsPath string) (*vm.CodeObject, error) {
 	return co, nil
 }
 
+// loadFycDirect attempts the direct C .fyc v14 decode of fycPath. It
+// returns nil on any miss, mismatch, or corruption; the caller then
+// falls back to the Go loader / compile path exactly as before. A nil
+// or empty expectedHash skips the source-hash check, mirroring
+// vm.ValidateFyc's zero-hash rule.
+func (v *VM) loadFycDirect(fycPath string, expectedSize int64, expectedMtime int64, expectedHash []byte) *C.CvmCodeObject {
+	data, err := os.ReadFile(fycPath)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	var hashPtr *C.uint8_t
+	if len(expectedHash) > 0 {
+		hashPtr = (*C.uint8_t)(unsafe.Pointer(&expectedHash[0]))
+	}
+	return C.cvm_load_fyc_bytes(v.cvm, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)),
+		hashPtr, C.size_t(len(expectedHash)), C.int64_t(expectedMtime), C.int64_t(expectedSize))
+}
+
+// loadOrCompileDiskPyC mirrors loadOrCompileDiskPy but on a warm
+// __pycache__ hit decodes the .fyc directly in C, skipping the Go
+// vm.CodeObject round-trip and the flat serialization entirely.
+func (v *VM) loadOrCompileDiskPyC(filePath string) (*C.CvmCodeObject, error) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	opt := 0
+	if v.hasRuntimeCfg {
+		opt = v.runtimeCfg.Optimize
+	}
+	dir := filepath.Dir(filePath)
+	base := strings.TrimSuffix(filepath.Base(filePath), ".py")
+	fycName := base + ".fyc"
+	if opt > 0 {
+		fycName = fmt.Sprintf("%s.opt-%d.fyc", base, opt)
+	}
+	fycPath := filepath.Join(dir, "__pycache__", fycName)
+	fallbackFyc := diskFallbackFycPath(filePath, opt)
+	if cCode := v.loadFycDirect(fycPath, info.Size(), info.ModTime().UnixNano(), nil); cCode != nil {
+		return cCode, nil
+	}
+	if cCode := v.loadFycDirect(fallbackFyc, info.Size(), info.ModTime().UnixNano(), nil); cCode != nil {
+		return cCode, nil
+	}
+	co, err := v.loadOrCompileDiskPy(filePath)
+	if err != nil {
+		return nil, err
+	}
+	return v.lowerCodeObject(co)
+}
+
+// loadOrCompileStdlibPyC is the embedded-stdlib counterpart of
+// loadOrCompileDiskPyC: warm hits in the stdlib .fyc cache decode
+// directly in C, validated against the embedded source size and hash.
+func (v *VM) loadOrCompileStdlibPyC(vfsPath string) (*C.CvmCodeObject, error) {
+	opt := 0
+	if v.hasRuntimeCfg {
+		opt = v.runtimeCfg.Optimize
+	}
+	src, err := stdlib.ReadModule(vfsPath)
+	if err != nil {
+		return nil, err
+	}
+	srcHash := vm.ComputeSourceHash(src)
+	fycPath := stdlibFycPath(vfsPath, opt)
+	if cCode := v.loadFycDirect(fycPath, int64(len(src)), 0, srcHash[:]); cCode != nil {
+		return cCode, nil
+	}
+	co, err := v.loadOrCompileStdlibPy(vfsPath)
+	if err != nil {
+		return nil, err
+	}
+	return v.lowerCodeObject(co)
+}
+
 // findDiskLibRe locates an on-disk CPython Lib/re package directory whose
 // _constants.MAGIC matches our native _sre (20230612), so pure-Python Lib/re
 // can run in CVM on top of the C _sre engine. Returns (initFile, pkgDir).
@@ -1457,6 +1532,12 @@ func (v *VM) execPurePythonModule(currName, filePath, pkgDir string, isPkg bool,
 	if err != nil {
 		return C.cvm_val_unbound(), err
 	}
+	return v.execPurePythonModuleC(currName, filePath, pkgDir, isPkg, cCode)
+}
+
+// execPurePythonModuleC executes an already-lowered code object (owned
+// reference, released on return) as a fresh module.
+func (v *VM) execPurePythonModuleC(currName, filePath, pkgDir string, isPkg bool, cCode *C.CvmCodeObject) (C.CvmValue, error) {
 	defer C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
 
 	cName := v.newCvmString(currName)
@@ -1636,12 +1717,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			// Prefer on-disk pure-Python Lib/re (runs on native C _sre);
 			// fall back to the Go-host re bridge when unavailable.
 			if initFile, pkgDir, found := findDiskLibRe(); found {
-				co, err := v.loadOrCompileDiskPy(initFile)
+				cCode, err := v.loadOrCompileDiskPyC(initFile)
 				if err != nil {
 					setCvmException(v.cvm, "SyntaxError", err.Error())
 					return -1
 				}
-				modV, err := v.execPurePythonModule(currName, initFile, pkgDir, true, co)
+				modV, err := v.execPurePythonModuleC(currName, initFile, pkgDir, true, cCode)
 				if err != nil {
 					setCvmException(v.cvm, "ImportError", err.Error())
 					return -1
@@ -1717,12 +1798,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			}
 
 			if fp, pkgDir, isPkg, found := findOnSearchPaths(searchPaths, leaf); found {
-				co, err := v.loadOrCompileDiskPy(fp)
+				cCode, err := v.loadOrCompileDiskPyC(fp)
 				if err != nil {
 					setCvmException(v.cvm, "SyntaxError", err.Error())
 					return -1
 				}
-				modV, err := v.execPurePythonModule(currName, fp, pkgDir, isPkg, co)
+				modV, err := v.execPurePythonModuleC(currName, fp, pkgDir, isPkg, cCode)
 				if err != nil {
 					setCvmException(v.cvm, "ImportError", err.Error())
 					return -1
@@ -1733,12 +1814,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				loaded = modV
 			} else if vfsPath, isPkg, found := stdlib.FindModule(currName); found {
 				// 3. Embedded Lib/ (pkg/stdlib, TestZeroOverlays intact).
-				co, err := v.loadOrCompileStdlibPy(vfsPath)
+				cCode, err := v.loadOrCompileStdlibPyC(vfsPath)
 				if err != nil {
 					setCvmException(v.cvm, "SyntaxError", err.Error())
 					return -1
 				}
-				modV, err := v.execPurePythonModule(currName, "<stdlib>/"+vfsPath, "", isPkg, co)
+				modV, err := v.execPurePythonModuleC(currName, "<stdlib>/"+vfsPath, "", isPkg, cCode)
 				if err != nil {
 					setCvmException(v.cvm, "ImportError", err.Error())
 					return -1

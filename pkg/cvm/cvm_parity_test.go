@@ -3,7 +3,14 @@
 package cvm_test
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/servusdei2018/fython/pkg/compiler"
+	"github.com/servusdei2018/fython/pkg/cvm"
+	"github.com/servusdei2018/fython/pkg/vm"
 )
 
 // runParityCase executes src on both CPython 3.15 and the C23 VM and requires
@@ -1427,4 +1434,150 @@ print(re.findall(r"[^\w\s]", "héllo, wörld!"))
 print(re.fullmatch(r"[a-z_][a-z0-9_]*", "ok_name1") is not None)
 print(re.match(r"\w+", "café").group(0))
 `)
+}
+
+// TestStep23DirectFycLoader covers warm .fyc v14 cache hits through the
+// direct C decoder: a cache file compiled from different source than the
+// .py on disk (but with a matching header) must win, proving the import
+// consumed the cache; corrupt, stale, and empty cache files must fall
+// back to compiling the .py source. The module exercises nested code
+// objects, closures, tuples, frozensets, bytes, floats, and exception
+// tables so the direct decode is checked against real compiler output.
+func TestStep23DirectFycLoader(t *testing.T) {
+	pySrc := "RESULT = 'from-py'\n"
+	altSrc := `
+def _calc(x=6):
+    total = x * 7
+    def _inner(y):
+        return total + y
+    return _inner(0)
+
+_pair = (1, "two", 3.5, b"raw")
+_frozen = frozenset({10, 20})
+RESULT = 'from-fyc'
+RESULT2 = _calc()
+RESULT3 = (_pair[1], 20 in _frozen, len(_pair[2].__repr__()) > 0)
+try:
+    raise ValueError("boom")
+except ValueError:
+    RESULT4 = "caught"
+_long = "a-long-constant-string-value-beyond-inline-capacity"
+`
+	writeModule := func(t *testing.T, fycContents []byte, mtimeDelta int64) string {
+		t.Helper()
+		dir := t.TempDir()
+		pyPath := filepath.Join(dir, "fycmod.py")
+		if err := os.WriteFile(pyPath, []byte(pySrc), 0o644); err != nil {
+			t.Fatalf("write py: %v", err)
+		}
+		info, err := os.Stat(pyPath)
+		if err != nil {
+			t.Fatalf("stat py: %v", err)
+		}
+		cacheDir := filepath.Join(dir, "__pycache__")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatalf("mkdir cache: %v", err)
+		}
+		if fycContents != nil {
+			if err := os.WriteFile(filepath.Join(cacheDir, "fycmod.fyc"), fycContents, 0o644); err != nil {
+				t.Fatalf("write fyc: %v", err)
+			}
+			return dir
+		}
+		co, err := compiler.CompileSource([]byte(altSrc))
+		if err != nil {
+			t.Fatalf("compile alt source: %v", err)
+		}
+		fycPath := filepath.Join(cacheDir, "fycmod.fyc")
+		srcHash := vm.ComputeSourceHash([]byte(pySrc))
+		if err := vm.SaveFyc(fycPath, co, uint64(info.Size()), info.ModTime().UnixNano()+mtimeDelta, srcHash); err != nil {
+			t.Fatalf("SaveFyc: %v", err)
+		}
+		return dir
+	}
+	runImport := func(t *testing.T, dir, want string) {
+		t.Helper()
+		driver := fmt.Sprintf("import sys\nsys.path.insert(0, %q)\nimport fycmod\nprint(fycmod.RESULT, fycmod.RESULT2, fycmod.RESULT3, fycmod.RESULT4, len(fycmod._long))\n", dir)
+		got, v := runCVMWithPrint(t, driver)
+		v.Close()
+		if got != want {
+			t.Fatalf("import result mismatch:\n got: %q\nwant: %q", got, want)
+		}
+		if n := v.LiveObjects(); n != 0 {
+			t.Fatalf("LiveObjects after Close = %d, want 0", n)
+		}
+		if n := v.LiveGoHandles(); n != 0 {
+			t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+		}
+	}
+
+	// Warm valid cache: header matches the .py, code comes from altSrc.
+	// The driver also reads RESULT2/3/4, which only exist in altSrc, so a
+	// fallback to compiling the .py would fail loudly here.
+	dir := writeModule(t, nil, 0)
+	runImport(t, dir, "from-fyc 42 ['two', True, True] caught 51")
+
+	// Execute the same compiler output through the Go lowering path
+	// (VM.Exec) and require identical globals to the direct-load import.
+	altCo, err := compiler.CompileSource([]byte(altSrc))
+	if err != nil {
+		t.Fatalf("compile alt source for Exec: %v", err)
+	}
+	ev := cvm.NewVM()
+	eh, err := ev.Exec(altCo)
+	if err != nil {
+		ev.Close()
+		t.Fatalf("Exec lowered code: %v", err)
+	}
+	eh.Release()
+	checkGlobal := func(name string, want any) {
+		t.Helper()
+		h, ok := ev.GetGlobal(name)
+		if !ok {
+			t.Fatalf("Exec global %q missing", name)
+		}
+		defer h.Release()
+		if got := h.ToGo(); fmt.Sprintf("%v", got) != fmt.Sprintf("%v", want) {
+			t.Fatalf("Exec global %s = %v, want %v", name, got, want)
+		}
+	}
+	checkGlobal("RESULT", "from-fyc")
+	checkGlobal("RESULT2", int64(42))
+	checkGlobal("RESULT4", "caught")
+	ev.Close()
+	if n := ev.LiveObjects(); n != 0 {
+		t.Fatalf("Exec LiveObjects after Close = %d, want 0", n)
+	}
+
+	// Corrupt cache bytes: fall back to compiling the .py source. The
+	// fallback module has no RESULT2, so import a reduced driver.
+	dir = writeModule(t, nil, 0)
+	if err := os.WriteFile(filepath.Join(dir, "__pycache__", "fycmod.fyc"), []byte("not a fyc file at all, just junk bytes........"), 0o644); err != nil {
+		t.Fatalf("corrupt fyc: %v", err)
+	}
+	driver := fmt.Sprintf("import sys\nsys.path.insert(0, %q)\nimport fycmod\nprint(fycmod.RESULT)\n", dir)
+	got, v := runCVMWithPrint(t, driver)
+	v.Close()
+	if got != "from-py" {
+		t.Fatalf("corrupt-cache fallback = %q, want %q", got, "from-py")
+	}
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", n)
+	}
+
+	// Stale header (mtime mismatch): cache must be rejected.
+	dir = writeModule(t, nil, 1)
+	got, v = runCVMWithPrint(t, fmt.Sprintf("import sys\nsys.path.insert(0, %q)\nimport fycmod\nprint(fycmod.RESULT)\n", dir))
+	v.Close()
+	if got != "from-py" {
+		t.Fatalf("stale-cache fallback = %q, want %q", got, "from-py")
+	}
+
+	// Zero-byte cache file: clean fallback, no crash.
+	dir = writeModule(t, []byte{}, 0)
+	got, v = runCVMWithPrint(t, fmt.Sprintf("import sys\nsys.path.insert(0, %q)\nimport fycmod\nprint(fycmod.RESULT)\n", dir))
+	v.Close()
+	if got != "from-py" {
+		t.Fatalf("empty-cache fallback = %q, want %q", got, "from-py")
+	}
 }
