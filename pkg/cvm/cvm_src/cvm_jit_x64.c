@@ -1183,7 +1183,7 @@ static void emit_entry(Ctx *c) {
     }
 }
 
-enum { CC_S = 8, CC_NS = 11 };
+enum { CC_S = 8, CC_NS = 9 };
 
 static void e_cmp_reg_mem32(Emit *e, int reg, int base, int32_t disp) { /* cmp reg, [base+disp] */
     int mod = e_mod_for(base, disp);
@@ -1383,7 +1383,7 @@ static void emit_binary(Ctx *c, uint8_t op, uint32_t pc, uint16_t depth) {
         b_jcc_lab(&c->b, CC_NE, bad);
         b_bind(&c->b, ddiv);
         e8(e, 0x48); e8(e, 0x99); /* cqo */
-        e_rex(e, 1, 0, 0, 1);
+        e_rex(e, 1, 0, 0, JR_RCX >> 3); /* idiv rcx (divisor in rcx) */
         e8(e, 0xF7);
         e_modrm(e, 3, 7, JR_RCX); /* idiv rcx */
         if (is_mod) {

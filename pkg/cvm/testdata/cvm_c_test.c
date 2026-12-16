@@ -2680,6 +2680,74 @@ static void test_jit_cell_rebind(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+/* rec(n): if n == 0: return 0; return rec(n-1) + (n % -3) + (n // -3).
+ * Exercises the SMI floor-div/mod sign-adjust limbs in compiled code;
+ * rec(10) == -33 under Python floor semantics. */
+static void test_jit_moddiv(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    uint32_t bc[20];
+    bc[0] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[1] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[2] = jit_w(CVM_OP_COMPARE_OP, 2, 0);
+    bc[3] = jit_w(CVM_OP_JUMP_IF_FALSE, 0, 6);
+    bc[4] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[5] = jit_w(CVM_OP_RETURN, 0, 0);
+    bc[6] = jit_w(CVM_OP_LOAD_DEREF, 0, 0);
+    bc[7] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[8] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[9] = jit_w(CVM_OP_BINARY_SUB, 0, 0);
+    bc[10] = jit_w(CVM_OP_CALL, 1, 0xFFFFu);
+    bc[11] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[12] = jit_w(CVM_OP_LOAD_CONST, 0, 2);
+    bc[13] = jit_w(CVM_OP_BINARY_MOD, 0, 0);
+    bc[14] = jit_w(CVM_OP_BINARY_ADD, 0, 0);
+    bc[15] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[16] = jit_w(CVM_OP_LOAD_CONST, 0, 2);
+    bc[17] = jit_w(CVM_OP_BINARY_FLOOR_DIV, 0, 0);
+    bc[18] = jit_w(CVM_OP_BINARY_ADD, 0, 0);
+    bc[19] = jit_w(CVM_OP_RETURN, 0, 0);
+
+    CvmValue name = cvm_string_new(vm, "rec3", 4);
+    CvmValue fname = cvm_string_new(vm, "jit_test.py", 11);
+    CvmCodeObject *co = cvm_code_new(vm, bc, 20, 3, 1, 0, 0, 1, 1, 16, 1,
+                                     CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS | CVM_CO_NESTED, name);
+    cvm_code_set_const(vm, co, 0, cvm_from_smi(0));
+    cvm_code_set_const(vm, co, 1, cvm_from_smi(1));
+    cvm_code_set_const(vm, co, 2, cvm_from_smi(-3));
+    cvm_code_set_metadata(vm, co, fname, name, 0, 0, 1, 0, 0, -1, -1, 1, 0, 1, 0);
+    CvmValue vn = cvm_string_new(vm, "n", 1);
+    cvm_code_set_varname(vm, co, 0, vn);
+    cvm_code_set_param_name(vm, co, 0, vn);
+    cvm_decref(vm, vn);
+    CvmValue f0 = cvm_string_new(vm, "self", 4);
+    cvm_code_set_freevar(vm, co, 0, f0);
+    cvm_decref(vm, f0);
+
+    CvmCell *self_cell = cvm_cell_new(vm, CVM_UNBOUND);
+    CvmTuple *clos = cvm_tuple_new(vm, 1);
+    clos->items[0] = cvm_from_obj(self_cell);
+    cvm_incref(cvm_from_obj(self_cell));
+    cvm_tuple_finalize_gc(vm, clos);
+    CvmFunc *fn = cvm_func_new_ex(vm, co, vm->globals, name, NULL, NULL, clos, NULL);
+    cvm_incref(cvm_from_obj(fn));
+    self_cell->val = cvm_from_obj(fn);
+    cvm_decref(vm, cvm_from_obj(co));
+    cvm_decref(vm, name);
+    cvm_decref(vm, fname);
+    cvm_decref(vm, cvm_from_obj(clos));
+
+    CvmCodeObject *caller = jit_make_caller(vm, cvm_from_obj(fn), 100, -1, 1);
+    CvmValue res = cvm_exec_with_globals(vm, caller, vm->globals, NULL);
+    assert(!vm->exc_pending);
+    assert(cvm_is_smi(res) && cvm_as_smi(res) == -33);
+    cvm_decref(vm, res);
+    cvm_decref(vm, cvm_from_obj(caller));
+    cvm_decref(vm, cvm_from_obj(fn));
+    cvm_decref(vm, cvm_from_obj(self_cell));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -2725,6 +2793,7 @@ int main(void) {
     test_deque_and_io_native(&vm);
     test_jit_fact(&vm);
     test_jit_cell_rebind(&vm);
+    test_jit_moddiv(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);
