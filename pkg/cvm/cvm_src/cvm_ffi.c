@@ -63,6 +63,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     vm->go_invoke = go_invoke;
     vm->max_frames = CVM_MAX_FRAMES;
     vm->stack_limit = vm->stack + CVM_STACK_CAP;
+    cvm_jit_vm_init(vm);
 
     vm->dead_go_handles = (uint64_t *)malloc(CVM_DEAD_HANDLES_INIT_CAP * sizeof(uint64_t));
     if (vm->dead_go_handles == NULL) {
@@ -131,6 +132,7 @@ void cvm_vm_destroy(CvmVM *vm) {
     cvm_immortals_free(vm);
     cvm_gen_pool_destroy(vm);
     cvm_str_cp_index_destroy(vm);
+    cvm_jit_vm_teardown(vm); /* stats print, then arena release (last: teardown-era calls still find RX code) */
     free(vm->dead_go_handles);
     vm->dead_go_handles = NULL;
     vm->dead_go_len = 0;

@@ -6956,6 +6956,26 @@ CVM_OP_CC static CvmValue cvm_op_call_cold(CvmVM *vm, const uint32_t *ip, CvmVal
                 cvm_set_exception(vm, "RecursionError", "maximum recursion depth exceeded");
                 [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
             }
+            /* Native entry lives only on this cold path: hot handlers keep
+             * zero added instructions. A landed deopt hands the final sync
+             * result straight up the preserve_none chain. */
+            if (CVM_UNLIKELY(vm->jit_enabled)) {
+                CvmCodeObject *mut_target = (CvmCodeObject *)target;
+                if (cvm_jit_note_call(vm, mut_target) != NULL) {
+                    CvmValue jit_res = CVM_UNBOUND;
+                    CvmJitInvokeResult jit_st = cvm_jit_invoke(
+                        vm, fn, arg_base, argc, ret_slot, callee_on_stack, ip, locals, consts, &jit_res);
+                    if (jit_st == CVM_JIT_HANDLED) {
+                        *ret_slot = jit_res;
+                        sp = ret_slot + 1;
+                        CVM_DISPATCH_NEXT();
+                    } else if (jit_st == CVM_JIT_LANDED) {
+                        CvmValue fin = vm->jit_resume_result;
+                        vm->jit_resume_valid = 0;
+                        return fin;
+                    }
+                }
+            }
             /* Fast path: positional-with-defaults simple CvmFunc calls without cvm_call_slow / cvm_bind_args. */
             uint32_t ndef = (fn->defaults != NULL) ? fn->defaults->len : 0U;
             uint32_t callee_rc = h->refcnt;

@@ -32,3 +32,4 @@
 #include "cvm_src/cvm_ffi.c"
 #include "cvm_src/cvm_io.c"
 #include "cvm_src/cvm_vm.c"
+#include "cvm_src/cvm_jit_x64.c"

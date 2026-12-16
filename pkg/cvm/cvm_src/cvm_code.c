@@ -76,6 +76,7 @@ CvmCodeObject *cvm_code_clone(CvmVM *vm, const CvmCodeObject *src) {
     co->global_ic = NULL;
     co->tier_a_attr = NULL;
     co->const_key_pic = NULL;
+    co->jit = NULL; /* native record is per-object; clones compile afresh */
     cvm_incref(src->name);
     cvm_incref(src->qualname);
     cvm_incref(src->filename);
@@ -313,6 +314,11 @@ void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co) {
     free(co->method_pic);
     free(co->global_ic);
     free(co->tier_a_attr);
+    if (co->jit != NULL) {
+        free(co->jit->deopt_map);
+        free(co->jit);
+        co->jit = NULL;
+    }
     if (co->const_key_pic != NULL) {
         for (uint32_t i = 0; i < co->code_len; i++) {
             if (co->const_key_pic[i] != NULL) {

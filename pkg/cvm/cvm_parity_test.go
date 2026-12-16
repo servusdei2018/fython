@@ -2401,3 +2401,173 @@ print(json.dumps(json.loads('{"a": [1, 2.5, null, true, "x"]}', parse_int=str), 
 print(json.dumps(json.loads('[1.5, 2]', parse_float=lambda x: ("F", x))))
 `)
 }
+
+// TestStep29JitQueens exercises the native-compiled closure recursion shape:
+// nested solve() over captured lists with a range loop, called often enough
+// to cross the compilation threshold.
+func TestStep29JitQueens(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def solve_nqueens(n):
+    count = 0
+    cols = [False] * n
+    diag1 = [False] * (2 * n)
+    diag2 = [False] * (2 * n)
+    def solve(row):
+        nonlocal count
+        if row == n:
+            count += 1
+            return
+        for col in range(n):
+            d1 = row + col
+            d2 = row - col + n
+            if not cols[col] and not diag1[d1] and not diag2[d2]:
+                cols[col] = True
+                diag1[d1] = True
+                diag2[d2] = True
+                solve(row + 1)
+                cols[col] = False
+                diag1[d1] = False
+                diag2[d2] = False
+    solve(0)
+    return count
+
+total = 0
+for _ in range(30):
+    total += solve_nqueens(8)
+print(total)
+`)
+}
+
+// TestStep29JitDeoptFloat forces a guard-miss deopt mid-recursion: the base
+// case returns a float, so the first native ADD guard fails and execution
+// resumes in the interpreter.
+func TestStep29JitDeoptFloat(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def make():
+    state = [0]
+    def rec(n):
+        state[0] += 1
+        if n == 0:
+            return 0.5
+        return rec(n - 1) + n
+    return rec
+
+rec = make()
+total = 0.0
+for _ in range(80):
+    total += rec(120)
+print(int(total * 2))
+`)
+}
+
+// TestStep29JitOverflow forces SMI overflow deopts: doubling growth crosses
+// the small-int range partway down, then continues as bigint.
+func TestStep29JitOverflow(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def make():
+    def rec(n, acc):
+        if n == 0:
+            return acc
+        return rec(n - 1, acc + acc)
+    return rec
+
+rec = make()
+total = 0
+for _ in range(40):
+    total += rec(70, 1)
+print(total)
+`)
+}
+
+// TestStep29JitRecursionLimit checks RecursionError unwinding shape (type
+// name only; depth ceilings differ between implementations).
+func TestStep29JitRecursionLimit(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def make():
+    def rec(n):
+        if n == 0:
+            return 0
+        return rec(n - 1) + 1
+    return rec
+
+rec = make()
+for _ in range(80):
+    try:
+        rec(300)
+    except RecursionError:
+        pass
+try:
+    rec(5000)
+    print("no-error")
+except RecursionError as e:
+    print(type(e).__name__)
+print(rec(10))
+`)
+}
+
+// TestStep29JitCellRebind rebinds the recursive callee cell mid-recursion;
+// the next nested call must raise TypeError exactly as interpreted.
+func TestStep29JitCellRebind(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def make():
+    def rec(n):
+        nonlocal rec
+        if n == 3:
+            rec = None
+            return 0
+        return rec(n - 1) + 1
+    return rec
+
+rec = make()
+try:
+    for _ in range(80):
+        rec(6)
+except TypeError as e:
+    print(type(e).__name__)
+`)
+}
+
+// TestStep29JitCellVisibility checks closure cell mutation visibility across
+// recursive native frames.
+func TestStep29JitCellVisibility(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def make():
+    total = [0]
+    def rec(n):
+        if n == 0:
+            total[0] += 1
+            return total[0]
+        r = rec(n - 1)
+        total[0] += n
+        return r + total[0]
+    return rec
+
+rec = make()
+acc = 0
+for _ in range(50):
+    acc += rec(60) % 1000
+print(acc)
+`)
+}
+
+// TestStep29JitNoJitParity reruns the deopt-heavy shapes with compilation
+// disabled; results must match CPython (and hence the enabled runs) exactly.
+func TestStep29JitNoJitParity(t *testing.T) {
+	t.Setenv("FYTHON_CVM_NO_JIT", "1")
+	runParityCaseNoLeak(t, `
+def make():
+    state = [0]
+    def rec(n):
+        state[0] += 1
+        if n == 0:
+            return 0.5
+        return rec(n - 1) + n
+    return rec
+
+rec = make()
+total = 0.0
+for _ in range(80):
+    total += rec(120)
+print(int(total * 2))
+`)
+}

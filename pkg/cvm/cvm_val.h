@@ -370,6 +370,72 @@ typedef struct CvmGlobalICEntry {
     CvmValue cached_val;
 } CvmGlobalICEntry;
 
+/* Side-table entry mapping one emitted guard site back to interpreter state:
+ * bytecode pc, operand depth before that pc, and exit kind
+ * (0 = resume at pc, 1 = unwind with a pending exception, 2 = entry guard). */
+typedef struct CvmJitSideEntry {
+    uint32_t pc;
+    uint16_t depth;
+    uint16_t kind;
+    uint16_t pad;
+} CvmJitSideEntry;
+
+/* Per-code-object native compilation record (lazily allocated on the first
+ * cold-path call; cloned code objects start with none). The emitted bytes
+ * live in a VM-owned arena and stay mapped until VM teardown. */
+typedef struct CvmJitCode {
+    void             *entry;
+    void             *deopt_stub;
+    CvmJitSideEntry  *deopt_map;
+    uint32_t          deopt_len;
+    uint32_t          call_count;
+    uint16_t          emitted_bytes;
+    int16_t           pinned_local;
+    int16_t           pinned2_local;
+    uint8_t           state; /* 0 = unseen, 1 = compiled, 2 = refused */
+    uint8_t           pad[1];
+} CvmJitCode;
+
+/* One live native activation, indexed by native depth on the VM. */
+typedef struct CvmJitCtx {
+    CvmValue        *locals;
+    struct CvmCodeObject *code;
+    void            *saved_base;
+    void            *saved_rsp;
+} CvmJitCtx;
+
+typedef struct CvmJitArena {
+    void             *base;
+    size_t            len;
+    struct CvmJitArena *next;
+} CvmJitArena;
+
+typedef enum : uint8_t {
+    CVM_JIT_NOT_HANDLED = 0,
+    CVM_JIT_HANDLED     = 1,
+    CVM_JIT_LANDED      = 2,
+} CvmJitInvokeResult;
+
+typedef void     (*CvmJitDecrefFn)(CvmVM *vm, CvmValue v);
+typedef CvmValue (*CvmJitSetupRangeFn)(CvmVM *vm, CvmValue *args, uint16_t count);
+typedef CvmValue (*CvmJitRange1Fn)(CvmVM *vm, int64_t stop);
+typedef CvmValue (*CvmJitResumeFn)(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
+                                   CvmValue *locals, const CvmValue *consts, uint32_t inst);
+typedef CvmValue (*CvmJitTeardownFn)(CvmVM *vm, CvmValue result, CvmValue *junk_top,
+                                     CvmValue *locals);
+
+/* Fixed-slot runtime stub table, pinned in a register inside emitted code so
+ * helper calls are short indirect calls with no large-model address materialisation. */
+typedef struct CvmJitHelpers {
+    CvmJitDecrefFn      decref;
+    CvmJitSetupRangeFn  setup_range;
+    CvmJitTeardownFn    return_teardown;
+    const void         *dispatch_table;
+    void               *unwind_exception;
+    CvmJitRange1Fn      range1;
+    CvmJitResumeFn      resume_dispatch;
+} CvmJitHelpers;
+
 typedef struct CvmCodeObject {
     CvmObjHeader       hdr;
     uint32_t          *code;
@@ -412,6 +478,8 @@ typedef struct CvmCodeObject {
     uint8_t            fast_call_ok;
     uint8_t            reserved_pad;
     uint32_t           co_flags;
+    /* Appended last so every pre-existing field keeps its offset. */
+    CvmJitCode       *jit;             /* lazily allocated native compilation record */
 } CvmCodeObject;
 
 typedef struct CvmGoProxy {
@@ -1326,6 +1394,26 @@ struct CvmVM {
 
     CvmCallFrame       frames[CVM_MAX_FRAMES];
     CvmValue           stack[CVM_STACK_CAP];
+
+    /* Native compilation state (x86_64 Linux only; inert elsewhere).
+     * Appended last so every pre-existing field keeps its offset. */
+    CvmJitHelpers      jit_helpers;
+    CvmJitCtx          jit_ctx[CVM_MAX_FRAMES + 1];
+    CvmJitArena       *jit_arenas;
+    uint32_t           jit_depth;
+    uint32_t           jit_invoke_depth;
+    uint32_t           jit_no_enter;
+    uint64_t           jit_saved_regs[64][6];
+    uint32_t           jit_live_arenas;
+    uint32_t           jit_enabled;
+    uint32_t           jit_stats_enabled;
+    uint32_t           jit_landed;
+    uint32_t           jit_resume_valid;
+    uint64_t           jit_emitted_bytes;
+    uint64_t           jit_compiled_funcs;
+    uint64_t           jit_compile_ns;
+    uint64_t           jit_deopts;
+    CvmValue           jit_resume_result;
 };
 
 /* Value tag helpers */
@@ -1906,5 +1994,16 @@ void     cvm_ast_destroy(CvmVM *vm);
 /* VM lifecycle */
 void     cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke);
 void     cvm_vm_destroy(CvmVM *vm);
+
+/* Native compilation hooks (defined in cvm_jit_x64.c on x86_64 Linux;
+ * inert stubs on every other target). */
+void     cvm_jit_vm_init(CvmVM *vm);
+void     cvm_jit_vm_teardown(CvmVM *vm);
+void    *cvm_jit_note_call(CvmVM *vm, CvmCodeObject *code);
+CvmJitInvokeResult cvm_jit_invoke(CvmVM *vm, CvmFunc *fn, CvmValue *arg_base, uint32_t argc,
+                                  CvmValue *ret_slot, bool callee_on_stack,
+                                  const uint32_t *caller_ip, CvmValue *caller_locals,
+                                  const CvmValue *caller_consts, CvmValue *out_result);
+uint64_t cvm_jit_live_arenas(const CvmVM *vm);
 
 #endif /* CVM_VAL_H */

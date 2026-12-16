@@ -2421,6 +2421,265 @@ static void test_deque_and_io_native(CvmVM *vm) {
     assert(cvm_live_objects(vm) == base_live);
 }
 
+/* ---- Native compilation tests (x86_64 Linux; inert elsewhere) ---- */
+
+static uint32_t jit_w(uint8_t op, uint32_t a, uint32_t bx) {
+    return ((uint32_t)op << 24) | ((a & 0xFFU) << 16) | (bx & 0xFFFFU);
+}
+
+/* Build rec(n) closure function:
+ *   counter[0] += 1
+ *   if n == 0: return 1
+ *   return n * rec(n - 1)
+ * freevars: 0 = self cell, 1 = counter list cell.
+ * Returns fn with one owned reference for the caller. */
+static CvmFunc *jit_make_fact(CvmVM *vm, CvmCell **out_self, CvmCell **out_counter) {
+    uint32_t bc[22];
+    bc[0] = jit_w(CVM_OP_LOAD_DEREF, 0, 1);
+    bc[1] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[2] = jit_w(CVM_OP_BINARY_SUBSCR, 0, 0);
+    bc[3] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[4] = jit_w(CVM_OP_BINARY_ADD, 0, 0);
+    bc[5] = jit_w(CVM_OP_LOAD_DEREF, 0, 1);
+    bc[6] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[7] = jit_w(CVM_OP_STORE_SUBSCR, 0, 0);
+    bc[8] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[9] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[10] = jit_w(CVM_OP_COMPARE_OP, 2, 0);
+    bc[11] = jit_w(CVM_OP_JUMP_IF_FALSE, 0, 14);
+    bc[12] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[13] = jit_w(CVM_OP_RETURN, 0, 0);
+    bc[14] = jit_w(CVM_OP_LOAD_DEREF, 0, 0);
+    bc[15] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[16] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[17] = jit_w(CVM_OP_BINARY_SUB, 0, 0);
+    bc[18] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+    bc[19] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[20] = jit_w(CVM_OP_BINARY_MUL, 0, 0);
+    bc[21] = jit_w(CVM_OP_RETURN, 0, 0);
+
+    CvmValue name = cvm_string_new(vm, "rec", 3);
+    CvmValue fname = cvm_string_new(vm, "jit_test.py", 11);
+    CvmCodeObject *co = cvm_code_new(vm, bc, 22, 2, 1, 0, 0, 1, 1, 16, 1,
+                                     CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS | CVM_CO_NESTED, name);
+    cvm_code_set_const(vm, co, 0, cvm_from_smi(0));
+    cvm_code_set_const(vm, co, 1, cvm_from_smi(1));
+    cvm_code_set_metadata(vm, co, fname, name, 0, 0, 1, 0, 0, -1, -1, 1, 0, 2, 0);
+    CvmValue vn = cvm_string_new(vm, "n", 1);
+    cvm_code_set_varname(vm, co, 0, vn);
+    cvm_code_set_param_name(vm, co, 0, vn);
+    cvm_decref(vm, vn);
+    CvmValue f0 = cvm_string_new(vm, "self", 4);
+    cvm_code_set_freevar(vm, co, 0, f0);
+    cvm_decref(vm, f0);
+    CvmValue f1 = cvm_string_new(vm, "counter", 7);
+    cvm_code_set_freevar(vm, co, 1, f1);
+    cvm_decref(vm, f1);
+
+    CvmList *counter = cvm_list_new(vm, 1);
+    cvm_list_append(vm, counter, cvm_from_smi(0));
+    CvmCell *counter_cell = cvm_cell_new(vm, cvm_from_obj(counter));
+    cvm_decref(vm, cvm_from_obj(counter));
+    CvmCell *self_cell = cvm_cell_new(vm, CVM_UNBOUND);
+    CvmTuple *clos = cvm_tuple_new(vm, 2);
+    clos->items[0] = cvm_from_obj(self_cell);
+    cvm_incref(cvm_from_obj(self_cell));
+    clos->items[1] = cvm_from_obj(counter_cell);
+    cvm_incref(cvm_from_obj(counter_cell));
+    cvm_tuple_finalize_gc(vm, clos);
+
+    CvmFunc *fn = cvm_func_new_ex(vm, co, vm->globals, name, NULL, NULL, clos, NULL);
+    cvm_incref(cvm_from_obj(fn));
+    self_cell->val = cvm_from_obj(fn);
+    cvm_decref(vm, cvm_from_obj(co));
+    cvm_decref(vm, name);
+    cvm_decref(vm, fname);
+    cvm_decref(vm, cvm_from_obj(clos));
+    *out_self = self_cell;
+    *out_counter = counter_cell;
+    return fn;
+}
+
+/* Caller: ncalls unrolled fn(arg) calls (arg = const 1, or const 2 when the
+ * index equals float_at), then a final fn(arg_final) whose value returns. */
+static CvmCodeObject *jit_make_caller(CvmVM *vm, CvmValue fnv, int ncalls, int float_at,
+                                      uint32_t final_const) {
+    uint32_t nwords = (uint32_t)ncalls * 4U + 4U;
+    uint32_t *bc = (uint32_t *)malloc(nwords * sizeof(uint32_t));
+    assert(bc != NULL);
+    uint32_t w = 0;
+    for (int i = 0; i < ncalls; i++) {
+        uint32_t argc_const = (i == float_at) ? 2U : 1U;
+        bc[w++] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+        bc[w++] = jit_w(CVM_OP_LOAD_CONST, 0, argc_const);
+        bc[w++] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+        bc[w++] = jit_w(CVM_OP_POP_TOP, 0, 0);
+    }
+    bc[w++] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[w++] = jit_w(CVM_OP_LOAD_CONST, 0, final_const);
+    bc[w++] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+    bc[w++] = jit_w(CVM_OP_RETURN, 0, 0);
+    CvmValue name = cvm_string_new(vm, "caller", 6);
+    CvmCodeObject *co = cvm_code_new(vm, bc, nwords, 4, 0, 0, 0, 0, 0, 8, 1, 0, name);
+    free(bc);
+    cvm_code_set_const(vm, co, 0, fnv);
+    cvm_code_set_const(vm, co, 1, cvm_from_smi(10));
+    CvmValue fv = cvm_float_new(vm, 10.0);
+    cvm_code_set_const(vm, co, 2, fv);
+    cvm_decref(vm, fv);
+    cvm_code_set_const(vm, co, 3, cvm_from_smi(600));
+    cvm_decref(vm, name);
+    return co;
+}
+
+static void test_jit_fact(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    CvmCell *self_cell = NULL, *counter_cell = NULL;
+    CvmFunc *fn = jit_make_fact(vm, &self_cell, &counter_cell);
+    CvmList *counter = (CvmList *)cvm_as_obj(counter_cell->val);
+
+    CvmCodeObject *caller = jit_make_caller(vm, cvm_from_obj(fn), 100, -1, 1);
+    CvmValue res = cvm_exec_with_globals(vm, caller, vm->globals, NULL);
+    assert(!vm->exc_pending);
+    assert(cvm_is_smi(res) && cvm_as_smi(res) == 3628800);
+    cvm_decref(vm, res);
+    assert(cvm_is_smi(counter->items[0]) && cvm_as_smi(counter->items[0]) == 1111);
+    cvm_decref(vm, cvm_from_obj(caller));
+
+    /* One float argument in the middle forces guard-miss deopts. */
+    CvmCodeObject *caller2 = jit_make_caller(vm, cvm_from_obj(fn), 100, 70, 1);
+    CvmValue res2 = cvm_exec_with_globals(vm, caller2, vm->globals, NULL);
+    assert(!vm->exc_pending);
+    assert(cvm_is_smi(res2) && cvm_as_smi(res2) == 3628800);
+    cvm_decref(vm, res2);
+    assert(cvm_is_smi(counter->items[0]) && cvm_as_smi(counter->items[0]) == 2222);
+    cvm_decref(vm, cvm_from_obj(caller2));
+
+    /* Deep recursion raises RecursionError through native frames. */
+    CvmCodeObject *caller3 = jit_make_caller(vm, cvm_from_obj(fn), 0, -1, 3);
+    CvmValue res3 = cvm_exec_with_globals(vm, caller3, vm->globals, NULL);
+    assert(vm->exc_pending && strncmp(vm->exc_type, "RecursionError", 14) == 0);
+    cvm_clear_exception(vm);
+    (void)res3;
+    cvm_decref(vm, cvm_from_obj(caller3));
+
+    cvm_decref(vm, cvm_from_obj(fn));
+    cvm_decref(vm, cvm_from_obj(self_cell));
+    cvm_decref(vm, cvm_from_obj(counter_cell));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
+/* rec(n) variant that rebinds its own cell to None at n == 3, then calls
+ * through the freed slot: TypeError must surface exactly as interpreted. */
+static void test_jit_cell_rebind(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+    uint32_t bc[26];
+    bc[0] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[1] = jit_w(CVM_OP_LOAD_CONST, 0, 2);
+    bc[2] = jit_w(CVM_OP_COMPARE_OP, 2, 0);
+    bc[3] = jit_w(CVM_OP_JUMP_IF_FALSE, 0, 12);
+    bc[4] = jit_w(CVM_OP_LOAD_CONST, 0, 3);
+    bc[5] = jit_w(CVM_OP_STORE_DEREF, 0, 0);
+    bc[6] = jit_w(CVM_OP_LOAD_DEREF, 0, 0);
+    bc[7] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[8] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[9] = jit_w(CVM_OP_BINARY_SUB, 0, 0);
+    bc[10] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+    bc[11] = jit_w(CVM_OP_RETURN, 0, 0);
+    bc[12] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[13] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    bc[14] = jit_w(CVM_OP_COMPARE_OP, 2, 0);
+    bc[15] = jit_w(CVM_OP_JUMP_IF_FALSE, 0, 18);
+    bc[16] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[17] = jit_w(CVM_OP_RETURN, 0, 0);
+    bc[18] = jit_w(CVM_OP_LOAD_DEREF, 0, 0);
+    bc[19] = jit_w(CVM_OP_LOAD_FAST, 0, 0);
+    bc[20] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[21] = jit_w(CVM_OP_BINARY_SUB, 0, 0);
+    bc[22] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+    bc[23] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    bc[24] = jit_w(CVM_OP_BINARY_ADD, 0, 0);
+    bc[25] = jit_w(CVM_OP_RETURN, 0, 0);
+
+    CvmValue name = cvm_string_new(vm, "rec2", 4);
+    CvmValue fname = cvm_string_new(vm, "jit_test.py", 11);
+    CvmCodeObject *co = cvm_code_new(vm, bc, 26, 4, 1, 0, 0, 1, 1, 16, 1,
+                                     CVM_CO_OPTIMIZED | CVM_CO_NEWLOCALS | CVM_CO_NESTED, name);
+    cvm_code_set_const(vm, co, 0, cvm_from_smi(0));
+    cvm_code_set_const(vm, co, 1, cvm_from_smi(1));
+    cvm_code_set_const(vm, co, 2, cvm_from_smi(3));
+    cvm_code_set_const(vm, co, 3, CVM_NONE);
+    cvm_code_set_metadata(vm, co, fname, name, 0, 0, 1, 0, 0, -1, -1, 1, 0, 1, 0);
+    CvmValue vn = cvm_string_new(vm, "n", 1);
+    cvm_code_set_varname(vm, co, 0, vn);
+    cvm_code_set_param_name(vm, co, 0, vn);
+    cvm_decref(vm, vn);
+    CvmValue f0 = cvm_string_new(vm, "self", 4);
+    cvm_code_set_freevar(vm, co, 0, f0);
+    cvm_decref(vm, f0);
+
+    CvmCell *self_cell = cvm_cell_new(vm, CVM_UNBOUND);
+    CvmTuple *clos = cvm_tuple_new(vm, 1);
+    clos->items[0] = cvm_from_obj(self_cell);
+    cvm_incref(cvm_from_obj(self_cell));
+    cvm_tuple_finalize_gc(vm, clos);
+    CvmFunc *fn = cvm_func_new_ex(vm, co, vm->globals, name, NULL, NULL, clos, NULL);
+    cvm_incref(cvm_from_obj(fn));
+    self_cell->val = cvm_from_obj(fn);
+    cvm_decref(vm, cvm_from_obj(co));
+    cvm_decref(vm, name);
+    cvm_decref(vm, fname);
+    cvm_decref(vm, cvm_from_obj(clos));
+
+    uint32_t cbc[4];
+    cbc[0] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    cbc[1] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    cbc[2] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+    cbc[3] = jit_w(CVM_OP_RETURN, 0, 0);
+    CvmValue cname = cvm_string_new(vm, "caller2", 7);
+    CvmCodeObject *caller = cvm_code_new(vm, cbc, 4, 2, 0, 0, 0, 0, 0, 8, 1, 0, cname);
+    cvm_code_set_const(vm, caller, 0, cvm_from_obj(fn));
+    cvm_code_set_const(vm, caller, 1, cvm_from_smi(10));
+    cvm_decref(vm, cname);
+
+    /* Warm the hotness counter so the fn is natively compiled, then the
+     * rebind at depth 3 must raise TypeError through native frames. */
+    uint32_t wbc[300];
+    uint32_t wn = 0;
+    for (int i = 0; i < 74; i++) {
+        wbc[wn++] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+        wbc[wn++] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+        wbc[wn++] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+        wbc[wn++] = jit_w(CVM_OP_POP_TOP, 0, 0);
+    }
+    wbc[wn++] = jit_w(CVM_OP_LOAD_CONST, 0, 0);
+    wbc[wn++] = jit_w(CVM_OP_LOAD_CONST, 0, 1);
+    wbc[wn++] = jit_w(CVM_OP_CALL, 1, 0xFFFFU);
+    wbc[wn++] = jit_w(CVM_OP_RETURN, 0, 0);
+    CvmValue wname = cvm_string_new(vm, "warm", 4);
+    CvmCodeObject *warm = cvm_code_new(vm, wbc, wn, 2, 0, 0, 0, 0, 0, 8, 1, 0, wname);
+    cvm_code_set_const(vm, warm, 0, cvm_from_obj(fn));
+    cvm_code_set_const(vm, warm, 1, cvm_from_smi(2));
+    cvm_decref(vm, wname);
+    /* Warm calls use n=2 (never hits the rebind branch at n==3). */
+    CvmValue wres = cvm_exec_with_globals(vm, warm, vm->globals, NULL);
+    assert(!vm->exc_pending);
+    cvm_decref(vm, wres);
+    cvm_decref(vm, cvm_from_obj(warm));
+
+    CvmValue res = cvm_exec_with_globals(vm, caller, vm->globals, NULL);
+    assert(vm->exc_pending && strncmp(vm->exc_type, "TypeError", 9) == 0);
+    assert(self_cell->val == CVM_NONE);
+    cvm_clear_exception(vm);
+    (void)res;
+    cvm_decref(vm, cvm_from_obj(caller));
+    cvm_decref(vm, cvm_from_obj(fn));
+    cvm_decref(vm, cvm_from_obj(self_cell));
+    cvm_gc_collect(vm);
+    assert(cvm_live_objects(vm) == base_live);
+}
+
 int main(void) {
     CvmVM vm;
     cvm_vm_init(&vm, 1, NULL);
@@ -2464,9 +2723,12 @@ int main(void) {
     test_step25_dict_set_cycles(&vm);
     test_step25_frame_and_repr(&vm);
     test_deque_and_io_native(&vm);
+    test_jit_fact(&vm);
+    test_jit_cell_rebind(&vm);
 
     cvm_vm_destroy(&vm);
     assert(cvm_live_objects(&vm) == 0);
+    assert(cvm_jit_live_arenas(&vm) == 0);
     printf("cvm_c_test PASS: live_objects=0\n");
     return 0;
 }
