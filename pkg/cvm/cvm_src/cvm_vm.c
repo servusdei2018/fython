@@ -161,7 +161,25 @@ CVM_OP_CC static CvmValue cvm_unwind_exception(CvmVM *vm, const uint32_t *ip, Cv
         }
 
         if (vm->exc_val != CVM_UNBOUND && co != NULL) {
-            cvm_exc_prepend_tb(vm, vm->exc_val, co, pc);
+            CvmValue tb_globals = CVM_UNBOUND;
+            if (f->globals_obj != CVM_UNBOUND) {
+                tb_globals = f->globals_obj;
+            } else if (f->globals != NULL) {
+                tb_globals = cvm_from_obj(f->globals);
+            }
+            CvmValue tb_locals = CVM_UNBOUND;
+            bool tb_locals_owned = false;
+            if (f->locals_dict != NULL) {
+                tb_locals = cvm_from_obj(f->locals_dict);
+            } else if (f->locals_mapping != CVM_UNBOUND) {
+                tb_locals = f->locals_mapping;
+            } else {
+                tb_locals = cvm_exc_tb_locals_snapshot(vm, co, cur_locals,
+                                                       f->callee_num_locals);
+                tb_locals_owned = (tb_locals != CVM_UNBOUND);
+            }
+            cvm_exc_prepend_tb(vm, vm->exc_val, co, pc, tb_globals, tb_locals);
+            if (tb_locals_owned) cvm_decref(vm, tb_locals);
         }
 
         const CvmExcEntry *handler = cvm_find_exc_handler(co, pc);
@@ -1116,7 +1134,11 @@ static bool cvm_seq_has_plain_instance_d(CvmValue v, int depth) {
     if (!cvm_is_obj(v) || depth < 0) return false;
     const CvmObjHeader *h = cvm_as_obj(v);
     if (h->kind == CVM_OBJ_INSTANCE) {
-        return ((const CvmInstance *)h)->base_val == CVM_UNBOUND;
+        /* Any instance (incl. builtin-subclass instances with base_val,
+         * e.g. NamedTuple segments) needs the VM-aware equality path:
+         * the identity-aware structural compare cannot honor slot
+         * __eq__ for them. */
+        return true;
     }
     if (h->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)h;
@@ -2557,12 +2579,25 @@ fail:
 
 /* --- Re-entrant C->Python call helpers --- */
 
+/* Cold dispatch entries stash their return ip here before entering sync
+ * calls so the created frame carries a valid return address (used for
+ * caller pc/lineno via sys._getframe and traceback unwinding). */
+static inline const uint32_t *cvm_take_sync_ip(CvmVM *vm, uint32_t fp) {
+    if (vm->sync_return_ip != NULL && vm->sync_return_fp == fp) {
+        const uint32_t *ip = vm->sync_return_ip;
+        vm->sync_return_ip = NULL;
+        return ip;
+    }
+    return NULL;
+}
+
 static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, uint32_t argc,
                                  CvmDict *kwargs, CvmDict *locals_dict) {
     const CvmCodeObject *target = fn->code;
     if (target == NULL || target->code_len == 0) {
         return CVM_NONE;
     }
+    const uint32_t *pending_ip = cvm_take_sync_ip(vm, vm->fp);
 
     /* Generator / Coroutine / Async-Generator function: bind args and return detached frame. */
     if ((target->co_flags & (CVM_CO_GENERATOR | CVM_CO_COROUTINE | CVM_CO_ASYNC_GENERATOR)) != 0) {
@@ -2651,7 +2686,7 @@ static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, u
     }
 
     CvmCallFrame *f = &vm->frames[fp];
-    f->ip = NULL;
+    f->ip = pending_ip;
     f->code = target;
     f->locals = NULL;
     f->consts = NULL;
@@ -2717,7 +2752,7 @@ CvmValue cvm_call_func_sync_ns(CvmVM *vm, CvmFunc *fn, CvmDict *locals_dict, Cvm
                                            ncells > 0 ? cells_base : NULL, &num_cells);
 
     CvmCallFrame *f = &vm->frames[fp];
-    f->ip = NULL;
+    f->ip = cvm_take_sync_ip(vm, fp);
     f->code = target;
     f->locals = NULL;
     f->consts = NULL;
@@ -2935,7 +2970,7 @@ CvmValue cvm_gen_resume_dispatch(CvmVM *vm, CvmGenerator *gen, CvmValue send_val
     gen->state = CVM_GEN_RUNNING;
 
     CvmCallFrame *f = &vm->frames[fp];
-    f->ip = NULL;
+    f->ip = cvm_take_sync_ip(vm, fp);
     f->code = co;
     f->locals = NULL;
     f->consts = NULL;
@@ -4411,6 +4446,8 @@ CVM_OP_CC CvmValue cvm_op_load_locals(CvmVM *vm, const uint32_t *ip, CvmValue *s
 
 CVM_OP_CC CvmValue cvm_op_build_class(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                             CvmValue *locals, const CvmValue *consts, uint32_t inst) {
+    vm->sync_return_ip = ip;
+    vm->sync_return_fp = vm->fp;
     uint8_t argA = cvm_decode_argA(inst);
     CvmValue kwds = CVM_NONE;
     CvmValue bases, name, body;
@@ -5035,6 +5072,8 @@ __attribute__((noinline, cold))
 CVM_OP_CC static CvmValue cvm_op_call_method_pic_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                                             CvmValue *locals, const CvmValue *consts,
                                             uint32_t inst) {
+    vm->sync_return_ip = ip;
+    vm->sync_return_fp = vm->fp;
     cvm_maybe_drain_gen_fin(vm, sp, locals);
     uint8_t argc = cvm_decode_argA(inst);
     uint16_t bx = cvm_decode_argBx(inst);
@@ -6891,6 +6930,8 @@ __attribute__((noinline, cold))
 CVM_OP_CC static CvmValue cvm_op_call_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                                            CvmValue *locals, const CvmValue *consts,
                                            uint32_t inst) {
+    vm->sync_return_ip = ip;
+    vm->sync_return_fp = vm->fp;
     cvm_maybe_drain_gen_fin(vm, sp, locals);
     uint8_t argc = cvm_decode_argA(inst);
     uint16_t bx = cvm_decode_argBx(inst);
@@ -7802,9 +7843,9 @@ CVM_COLD_HELPER static CvmValue cvm_call_kw_helper(CvmVM *vm, CvmValue *sp, CvmV
                 if (kwdef_ok) {
                     uint32_t fp = vm->fp;
                     CvmCallFrame *f = &vm->frames[fp];
-                    f->ip = NULL;
+                    f->ip = cvm_take_sync_ip(vm, fp);
                     f->code = co;
-                    f->locals = NULL;
+                    f->locals = locals;
                     f->consts = NULL;
                     f->globals = (fn->globals != NULL) ? fn->globals : vm->globals;
                     f->locals_dict = NULL;
@@ -7861,6 +7902,8 @@ CVM_COLD_HELPER static CvmValue cvm_call_kw_helper(CvmVM *vm, CvmValue *sp, CvmV
 
 CVM_OP_CC CvmValue cvm_op_call_kw(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                         CvmValue *locals, const CvmValue *consts, uint32_t inst) {
+    vm->sync_return_ip = ip;
+    vm->sync_return_fp = vm->fp;
     uint8_t total_args = cvm_decode_argA(inst);
     uint16_t bx = cvm_decode_argBx(inst);
     CvmValue *arg_base = sp - total_args;
@@ -10574,7 +10617,7 @@ CvmValue cvm_exec_with_globals(CvmVM *vm, CvmCodeObject *entry, CvmDict *globals
     CvmValue *cells = cvm_frame_init_cells(vm, entry, NULL, base, NULL, &num_cells);
 
     CvmCallFrame *f = &vm->frames[fp];
-    f->ip = NULL;
+    f->ip = cvm_take_sync_ip(vm, fp);
     f->code = entry;
     f->locals = NULL;
     f->consts = NULL;

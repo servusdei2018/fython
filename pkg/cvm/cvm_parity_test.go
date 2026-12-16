@@ -1750,3 +1750,331 @@ with patch.object(R, "_resolve", side_effect=r._resolve) as spy:
 print(callable(m), callable(lambda: 1))
 `)
 }
+
+// TestStep25BorrowedClosure covers the exact-arg borrowed-closure fast
+// call (cells_owned=3): closure cell mutation across recursion, late
+// binding after frame exit, and a temporary callee whose only strong
+// reference is the caller's stack slot (rc==1 pin hazard).
+func TestStep25BorrowedClosure(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def make():
+    box = [0]
+    def rec(n):
+        if n == 0:
+            return box[0]
+        box[0] += 1
+        return rec(n - 1)
+    return rec
+f = make()
+print(f(50))
+print(f(3))
+def make3():
+    n = [0]
+    def rec(k):
+        if k == 0:
+            return n[0]
+        n[0] += 1
+        return rec(k - 1)
+    return rec
+print(make3()(7))
+legs = []
+def outer():
+    state = {"count": 0, "total": 0}
+    def step(k):
+        if k == 0:
+            return state["total"]
+        state["count"] += 1
+        state["total"] += k
+        legs.append(step)
+        return step(k - 1)
+    return step
+g = outer()
+print(g(4), [x.__name__ for x in legs])
+`)
+}
+
+// TestStep25DictSetCycles covers dict/set cycle collection observable
+// from Python: cycles through mutable containers are still collected,
+// leaf containers compare/hash normally.
+func TestStep25DictSetCycles(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gc
+d1 = {}
+d2 = {}
+d1[0] = d2
+d2[0] = d1
+print(d1[0] is d2, d2[0] is d1)
+del d1, d2
+print("collected:", gc.collect() >= 0)
+leaf = {"a": 1, "b": (1, 2)}
+print(leaf == {"a": 1, "b": (1, 2)}, hash(frozenset(leaf.items())) is not None)
+s = {1, "x", (2, 3)}
+print(sorted(str(x) for x in s))
+fs = frozenset([1, 2])
+print(fs == frozenset([2, 1]), hash(fs) == hash(frozenset([1, 2])))
+box = []
+t = (box,)
+box.append(t)
+s2 = {t} if False else None
+d3 = {"t": t}
+print(d3["t"][0] is box, box[0] is t)
+del box, t, d3
+print("collected2:", gc.collect() >= 0)
+`)
+}
+
+// TestStep25NumericAttrs covers int/float real/imag/numerator/denominator
+// properties and conjugate/is_integer/as_integer_ratio methods.
+func TestStep25NumericAttrs(t *testing.T) {
+	runParityCaseNoLeak(t, `
+print(repr((5).real), repr((5).imag), repr((5).numerator), repr((5).denominator))
+print(repr((-5).numerator), repr((5).conjugate()), (5).is_integer(), str((5).as_integer_ratio()))
+print(repr((1.5).real), repr((1.5).imag), repr((1.5).conjugate()), (1.5).is_integer(), (2.0).is_integer())
+print(str((0.5).as_integer_ratio()), str((1.5).as_integer_ratio()), str((-0.25).as_integer_ratio()))
+print(str((0.0).as_integer_ratio()), str((0.1).as_integer_ratio()))
+print((2.0**70).as_integer_ratio() == (2**70, 1))
+print((10**30).real == 10**30, str((10**30).as_integer_ratio()))
+print(repr(True.real), repr(True.numerator), repr(True.denominator))
+for bad in (float("nan"), float("inf")):
+    try:
+        bad.as_integer_ratio()
+        print("no raise")
+    except (ValueError, OverflowError) as e:
+        print(type(e).__name__)
+`)
+}
+
+// TestStep25CyclicRepr covers container repr cycle handling and broken
+// __repr__ exception propagation.
+func TestStep25CyclicRepr(t *testing.T) {
+	runParityCaseNoLeak(t, `
+l = []
+l.append(l)
+print(repr(l))
+d = {}
+d["self"] = d
+print(repr(d))
+t = ([],)
+t[0].append(t)
+print(repr(t))
+class Broken:
+    def __repr__(self):
+        1/0
+for fn in (lambda: repr(Broken()), lambda: str(Broken()), lambda: f"{Broken()!r}", lambda: repr([Broken()])):
+    try:
+        fn()
+        print("no raise")
+    except ZeroDivisionError:
+        print("raised")
+`)
+}
+
+// TestStep25FuncReprAndDir covers function repr qualname/address shape,
+// dir() completeness for functions/strings, and builtin type __doc__.
+func TestStep25FuncReprAndDir(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def foo(a, b=2):
+    """docs."""
+    pass
+r = repr(foo)
+print(r.startswith("<function foo at 0x"), r.endswith(">"))
+print(repr(foo.__code__)[:1])
+ds = dir(foo)
+print("__code__" in ds, "__defaults__" in ds, "__type_params__" in ds, "__class__" in ds, "__sizeof__" in ds)
+print(repr(foo.__type_params__))
+ss = dir("Hello")
+print(len(ss), "casefold" in ss, "title" in ss, "__class__" in ss)
+print(int.__doc__[:22])
+print(float.__doc__)
+print(str.__doc__[:12])
+`)
+}
+
+// TestStep25Frames covers sys._getframe chains, inspect.isframe/stack,
+// and strftime-free frame locals materialization.
+func TestStep25Frames(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sys, inspect
+def level1():
+    return level2()
+def level2():
+    f = sys._getframe(1)
+    print("caller:", f.f_code.co_name, inspect.isframe(f))
+    print("back:", f.f_back.f_code.co_name if f.f_back else None)
+    st = inspect.stack()
+    print("stack names:", [fr.function for fr in st])
+    print("fb_lasti is int:", isinstance(sys._getframe(0).f_lasti, int))
+level1()
+class Thing:
+    pass
+print(str(inspect.signature(Thing)))
+class WithInit:
+    def __init__(self, x: int) -> None:
+        pass
+print(str(inspect.signature(WithInit)))
+`)
+}
+
+// TestStep25TypeAndModuleRepr covers type repr module/qualname prefixes,
+// nested/locals classes, ModuleType construction, and module repr/dir.
+func TestStep25TypeAndModuleRepr(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Outer:
+    class Inner:
+        pass
+print(repr(Outer.Inner))
+print(Outer.Inner.__qualname__, Outer.Inner.__module__)
+def f():
+    class Local:
+        pass
+    print(repr(Local))
+    print(Local.__qualname__)
+f()
+from types import ModuleType
+m = ModuleType("my_module")
+print(repr(m))
+print(sorted(m.__dict__.keys()))
+print(m.__name__, m.__doc__, m.__loader__, m.__package__, m.__spec__)
+m.x = 1
+print(dir(m))
+print(callable(int.__repr__), int.__repr__ is int.__dict__["__repr__"])
+`)
+}
+
+// TestStep25TupleSubclassEqHash covers container equality/hash for
+// tuple-subclass (NamedTuple) instances via list/dict/set paths.
+func TestStep25TupleSubclassEqHash(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from collections import namedtuple
+from typing import NamedTuple
+class Seg(NamedTuple):
+    text: str
+    n: int = 0
+a = Seg("x", 1)
+b = Seg("x", 1)
+print(a == b, [a] == [b], (a,) == (b,))
+print(hash(a) == hash(b), hash(a) == hash(("x", 1)))
+print({a: 9}.get(b), b in {a})
+print(a == ("x", 1))
+P = namedtuple("P", ["x", "y"])
+print(P(1, 2) == P(1, 2), [P(1, 2)] == [P(1, 2)], hash(P(1, 2)) == hash((1, 2)))
+`)
+}
+
+// TestStep25AttrgetterFilterfalse covers cross-host attrgetter calls from
+// Go-host itertools.filterfalse (base_val unwrap guard in bridge).
+func TestStep25AttrgetterFilterfalse(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import itertools
+from operator import attrgetter, itemgetter
+class S:
+    def __init__(self, c):
+        self.control = c
+segs = [S(True), S(False), S(True)]
+print([s.control for s in itertools.filterfalse(attrgetter("control"), segs)])
+print([s.control for s in filter(attrgetter("control"), segs)])
+print([x[0] for x in itertools.filterfalse(itemgetter(0), [(1, 2), (0, 3)])])
+print(attrgetter("control")(S(False)))
+`)
+}
+
+// TestStep25PickleBuiltins covers pickle-by-name for builtin functions
+// (builtins.callable, operator.eq) via __module__/__reduce_ex__.
+func TestStep25PickleBuiltins(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import pickle, operator
+print(callable.__module__, callable.__qualname__)
+print(pickle.loads(pickle.dumps(callable)) is callable)
+print(operator.eq.__module__)
+print(pickle.loads(pickle.dumps(operator.eq)) is operator.eq)
+def myfunc():
+    pass
+print(pickle.loads(pickle.dumps(myfunc)) is myfunc)
+`)
+}
+
+// TestStep25SentinelIter covers two-argument iter() sentinel semantics
+// including StopIteration-from-callable exhaustion.
+func TestStep25SentinelIter(t *testing.T) {
+	runParityCaseNoLeak(t, `
+lines = [10, 20, 30]
+print(list(iter(iter(lines).__next__, 20)))
+def raiser():
+    raise StopIteration
+print(list(iter(raiser, 3)))
+vals = iter(iter([1, 2, 3]).__next__, 99)
+print(list(vals))
+try:
+    iter(5, 6)
+    print("no raise")
+except TypeError as e:
+    print("TypeError:", e.args[0])
+`)
+}
+
+// TestStep25StrMethodsAndFloatRepr covers the added str methods and
+// shortest-round-trip float repr.
+func TestStep25StrMethodsAndFloatRepr(t *testing.T) {
+	runParityCaseNoLeak(t, `
+print("hello world".title(), "HELLO WORLD".title(), "abc1def".title())
+print("Hello World".istitle(), "hello".istitle(), "HELLO".istitle(), "".istitle(), "123".istitle())
+print("AbC".swapcase(), "HELLO".casefold())
+print("hi there".isprintable(), "hi\nthere".isprintable(), "".isprintable())
+print(repr(74.4), repr(0.1), repr(1e16), repr(1e-5), repr(-0.0), repr(1.5), repr(100.0), repr(2.5e-10))
+print("%s %r" % (74.4, 74.4))
+`)
+}
+
+// TestStep25Strftime covers date/time/datetime strftime directives.
+func TestStep25Strftime(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from datetime import date, time, datetime, timezone, timedelta
+print(date(2020, 1, 2).strftime("%H:%M:%S"))
+print(time(3, 4, 5).strftime("%Y-%m-%d"))
+print(datetime(2020, 1, 2, 3, 4, 5).strftime("%c|%x|%X|%Z|%z"))
+print(datetime(2020, 6, 15).strftime("%U %W %V %G %u %j %w"))
+print(datetime(2019, 12, 29).strftime("%U %W %V %G"))
+print(datetime(2021, 1, 1).strftime("%U %W %V %G"))
+print(datetime(2020, 1, 2, 3, 4, 5, 123456).strftime("%f %e|%k|%l|%P|%Q"))
+print(datetime(2020, 1, 2, 15, 4, 5).strftime("%I %p %P"))
+print(datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc).strftime("%z %Z"))
+print(datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=-5, minutes=-30))).strftime("%z %Z"))
+print(date(999, 1, 2).strftime("%Y-%m-%d"))
+print(time(0, 0, 0).strftime("%I %p %H"), time(12, 0, 0).strftime("%I %p"))
+`)
+}
+
+// TestStep25SysExit covers sys.exit raising SystemExit with .code.
+func TestStep25SysExit(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sys
+for a in [(), (3,), (1, 2), ("x",)]:
+    try:
+        raise SystemExit(*a)
+    except SystemExit as e:
+        print(repr(e.code))
+try:
+    sys.exit(4)
+except SystemExit as e:
+    print("sys.exit:", e.code)
+try:
+    sys.exit()
+except SystemExit as e:
+    print("sys.exit none:", e.code)
+`)
+}
+
+// TestStep25ProxyIsinstanceCycle covers isinstance against a Go-host
+// proxy type with a cyclic container argument (no unbounded conversion).
+func TestStep25ProxyIsinstanceCycle(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from array import array
+l = []
+l.append(l)
+print(isinstance(l, array))
+print(isinstance(l, (dict, array)))
+print(isinstance(l, (list, array)))
+print(isinstance([], array), isinstance(5, array))
+print(isinstance(l, list))
+`)
+}

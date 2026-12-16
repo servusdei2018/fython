@@ -1360,11 +1360,15 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 		setType("GenericAlias", v.cvm.type_generic_alias)
 		setType("NoneType", v.cvm.type_none)
 		setType("TracebackType", v.cvm.type_traceback)
+		setType("FrameType", v.cvm.type_frame)
 		setType("BuiltinFunctionType", v.cvm.type_builtin_function)
 		setType("BuiltinMethodType", v.cvm.type_builtin_function)
 		setType("WrapperDescriptorType", v.cvm.type_method_descriptor)
 		setType("MethodDescriptorType", v.cvm.type_method_descriptor)
-		setType("ClassMethodDescriptorType", v.cvm.type_function)
+		// Must not alias type_function: inspect._NonUserDefinedCallables
+		// includes this type, and aliasing it made every Python function
+		// "non-user-defined", breaking inspect.signature() for classes.
+		setType("ClassMethodDescriptorType", v.cvm.type_classmethod)
 		setType("MethodWrapperType", v.cvm.type_builtin_function)
 		setType("GetSetDescriptorType", v.cvm.type_property)
 		setType("MemberDescriptorType", v.cvm.type_property)
@@ -1794,9 +1798,34 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		} else if currName == "_sre" {
 			loaded = C.cvm_sre_module_new(v.cvm)
 		} else if currName == "_operator" || currName == "operator" {
-			cmn := C.CString(currName)
-			loaded = C.cvm_operator_module_new(v.cvm, cmn)
-			C.free(unsafe.Pointer(cmn))
+			if currName == "operator" {
+				// CPython's operator module re-exports _operator's
+				// callables: alias so function identity (pickle
+				// whichmodule) matches across both import names.
+				baseMod, ok := v.lookupCachedModule("_operator")
+				owned := false
+				if !ok {
+					cmn2 := C.CString("_operator")
+					baseMod = C.cvm_operator_module_new(v.cvm, cmn2)
+					C.free(unsafe.Pointer(cmn2))
+					ck := C.CString("_operator")
+					C.cvm_dict_set_cstr(v.cvm, v.cvm.modules, ck, 9, baseMod)
+					C.free(unsafe.Pointer(ck))
+					owned = true
+				}
+				{
+					ca := C.CString("operator")
+					loaded = C.cvm_module_alias_of(v.cvm, baseMod, ca)
+					C.free(unsafe.Pointer(ca))
+				}
+				if owned {
+					C.cvm_decref(v.cvm, baseMod)
+				}
+			} else {
+				cmn := C.CString(currName)
+				loaded = C.cvm_operator_module_new(v.cvm, cmn)
+				C.free(unsafe.Pointer(cmn))
+			}
 		} else if currName == "_datetime" {
 			loaded = C.cvm_datetime_module_new(v.cvm)
 		} else if currName == "_functools" {
@@ -1913,6 +1942,24 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				} else {
 					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
 					return -1
+				}
+			}
+		}
+
+		// Register in sys.modules (vm->modules): native extension modules
+		// (operator/_json/_sre/_datetime/...) otherwise never become
+		// visible to Python-level sys.modules consumers (pickle.whichmodule)
+		// and are recreated on every import. Idempotent for paths that
+		// already registered (pure-Python exec inserts pre-execution).
+		{
+			cn := C.CString(currName)
+			C.cvm_dict_set_cstr(v.cvm, v.cvm.modules, cn, C.uint32_t(len(currName)), loaded)
+			C.free(unsafe.Pointer(cn))
+		}
+		if currName == "markupsafe" {
+			if pm := C.cvm_val_as_module(loaded); pm != nil {
+				if md := C.cvm_mod_dict(pm); md != nil {
+					C.cvm_markup_install_escape(v.cvm, md)
 				}
 			}
 		}
@@ -2104,7 +2151,7 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 
 // cvmShimModules holds minimal pure-Python modules executed natively in CvmVM.
 var cvmShimModules = map[string]string{
-	"dis":     "COMPILER_FLAG_NAMES = {1:'OPTIMIZED',2:'NEWLOCALS',4:'VARARGS',8:'VARKEYWORDS',16:'NESTED',32:'GENERATOR',64:'NOFREE',128:'COROUTINE',256:'ITERABLE_COROUTINE',512:'ASYNC_GENERATOR'}\ndef findlinestarts(code): return []\ndef get_instructions(x): return []\n",
+	"dis":     "COMPILER_FLAG_NAMES = {1:'OPTIMIZED',2:'NEWLOCALS',4:'VARARGS',8:'VARKEYWORDS',16:'NESTED',32:'GENERATOR',64:'NOFREE',128:'COROUTINE',256:'ITERABLE_COROUTINE',512:'ASYNC_GENERATOR'}\nfrom collections import namedtuple as _namedtuple\nPositions = _namedtuple('Positions', ['lineno', 'end_lineno', 'col_offset', 'end_col_offset'])\ndef findlinestarts(code): return []\ndef get_instructions(x): return []\n",
 	"_random": cvmRandomShim,
 }
 

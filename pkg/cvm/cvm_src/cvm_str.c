@@ -54,6 +54,12 @@ static CvmValue sb_finish(CvmVM *vm, StrBuf *sb) {
     return v;
 }
 
+static void sb_free(StrBuf *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = sb->cap = 0;
+}
+
 /* --- Core String View & Comparison --- */
 
 bool cvm_str_view(CvmValue v, char tmp[8], const char **out_ptr, uint32_t *out_len) {
@@ -462,7 +468,8 @@ bool cvm_str_contains(CvmValue haystack, CvmValue needle) {
 
 /* --- str() and repr() --- */
 
-static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth);
+static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
+                        CvmValue *anc, int nanc);
 
 static void append_str_repr(StrBuf *sb, const char *p, uint32_t len) {
     bool has_single = false, has_double = false;
@@ -495,7 +502,13 @@ static void append_float(StrBuf *sb, double d) {
     if (d == 1.0 / 0.0) { sb_append_cstr(sb, "inf"); return; }
     if (d == -1.0 / 0.0) { sb_append_cstr(sb, "-inf"); return; }
     char buf[64];
-    snprintf(buf, sizeof(buf), "%.16g", d);
+    /* Shortest representation that round-trips (CPython repr semantics):
+     * try 15..17 significant digits and keep the first that parses back
+     * to the identical double. */
+    for (int prec = 15; prec <= 17; prec++) {
+        snprintf(buf, sizeof(buf), "%.*g", prec, d);
+        if (strtod(buf, NULL) == d) break;
+    }
     bool has_dot_or_e = false;
     for (const char *c = buf; *c; c++) {
         if (*c == '.' || *c == 'e' || *c == 'E') { has_dot_or_e = true; break; }
@@ -530,7 +543,16 @@ static uint32_t cvm_int64_to_ascii(int64_t val, char out[24]) {
     return pos;
 }
 
-static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
+/* Container identity already being repr'd on this path (cycle guard). */
+static bool repr_is_ancestor(const CvmValue *anc, int nanc, CvmValue v) {
+    for (int i = 0; i < nanc; i++) {
+        if (anc[i] == v) return true;
+    }
+    return false;
+}
+
+static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
+                        CvmValue *anc, int nanc) {
     if (depth > 16) {
         sb_append_cstr(sb, "...");
         return;
@@ -583,29 +605,37 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         return;
     }
     case CVM_OBJ_TUPLE: {
+        if (repr_is_ancestor(anc, nanc, v)) { sb_append_cstr(sb, "(...)"); return; }
         const CvmTuple *t = (const CvmTuple *)h;
         uint32_t n = t->len;
+        if (nanc < 64) anc[nanc++] = v;
         sb_append_char(sb, '(');
         for (uint32_t i = 0; i < n; i++) {
             if (i > 0) sb_append(sb, ", ", 2);
-            append_repr(vm, sb, t->items[i], depth + 1);
+            append_repr(vm, sb, t->items[i], depth + 1, anc, nanc);
+            if (vm->exc_pending) return;
         }
         if (n == 1) sb_append_char(sb, ',');
         sb_append_char(sb, ')');
         return;
     }
     case CVM_OBJ_LIST: {
+        if (repr_is_ancestor(anc, nanc, v)) { sb_append_cstr(sb, "[...]"); return; }
         const CvmList *lst = (const CvmList *)h;
+        if (nanc < 64) anc[nanc++] = v;
         sb_append_char(sb, '[');
         for (uint32_t i = 0; i < lst->len; i++) {
             if (i > 0) sb_append(sb, ", ", 2);
-            append_repr(vm, sb, lst->items[i], depth + 1);
+            append_repr(vm, sb, lst->items[i], depth + 1, anc, nanc);
+            if (vm->exc_pending) return;
         }
         sb_append_char(sb, ']');
         return;
     }
     case CVM_OBJ_DICT: {
+        if (repr_is_ancestor(anc, nanc, v)) { sb_append_cstr(sb, "{...}"); return; }
         const CvmDict *d = (const CvmDict *)h;
+        if (nanc < 64) anc[nanc++] = v;
         sb_append_char(sb, '{');
         uint32_t n = cvm_dict_nentries(d);
         bool first = true;
@@ -614,9 +644,11 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
             if (!cvm_dict_entry_at_idx(d, i, &k, &val)) continue;
             if (!first) sb_append(sb, ", ", 2);
             first = false;
-            append_repr(vm, sb, k, depth + 1);
+            append_repr(vm, sb, k, depth + 1, anc, nanc);
+            if (vm->exc_pending) return;
             sb_append(sb, ": ", 2);
-            append_repr(vm, sb, val, depth + 1);
+            append_repr(vm, sb, val, depth + 1, anc, nanc);
+            if (vm->exc_pending) return;
         }
         sb_append_char(sb, '}');
         return;
@@ -625,17 +657,23 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_FROZENSET: {
         const CvmSet *s = (const CvmSet *)h;
         bool frozen = (h->kind == CVM_OBJ_FROZENSET);
+        if (repr_is_ancestor(anc, nanc, v)) {
+            sb_append_cstr(sb, frozen ? "frozenset({...})" : "{...}");
+            return;
+        }
         if (s->count == 0) {
             sb_append_cstr(sb, frozen ? "frozenset()" : "set()");
             return;
         }
+        if (nanc < 64) anc[nanc++] = v;
         sb_append_cstr(sb, frozen ? "frozenset({" : "{");
         bool first = true;
         for (uint32_t i = 0; i < s->cap; i++) {
             if (s->entries[i].state == 1) {
                 if (!first) sb_append(sb, ", ", 2);
                 first = false;
-                append_repr(vm, sb, s->entries[i].key, depth + 1);
+                append_repr(vm, sb, s->entries[i].key, depth + 1, anc, nanc);
+                if (vm->exc_pending) return;
             }
         }
         sb_append_cstr(sb, frozen ? "})" : "}");
@@ -654,16 +692,17 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
             if (!first) sb_append(sb, ", ", 2);
             first = false;
             if (dv->hdr.aux == CVM_DICT_VIEW_KEYS) {
-                append_repr(vm, sb, k, depth + 1);
+                append_repr(vm, sb, k, depth + 1, anc, nanc);
             } else if (dv->hdr.aux == CVM_DICT_VIEW_VALUES) {
-                append_repr(vm, sb, val, depth + 1);
+                append_repr(vm, sb, val, depth + 1, anc, nanc);
             } else {
                 sb_append_char(sb, '(');
-                append_repr(vm, sb, k, depth + 1);
+                append_repr(vm, sb, k, depth + 1, anc, nanc);
                 sb_append(sb, ", ", 2);
-                append_repr(vm, sb, val, depth + 1);
+                append_repr(vm, sb, val, depth + 1, anc, nanc);
                 sb_append_char(sb, ')');
             }
+            if (vm->exc_pending) return;
         }
         sb_append_cstr(sb, "])");
         return;
@@ -733,7 +772,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
             if (vm->exc_pending) return;
         }
         if (inst->base_val != CVM_UNBOUND) {
-            append_repr(vm, sb, inst->base_val, depth + 1);
+            append_repr(vm, sb, inst->base_val, depth + 1, anc, nanc);
             return;
         }
         sb_append_cstr(sb, "<");
@@ -756,7 +795,8 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         if (exc->args != NULL) {
             for (uint32_t i = 0; i < exc->args->len; i++) {
                 if (i > 0) sb_append_cstr(sb, ", ");
-                append_repr(vm, sb, exc->args->items[i], depth + 1);
+                append_repr(vm, sb, exc->args->items[i], depth + 1, anc, nanc);
+                if (vm->exc_pending) return;
             }
         }
         sb_append_char(sb, ')');
@@ -765,8 +805,28 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
     case CVM_OBJ_TYPE: {
         const CvmType *t = (const CvmType *)h;
         sb_append_cstr(sb, "<class '");
+        /* CPython type repr: '<module.qualname>' (module omitted for
+         * builtins). __module__/__qualname__ live in the type dict. */
+        CvmValue modv = CVM_UNBOUND, qualv = CVM_UNBOUND;
+        if (t->dict != NULL) {
+            CvmValue k1 = cvm_string_new(vm, "__module__", 10);
+            cvm_dict_get(t->dict, k1, &modv);
+            cvm_decref(vm, k1);
+            CvmValue k2 = cvm_string_new(vm, "__qualname__", 12);
+            cvm_dict_get(t->dict, k2, &qualv);
+            cvm_decref(vm, k2);
+        }
         char tmp[8]; const char *p = NULL; uint32_t l = 0;
-        if (cvm_str_view(t->name, tmp, &p, &l)) sb_append(sb, p, l);
+        bool builtin_mod = true;
+        if (modv != CVM_UNBOUND && cvm_str_view(modv, tmp, &p, &l)) {
+            builtin_mod = (l == 8 && memcmp(p, "builtins", 8) == 0);
+            if (!builtin_mod) {
+                sb_append(sb, p, l);
+                sb_append_char(sb, '.');
+            }
+        }
+        CvmValue namev = (qualv != CVM_UNBOUND) ? qualv : t->name;
+        if (cvm_str_view(namev, tmp, &p, &l)) sb_append(sb, p, l);
         sb_append_cstr(sb, "'>");
         return;
     }
@@ -774,10 +834,47 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
         const CvmFunc *fn = (const CvmFunc *)h;
         sb_append_cstr(sb, "<function ");
         char tmp[8]; const char *p = NULL; uint32_t l = 0;
-        if (fn->name != CVM_UNBOUND && cvm_str_view(fn->name, tmp, &p, &l)) sb_append(sb, p, l);
+        CvmValue qn = (fn->code != NULL && fn->code->qualname != CVM_UNBOUND &&
+                       fn->code->qualname != CVM_NONE) ? fn->code->qualname : fn->name;
+        if (qn != CVM_UNBOUND && cvm_str_view(qn, tmp, &p, &l)) sb_append(sb, p, l);
+        char abuf[32];
+        int an = snprintf(abuf, sizeof(abuf), " at 0x%llx", (unsigned long long)(uintptr_t)h);
+        sb_append(sb, abuf, (size_t)an);
         sb_append_char(sb, '>');
         return;
     }
+    case CVM_OBJ_GEN:
+    case CVM_OBJ_COROUTINE:
+    case CVM_OBJ_ASYNC_GEN: {
+        const CvmGenerator *gen = (const CvmGenerator *)h;
+        const char *kind_name = (h->kind == CVM_OBJ_GEN) ? "generator"
+                              : (h->kind == CVM_OBJ_COROUTINE) ? "coroutine"
+                                                               : "async_generator";
+        char abuf[64];
+        int an = snprintf(abuf, sizeof(abuf), "<%s object ", kind_name);
+        sb_append(sb, abuf, (size_t)an);
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
+        CvmValue qn = CVM_UNBOUND;
+        if (gen->code != NULL && gen->code->qualname != CVM_UNBOUND &&
+            gen->code->qualname != CVM_NONE) {
+            qn = gen->code->qualname;
+        } else if (gen->code != NULL) {
+            qn = gen->code->name;
+        }
+        if (qn != CVM_UNBOUND && cvm_str_view(qn, tmp, &p, &l)) sb_append(sb, p, l);
+        an = snprintf(abuf, sizeof(abuf), " at 0x%llx>",
+                      (unsigned long long)(uintptr_t)h);
+        sb_append(sb, abuf, (size_t)an);
+        return;
+    }
+    case CVM_OBJ_PROPERTY: {
+        char abuf[48];
+        int an = snprintf(abuf, sizeof(abuf), "<property object at 0x%llx>",
+                          (unsigned long long)(uintptr_t)h);
+        sb_append(sb, abuf, (size_t)an);
+        return;
+    }
+    case CVM_OBJ_MODULE:
     case CVM_OBJ_SRE_MATCH:
     case CVM_OBJ_SRE_PATTERN:
     case CVM_OBJ_SRE_SCANNER:
@@ -814,7 +911,14 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth) {
 CvmValue cvm_val_to_repr(CvmVM *vm, CvmValue v) {
     StrBuf sb;
     sb_init(&sb, 32);
-    append_repr(vm, &sb, v, 0);
+    CvmValue anc[64];
+    append_repr(vm, &sb, v, 0, anc, 0);
+    if (vm->exc_pending) {
+        /* A nested __repr__ raised: propagate instead of returning the
+         * partial buffer as an empty/partial string. */
+        sb_free(&sb);
+        return CVM_UNBOUND;
+    }
     return sb_finish(vm, &sb);
 }
 
@@ -2088,6 +2192,90 @@ static CvmValue str_m_upper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     return res;
 }
 
+static CvmValue str_m_swapcase(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    char *buf = (char *)malloc((size_t)ls + 1);
+    if (!buf) abort();
+    bool ascii = str_val_is_ascii(args[0]);
+    for (uint32_t i = 0; i < ls; i++) {
+        unsigned char c = (unsigned char)ps[i];
+        buf[i] = islower(c) ? (char)toupper(c) : isupper(c) ? (char)tolower(c) : (char)c;
+    }
+    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
+    free(buf);
+    return res;
+}
+
+static CvmValue str_m_casefold(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    char *buf = (char *)malloc((size_t)ls + 1);
+    if (!buf) abort();
+    bool ascii = str_val_is_ascii(args[0]);
+    for (uint32_t i = 0; i < ls; i++) buf[i] = (char)tolower((unsigned char)ps[i]);
+    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
+    free(buf);
+    return res;
+}
+
+static CvmValue str_m_title(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    char *buf = (char *)malloc((size_t)ls + 1);
+    if (!buf) abort();
+    bool ascii = str_val_is_ascii(args[0]);
+    bool prev_cased = false;
+    for (uint32_t i = 0; i < ls; i++) {
+        unsigned char c = (unsigned char)ps[i];
+        if (isalpha(c)) {
+            buf[i] = (char)(prev_cased ? tolower(c) : toupper(c));
+            prev_cased = true;
+        } else {
+            buf[i] = (char)c;
+            prev_cased = false;
+        }
+    }
+    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
+    free(buf);
+    return res;
+}
+
+static CvmValue str_m_istitle(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    bool seen_cased = false;
+    bool prev_cased = false;
+    for (uint32_t i = 0; i < ls; i++) {
+        unsigned char c = (unsigned char)ps[i];
+        if (isalpha(c)) {
+            if (!prev_cased && !isupper(c)) return CVM_FALSE;
+            if (prev_cased && !islower(c)) return CVM_FALSE;
+            seen_cased = true;
+            prev_cased = true;
+        } else {
+            prev_cased = false;
+        }
+    }
+    return cvm_from_bool(seen_cased);
+}
+
+static CvmValue str_m_isprintable(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    for (uint32_t i = 0; i < ls; i++) {
+        unsigned char c = (unsigned char)ps[i];
+        if (c >= 0x80) continue; /* UTF-8 lead/continuation bytes: treated printable */
+        if (c < 0x20 || c == 0x7f) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+
 static CvmValue str_m_isdigit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
@@ -2978,6 +3166,7 @@ void cvm_str_register_methods(CvmVM *vm) {
     reg_str_method(vm, "__mul__", str_m_mul);
     reg_str_method(vm, "__rmul__", str_m_mul);
     reg_str_method(vm, "__mod__", str_m_mod);
+    reg_str_method(vm, "__rmod__", str_m_mod);
     reg_str_method(vm, "__eq__", str_m_eq);
     reg_str_method(vm, "__ne__", str_m_ne);
     reg_str_method(vm, "__lt__", str_m_lt);
@@ -3001,6 +3190,11 @@ void cvm_str_register_methods(CvmVM *vm) {
     reg_str_method(vm, "count", str_m_count);
     reg_str_method(vm, "lower", str_m_lower);
     reg_str_method(vm, "upper", str_m_upper);
+    reg_str_method(vm, "swapcase", str_m_swapcase);
+    reg_str_method(vm, "casefold", str_m_casefold);
+    reg_str_method(vm, "title", str_m_title);
+    reg_str_method(vm, "istitle", str_m_istitle);
+    reg_str_method(vm, "isprintable", str_m_isprintable);
     reg_str_method(vm, "isdigit", str_m_isdigit);
     reg_str_method(vm, "isdecimal", str_m_isdigit);
     reg_str_method(vm, "isnumeric", str_m_isdigit);
@@ -3033,4 +3227,165 @@ void cvm_str_register_methods(CvmVM *vm) {
         cvm_decref(vm, cvm_from_obj(bf));
         cvm_decref(vm, k);
     }
+}
+
+/* --- markupsafe.escape fast path (installed over the Python module attr) --- */
+
+static bool markup_is_special(unsigned char c) {
+    return c == '&' || c == '<' || c == '>' || c == '\'' || c == '"';
+}
+
+static const char *markup_escape_replacement(unsigned char c, uint32_t *out_len) {
+    switch (c) {
+    case '&': *out_len = 5; return "&amp;";
+    case '<': *out_len = 4; return "&lt;";
+    case '>': *out_len = 4; return "&gt;";
+    case '\'': *out_len = 5; return "&#39;";
+    default: *out_len = 5; return "&#34;";
+    }
+}
+
+/* Escape a string value borrowed: returns owned ref (same string incref'd
+ * when no specials), or UNBOUND on error. */
+static CvmValue markup_escape_str(CvmVM *vm, CvmValue s) {
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (!cvm_str_view(s, tmp, &p, &l)) {
+        cvm_set_exception(vm, "TypeError", "expected str");
+        return CVM_UNBOUND;
+    }
+    uint32_t need = 0;
+    bool any = false;
+    for (uint32_t i = 0; i < l; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (markup_is_special(c)) {
+            uint32_t rl = 0;
+            markup_escape_replacement(c, &rl);
+            need += rl;
+            any = true;
+        } else {
+            need += 1;
+        }
+    }
+    if (!any) {
+        cvm_incref(s);
+        return s;
+    }
+    char *buf = (char *)malloc((size_t)need);
+    if (!buf) abort();
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < l; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (markup_is_special(c)) {
+            uint32_t rl = 0;
+            const char *r = markup_escape_replacement(c, &rl);
+            memcpy(buf + o, r, rl);
+            o += rl;
+        } else {
+            buf[o++] = (char)c;
+        }
+    }
+    CvmValue res = cvm_string_new(vm, buf, need);
+    free(buf);
+    return res;
+}
+
+static CvmValue markup_construct(CvmVM *vm, CvmValue str_owned) {
+    CvmType *mt = vm->type_markup;
+    if (mt == NULL) {
+        /* Fallback: call the Markup class value if somehow unset. */
+        cvm_decref(vm, str_owned);
+        cvm_set_exception(vm, "RuntimeError", "markupsafe.Markup not installed");
+        return CVM_UNBOUND;
+    }
+    CvmInstance *inst = cvm_instance_new(vm, mt);
+    inst->base_val = str_owned; /* steals ref */
+    return cvm_from_obj(inst);
+}
+
+static CvmValue markup_escape_impl(CvmVM *vm, const CvmValue *args, uint32_t argc,
+                                   CvmDict *kw, bool silent) {
+    if (kw != NULL && kw->count > 0) {
+        cvm_set_exception(vm, "TypeError", "escape() takes no keyword arguments");
+        return CVM_UNBOUND;
+    }
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "escape() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue s = args[0];
+    if (silent && s == CVM_NONE) {
+        return markup_construct(vm, cvm_string_new(vm, "", 0));
+    }
+    /* Exact-str fast path (mirrors markupsafe.escape's type(s) is str). */
+    if (cvm_is_obj(s) && cvm_val_type(vm, s) == vm->type_str) {
+        CvmValue esc = markup_escape_str(vm, s);
+        if (esc == CVM_UNBOUND) return CVM_UNBOUND;
+        return markup_construct(vm, esc);
+    }
+    if (cvm_is_sstr(s)) {
+        CvmValue esc = markup_escape_str(vm, s);
+        if (esc == CVM_UNBOUND) return CVM_UNBOUND;
+        return markup_construct(vm, esc);
+    }
+    /* __html__ protocol path: Markup(s.__html__()) via the class call. */
+    CvmType *st = cvm_val_type(vm, s);
+    if (st != NULL) {
+        CvmValue kh = cvm_string_new(vm, "__html__", 8);
+        CvmValue hfn = cvm_type_lookup_mro(st, kh);
+        cvm_decref(vm, kh);
+        if (hfn != CVM_UNBOUND && hfn != CVM_NONE) {
+            CvmValue kh2 = cvm_string_new(vm, "__html__", 8);
+            CvmValue html_fn = cvm_getattr(vm, s, kh2);
+            cvm_decref(vm, kh2);
+            if (html_fn == CVM_UNBOUND) return CVM_UNBOUND;
+            CvmValue r = cvm_call_value(vm, html_fn, NULL, 0, NULL);
+            cvm_decref(vm, html_fn);
+            if (r == CVM_UNBOUND) return CVM_UNBOUND;
+            CvmValue mv = cvm_from_obj(vm->type_markup);
+            CvmValue out = cvm_call_value(vm, mv, &r, 1, NULL);
+            cvm_decref(vm, r);
+            return out;
+        }
+    }
+    CvmValue s2 = cvm_val_to_str(vm, s);
+    if (s2 == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue esc = markup_escape_str(vm, s2);
+    cvm_decref(vm, s2);
+    if (esc == CVM_UNBOUND) return CVM_UNBOUND;
+    return markup_construct(vm, esc);
+}
+
+static CvmValue markup_m_escape(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return markup_escape_impl(vm, args, argc, kw, false);
+}
+
+static CvmValue markup_m_escape_silent(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return markup_escape_impl(vm, args, argc, kw, true);
+}
+
+void cvm_markup_install_escape(CvmVM *vm, CvmDict *mod_dict) {
+    if (mod_dict == NULL || vm->type_markup != NULL) return;
+    CvmValue mk = cvm_string_new(vm, "Markup", 6);
+    CvmValue mv = CVM_UNBOUND;
+    if (!cvm_dict_get(mod_dict, mk, &mv) || !cvm_is_obj(mv) ||
+        cvm_as_obj(mv)->kind != CVM_OBJ_TYPE) {
+        cvm_decref(vm, mk);
+        return;
+    }
+    vm->type_markup = (CvmType *)cvm_as_obj(mv);
+    cvm_decref(vm, mk);
+
+    CvmValue ke = cvm_string_new(vm, "escape", 6);
+    CvmBuiltinFn *fe = cvm_builtin_fn_new(vm, markup_m_escape, ke);
+    fe->module = cvm_string_new(vm, "markupsafe", 10);
+    cvm_dict_set(vm, mod_dict, ke, cvm_from_obj(fe));
+    cvm_decref(vm, cvm_from_obj(fe));
+    cvm_decref(vm, ke);
+
+    CvmValue ks = cvm_string_new(vm, "escape_silent", 13);
+    CvmBuiltinFn *fs = cvm_builtin_fn_new(vm, markup_m_escape_silent, ks);
+    fs->module = cvm_string_new(vm, "markupsafe", 10);
+    cvm_dict_set(vm, mod_dict, ks, cvm_from_obj(fs));
+    cvm_decref(vm, cvm_from_obj(fs));
+    cvm_decref(vm, ks);
 }

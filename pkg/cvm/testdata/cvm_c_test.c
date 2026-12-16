@@ -535,6 +535,9 @@ static void test_generator_frame_pool_and_cleanup(CvmVM *vm) {
 
     cvm_decref(vm, cvm_from_obj(fn));
     cvm_gc_collect(vm);
+    /* Pooled generator shells legitimately remain allocated until pool
+     * drain; release them before the leak assertion. */
+    cvm_gen_pool_destroy(vm);
     assert(cvm_live_objects(vm) == base_live);
 }
 
@@ -625,6 +628,7 @@ static void test_generator_finalize_on_decref(CvmVM *vm) {
         assert(cvm_dict_del(vm, vm->globals, k2));
         cvm_decref(vm, k2);
     }
+    cvm_gen_pool_destroy(vm);
     assert(cvm_live_objects(vm) == base_live);
 }
 
@@ -2252,6 +2256,96 @@ static void test_fyc_direct_loader(CvmVM *vm) {
     cvm_decref(vm, cvm_from_obj(co));
 }
 
+static void test_step25_dict_set_cycles(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* d1[0]=d2; d2[0]=d1 cycle must be collected (guardrail pin: mutable
+     * containers must never be treated as GC leaves on insert). */
+    {
+        CvmDict *d1 = cvm_dict_new(vm, 4);
+        CvmDict *d2 = cvm_dict_new(vm, 4);
+        cvm_dict_set(vm, d1, cvm_from_smi(0), cvm_from_obj(d2));
+        cvm_dict_set(vm, d2, cvm_from_smi(0), cvm_from_obj(d1));
+        cvm_decref(vm, cvm_from_obj(d1));
+        cvm_decref(vm, cvm_from_obj(d2));
+        cvm_gc_collect(vm);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+
+    /* Set containing a tuple-of-list cycle is collected */
+    {
+        CvmSet *s = cvm_set_new(vm, 4, false);
+        assert(cvm_set_add(vm, s, cvm_from_smi(7)));
+        CvmList *lst = cvm_list_new(vm, 2);
+        CvmTuple *t = cvm_tuple_new(vm, 1);
+        t->items[0] = cvm_from_obj(lst); /* steals lst ref */
+        cvm_tuple_finalize_gc(vm, t);
+        cvm_list_append(vm, lst, cvm_from_obj(t));
+        assert(cvm_set_add(vm, s, cvm_from_obj(t)));
+        cvm_decref(vm, cvm_from_obj(t));
+        cvm_decref(vm, cvm_from_obj(s));
+        cvm_gc_collect(vm);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+}
+
+static void test_step25_frame_and_repr(CvmVM *vm) {
+    uint64_t base_live = cvm_live_objects(vm);
+
+    /* Cyclic list repr terminates with ancestor ellipsis */
+    {
+        CvmList *l = cvm_list_new(vm, 1);
+        cvm_list_append(vm, l, cvm_from_obj(l));
+        CvmValue r = cvm_val_to_repr(vm, cvm_from_obj(l));
+        assert(r != CVM_UNBOUND && !vm->exc_pending);
+        char tmp[8]; const char *p = NULL; uint32_t len = 0;
+        assert(cvm_str_view(r, tmp, &p, &len));
+        assert(len == 7 && memcmp(p, "[[...]]", 7) == 0);
+        cvm_decref(vm, r);
+        cvm_decref(vm, cvm_from_obj(l));
+        cvm_gc_collect(vm);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+
+    /* Frame object lifecycle: create, cycle back-edge to self, collect */
+    {
+        CvmDict *g = cvm_dict_new(vm, 4);
+        CvmDict *loc = cvm_dict_new(vm, 4);
+        CvmFrameObj *fr = cvm_frame_obj_new(vm, CVM_NONE, cvm_from_obj(g),
+                                            cvm_from_obj(loc), CVM_NONE, 42, 8);
+        fr->back = cvm_from_obj(fr);
+        cvm_incref(cvm_from_obj(fr));
+        assert(fr->lineno == 42 && fr->lasti == 8);
+        cvm_decref(vm, cvm_from_obj(g));
+        cvm_decref(vm, cvm_from_obj(loc));
+        cvm_decref(vm, cvm_from_obj(fr));
+        /* the self back-edge keeps one ref; GC clear must break it */
+        cvm_gc_collect(vm);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+
+    /* int.real / float.imag property dispatch */
+    {
+        CvmValue kreal = cvm_string_new(vm, "real", 4);
+        CvmValue v = cvm_getattr(vm, cvm_from_smi(5), kreal);
+        assert(v != CVM_UNBOUND && !vm->exc_pending);
+        assert(cvm_is_smi(v) && cvm_as_smi(v) == 5);
+        cvm_decref(vm, v);
+        cvm_decref(vm, kreal);
+
+        CvmValue kimag = cvm_string_new(vm, "imag", 4);
+        CvmValue fv = cvm_float_new(vm, 1.5);
+        CvmValue iv = cvm_getattr(vm, fv, kimag);
+        assert(iv != CVM_UNBOUND && !vm->exc_pending);
+        assert(cvm_is_obj(iv) && cvm_as_obj(iv)->kind == CVM_OBJ_FLOAT);
+        assert(((const CvmFloat *)cvm_as_obj(iv))->val == 0.0);
+        cvm_decref(vm, iv);
+        cvm_decref(vm, fv);
+        cvm_decref(vm, kimag);
+        assert(cvm_live_objects(vm) == base_live);
+    }
+}
+
 static void test_deque_and_io_native(CvmVM *vm) {
     uint64_t base_live = cvm_live_objects(vm);
 
@@ -2367,6 +2461,8 @@ int main(void) {
     test_gc_teardown_borrowed_owner(&vm);
     test_flat_code_unaligned_reads(&vm);
     test_fyc_direct_loader(&vm);
+    test_step25_dict_set_cycles(&vm);
+    test_step25_frame_and_repr(&vm);
     test_deque_and_io_native(&vm);
 
     cvm_vm_destroy(&vm);

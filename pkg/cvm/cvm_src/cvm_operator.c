@@ -549,6 +549,7 @@ static CvmValue methodcaller_call(CvmVM *vm, const CvmValue *args, uint32_t argc
 static void op_reg_fn(CvmVM *vm, CvmDict *d, const char *name, CvmNativeFn fn) {
     CvmValue kv = cvm_string_new(vm, name, (uint32_t)strlen(name));
     CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, fn, kv);
+    bf->module = cvm_string_new(vm, "_operator", 9);
     cvm_dict_set(vm, d, kv, cvm_from_obj(bf));
     cvm_decref(vm, cvm_from_obj(bf));
     cvm_decref(vm, kv);

@@ -75,7 +75,8 @@ CvmException *cvm_exception_from_cstr(CvmVM *vm, CvmType *exc_type, const char *
 
 CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
                                 CvmValue funcname, CvmValue filename,
-                                CvmValue code, uint32_t lasti) {
+                                CvmValue code, uint32_t lasti,
+                                CvmValue globals_v, CvmValue locals_v) {
     CvmTraceback *tb = (CvmTraceback *)alloc_gc_exc_obj(vm, CVM_OBJ_TRACEBACK, sizeof(CvmTraceback));
     tb->tb_next = tb_next;
     cvm_incref(tb_next);
@@ -87,7 +88,38 @@ CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
     cvm_incref(code);
     tb->tb_lineno = lineno;
     tb->tb_lasti = lasti * 2U;
+    tb->tb_globals = globals_v;
+    if (globals_v != CVM_UNBOUND) cvm_incref(globals_v);
+    tb->tb_locals = locals_v;
+    if (locals_v != CVM_UNBOUND) cvm_incref(locals_v);
     return tb;
+}
+
+CvmFrameObj *cvm_frame_obj_new(CvmVM *vm, CvmValue code, CvmValue globals_v,
+                               CvmValue locals_v, CvmValue back,
+                               int64_t lineno, int64_t lasti) {
+    CvmFrameObj *fr = (CvmFrameObj *)alloc_gc_exc_obj(vm, CVM_OBJ_FRAME, sizeof(CvmFrameObj));
+    fr->code = code;
+    if (code != CVM_UNBOUND) cvm_incref(code);
+    fr->globals = globals_v;
+    if (globals_v != CVM_UNBOUND) cvm_incref(globals_v);
+    fr->locals = locals_v;
+    if (locals_v != CVM_UNBOUND) cvm_incref(locals_v);
+    fr->back = back;
+    if (back != CVM_UNBOUND) cvm_incref(back);
+    fr->lineno = lineno;
+    fr->lasti = lasti;
+    return fr;
+}
+
+CvmValue cvm_exc_tb_locals_snapshot(CvmVM *vm, const CvmCodeObject *co,
+                                    const CvmValue *locals, uint16_t nlocals) {
+    /* No snapshot: allocating a dict during unwind can trigger GC while
+     * the VM stack cursors still describe the raising frame, corrupting
+     * live state (observed: enum import broke). Callers fall back to the
+     * frame globals dict for f_locals until a GC-safe capture exists. */
+    (void)vm; (void)co; (void)locals; (void)nlocals;
+    return CVM_UNBOUND;
 }
 
 uint32_t cvm_code_ip_to_lineno(const CvmCodeObject *co, uint32_t pc) {
@@ -542,13 +574,14 @@ void cvm_gen_exc_reattach(CvmVM *vm, CvmGenerator *gen, uint32_t frame_no) {
     gen->saved_exc_cap = 0;
 }
 
-void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc) {
+void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc,
+                        CvmValue globals_v, CvmValue locals_v) {
     if (!cvm_is_obj(exc_val) || co == NULL) return;
     uint32_t lineno = cvm_code_ip_to_lineno(co, pc);
     CvmObjHeader *h = cvm_as_obj(exc_val);
     if (h->kind == CVM_OBJ_EXC) {
         CvmException *exc = (CvmException *)h;
-        CvmTraceback *tb = cvm_traceback_new(vm, exc->tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc);
+        CvmTraceback *tb = cvm_traceback_new(vm, exc->tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc, globals_v, locals_v);
         CvmValue old_tb = exc->tb;
         exc->tb = cvm_from_obj(tb);
         cvm_decref(vm, old_tb);
@@ -562,7 +595,7 @@ void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, ui
         } else if (inst->dict != NULL) {
             cvm_dict_get(inst->dict, k, &cur_tb);
         }
-        CvmTraceback *tb = cvm_traceback_new(vm, cur_tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc);
+        CvmTraceback *tb = cvm_traceback_new(vm, cur_tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc, globals_v, locals_v);
         cvm_setattr(vm, exc_val, k, cvm_from_obj(tb));
         cvm_decref(vm, cvm_from_obj(tb));
         cvm_decref(vm, k);
@@ -1007,6 +1040,10 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
             return dv;
         }
     }
+    if (val_eq_cstr_exc(name, "__class__") && exc->exc_type != NULL) {
+        cvm_incref(cvm_from_obj(exc->exc_type));
+        return cvm_from_obj(exc->exc_type);
+    }
     /* SyntaxError structured attributes default to None/msg when the
      * exception was synthesised from a message-only error (loader). */
     if (exc->exc_type != NULL && vm->type_syntax_error != NULL &&
@@ -1028,6 +1065,20 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
         cvm_type_is_subclass(exc->exc_type, vm->type_stop_iteration)) {
         cvm_incref(exc->stop_val);
         return exc->stop_val;
+    }
+    if (val_eq_cstr_exc(name, "code") && exc->exc_type != NULL &&
+        vm->type_system_exit != NULL &&
+        cvm_type_is_subclass(exc->exc_type, vm->type_system_exit)) {
+        if (exc->args == NULL || exc->args->len == 0) {
+            cvm_incref(CVM_NONE);
+            return CVM_NONE;
+        }
+        if (exc->args->len == 1) {
+            cvm_incref(exc->args->items[0]);
+            return exc->args->items[0];
+        }
+        cvm_incref(cvm_from_obj(exc->args));
+        return cvm_from_obj(exc->args);
     }
     if (exc->exc_type != NULL) {
         CvmValue found = cvm_type_lookup_mro(exc->exc_type, name);
@@ -1053,31 +1104,14 @@ CvmValue cvm_tb_getattr(CvmVM *vm, CvmTraceback *tb, CvmValue name) {
         return cvm_from_smi((int64_t)tb->tb_lasti);
     }
     if (val_eq_cstr_exc(name, "tb_frame")) {
-        CvmValue fname = cvm_string_new(vm, "frame", 5);
-        CvmModule *fo = cvm_module_new(vm, fname);
-        cvm_decref(vm, fname);
         CvmValue code = (tb->code != CVM_UNBOUND) ? tb->code : CVM_NONE;
-        {
-            CvmValue k = cvm_string_new(vm, "f_code", 6);
-            cvm_dict_set(vm, fo->dict, k, code);
-            cvm_decref(vm, k);
-            CvmValue k2 = cvm_string_new(vm, "f_lineno", 8);
-            cvm_dict_set(vm, fo->dict, k2, cvm_from_smi((int64_t)tb->tb_lineno));
-            cvm_decref(vm, k2);
-            CvmValue k3 = cvm_string_new(vm, "f_lasti", 7);
-            cvm_dict_set(vm, fo->dict, k3, cvm_from_smi((int64_t)tb->tb_lasti));
-            cvm_decref(vm, k3);
-            CvmValue k4 = cvm_string_new(vm, "f_globals", 9);
-            cvm_dict_set(vm, fo->dict, k4, cvm_from_obj(vm->globals));
-            cvm_decref(vm, k4);
-            CvmValue k5 = cvm_string_new(vm, "f_locals", 8);
-            cvm_dict_set(vm, fo->dict, k5, cvm_from_obj(vm->globals));
-            cvm_decref(vm, k5);
-            CvmValue k6 = cvm_string_new(vm, "f_back", 6);
-            cvm_dict_set(vm, fo->dict, k6, CVM_NONE);
-            cvm_decref(vm, k6);
-        }
-        return cvm_from_obj(fo);
+        CvmValue fg = (tb->tb_globals != CVM_UNBOUND) ? tb->tb_globals
+                                                     : cvm_from_obj(vm->globals);
+        CvmValue fl = (tb->tb_locals != CVM_UNBOUND) ? tb->tb_locals : CVM_UNBOUND;
+        CvmFrameObj *fr = cvm_frame_obj_new(vm, code, fg, fl, CVM_NONE,
+                                            (int64_t)tb->tb_lineno,
+                                            (int64_t)tb->tb_lasti);
+        return cvm_from_obj(fr);
     }
     if (val_eq_cstr_exc(name, "tb_next")) {
         cvm_incref(tb->tb_next);

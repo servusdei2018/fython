@@ -256,6 +256,16 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         CvmTraceback *tb = (CvmTraceback *)h;
         visit(tb->tb_next, ctx);
         visit(tb->code, ctx);
+        visit(tb->tb_globals, ctx);
+        visit(tb->tb_locals, ctx);
+        break;
+    }
+    case CVM_OBJ_FRAME: {
+        CvmFrameObj *fr = (CvmFrameObj *)h;
+        visit(fr->code, ctx);
+        visit(fr->globals, ctx);
+        visit(fr->locals, ctx);
+        visit(fr->back, ctx);
         break;
     }
     case CVM_OBJ_TYPE: {
@@ -528,8 +538,26 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         tb->tb_next = CVM_NONE;
         CvmValue cd = tb->code;
         tb->code = CVM_NONE;
+        CvmValue gl = tb->tb_globals;
+        tb->tb_globals = CVM_UNBOUND;
+        CvmValue lc = tb->tb_locals;
+        tb->tb_locals = CVM_UNBOUND;
         cvm_decref(vm, nxt);
         cvm_decref(vm, cd);
+        if (gl != CVM_UNBOUND) cvm_decref(vm, gl);
+        if (lc != CVM_UNBOUND) cvm_decref(vm, lc);
+        break;
+    }
+    case CVM_OBJ_FRAME: {
+        CvmFrameObj *fr = (CvmFrameObj *)h;
+        CvmValue cd = fr->code; fr->code = CVM_UNBOUND;
+        CvmValue gl = fr->globals; fr->globals = CVM_UNBOUND;
+        CvmValue lc = fr->locals; fr->locals = CVM_UNBOUND;
+        CvmValue bk = fr->back; fr->back = CVM_UNBOUND;
+        if (cd != CVM_UNBOUND) cvm_decref(vm, cd);
+        if (gl != CVM_UNBOUND) cvm_decref(vm, gl);
+        if (lc != CVM_UNBOUND) cvm_decref(vm, lc);
+        if (bk != CVM_UNBOUND) cvm_decref(vm, bk);
         break;
     }
     case CVM_OBJ_TYPE: {

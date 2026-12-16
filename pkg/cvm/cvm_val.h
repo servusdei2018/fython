@@ -112,6 +112,7 @@ typedef enum : uint8_t {
     CVM_OBJ_DEQUE        = 47,
     CVM_OBJ_STRINGIO     = 48,
     CVM_OBJ_BYTESIO      = 49,
+    CVM_OBJ_FRAME        = 50,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -580,6 +581,7 @@ typedef struct CvmBuiltinFn {
     CvmObjHeader hdr;
     CvmNativeFn  fn;
     CvmValue     name;
+    CvmValue     module; /* owning module name, or CVM_UNBOUND for builtins */
 } CvmBuiltinFn;
 
 typedef struct CvmMethodDescr {
@@ -768,6 +770,7 @@ typedef enum : uint8_t {
     CVM_ITER_ISLICE     = 14,
     CVM_ITER_DICT_VIEW_REV = 15,
     CVM_ITER_DEQUE      = 16,
+    CVM_ITER_SENTINEL   = 17,
 } CvmIterKind;
 
 struct CvmIter {
@@ -825,7 +828,21 @@ struct CvmTraceback {
     CvmValue     code;
     uint32_t     tb_lineno;
     uint32_t     tb_lasti;
+    CvmValue     tb_globals; /* owning frame's globals dict value, or CVM_UNBOUND */
+    CvmValue     tb_locals;  /* owning frame's locals snapshot/dict, or CVM_UNBOUND */
 };
+
+/* Snapshot frame object (sys._getframe / tb_frame materialization).
+ * Values are owned references; back is a frame value or CVM_NONE. */
+typedef struct CvmFrameObj {
+    CvmObjHeader hdr;
+    CvmValue     code;
+    CvmValue     globals;
+    CvmValue     locals;
+    CvmValue     back;
+    int64_t      lineno;
+    int64_t      lasti;
+} CvmFrameObj;
 
 typedef enum : uint8_t {
     CVM_GEN_CREATED   = 0,
@@ -1107,6 +1124,8 @@ struct CvmVM {
     uint32_t           dunder_reserve; /* cumulative slots reserved at stack top by nested safe dunder calls */
     int32_t            int_max_str_digits; /* sys int->str / str->int digit limit (0 = disabled) */
     CvmValue          *active_locals; /* active frame locals for 0-arg super() */
+    const uint32_t    *sync_return_ip; /* return ip stashed by cold dispatch for the next sync frame */
+    uint32_t           sync_return_fp; /* fp the stashed return ip belongs to */
 
     /* Type & shape version generators */
     uint64_t           next_type_version;
@@ -1232,6 +1251,8 @@ struct CvmVM {
     CvmType           *type_os_error;
     CvmType           *type_generator_exit;
     CvmType           *type_traceback;
+    CvmType           *type_frame;
+    CvmType           *type_markup; /* markupsafe.Markup class when installed */
     CvmType           *type_code;
     CvmType           *type_import_error;
     CvmType           *type_module_not_found_error;
@@ -1663,6 +1684,7 @@ CvmStaticMethod *cvm_staticmethod_new(CvmVM *vm, CvmValue callable);
 CvmClassMethod  *cvm_classmethod_new(CvmVM *vm, CvmValue callable);
 CvmSuper        *cvm_super_new(CvmVM *vm, CvmType *this_class, CvmValue obj, CvmType *obj_type);
 CvmModule       *cvm_module_new(CvmVM *vm, CvmValue name);
+CvmValue         cvm_module_alias_of(CvmVM *vm, CvmValue base_mod, const char *alias_name);
 /* Native _json / _sre / _operator / _datetime extension modules. */
 CvmValue         cvm_json_module_new(CvmVM *vm);
 CvmValue         cvm_sre_module_new(CvmVM *vm);
@@ -1761,7 +1783,8 @@ CvmException *cvm_exception_new(CvmVM *vm, CvmType *exc_type, CvmTuple *args);
 CvmException *cvm_exception_from_cstr(CvmVM *vm, CvmType *exc_type, const char *msg);
 CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
                                 CvmValue funcname, CvmValue filename,
-                                CvmValue code, uint32_t lasti);
+                                CvmValue code, uint32_t lasti,
+                                CvmValue globals_v, CvmValue locals_v);
 uint32_t      cvm_code_ip_to_lineno(const CvmCodeObject *co, uint32_t pc);
 CvmType      *cvm_exc_type_by_name(CvmVM *vm, const char *name);
 CvmType      *cvm_exc_type_lookup(CvmVM *vm, const char *name);
@@ -1777,7 +1800,18 @@ void          cvm_exc_pop_info(CvmVM *vm);
 void          cvm_exc_pop_owned(CvmVM *vm, uint32_t frame_no);
 void          cvm_gen_exc_detach(CvmVM *vm, CvmGenerator *gen);
 void          cvm_gen_exc_reattach(CvmVM *vm, CvmGenerator *gen, uint32_t frame_no);
-void          cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc);
+void          cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, uint32_t pc,
+                                 CvmValue globals_v, CvmValue locals_v);
+/* Builds an f_locals snapshot dict from a frame's locals array using
+ * co->varnames (only when varnames_len == nlocals); returns an owned
+ * reference, or CVM_UNBOUND when no snapshot is safe. */
+CvmValue      cvm_exc_tb_locals_snapshot(CvmVM *vm, const CvmCodeObject *co,
+                                         const CvmValue *locals, uint16_t nlocals);
+CvmValue      cvm_builtin_dir(CvmVM *vm, CvmValue obj);
+CvmFrameObj  *cvm_frame_obj_new(CvmVM *vm, CvmValue code, CvmValue globals_v,
+                                CvmValue locals_v, CvmValue back,
+                                int64_t lineno, int64_t lasti);
+void          cvm_markup_install_escape(CvmVM *vm, CvmDict *mod_dict);
 CvmValue      cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name);
 CvmValue      cvm_exc_with_traceback(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
 CvmValue      cvm_exc_add_note(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);

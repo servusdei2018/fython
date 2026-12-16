@@ -971,6 +971,290 @@ static CvmValue dt_date_toordinal(CvmVM *vm, const CvmValue *args, uint32_t argc
     int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
     return cvm_from_smi(dt_ymd_to_ord(y, m, d));
 }
+static void dt_dt_unpack(CvmValue v, int *y, int *m, int *d,
+                         int *h, int *mi, int *s, int *us, CvmValue *tz, int *fold);
+
+/* --- strftime (shared by date/time/datetime) --- */
+
+typedef struct DtFields {
+    int y, mo, d, h, mi, s, us;
+    CvmValue tz;
+} DtFields;
+
+static void dt_appendf(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t ncap = *cap ? *cap : 64;
+        while (*len + n + 1 > ncap) ncap *= 2;
+        char *nb = (char *)realloc(*buf, ncap);
+        if (!nb) abort();
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
+static void dt_appends(char **buf, size_t *len, size_t *cap, const char *s) {
+    dt_appendf(buf, len, cap, s, strlen(s));
+}
+
+/* Format tz offset string (+HHMM[SS[.ffffff]]) into buf; "" when naive. */
+static void dt_format_offset(CvmVM *vm, CvmValue self, CvmValue tz, char *buf, size_t bufsz) {
+    buf[0] = '\0';
+    if (tz == CVM_NONE || tz == CVM_UNBOUND || !cvm_is_obj(tz)) return;
+    CvmValue k = cvm_string_new(vm, "utcoffset", 9);
+    CvmValue fn = cvm_getattr(vm, tz, k);
+    cvm_decref(vm, k);
+    if (fn == CVM_UNBOUND) { cvm_clear_exception(vm); return; }
+    CvmValue r = cvm_call_value(vm, fn, &self, 1, NULL);
+    cvm_decref(vm, fn);
+    if (r == CVM_UNBOUND || r == CVM_NONE) {
+        if (r != CVM_UNBOUND) cvm_decref(vm, r);
+        return;
+    }
+    /* timedelta base tuple: (days, seconds, microseconds) normalized */
+    const CvmTuple *t = NULL;
+    if (!dt_base_tuple(r, 3, &t)) {
+        cvm_decref(vm, r);
+        return;
+    }
+    int64_t days = (int64_t)cvm_as_smi(t->items[0]);
+    int64_t secs = (int64_t)cvm_as_smi(t->items[1]);
+    int64_t usecs = (int64_t)cvm_as_smi(t->items[2]);
+    int64_t total_us = (days * 86400 + secs) * 1000000 + usecs;
+    char sign = '+';
+    if (total_us < 0) { sign = '-'; total_us = -total_us; }
+    int64_t total_s = total_us / 1000000;
+    int64_t rem_us = total_us % 1000000;
+    int hh = (int)(total_s / 3600);
+    int mm = (int)((total_s % 3600) / 60);
+    int ss = (int)(total_s % 60);
+    if (ss || rem_us) {
+        if (rem_us) {
+            snprintf(buf, bufsz, "%c%02d%02d%02d.%06lld", sign, hh, mm, ss, (long long)rem_us);
+        } else {
+            snprintf(buf, bufsz, "%c%02d%02d%02d", sign, hh, mm, ss);
+        }
+    } else {
+        snprintf(buf, bufsz, "%c%02d%02d", sign, hh, mm);
+    }
+    cvm_decref(vm, r);
+}
+
+static void dt_format_tzname(CvmVM *vm, CvmValue self, CvmValue tz, char *buf, size_t bufsz) {
+    buf[0] = '\0';
+    if (tz == CVM_NONE || tz == CVM_UNBOUND || !cvm_is_obj(tz)) return;
+    CvmValue k = cvm_string_new(vm, "tzname", 6);
+    CvmValue fn = cvm_getattr(vm, tz, k);
+    cvm_decref(vm, k);
+    if (fn == CVM_UNBOUND) { cvm_clear_exception(vm); return; }
+    CvmValue r = cvm_call_value(vm, fn, &self, 1, NULL);
+    cvm_decref(vm, fn);
+    if (r == CVM_UNBOUND || r == CVM_NONE) {
+        if (r != CVM_UNBOUND) cvm_decref(vm, r);
+        return;
+    }
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (cvm_str_view(r, tmp, &p, &l)) {
+        if (l >= bufsz) l = (uint32_t)bufsz - 1;
+        memcpy(buf, p, l);
+        buf[l] = '\0';
+    }
+    cvm_decref(vm, r);
+}
+
+static const char *const dt_wday_abbr[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+static const char *const dt_wday_full[7] = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
+static const char *const dt_mon_abbr[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+static const char *const dt_mon_full[12] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+
+static CvmValue dt_strftime_impl(CvmVM *vm, CvmValue self, const DtFields *f, const char *fmt) {
+    int64_t ord = dt_ymd_to_ord(f->y, f->mo, f->d);
+    int wday_mon0 = (int)((ord + 6) % 7);
+    int wday_sun0 = (wday_mon0 + 1) % 7;
+    int64_t yday0 = ord - dt_ymd_to_ord(f->y, 1, 1);
+    int week_u = (int)((yday0 + 7 - wday_sun0) / 7);
+    int week_w = (int)((yday0 + 7 - wday_mon0) / 7);
+    /* ISO week/year */
+    int64_t thursday_ord = ord + (3 - wday_mon0);
+    int iso_y = f->y, iso_m = 1, iso_d = 1;
+    dt_ord_to_ymd(thursday_ord, &iso_y, &iso_m, &iso_d);
+    int64_t jan4 = dt_ymd_to_ord(iso_y, 1, 4);
+    int jan4_wd = (int)((jan4 + 6) % 7);
+    int64_t week1_monday = jan4 - jan4_wd;
+    int iso_week = (int)((thursday_ord - week1_monday) / 7) + 1;
+    int hour12 = f->h % 12;
+    if (hour12 == 0) hour12 = 12;
+    bool pm = f->h >= 12;
+
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    char num[64];
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            dt_appendf(&buf, &len, &cap, p, 1);
+            continue;
+        }
+        p++;
+        if (*p == '\0') {
+            dt_appends(&buf, &len, &cap, "%");
+            break;
+        }
+        /* glibc padding modifiers (-, _, 0) and width: pass through value
+         * with default padding (CPython rejects most combos via libc). */
+        bool pad_space = false, no_pad = false;
+        if (*p == '-') { no_pad = true; p++; }
+        else if (*p == '_') { pad_space = true; p++; }
+        else if (*p == '0') { p++; }
+        if (*p >= '0' && *p <= '9') {
+            /* width digits: skip (value formatted with at least width) */
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        (void)pad_space; (void)no_pad;
+        switch (*p) {
+        case '%': dt_appends(&buf, &len, &cap, "%"); break;
+        case 'Y': snprintf(num, sizeof(num), "%04d", f->y); dt_appends(&buf, &len, &cap, num); break;
+        case 'y': snprintf(num, sizeof(num), "%02d", f->y % 100); dt_appends(&buf, &len, &cap, num); break;
+        case 'C': snprintf(num, sizeof(num), "%02d", f->y / 100); dt_appends(&buf, &len, &cap, num); break;
+        case 'm': snprintf(num, sizeof(num), "%02d", f->mo); dt_appends(&buf, &len, &cap, num); break;
+        case 'd': snprintf(num, sizeof(num), "%02d", f->d); dt_appends(&buf, &len, &cap, num); break;
+        case 'e': snprintf(num, sizeof(num), "%2d", f->d); dt_appends(&buf, &len, &cap, num); break;
+        case 'H': snprintf(num, sizeof(num), "%02d", f->h); dt_appends(&buf, &len, &cap, num); break;
+        case 'k': snprintf(num, sizeof(num), "%2d", f->h); dt_appends(&buf, &len, &cap, num); break;
+        case 'I': snprintf(num, sizeof(num), "%02d", hour12); dt_appends(&buf, &len, &cap, num); break;
+        case 'l': snprintf(num, sizeof(num), "%2d", hour12); dt_appends(&buf, &len, &cap, num); break;
+        case 'M': snprintf(num, sizeof(num), "%02d", f->mi); dt_appends(&buf, &len, &cap, num); break;
+        case 'S': snprintf(num, sizeof(num), "%02d", f->s); dt_appends(&buf, &len, &cap, num); break;
+        case 'f': snprintf(num, sizeof(num), "%06d", f->us); dt_appends(&buf, &len, &cap, num); break;
+        case 'j': snprintf(num, sizeof(num), "%03d", (int)yday0 + 1); dt_appends(&buf, &len, &cap, num); break;
+        case 'U': snprintf(num, sizeof(num), "%02d", week_u); dt_appends(&buf, &len, &cap, num); break;
+        case 'W': snprintf(num, sizeof(num), "%02d", week_w); dt_appends(&buf, &len, &cap, num); break;
+        case 'w': snprintf(num, sizeof(num), "%d", wday_sun0); dt_appends(&buf, &len, &cap, num); break;
+        case 'u': snprintf(num, sizeof(num), "%d", wday_mon0 + 1); dt_appends(&buf, &len, &cap, num); break;
+        case 'V': snprintf(num, sizeof(num), "%02d", iso_week); dt_appends(&buf, &len, &cap, num); break;
+        case 'G': snprintf(num, sizeof(num), "%04d", iso_y); dt_appends(&buf, &len, &cap, num); break;
+        case 'g': snprintf(num, sizeof(num), "%02d", ((iso_y % 100) + 100) % 100); dt_appends(&buf, &len, &cap, num); break;
+        case 'a': dt_appends(&buf, &len, &cap, dt_wday_abbr[wday_mon0]); break;
+        case 'A': dt_appends(&buf, &len, &cap, dt_wday_full[wday_mon0]); break;
+        case 'b': case 'h': dt_appends(&buf, &len, &cap, dt_mon_abbr[f->mo - 1]); break;
+        case 'B': dt_appends(&buf, &len, &cap, dt_mon_full[f->mo - 1]); break;
+        case 'p': dt_appends(&buf, &len, &cap, pm ? "PM" : "AM"); break;
+        case 'P': dt_appends(&buf, &len, &cap, pm ? "pm" : "am"); break;
+        case 'c': {
+            snprintf(num, sizeof(num), "%s %s %2d %02d:%02d:%02d %04d",
+                     dt_wday_abbr[wday_mon0], dt_mon_abbr[f->mo - 1], f->d,
+                     f->h, f->mi, f->s, f->y);
+            dt_appends(&buf, &len, &cap, num);
+            break;
+        }
+        case 'x': snprintf(num, sizeof(num), "%02d/%02d/%02d", f->mo, f->d, f->y % 100); dt_appends(&buf, &len, &cap, num); break;
+        case 'X': snprintf(num, sizeof(num), "%02d:%02d:%02d", f->h, f->mi, f->s); dt_appends(&buf, &len, &cap, num); break;
+        case 'F': snprintf(num, sizeof(num), "%04d-%02d-%02d", f->y, f->mo, f->d); dt_appends(&buf, &len, &cap, num); break;
+        case 'D': snprintf(num, sizeof(num), "%02d/%02d/%02d", f->mo, f->d, f->y % 100); dt_appends(&buf, &len, &cap, num); break;
+        case 'T': snprintf(num, sizeof(num), "%02d:%02d:%02d", f->h, f->mi, f->s); dt_appends(&buf, &len, &cap, num); break;
+        case 'R': snprintf(num, sizeof(num), "%02d:%02d", f->h, f->mi); dt_appends(&buf, &len, &cap, num); break;
+        case 'r': snprintf(num, sizeof(num), "%02d:%02d:%02d %s", hour12, f->mi, f->s, pm ? "PM" : "AM"); dt_appends(&buf, &len, &cap, num); break;
+        case 'z': {
+            char obuf[32];
+            dt_format_offset(vm, self, f->tz, obuf, sizeof(obuf));
+            dt_appends(&buf, &len, &cap, obuf);
+            break;
+        }
+        case 'Z': {
+            char zbuf[64];
+            dt_format_tzname(vm, self, f->tz, zbuf, sizeof(zbuf));
+            dt_appends(&buf, &len, &cap, zbuf);
+            break;
+        }
+        case 's': snprintf(num, sizeof(num), "%lld", (long long)((ord - dt_ymd_to_ord(1970, 1, 1)) * 86400 + f->h * 3600 + f->mi * 60 + f->s)); dt_appends(&buf, &len, &cap, num); break;
+        case 'n': dt_appends(&buf, &len, &cap, "\n"); break;
+        case 't': dt_appends(&buf, &len, &cap, "\t"); break;
+        default:
+            dt_appends(&buf, &len, &cap, "%");
+            dt_appendf(&buf, &len, &cap, p, 1);
+            break;
+        }
+        if (vm->exc_pending) {
+            free(buf);
+            return CVM_UNBOUND;
+        }
+    }
+    CvmValue res = cvm_string_new(vm, buf ? buf : "", (uint32_t)len);
+    free(buf);
+    return res;
+}
+
+static bool dt_strftime_arg(CvmVM *vm, const CvmValue *args, uint32_t argc, char *tmp, const char **out_p, uint32_t *out_l) {
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "strftime() takes exactly one argument");
+        return false;
+    }
+    return cvm_str_view(args[1], tmp, &*out_p, &*out_l);
+}
+
+static CvmValue dt_date_strftime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (!dt_strftime_arg(vm, args, argc, tmp, &p, &l)) return CVM_UNBOUND;
+    /* format may exceed the tmp inline buffer only via cvm_str_view view:
+     * p points into the string data (not tmp) for heap strings; copy to a
+     * bounded stack buffer is unsafe for long formats, so format directly
+     * from the view by NUL-terminating a heap copy. */
+    char *fmt = (char *)malloc((size_t)l + 1);
+    if (!fmt) abort();
+    memcpy(fmt, p, l);
+    fmt[l] = '\0';
+    DtFields f;
+    dt_date_unpack(args[0], &f.y, &f.mo, &f.d);
+    f.h = 0; f.mi = 0; f.s = 0; f.us = 0; f.tz = CVM_NONE;
+    CvmValue r = dt_strftime_impl(vm, args[0], &f, fmt);
+    free(fmt);
+    return r;
+}
+
+static CvmValue dt_time_strftime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (!dt_strftime_arg(vm, args, argc, tmp, &p, &l)) return CVM_UNBOUND;
+    char *fmt = (char *)malloc((size_t)l + 1);
+    if (!fmt) abort();
+    memcpy(fmt, p, l);
+    fmt[l] = '\0';
+    const CvmTuple *t = NULL;
+    DtFields f;
+    f.y = 1900; f.mo = 1; f.d = 1;
+    f.h = 0; f.mi = 0; f.s = 0; f.us = 0; f.tz = CVM_NONE;
+    int fold = 0;
+    if (dt_base_tuple(args[0], 6, &t)) {
+        f.h = (int)cvm_as_smi(t->items[0]);
+        f.mi = (int)cvm_as_smi(t->items[1]);
+        f.s = (int)cvm_as_smi(t->items[2]);
+        f.us = (int)cvm_as_smi(t->items[3]);
+        f.tz = t->items[4];
+        fold = (int)cvm_as_smi(t->items[5]);
+    }
+    (void)fold;
+    CvmValue r = dt_strftime_impl(vm, args[0], &f, fmt);
+    free(fmt);
+    return r;
+}
+
+static CvmValue dt_dt_strftime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (!dt_strftime_arg(vm, args, argc, tmp, &p, &l)) return CVM_UNBOUND;
+    char *fmt = (char *)malloc((size_t)l + 1);
+    if (!fmt) abort();
+    memcpy(fmt, p, l);
+    fmt[l] = '\0';
+    DtFields f;
+    dt_dt_unpack(args[0], &f.y, &f.mo, &f.d, &f.h, &f.mi, &f.s, &f.us, &f.tz, &(int){0});
+    CvmValue r = dt_strftime_impl(vm, args[0], &f, fmt);
+    free(fmt);
+    return r;
+}
+
 static CvmValue dt_date_weekday(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)vm; (void)kw; (void)argc;
     int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
@@ -2249,6 +2533,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_classmethod(vm, date_tp, "fromordinal", dt_date_fromordinal);
     dt_reg_classmethod(vm, date_tp, "fromisoformat", dt_date_fromisoformat);
     dt_reg_method(vm, date_tp, "isoformat", dt_date_isoformat);
+    dt_reg_method(vm, date_tp, "strftime", dt_date_strftime);
     dt_reg_method(vm, date_tp, "toordinal", dt_date_toordinal);
     dt_reg_method(vm, date_tp, "weekday", dt_date_weekday);
     dt_reg_method(vm, date_tp, "isoweekday", dt_date_isoweekday);
@@ -2288,6 +2573,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_prop(vm, time_tp, "fold", dt_time_fold);
     dt_reg_classmethod(vm, time_tp, "fromisoformat", dt_time_fromisoformat);
     dt_reg_method(vm, time_tp, "isoformat", dt_time_isoformat);
+    dt_reg_method(vm, time_tp, "strftime", dt_time_strftime);
     dt_reg_method(vm, time_tp, "__eq__", dt_time_eq);
     dt_reg_method(vm, time_tp, "__ne__", dt_time_ne);
     dt_reg_method(vm, time_tp, "__lt__", dt_time_lt);
@@ -2324,6 +2610,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_classmethod(vm, dt_tp, "combine", dt_dt_combine);
     dt_reg_classmethod(vm, dt_tp, "fromisoformat", dt_dt_fromisoformat);
     dt_reg_method(vm, dt_tp, "isoformat", dt_dt_isoformat);
+    dt_reg_method(vm, dt_tp, "strftime", dt_dt_strftime);
     dt_reg_method(vm, dt_tp, "timestamp", dt_dt_timestamp);
     dt_reg_method(vm, dt_tp, "astimezone", dt_dt_astimezone);
     dt_reg_method(vm, dt_tp, "date", dt_dt_date);

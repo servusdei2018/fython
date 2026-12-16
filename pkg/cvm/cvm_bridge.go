@@ -816,15 +816,29 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				}
 			}
 		}
-		if bv := C.cvm_instance_base_val(cv); bv != C.cvm_val_unbound() {
-			bk := int(C.cvm_val_kind_go(bv))
-			if bk == int(C.CVM_OBJ_GO_PROXY) {
-				return v.cvmValToGoVal(bv, syncs)
+		// Base-value shortcut: scalar-subclass instances cross as their
+		// plain Go scalar. Callable native instances (attrgetter stores
+		// its attribute name(s) in base_val) must NOT be unwrapped: Go
+		// consumers would receive the raw string instead of a callable.
+		hasCall := false
+		if tp := C.cvm_instance_type_of(cv); tp != nil {
+			kn := v.newCvmString("__call__")
+			if C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound() {
+				hasCall = true
 			}
-			if bk == 100 || bk == 101 || bk == int(C.CVM_OBJ_STRING) ||
-				bk == int(C.CVM_OBJ_BIGINT) || bk == int(C.CVM_OBJ_FLOAT) ||
-				bk == int(C.CVM_OBJ_BYTES) {
-				return v.cvmValToGoVal(bv, syncs)
+			C.cvm_decref(v.cvm, kn)
+		}
+		if !hasCall {
+			if bv := C.cvm_instance_base_val(cv); bv != C.cvm_val_unbound() {
+				bk := int(C.cvm_val_kind_go(bv))
+				if bk == int(C.CVM_OBJ_GO_PROXY) {
+					return v.cvmValToGoVal(bv, syncs)
+				}
+				if bk == 100 || bk == 101 || bk == int(C.CVM_OBJ_STRING) ||
+					bk == int(C.CVM_OBJ_BIGINT) || bk == int(C.CVM_OBJ_FLOAT) ||
+					bk == int(C.CVM_OBJ_BYTES) {
+					return v.cvmValToGoVal(bv, syncs)
+				}
 			}
 		}
 		if C.cvm_instance_mirror_needed(cv) != 0 {
@@ -1564,6 +1578,60 @@ func goTypeForCvmType(cvm *C.CvmVM, cls C.CvmValue) *val.PyType {
 	}
 }
 
+// goTypeOfCvmValue resolves the Go-host type for cv's type without
+// converting cv's contents. Full conversion (cvmValToGoVal) recurses
+// forever on cyclic containers, which a plain isinstance check against a
+// Go-host type must not do (e.g. rich's isinstance(cyclic_list, _CONTAINERS)
+// where _CONTAINERS includes the Go-hosted array.array). Walks the CVM
+// type's MRO: native CVM types map via goTypeForCvmType, Go-proxy type
+// values via their handle. Returns nil when no MRO entry maps; callers
+// then fall back to full conversion.
+func (v *VM) goTypeOfCvmValue(cv C.CvmValue) *val.PyType {
+	if int(C.cvm_val_kind_go(cv)) == int(C.CVM_OBJ_GO_PROXY) &&
+		(C.cvm_go_proxy_flags(cv)&C.CVM_PROXY_FLAG_VAL) != 0 {
+		hid := uint64(C.cvm_go_proxy_handle_id(cv))
+		if pv, _, _, ok := v.lookupGoValHandle(hid); ok && pv.Kind() == val.KindType {
+			return pv.AsType()
+		}
+		return nil
+	}
+	tp := C.cvm_val_type(v.cvm, cv)
+	if tp == nil {
+		return nil
+	}
+	if tp.mro == nil {
+		return goTypeForCvmType(v.cvm, C.cvm_from_obj(unsafe.Pointer(tp)))
+	}
+	mroV := C.cvm_from_obj(unsafe.Pointer(tp.mro))
+	n := uint32(C.cvm_tuple_len(mroV))
+	for i := range n {
+		e := C.cvm_tuple_item(mroV, C.uint32_t(i))
+		k := int(C.cvm_val_kind_go(e))
+		if k == int(C.CVM_OBJ_TYPE) {
+			if gt := goTypeForCvmType(v.cvm, e); gt != nil {
+				// The object mapping is only valid when object is the
+				// actual type; for an unmapped subclass (e.g. UnionType)
+				// falling through to ObjectType would give wrong
+				// isinstance answers against Go-host types. Keep
+				// walking; if nothing else maps, caller converts.
+				if i > 0 && gt == val.ObjectType {
+					continue
+				}
+				return gt
+			}
+			continue
+		}
+		if k == int(C.CVM_OBJ_GO_PROXY) &&
+			(C.cvm_go_proxy_flags(e)&C.CVM_PROXY_FLAG_VAL) != 0 {
+			hid := uint64(C.cvm_go_proxy_handle_id(e))
+			if pv, _, _, ok := v.lookupGoValHandle(hid); ok && pv.Kind() == val.KindType {
+				return pv.AsType()
+			}
+		}
+	}
+	return nil
+}
+
 //export cvmInvokeGoProxyOp
 func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 	subOp C.uint8_t, arg1 C.CvmValue, arg2 C.CvmValue,
@@ -1960,8 +2028,14 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		if subOp == 0 {
 			// pv is the class (cls), arg1 is obj
 			if pv.Kind() == val.KindType {
-				obj := v.cvmValToGoVal(arg1, nil)
-				matched = val.IsInstance(obj, pv.AsType())
+				// Type-only resolution first: converting obj's contents
+				// recurses forever on cyclic containers.
+				if gt := v.goTypeOfCvmValue(arg1); gt != nil {
+					matched = val.IsSubclass(gt, pv.AsType())
+				} else {
+					obj := v.cvmValToGoVal(arg1, nil)
+					matched = val.IsInstance(obj, pv.AsType())
+				}
 			} else {
 				setCvmException(v.cvm, "TypeError", "isinstance() arg 2 must be a type or tuple of types")
 				return -1

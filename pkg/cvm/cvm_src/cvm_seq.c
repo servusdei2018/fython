@@ -625,6 +625,14 @@ static CvmValue tuple_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     return CVM_TRUE;
 }
 
+static CvmValue tuple_m_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 1) return CVM_NOT_IMPL;
+    CvmTuple *t = unwrap_tuple_val(args[0]);
+    if (t == NULL) return CVM_NOT_IMPL;
+    return cvm_from_smi((int64_t)(int32_t)cvm_tuple_hash_vm(vm, t));
+}
+
 static CvmValue tuple_m_ne(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     CvmValue r = tuple_m_eq(vm, args, argc, kwargs);
     if (r == CVM_NOT_IMPL || r == CVM_UNBOUND) return r;
@@ -2692,6 +2700,7 @@ void cvm_seq_register_methods(CvmVM *vm) {
     reg_type_method(vm, vm->type_tuple, "__mul__", tuple_m_mul);
     reg_type_method(vm, vm->type_tuple, "__rmul__", tuple_m_mul);
     reg_type_method(vm, vm->type_tuple, "__eq__", tuple_m_eq);
+    reg_type_method(vm, vm->type_tuple, "__hash__", tuple_m_hash);
     reg_type_method(vm, vm->type_tuple, "__ne__", tuple_m_ne);
     reg_type_method(vm, vm->type_tuple, "__lt__", tuple_m_lt);
     reg_type_method(vm, vm->type_tuple, "__le__", tuple_m_le);

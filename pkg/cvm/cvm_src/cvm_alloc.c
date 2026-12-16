@@ -228,6 +228,7 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_BYTESIO:      return gc_pad + sizeof(CvmBytesIO);
     case CVM_OBJ_EXC:          return gc_pad + sizeof(CvmException);
     case CVM_OBJ_TRACEBACK:    return gc_pad + sizeof(CvmTraceback);
+    case CVM_OBJ_FRAME:        return gc_pad + sizeof(CvmFrameObj);
     default:                   return gc_pad + sizeof(CvmObjHeader);
     }
 }
@@ -664,9 +665,12 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     case CVM_OBJ_SHAPE:
         cvm_shape_dealloc(vm, (CvmShape *)h);
         break;
-    case CVM_OBJ_BUILTIN_FN:
-        cvm_decref(vm, ((CvmBuiltinFn *)h)->name);
+    case CVM_OBJ_BUILTIN_FN: {
+        CvmBuiltinFn *bf = (CvmBuiltinFn *)h;
+        cvm_decref(vm, bf->name);
+        if (bf->module != CVM_UNBOUND) cvm_decref(vm, bf->module);
         break;
+    }
     case CVM_OBJ_METHOD_DESCR:
         cvm_decref(vm, ((CvmMethodDescr *)h)->name);
         break;
@@ -787,6 +791,16 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_decref(vm, tb->tb_funcname);
         cvm_decref(vm, tb->tb_filename);
         cvm_decref(vm, tb->code);
+        if (tb->tb_globals != CVM_UNBOUND) cvm_decref(vm, tb->tb_globals);
+        if (tb->tb_locals != CVM_UNBOUND) cvm_decref(vm, tb->tb_locals);
+        break;
+    }
+    case CVM_OBJ_FRAME: {
+        CvmFrameObj *fr = (CvmFrameObj *)h;
+        if (fr->code != CVM_UNBOUND) cvm_decref(vm, fr->code);
+        if (fr->globals != CVM_UNBOUND) cvm_decref(vm, fr->globals);
+        if (fr->locals != CVM_UNBOUND) cvm_decref(vm, fr->locals);
+        if (fr->back != CVM_UNBOUND) cvm_decref(vm, fr->back);
         break;
     }
     case CVM_OBJ_TYPE:
@@ -1547,6 +1561,11 @@ void cvm_immortals_release_refs(CvmVM *vm) {
             CvmValue nm = bf->name;
             bf->name = CVM_NONE;
             cvm_decref(vm, nm);
+            if (bf->module != CVM_UNBOUND) {
+                CvmValue mv = bf->module;
+                bf->module = CVM_UNBOUND;
+                cvm_decref(vm, mv);
+            }
             break;
         }
         case CVM_OBJ_METHOD_DESCR: {
