@@ -481,29 +481,102 @@ static CvmValue json_parse_number(JScan *js) {
         }
     }
     uint32_t nlen = i - start_b;
-    CvmValue slice = cvm_string_new(vm, s + start_b, nlen);
-    js->cp_pos += (uint32_t)((i - start_b) / 1); /* ASCII number: cp == bytes */
+    js->cp_pos += nlen; /* ASCII number: cp == bytes */
     js->byte_pos = i;
     CvmValue hook = is_float ? js->sc->parse_float : js->sc->parse_int;
     if (hook != CVM_UNBOUND && hook != CVM_NONE) {
+        CvmValue slice = cvm_string_new(vm, s + start_b, nlen);
         CvmValue args[1] = { slice };
         CvmValue r = cvm_call_value(vm, hook, args, 1, NULL);
         cvm_decref(vm, slice);
         return r;
     }
-    if (is_float) {
-        char *tmp = (char *)malloc(nlen + 1);
-        if (!tmp) abort();
+    /* No parse hook: decode the already-validated span in place. */
+    {
+        const char *p = s + start_b;
+        const char *end = p + nlen;
+        bool neg = false;
+        if (p < end && *p == '-') { neg = true; p++; }
+        uint64_t mant = 0;
+        uint32_t sig_digits = 0;
+        bool seen_nonzero = false;
+        bool too_many = false;
+        int32_t frac_digits = 0;
+        bool in_frac = false;
+        int32_t exp_val = 0;
+        bool exp_neg = false;
+        bool in_exp = false;
+        for (; p < end; p++) {
+            char ch = *p;
+            if (ch >= '0' && ch <= '9') {
+                uint32_t dgt = (uint32_t)(ch - '0');
+                if (in_exp) {
+                    if (exp_val < 100000) exp_val = exp_val * 10 + (int32_t)dgt;
+                } else {
+                    if (in_frac) frac_digits++;
+                    if (dgt != 0 || seen_nonzero) {
+                        seen_nonzero = true;
+                        sig_digits++;
+                        if (sig_digits > 15U) too_many = true;
+                        else mant = mant * 10U + dgt;
+                    }
+                }
+            } else if (ch == '.') {
+                in_frac = true;
+            } else { /* e/E */
+                in_exp = true;
+                if (p + 1 < end && (p[1] == '+' || p[1] == '-')) {
+                    exp_neg = (p[1] == '-');
+                    p++;
+                }
+            }
+        }
+        if (!is_float) {
+            /* Small-int fast path with overflow check (span is digits only
+             * apart from the sign; sig_digits counted without leading
+             * zeros, so recover magnitude via a bounded re-accumulation
+             * when significant digits could still overflow uint64). */
+            if (sig_digits <= 18U && !too_many) {
+                uint64_t mag = mant;
+                if (!neg && mag <= (uint64_t)INT64_MAX) {
+                    return cvm_int_from_i64(vm, (int64_t)mag);
+                }
+                if (neg && mag <= (uint64_t)INT64_MAX + 1U) {
+                    int64_t v = (mag == (uint64_t)INT64_MAX + 1U) ? INT64_MIN : -(int64_t)mag;
+                    return cvm_int_from_i64(vm, v);
+                }
+            }
+            return cvm_bigint_from_str(vm, s + start_b, nlen, 10);
+        }
+        /* Float fast path: at most 15 significant digits (mantissa exact
+         * in double) and decimal exponent in [-22, 22] (power of ten
+         * exact in double), so the single multiply/divide below is the
+         * correctly rounded value of the decimal span. Everything else
+         * falls back to strtod. */
+        int32_t e10 = (exp_neg ? -exp_val : exp_val) - frac_digits;
+        if (!too_many && sig_digits <= 15U && e10 >= -22 && e10 <= 22) {
+            static const double kPow10[23] = {
+                1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+            };
+            double d = (double)mant;
+            if (e10 > 0) d *= kPow10[e10];
+            else if (e10 < 0) d /= kPow10[-e10];
+            if (neg) d = -d;
+            return cvm_float_new(vm, d);
+        }
+        char stack_tmp[64];
+        char *tmp = stack_tmp;
+        if (nlen + 1 > sizeof(stack_tmp)) {
+            tmp = (char *)malloc(nlen + 1);
+            if (!tmp) abort();
+        }
         memcpy(tmp, s + start_b, nlen);
         tmp[nlen] = '\0';
         double d = strtod(tmp, NULL);
-        free(tmp);
-        cvm_decref(vm, slice);
+        if (tmp != stack_tmp) free(tmp);
         return cvm_float_new(vm, d);
     }
-    CvmValue r = cvm_bigint_from_str(vm, s + start_b, nlen, 10);
-    cvm_decref(vm, slice);
-    return r;
 }
 
 static CvmValue json_parse_object(JScan *js) {
@@ -729,17 +802,8 @@ static CvmValue json_parse_value(JScan *js) {
 
 /* ---------------- module-level string codecs ---------------- */
 
-static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, bool ascii_only) {
-    (void)argc;
-    char tmp[8];
-    const char *p = NULL;
-    uint32_t len = 0;
-    if (argc < 1 || !cvm_str_view(args[0], tmp, &p, &len)) {
-        cvm_set_exception(vm, "TypeError", "expected a string");
-        return CVM_UNBOUND;
-    }
-    JBuf b;
-    jb_init(&b);
+/* Emit a JSON string literal (with quotes and escapes) into b. */
+static void jb_put_json_string(JBuf *b, const char *p, uint32_t len, bool ascii_only) {
     /* Clean-ASCII fast path: when no byte needs escaping, emit the
      * whole string with one bulk copy instead of per-codepoint
      * decode/append steps. Bytes >= 0x80 (and 0x7F under ascii_only)
@@ -775,48 +839,60 @@ static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uin
             }
         }
         if (clean) {
-            jb_putc(&b, '"');
-            jb_putn(&b, p, len);
-            jb_putc(&b, '"');
-            CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
-            jb_dispose(&b);
-            return res;
+            jb_putc(b, '"');
+            jb_putn(b, p, len);
+            jb_putc(b, '"');
+            return;
         }
     }
-    jb_putc(&b, '"');
+    jb_putc(b, '"');
     uint32_t i = 0;
     while (i < len) {
         uint32_t adv = 0;
         uint32_t cp = utf8_decode(p + i, len - i, &adv);
         switch (cp) {
-        case '"': jb_puts(&b, "\\\""); break;
-        case '\\': jb_puts(&b, "\\\\"); break;
-        case '\n': jb_puts(&b, "\\n"); break;
-        case '\r': jb_puts(&b, "\\r"); break;
-        case '\t': jb_puts(&b, "\\t"); break;
-        case '\b': jb_puts(&b, "\\b"); break;
-        case '\f': jb_puts(&b, "\\f"); break;
+        case '"': jb_puts(b, "\\\""); break;
+        case '\\': jb_puts(b, "\\\\"); break;
+        case '\n': jb_puts(b, "\\n"); break;
+        case '\r': jb_puts(b, "\\r"); break;
+        case '\t': jb_puts(b, "\\t"); break;
+        case '\b': jb_puts(b, "\\b"); break;
+        case '\f': jb_puts(b, "\\f"); break;
         default:
             if (cp < 0x20 || (ascii_only && (cp < 0x20 || cp == 0x7F || cp >= 0x80))) {
                 if (cp < 0x10000) {
                     char esc[8];
                     snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)cp);
-                    jb_puts(&b, esc);
+                    jb_puts(b, esc);
                 } else {
                     char esc[16];
                     uint32_t v = cp - 0x10000;
                     snprintf(esc, sizeof(esc), "\\u%04x\\u%04x",
                              (unsigned)(0xD800 + (v >> 10)), (unsigned)(0xDC00 + (v & 0x3FF)));
-                    jb_puts(&b, esc);
+                    jb_puts(b, esc);
                 }
             } else {
-                jb_putn(&b, p + i, adv);
+                jb_putn(b, p + i, adv);
             }
             break;
         }
         i += adv;
     }
-    jb_putc(&b, '"');
+    jb_putc(b, '"');
+}
+
+static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, bool ascii_only) {
+    (void)argc;
+    char tmp[8];
+    const char *p = NULL;
+    uint32_t len = 0;
+    if (argc < 1 || !cvm_str_view(args[0], tmp, &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "expected a string");
+        return CVM_UNBOUND;
+    }
+    JBuf b;
+    jb_init(&b);
+    jb_put_json_string(&b, p, len, ascii_only);
     CvmValue res = cvm_string_new(vm, b.data, (uint32_t)b.len);
     jb_dispose(&b);
     return res;
@@ -1385,6 +1461,186 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
     return false;
 }
 
+/* ---- flat-container fast encoder (exact types only) ---- */
+
+static bool enc_exact_str_view(CvmValue v, char tmp[8], const char **p_out, uint32_t *len_out) {
+    if (cvm_is_sstr(v)) return cvm_str_view(v, tmp, p_out, len_out);
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_STRING) {
+        return cvm_str_view(v, tmp, p_out, len_out);
+    }
+    return false;
+}
+
+static bool enc_flat_encode(EncCtx *c, JBuf *b, CvmValue v, int level, bool ascii_only) {
+    CvmVM *vm = c->vm;
+    (void)level;
+    if (c->depth > 1000) {
+        cvm_set_exception(vm, "RecursionError", "maximum recursion depth exceeded while encoding JSON");
+        return false;
+    }
+    if (v == CVM_NONE) { jb_puts(b, "null"); return true; }
+    if (v == CVM_TRUE) { jb_puts(b, "true"); return true; }
+    if (v == CVM_FALSE) { jb_puts(b, "false"); return true; }
+    {
+        char tmp[8];
+        const char *p = NULL;
+        uint32_t len = 0;
+        if (enc_exact_str_view(v, tmp, &p, &len)) {
+            jb_put_json_string(b, p, len, ascii_only);
+            return true;
+        }
+    }
+    if (cvm_is_smi(v)) {
+        int64_t n = cvm_as_smi(v);
+        char buf[24];
+        uint32_t pos = (uint32_t)sizeof(buf);
+        uint64_t mag = (n < 0) ? (uint64_t)(-(n + 1)) + 1U : (uint64_t)n;
+        do {
+            buf[--pos] = (char)('0' + (mag % 10U));
+            mag /= 10U;
+        } while (mag != 0);
+        if (n < 0) buf[--pos] = '-';
+        jb_putn(b, buf + pos, (uint32_t)sizeof(buf) - pos);
+        return true;
+    }
+    if (cvm_is_obj(v)) {
+        uint8_t k = cvm_as_obj(v)->kind;
+        if (k == CVM_OBJ_FLOAT) {
+            double d = ((const CvmFloat *)cvm_as_obj(v))->val;
+            if (isnan(d) || isinf(d)) {
+                if (!c->enc->allow_nan) return enc_encode(c, b, v, level);
+                jb_puts(b, isnan(d) ? "NaN" : (d > 0 ? "Infinity" : "-Infinity"));
+                return true;
+            }
+            CvmValue r = cvm_val_to_repr(vm, v);
+            if (r == CVM_UNBOUND) return false;
+            char tmp[8];
+            const char *p = NULL;
+            uint32_t len = 0;
+            if (cvm_str_view(r, tmp, &p, &len)) jb_putn(b, p, len);
+            cvm_decref(vm, r);
+            return true;
+        }
+        if (k == CVM_OBJ_LIST || k == CVM_OBJ_TUPLE) {
+            const CvmValue *items;
+            uint32_t n;
+            if (k == CVM_OBJ_LIST) {
+                CvmList *lst = (CvmList *)cvm_as_obj(v);
+                items = lst->items;
+                n = lst->len;
+            } else {
+                CvmTuple *t = (CvmTuple *)cvm_as_obj(v);
+                items = t->items;
+                n = t->len;
+            }
+            if (n == 0) { jb_puts(b, "[]"); return true; }
+            void *ptr = (void *)cvm_as_obj(v);
+            if (c->enc->check_circular && enc_active_contains(c, ptr)) {
+                cvm_set_exception(vm, "ValueError", "Circular reference detected");
+                return false;
+            }
+            cvm_incref(v);
+            c->depth++;
+            enc_active_push(c, ptr);
+            jb_putc(b, '[');
+            bool ok = true;
+            for (uint32_t i = 0; i < n; i++) {
+                if (i > 0) {
+                    char stmp[8];
+                    const char *sp = NULL;
+                    uint32_t sl = 0;
+                    if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                }
+                cvm_incref(items[i]);
+                ok = enc_flat_encode(c, b, items[i], level + 1, ascii_only);
+                cvm_decref(vm, items[i]);
+                if (!ok) break;
+            }
+            if (ok) jb_putc(b, ']');
+            c->active_len--;
+            c->depth--;
+            cvm_decref(vm, v);
+            return ok;
+        }
+        if (k == CVM_OBJ_DICT) {
+            CvmDict *d = (CvmDict *)cvm_as_obj(v);
+            uint32_t n = cvm_dict_nentries(d);
+            if (n == 0) { jb_puts(b, "{}"); return true; }
+            if (n > 16U) return enc_encode(c, b, v, level);
+            void *ptr = (void *)cvm_as_obj(v);
+            if (c->enc->check_circular && enc_active_contains(c, ptr)) {
+                cvm_set_exception(vm, "ValueError", "Circular reference detected");
+                return false;
+            }
+            /* Snapshot pairs (bounded stack buffer) after an exact-str key
+             * pre-scan; any inexact key sends the whole dict generic. */
+            CvmValue snap_k[16];
+            CvmValue snap_v[16];
+            uint32_t m = 0;
+            bool exact_keys = true;
+            for (uint32_t idx = 0; idx < n; idx++) {
+                CvmValue kk = CVM_UNBOUND, vv = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(d, idx, &kk, &vv)) continue;
+                char tmp[8];
+                const char *p = NULL;
+                uint32_t len = 0;
+                if (!enc_exact_str_view(kk, tmp, &p, &len)) { exact_keys = false; break; }
+                cvm_incref(kk);
+                cvm_incref(vv);
+                snap_k[m] = kk;
+                snap_v[m] = vv;
+                m++;
+            }
+            if (!exact_keys) {
+                for (uint32_t i = 0; i < m; i++) {
+                    cvm_decref(vm, snap_k[i]);
+                    cvm_decref(vm, snap_v[i]);
+                }
+                return enc_encode(c, b, v, level);
+            }
+            if (m == 0) { jb_puts(b, "{}"); return true; }
+            cvm_incref(v);
+            c->depth++;
+            enc_active_push(c, ptr);
+            jb_putc(b, '{');
+            bool ok = true;
+            for (uint32_t i = 0; i < m; i++) {
+                if (i > 0) {
+                    char stmp[8];
+                    const char *sp = NULL;
+                    uint32_t sl = 0;
+                    if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                }
+                {
+                    char tmp[8];
+                    const char *p = NULL;
+                    uint32_t len = 0;
+                    enc_exact_str_view(snap_k[i], tmp, &p, &len);
+                    jb_put_json_string(b, p, len, ascii_only);
+                }
+                {
+                    char stmp[8];
+                    const char *sp = NULL;
+                    uint32_t sl = 0;
+                    if (cvm_str_view(c->enc->key_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                }
+                ok = enc_flat_encode(c, b, snap_v[i], level + 1, ascii_only);
+                if (!ok) break;
+            }
+            if (ok) jb_putc(b, '}');
+            c->active_len--;
+            c->depth--;
+            cvm_decref(vm, v);
+            for (uint32_t i = 0; i < m; i++) {
+                cvm_decref(vm, snap_k[i]);
+                cvm_decref(vm, snap_v[i]);
+            }
+            return ok;
+        }
+    }
+    return enc_encode(c, b, v, level);
+}
+
 CvmValue cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *args, uint32_t argc) {
     if (argc < 1) {
         cvm_set_exception(vm, "TypeError", "encoder() takes exactly one argument");
@@ -1399,7 +1655,21 @@ CvmValue cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *a
     ctx.depth = 0;
     JBuf b;
     jb_init(&b);
-    bool ok = enc_encode(&ctx, &b, args[0], 0);
+    bool flat_ok = false;
+    bool flat_ascii = false;
+    if (!enc->skipkeys && !enc->sort_keys && enc->indent == CVM_NONE &&
+        cvm_is_obj(enc->encoder_fn) &&
+        cvm_as_obj(enc->encoder_fn)->kind == CVM_OBJ_BUILTIN_FN) {
+        CvmNativeFn efn = ((CvmBuiltinFn *)cvm_as_obj(enc->encoder_fn))->fn;
+        if (efn == json_fn_encode_basestring) {
+            flat_ok = true;
+        } else if (efn == json_fn_encode_basestring_ascii) {
+            flat_ok = true;
+            flat_ascii = true;
+        }
+    }
+    bool ok = flat_ok ? enc_flat_encode(&ctx, &b, args[0], 0, flat_ascii)
+                      : enc_encode(&ctx, &b, args[0], 0);
     free(ctx.active);
     if (!ok) {
         jb_dispose(&b);

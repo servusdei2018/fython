@@ -2337,3 +2337,67 @@ with zipfile.ZipFile(p2) as z:
     print("raw zipread:", z.read("t.txt").decode())
 `)
 }
+
+// TestStep28JsonFastPaths covers the flat JSON encoder (exact-type fast
+// path with generic fallback for subclasses, non-string keys, custom
+// default, sort_keys and indent) and the in-place number decoder
+// (small-int and short-decimal fast paths, strtod fallback).
+func TestStep28JsonFastPaths(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import json
+print(json.dumps({"a": 1, "b": [1, 2.5, True, None, "x"]}))
+print(json.dumps({"x": {"y": {"z": [True, False]}}}))
+print(json.dumps({1: "a", 2.5: "b", True: "c", None: "d"}))
+print(json.dumps((1, (2, 3), "t")))
+print(json.dumps({"k": "h\xe9llo\x01\x7f"}, ensure_ascii=True))
+print(json.dumps({"k": "h\xe9llo\x01\x7f"}, ensure_ascii=False))
+print(json.dumps([0.1, 1e22, -0.0, 3.14]))
+try:
+    json.dumps(float("nan"), allow_nan=False)
+except ValueError as e:
+    print("nan-denied:", type(e).__name__)
+try:
+    json.dumps([float("inf")], allow_nan=False)
+except ValueError as e:
+    print("inf-denied:", type(e).__name__)
+print(json.dumps([float("nan"), float("inf"), float("-inf")], allow_nan=True))
+c = []
+c.append(c)
+try:
+    json.dumps(c)
+except ValueError as e:
+    print("circular:", type(e).__name__)
+print(json.dumps({"b": 1, "a": 2}, sort_keys=True))
+print(json.dumps({"a": [1, 2]}, indent=2))
+big = {}
+for i in range(40):
+    big["k%d" % i] = i
+print(json.dumps(big))
+class S(str):
+    pass
+class I(int):
+    pass
+print(json.dumps({"a": S("sub"), "b": I(7)}))
+print(json.dumps({S("k"): I(3)}))
+class Obj:
+    pass
+try:
+    json.dumps(Obj())
+except TypeError as e:
+    print("obj:", type(e).__name__)
+print(json.dumps({"o": Obj()}, default=lambda o: {"custom": 1}))
+print(json.dumps({"n": 10**30, "m": -(10**25)}))
+import struct
+for s in ["0", "-0", "42", "13.99", "0.0", "-0.0", "1e3", "0.1", "2.675",
+          "1e22", "1e23", "1e-22", "5e-324", "1e-310", "0e999", "1e999",
+          "12345678901234567890", "9223372036854775807", "9223372036854775808",
+          "0.12345678901234567890123456789", "100.0", "3.141592653589793"]:
+    v = json.loads(s)
+    if isinstance(v, float):
+        print(s, "float", struct.pack("<d", v).hex())
+    else:
+        print(s, "int", v)
+print(json.dumps(json.loads('{"a": [1, 2.5, null, true, "x"]}', parse_int=str), sort_keys=True))
+print(json.dumps(json.loads('[1.5, 2]', parse_float=lambda x: ("F", x))))
+`)
+}
