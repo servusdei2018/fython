@@ -1172,15 +1172,15 @@ static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int3
     int is_ascii = 1, is_bytes = 0;
     if (!sre_subject_view(subject, tmp, &bytes, &nbytes, &is_ascii, &is_bytes)) {
         cvm_set_exception(vm, "TypeError", "expected string or bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     if (pat->is_bytes && !is_bytes) {
         cvm_set_exception(vm, "TypeError", "cannot use a bytes pattern on a string-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     if (!pat->is_bytes && is_bytes) {
         cvm_set_exception(vm, "TypeError", "cannot use a string pattern on a bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     SreText text;
     sre_text_init(&text, bytes, nbytes, is_ascii, is_bytes);
@@ -1461,7 +1461,7 @@ CvmValue cvm_sre_match_getattr(CvmVM *vm, CvmSreMatch *m, CvmValue name) {
 static CvmValue sre_pat_match_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, int mode) {
     if (argc < 2) {
         cvm_set_exception(vm, "TypeError", "expected string or bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     int32_t pos = 0, endpos = -1;
     if (!sre_parse_pos_args(vm, args, argc, 2, &pos, &endpos)) return CVM_UNBOUND;
@@ -1895,15 +1895,15 @@ static CvmValue sre_sub_common(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     int is_ascii = 1, is_bytes = 0;
     if (!sre_subject_view(subject, tmp, &bytes, &nbytes, &is_ascii, &is_bytes)) {
         cvm_set_exception(vm, "TypeError", "expected string or bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     if (pat->is_bytes && !is_bytes) {
         cvm_set_exception(vm, "TypeError", "cannot use a bytes pattern on a string-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     if (!pat->is_bytes && is_bytes) {
         cvm_set_exception(vm, "TypeError", "cannot use a string pattern on a bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     SreSubCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2045,15 +2045,15 @@ static CvmValue sre_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     int is_ascii = 1, is_bytes = 0;
     if (!sre_subject_view(args[1], tmp, &bytes, &nbytes, &is_ascii, &is_bytes)) {
         cvm_set_exception(vm, "TypeError", "expected string or bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     if (pat->is_bytes && !is_bytes) {
         cvm_set_exception(vm, "TypeError", "cannot use a bytes pattern on a string-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     if (!pat->is_bytes && is_bytes) {
         cvm_set_exception(vm, "TypeError", "cannot use a string pattern on a bytes-like object");
-        return CVM_NONE;
+        return CVM_UNBOUND;
     }
     int32_t total_cps;
     if (is_ascii || is_bytes) {

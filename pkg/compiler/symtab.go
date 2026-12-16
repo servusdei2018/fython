@@ -83,6 +83,11 @@ type Scope struct {
 	// flow and is tracked through __conditional_annotations__.
 	AnnHasCond bool
 
+	// ManglePrefix is the private-name-mangling prefix for class scopes:
+	// "_" + class name with leading underscores stripped, or "" when the
+	// stripped name is empty (all-underscore class name: no mangling).
+	ManglePrefix string
+
 	ParamNames []string
 	CellVars   []string
 	FreeVars   []string
@@ -149,6 +154,11 @@ func NewScope(kind ScopeKind, name string, parent *Scope) *Scope {
 		ExplicitNL: make(map[string]bool),
 		Used:       make(map[string]bool),
 	}
+	if kind == ScopeClass {
+		if stripped := strings.TrimLeft(name, "_"); stripped != "" {
+			s.ManglePrefix = "_" + stripped
+		}
+	}
 	if parent != nil {
 		parent.Children = append(parent.Children, s)
 		if parent.FutureAnnotations {
@@ -156,6 +166,37 @@ func NewScope(kind ScopeKind, name string, parent *Scope) *Scope {
 		}
 	}
 	return s
+}
+
+// mangleNameInScope applies CPython private-name mangling to name as written
+// in scope s: identifiers of the form __spam (not ending in __) textually
+// occurring inside a class definition become _ClassName__spam, using the
+// innermost enclosing class. All-underscore class names disable mangling.
+func mangleNameInScope(s *Scope, name string) string {
+	if len(name) < 3 || name[0] != '_' || name[1] != '_' || strings.HasSuffix(name, "__") {
+		return name
+	}
+	for p := s; p != nil; p = p.Parent {
+		if p.Kind == ScopeClass {
+			if p.ManglePrefix == "" {
+				return name
+			}
+			return p.ManglePrefix + name
+		}
+	}
+	return name
+}
+
+// mangleParamName mangles a parameter entry that may carry a */** prefix.
+func mangleParamName(s *Scope, p string) string {
+	prefix := ""
+	name := p
+	if strings.HasPrefix(p, "**") {
+		prefix, name = "**", p[2:]
+	} else if strings.HasPrefix(p, "*") {
+		prefix, name = "*", p[1:]
+	}
+	return prefix + mangleNameInScope(s, name)
 }
 
 // hasFutureAnnotations reports PEP 563 mode by walking to the module root.
@@ -192,6 +233,7 @@ func (st *SymbolTable) recordBind(s *Scope, name string, condDepth int) {
 	if s == nil || name == "" {
 		return
 	}
+	name = mangleNameInScope(s, name)
 	s.Bound[name] = true
 	if s.BindCount == nil {
 		s.BindCount = make(map[string]int)
@@ -310,14 +352,16 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 
 		// Type parameters
 		for _, tp := range st.arena.GetTypeParamSlice(fnDef.TypeParams) {
-			fnScope.Bound[tp.Name] = true
+			fnScope.Bound[mangleNameInScope(fnScope, tp.Name)] = true
 			if tp.Bound != ExprNone {
 				_ = st.visitExpr(tp.Bound)
 			}
 		}
 
 		params := st.arena.GetIdentSlice(fnDef.ParamNames)
-		fnScope.ParamNames = append(fnScope.ParamNames, params...)
+		for _, p := range params {
+			fnScope.ParamNames = append(fnScope.ParamNames, mangleParamName(fnScope, p))
+		}
 		for _, p := range params {
 			clean := p
 			if strings.HasPrefix(p, "**") {
@@ -326,9 +370,9 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 				clean = p[1:]
 			}
 			if clean != "" {
-				fnScope.Bound[clean] = true
+				fnScope.Bound[mangleNameInScope(fnScope, clean)] = true
 			}
-			fnScope.Bound[p] = true
+			fnScope.Bound[mangleParamName(fnScope, p)] = true
 		}
 
 		saved, savedCond, savedLoop := st.cur, st.condDepth, st.loopDepth
@@ -369,7 +413,7 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 
 		// Type parameters
 		for _, tp := range st.arena.GetTypeParamSlice(clsDef.TypeParams) {
-			clsScope.Bound[tp.Name] = true
+			clsScope.Bound[mangleNameInScope(clsScope, tp.Name)] = true
 			if tp.Bound != ExprNone {
 				_ = st.visitExpr(tp.Bound)
 			}
@@ -388,14 +432,14 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 		slice := st.arena.IdentSlices[stmt.Extra]
 		names := st.arena.Idents[slice.Start : slice.Start+slice.Count]
 		for _, name := range names {
-			st.cur.ExplicitG[name] = true
+			st.cur.ExplicitG[mangleNameInScope(st.cur, name)] = true
 		}
 
 	case StmtKindNonlocal:
 		slice := st.arena.IdentSlices[stmt.Extra]
 		names := st.arena.Idents[slice.Start : slice.Start+slice.Count]
 		for _, name := range names {
-			st.cur.ExplicitNL[name] = true
+			st.cur.ExplicitNL[mangleNameInScope(st.cur, name)] = true
 		}
 
 	case StmtKindAssign:
@@ -623,7 +667,7 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 		alias := &st.arena.TypeAliases[stmt.Extra]
 		st.recordBind(st.cur, alias.Name, st.condDepth)
 		for _, tp := range st.arena.GetTypeParamSlice(alias.TypeParams) {
-			st.cur.Bound[tp.Name] = true
+			st.cur.Bound[mangleNameInScope(st.cur, tp.Name)] = true
 			if tp.Bound != ExprNone {
 				_ = st.visitExpr(tp.Bound)
 			}
@@ -670,7 +714,7 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 				}
 				entry := &AnnEntry{
 					Stmt: stmtID,
-					Name: string(st.src[targetExpr.Start:targetExpr.End]),
+					Name: mangleNameInScope(st.cur, string(st.src[targetExpr.Start:targetExpr.End])),
 					Expr: annExprID,
 					Idx:  len(owner.AnnEntries),
 					Cond: st.condDepth > 0,
@@ -776,7 +820,7 @@ func (st *SymbolTable) visitDelete(exprID ExprID) {
 	}
 	switch expr.Kind {
 	case ExprKindName:
-		name := string(st.src[expr.Start:expr.End])
+		name := mangleNameInScope(st.cur, string(st.src[expr.Start:expr.End]))
 		st.cur.Bound[name] = true
 		if st.cur.Deleted == nil {
 			st.cur.Deleted = make(map[string]bool)
@@ -828,7 +872,7 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 	switch expr.Kind {
 	case ExprKindName:
 		name := string(st.src[expr.Start:expr.End])
-		st.cur.Used[name] = true
+		st.cur.Used[mangleNameInScope(st.cur, name)] = true
 		if name == "exec" || name == "eval" || name == "locals" {
 			st.cur.HasDynamicHazard = true
 		}
@@ -1000,7 +1044,9 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 		lambdaScope.ChildDefOrder = st.stmtSeq
 		st.Scopes = append(st.Scopes, lambdaScope)
 		params := st.arena.GetIdentSlice(fnDef.ParamNames)
-		lambdaScope.ParamNames = append(lambdaScope.ParamNames, params...)
+		for _, p := range params {
+			lambdaScope.ParamNames = append(lambdaScope.ParamNames, mangleParamName(lambdaScope, p))
+		}
 		for _, p := range params {
 			clean := p
 			if strings.HasPrefix(p, "**") {
@@ -1009,9 +1055,9 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 				clean = p[1:]
 			}
 			if clean != "" {
-				lambdaScope.Bound[clean] = true
+				lambdaScope.Bound[mangleNameInScope(lambdaScope, clean)] = true
 			}
-			lambdaScope.Bound[p] = true
+			lambdaScope.Bound[mangleParamName(lambdaScope, p)] = true
 		}
 		saved, savedCond, savedLoop := st.cur, st.condDepth, st.loopDepth
 		st.cur, st.condDepth, st.loopDepth = lambdaScope, 0, 0

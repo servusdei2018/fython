@@ -387,6 +387,9 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
             uint32_t cp = 0;
             uint32_t adv = 0;
             bool have = true;
+            const char *bad_reason = NULL;
+            uint32_t bad_pos0 = 0;
+            uint32_t bad_pos1 = 0;
             switch (e) {
             case 'a': cp = 0x07; adv = 2; break;
             case 'b': cp = 0x08; adv = 2; break;
@@ -412,8 +415,28 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
                         val = (val << 4) | d;
                     }
                 }
-                if (ok) { cp = val; adv = 2U + ndig; }
-                else have = false;
+                if (ok) {
+                    cp = val; adv = 2U + ndig;
+                    if (val > 0x10FFFFU) {
+                        bad_reason = "illegal Unicode character";
+                        bad_pos0 = i;
+                        bad_pos1 = i + 1U + ndig;
+                    }
+                } else {
+                    have = false;
+                    uint32_t valid = 0;
+                    while (valid < ndig && i + 2U + valid < len) {
+                        uint8_t h = data[i + 2U + valid];
+                        bool hexd = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!hexd) break;
+                        valid++;
+                    }
+                    bad_reason = (e == 'x') ? "truncated \\xXX escape"
+                        : (e == 'u') ? "truncated \\uXXXX escape"
+                        : "truncated \\UXXXXXXXX escape";
+                    bad_pos0 = i;
+                    bad_pos1 = i + 1U + valid;
+                }
                 break;
             }
             default:
@@ -430,6 +453,19 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
                     have = false;
                 }
                 break;
+            }
+            if (bad_reason != NULL && (ekind == CVM_CODEC_STRICT || ekind == CVM_CODEC_UNKNOWN)) {
+                char msg[192];
+                snprintf(msg, sizeof(msg),
+                    "'unicodeescape' codec can't decode bytes in position %u-%u: %s",
+                    bad_pos0, bad_pos1, bad_reason);
+                free(buf);
+                if (ekind == CVM_CODEC_UNKNOWN) {
+                    cvm_set_exception(vm, "LookupError", "unknown error handler name");
+                } else {
+                    cvm_set_exception(vm, "UnicodeDecodeError", msg);
+                }
+                return CVM_UNBOUND;
             }
             if (!have) {
                 out_len += cvm_utf8_encode_cp(buf + out_len, (uint32_t)'\\');

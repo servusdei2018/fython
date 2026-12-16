@@ -1281,6 +1281,24 @@ int cvm_ast_try_parse_literal_eval(CvmVM *vm, const char *src, uint32_t len, Cvm
         .pos = 0,
         .depth = 0,
     };
+    /* CPython eval mode rejects an indented first token line with
+     * IndentationError (blank/comment-only lines are fine). Decline the
+     * fast path for indented-token input so the full parser raises. */
+    {
+        uint32_t q = 0;
+        while (q < p.len) {
+            uint32_t ls = q;
+            while (q < p.len && p.src[q] != '\n' && p.src[q] != '\r') q++;
+            uint32_t r = ls;
+            while (r < q && (p.src[r] == ' ' || p.src[r] == '\t' || p.src[r] == '\f')) r++;
+            if (r < q && p.src[r] != '#') {
+                if (r > ls) return 0;
+                break;
+            }
+            if (q < p.len && p.src[q] == '\r' && q + 1U < p.len && p.src[q + 1U] == '\n') q++;
+            if (q < p.len) q++;
+        }
+    }
     ast_skip_ws(&p);
     if (p.pos >= p.len) return 0;
 

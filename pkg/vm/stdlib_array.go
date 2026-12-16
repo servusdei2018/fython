@@ -479,7 +479,10 @@ func initArrayType() {
 		for off := 0; off+size <= len(a.data); off += size {
 			parts = append(parts, fmt.Sprintf("%v", arrayGetElement(a.data, off, a.typecode)))
 		}
-		return val.NewStringVal("array(" + string([]byte{a.typecode}) + ", [" + stringsJoin(parts, ", ") + "])")
+		if a.count() == 0 {
+			return val.NewStringVal("array('" + string([]byte{a.typecode}) + "')")
+		}
+		return val.NewStringVal("array('" + string([]byte{a.typecode}) + "', [" + stringsJoin(parts, ", ") + "])")
 	}))
 
 	arrayType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("array.__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -489,7 +492,10 @@ func initArrayType() {
 		for off := 0; off+size <= len(a.data); off += size {
 			parts = append(parts, fmt.Sprintf("%v", arrayGetElement(a.data, off, a.typecode)))
 		}
-		return val.NewStringVal("array(" + string([]byte{a.typecode}) + ", [" + stringsJoin(parts, ", ") + "])")
+		if a.count() == 0 {
+			return val.NewStringVal("array('" + string([]byte{a.typecode}) + "')")
+		}
+		return val.NewStringVal("array('" + string([]byte{a.typecode}) + "', [" + stringsJoin(parts, ", ") + "])")
 	}))
 
 	// The dunder slots are resolved from the type dictionary, so they have to

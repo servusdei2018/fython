@@ -2,6 +2,7 @@ package pyast
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"math/big"
 	"slices"
@@ -87,10 +88,32 @@ func hexAt(s []byte, i, n int) (int, bool) {
 }
 
 // decodeEscapes decodes backslash escapes of a str (isBytes=false) or bytes
-// literal body.
-func decodeEscapes(s []byte, isBytes bool) []byte {
+// literal body. The second result is a SyntaxError message for truncated
+// or illegal escapes (matching CPython's codec errors), or "" on success.
+func decodeEscapes(s []byte, isBytes bool) ([]byte, string) {
 	if !slices.Contains(s, '\\') {
-		return s
+		return s, ""
+	}
+	hexDigits := func(from, n int) int {
+		k := 0
+		for k < n && from+k < len(s) && hexVal(s[from+k]) >= 0 {
+			k++
+		}
+		return k
+	}
+	truncMsg := func(start int, e byte, n int) string {
+		if isBytes {
+			return fmt.Sprintf("(value error) invalid \\x escape at position %d", start)
+		}
+		end := start + 1 + hexDigits(start+2, n)
+		name := `\xXX`
+		switch e {
+		case 'u':
+			name = `\uXXXX`
+		case 'U':
+			name = `\UXXXXXXXX`
+		}
+		return fmt.Sprintf("(unicode error) 'unicodeescape' codec can't decode bytes in position %d-%d: truncated %s escape", start, end, name)
 	}
 	out := make([]byte, 0, len(s))
 	put := func(r int) {
@@ -148,7 +171,7 @@ func decodeEscapes(s []byte, isBytes bool) []byte {
 				i += 2
 				put(v)
 			} else {
-				out = append(out, '\\', 'x')
+				return nil, truncMsg(i-1, 'x', 2)
 			}
 		case 'u', 'U':
 			if isBytes {
@@ -160,9 +183,11 @@ func decodeEscapes(s []byte, isBytes bool) []byte {
 				n = 8
 			}
 			v, ok := hexAt(s, i+1, n)
-			if !ok || v > 0x10FFFF {
-				out = append(out, '\\', e)
-				break
+			if !ok {
+				return nil, truncMsg(i-1, e, n)
+			}
+			if v > 0x10FFFF {
+				return nil, fmt.Sprintf("(unicode error) 'unicodeescape' codec can't decode bytes in position %d-%d: illegal Unicode character", i-1, i-1+1+n)
 			}
 			i += n
 			if v >= 0xD800 && v < 0xDC00 && i+6 < len(s) && s[i+1] == '\\' && s[i+2] == 'u' {
@@ -191,7 +216,7 @@ func decodeEscapes(s []byte, isBytes bool) []byte {
 			out = append(out, '\\', e)
 		}
 	}
-	return out
+	return out, ""
 }
 
 // ---- string atoms ---------------------------------------------------------
@@ -271,7 +296,11 @@ func (p *Parser) parseStrings() *Node {
 			if h.raw {
 				out = append(out, body...)
 			} else {
-				out = append(out, decodeEscapes(body, true)...)
+				dec, emsg := decodeEscapes(body, true)
+				if emsg != "" {
+					p.failAt("SyntaxError", emsg, h.bodyStart)
+				}
+				out = append(out, dec...)
 			}
 		}
 		if out == nil {
@@ -287,7 +316,11 @@ func (p *Parser) parseStrings() *Node {
 			if h.raw {
 				sb.Write(body)
 			} else {
-				sb.Write(decodeEscapes(body, false))
+				dec, emsg := decodeEscapes(body, false)
+				if emsg != "" {
+					p.failAt("SyntaxError", emsg, h.bodyStart)
+				}
+				sb.Write(dec)
 			}
 		}
 		var kind any
@@ -307,7 +340,11 @@ func (p *Parser) parseStrings() *Node {
 		body := p.S.Src[h.bodyStart:h.bodyEnd]
 		text := string(body)
 		if !h.raw {
-			text = string(decodeEscapes(body, false))
+			dec, emsg := decodeEscapes(body, false)
+			if emsg != "" {
+				p.failAt("SyntaxError", emsg, h.bodyStart)
+			}
+			text = string(dec)
 		}
 		c := p.doneRange(New("Constant", text, nil), t.Start, t.End)
 		parts = append(parts, c)
@@ -360,7 +397,11 @@ func (p *Parser) fstringParts(pos, end int, raw, tmpl, inSpec bool) ([]*Node, in
 		}
 		text := string(lit)
 		if !raw {
-			text = string(decodeEscapes(lit, false))
+			dec, emsg := decodeEscapes(lit, false)
+			if emsg != "" {
+				p.failAt("SyntaxError", emsg, litStart)
+			}
+			text = string(dec)
 		}
 		parts = append(parts, p.doneRange(New("Constant", text, nil), litStart, litEnd))
 		lit = lit[:0]

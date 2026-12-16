@@ -261,6 +261,80 @@ func (e *Engine) createOSModule() val.Value {
 		return val.Int64Val(int64(fd))
 	}))
 
+	osMod.Dict.Set(val.InternString("fdopen"), val.NewBuiltinFuncVal("fdopen", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
+			if v, ok := kwArg(args, kwnames, "fd"); ok {
+				pa = []val.Value{v}
+			} else {
+				ctx.Raise(val.NewException(val.TypeErrorType, "fdopen() missing required argument 'fd' (pos 1)"))
+				return val.NoneVal()
+			}
+		}
+		fdVal := pa[0]
+		if !fdVal.IsInt64() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "fdopen() argument 1 must be int, not '"+fdVal.Type().Name+"'"))
+			return val.NoneVal()
+		}
+		mode := "r"
+		if len(pa) >= 2 && pa[1].IsAnyString() {
+			mode = pa[1].AsString()
+		} else if v, ok := kwArg(args, kwnames, "mode"); ok && v.IsAnyString() {
+			mode = v.AsString()
+		}
+		for _, r := range mode {
+			switch r {
+			case 'r', 'w', 'a', '+', 'x', 'b', 't':
+			default:
+				ctx.Raise(val.NewException(val.ValueErrorType, "invalid mode: '"+mode+"'"))
+				return val.NoneVal()
+			}
+		}
+		buffering := int64(-1)
+		if len(pa) >= 3 && pa[2].IsInt64() {
+			buffering = pa[2].AsInt64()
+		} else if v, ok := kwArg(args, kwnames, "buffering"); ok && v.IsInt64() {
+			buffering = v.AsInt64()
+		}
+		isBinary := strings.Contains(mode, "b")
+		if buffering == 0 && !isBinary {
+			ctx.Raise(val.NewException(val.ValueErrorType, "can't have unbuffered text I/O"))
+			return val.NoneVal()
+		}
+		if buffering < -1 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "invalid buffering size"))
+			return val.NoneVal()
+		}
+		var encVal = val.NoneVal()
+		hasEnc := false
+		if len(pa) >= 4 {
+			encVal, hasEnc = pa[3], true
+		} else if v, ok := kwArg(args, kwnames, "encoding"); ok {
+			encVal, hasEnc = v, true
+		}
+		var errsVal = val.NoneVal()
+		hasErrs := false
+		if len(pa) >= 5 {
+			errsVal, hasErrs = pa[4], true
+		} else if v, ok := kwArg(args, kwnames, "errors"); ok {
+			errsVal, hasErrs = v, true
+		}
+		var newlineVal = val.NoneVal()
+		hasNewline := false
+		if len(pa) >= 6 {
+			newlineVal, hasNewline = pa[5], true
+		} else if v, ok := kwArg(args, kwnames, "newline"); ok {
+			newlineVal, hasNewline = v, true
+		}
+		closefd := true
+		if len(pa) >= 7 {
+			closefd = pa[6].IsTruthy()
+		} else if v, ok := kwArg(args, kwnames, "closefd"); ok {
+			closefd = v.IsTruthy()
+		}
+		return openFileBuiltinValCtxEx(ctx, fdVal, mode, newlineVal, hasNewline, val.NoneVal(), encVal, hasEnc, errsVal, hasErrs, !closefd)
+	}))
+
 	osMod.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "close() takes 1 argument"))

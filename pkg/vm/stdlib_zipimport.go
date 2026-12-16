@@ -559,9 +559,21 @@ func initZipImportTypes() {
 			}
 			fullname := args[1].AsString()
 			vmInstance := ctx.VM.(*VM)
-			modVal, err := vmInstance.ImportModule(fullname, 0, true, nil)
-			if err != nil {
-				ctx.Raise(val.NewException(ZipImportErrorType, err.Error()))
+			// Legacy load_module loads directly from this archive (not via
+			// the full import machinery, whose sys.path may not contain
+			// this archive -- e.g. when called on the CVM host bridge).
+			if existing, ok := vmInstance.modules.Get(val.InternString(fullname)); ok && existing.IsModule() {
+				return existing
+			}
+			modVal := val.NewModuleVal(fullname, "")
+			vmInstance.modules.Set(val.InternString(fullname), modVal)
+			execFn, ok := ZipImporterType.Dict.Get(val.InternString("exec_module"))
+			if !ok {
+				ctx.Raise(val.NewException(ZipImportErrorType, fmt.Sprintf("can't find module %q", fullname)))
+				return val.NoneVal()
+			}
+			ctx.Call(execFn, []val.Value{args[0], modVal}, nil)
+			if ctx.HasException() {
 				return val.NoneVal()
 			}
 			return modVal

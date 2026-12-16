@@ -417,8 +417,12 @@ func CompileSourceModeWithOptimize(src []byte, filename string, mode CompileMode
 	}
 	if mode == ModeEval {
 		parser := NewParser(src, arena)
+		parser.skipLeadingNewlines()
 		exprID, err := parser.parseExpr()
 		if err != nil {
+			return nil, err
+		}
+		if err := parser.expectEOF(); err != nil {
 			return nil, err
 		}
 		topScope, err := BuildSymbolTableForExpr(src, arena, exprID)
@@ -600,7 +604,11 @@ func (c *Compiler) extractDocstringFromSlice(stmts []StmtID) (string, bool) {
 	if strings.HasPrefix(lowerPrefix, "b") || strings.HasPrefix(lowerPrefix, "rb") || strings.HasPrefix(lowerPrefix, "br") {
 		return "", false
 	}
-	return parseStringLiteral(rawStr), true
+	s, err := parseStringLiteral(rawStr)
+	if err != nil {
+		return "", false
+	}
+	return s, true
 }
 
 func (c *Compiler) emit(inst uint32) int {
@@ -653,7 +661,10 @@ func (c *Compiler) tryConstKeyTuple(start uint32, count uint32) (uint16, bool) {
 		if isBytesToken(rawStr) {
 			return 0, false
 		}
-		parsed := parseStringLiteral(rawStr)
+		parsed, err := parseStringLiteral(rawStr)
+		if err != nil {
+			return 0, false
+		}
 		keys = append(keys, val.InternString(parsed))
 	}
 	tupleVal := val.NewTupleFromSlice(keys)
@@ -1060,7 +1071,7 @@ func (c *Compiler) compileTargetLoad(targetID ExprID) error {
 		if err := c.compileExpr(expr.Left); err != nil {
 			return err
 		}
-		attrName := string(c.src[expr.Start:expr.End])
+		attrName := mangleNameInScope(c.scope, string(c.src[expr.Start:expr.End]))
 		_, constIdx := c.constPool.InternName(attrName)
 		c.emitOp(vm.OP_LOAD_ATTR, 0, constIdx)
 	case ExprKindSubscript:
@@ -1147,7 +1158,7 @@ func (c *Compiler) compileStoreTarget(targetID ExprID) error {
 		if err := c.compileExpr(expr.Left); err != nil {
 			return err
 		}
-		attrName := string(c.src[expr.Start:expr.End])
+		attrName := mangleNameInScope(c.scope, string(c.src[expr.Start:expr.End]))
 		_, constIdx := c.constPool.InternName(attrName)
 		c.emitOp(vm.OP_STORE_ATTR, 0, constIdx)
 
@@ -1215,6 +1226,7 @@ func (c *Compiler) compileNameLoad(name string) error {
 		c.emitOp(vm.OP_LOAD_CONST, 0, idx)
 		return nil
 	}
+	name = mangleNameInScope(c.scope, name)
 	if hidden, ok := c.compCellRemap[name]; ok {
 		if sym := c.scope.Symbols[hidden]; sym != nil {
 			c.emitOp(vm.OP_LOAD_DEREF, 0, uint16(sym.Offset))
@@ -1284,6 +1296,7 @@ func (c *Compiler) compileNameStore(name string) error {
 	if name == "__debug__" {
 		return errors.New("SyntaxError: cannot assign to __debug__")
 	}
+	name = mangleNameInScope(c.scope, name)
 	if hidden, ok := c.compCellRemap[name]; ok {
 		if sym := c.scope.Symbols[hidden]; sym != nil {
 			c.emitOp(vm.OP_STORE_DEREF, 0, uint16(sym.Offset))
@@ -2104,7 +2117,8 @@ func (c *Compiler) compileWithItemRecursive(items []ASTWithItem, body uint32) er
 	c.emitOp(vm.OP_POP_TOP, 0, 0)
 	jumpAfterWith := c.emitOp(vm.OP_JUMP, 0, 0)
 
-	// Exception handler: call __exit__(type(exc), exc, None) and check suppression
+	// Exception handler: call __exit__(type(exc), exc, exc.__traceback__)
+	// and check suppression.
 	excTarget := len(c.code)
 	c.addExceptionRange(withStart, withEnd, excTarget, depth, false)
 
@@ -2113,11 +2127,13 @@ func (c *Compiler) compileWithItemRecursive(items []ASTWithItem, body uint32) er
 	c.emitOp(vm.OP_STORE_FAST, 0, uint16(tempSlot2))
 
 	_, classIdx := c.constPool.InternName("__class__")
+	_, tbIdx := c.constPool.InternName("__traceback__")
 	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot))
 	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot2))
 	c.emitOp(vm.OP_LOAD_ATTR, 0, classIdx)
 	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot2))
-	c.emitOp(vm.OP_LOAD_CONST, 0, noneIdx)
+	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot2))
+	c.emitOp(vm.OP_LOAD_ATTR, 0, tbIdx)
 	c.emitOp(vm.OP_CALL_METHOD_PIC, 3, exitIdx)
 	jumpSuppress := c.emitOp(vm.OP_JUMP_IF_TRUE, 0, 0)
 
@@ -2200,7 +2216,8 @@ func (c *Compiler) compileAsyncWithItemRecursive(items []ASTWithItem, body uint3
 	c.emitOp(vm.OP_POP_TOP, 0, 0)
 	jumpAfterWith := c.emitOp(vm.OP_JUMP, 0, 0)
 
-	// Exception handler: call __aexit__(type(exc), exc, None) and check suppression
+	// Exception handler: call __aexit__(type(exc), exc, exc.__traceback__)
+	// and check suppression.
 	excTarget := len(c.code)
 	c.addExceptionRange(withStart, withEnd, excTarget, depth, false)
 
@@ -2209,12 +2226,14 @@ func (c *Compiler) compileAsyncWithItemRecursive(items []ASTWithItem, body uint3
 	c.emitOp(vm.OP_STORE_FAST, 0, uint16(tempSlot2))
 
 	_, classIdx := c.constPool.InternName("__class__")
+	_, tbIdx := c.constPool.InternName("__traceback__")
 	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot))
 	c.emitOp(vm.OP_LOAD_METHOD, 0, exitIdx)
 	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot2))
 	c.emitOp(vm.OP_LOAD_ATTR, 0, classIdx)
 	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot2))
-	c.emitOp(vm.OP_LOAD_CONST, 0, noneIdx)
+	c.emitOp(vm.OP_LOAD_FAST, 0, uint16(tempSlot2))
+	c.emitOp(vm.OP_LOAD_ATTR, 0, tbIdx)
 	c.emitOp(vm.OP_CALL_METHOD, 3, 0)
 	c.emitOp(vm.OP_GET_AWAITABLE, 0, 0)
 	c.emitOp(vm.OP_AWAIT, 0, 0)
@@ -2485,9 +2504,10 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 			tps := c.arena.TypeParams[fnDef.TypeParams.Start : fnDef.TypeParams.Start+fnDef.TypeParams.Count]
 			for _, tp := range tps {
 				offset := len(annScope.FastLocals)
-				annScope.FastLocals = append(annScope.FastLocals, tp.Name)
-				annScope.Symbols[tp.Name] = &Symbol{Name: tp.Name, Storage: StorageFastLocal, Offset: offset}
-				annScope.Bound[tp.Name] = true
+				tpName := mangleNameInScope(annScope, tp.Name)
+				annScope.FastLocals = append(annScope.FastLocals, tpName)
+				annScope.Symbols[tpName] = &Symbol{Name: tpName, Storage: StorageFastLocal, Offset: offset}
+				annScope.Bound[tpName] = true
 			}
 		}
 
@@ -2910,16 +2930,23 @@ func (c *Compiler) compileExpr(exprID ExprID) error {
 	case ExprKindString:
 		rawStr := string(c.src[expr.Start:expr.End])
 		if expr.Op&1 == 0 && isBytesToken(rawStr) {
-			parsedBytes := parseBytesLiteral(rawStr)
+			parsedBytes, err := parseBytesLiteral(rawStr)
+			if err != nil {
+				return err
+			}
 			idx := c.constPool.Add(val.NewBytesVal(parsedBytes))
 			c.emitOp(vm.OP_LOAD_CONST, 0, idx)
 			return nil
 		}
 		var parsedStr string
+		var derr error
 		if expr.Op&1 != 0 {
-			parsedStr = decodeFStringPart(rawStr, expr.Op&2 != 0)
+			parsedStr, derr = decodeFStringPart(rawStr, expr.Op&2 != 0)
 		} else {
-			parsedStr = parseStringLiteral(rawStr)
+			parsedStr, derr = parseStringLiteral(rawStr)
+		}
+		if derr != nil {
+			return derr
 		}
 		idx := c.constPool.Add(val.NewStringVal(parsedStr))
 		c.emitOp(vm.OP_LOAD_CONST, 0, idx)
@@ -3095,7 +3122,7 @@ func (c *Compiler) compileExpr(exprID ExprID) error {
 		if err := c.compileExpr(expr.Left); err != nil {
 			return err
 		}
-		attrName := string(c.src[expr.Start:expr.End])
+		attrName := mangleNameInScope(c.scope, string(c.src[expr.Start:expr.End]))
 		_, idx := c.constPool.InternName(attrName)
 		c.emitOp(vm.OP_LOAD_ATTR, 0, idx)
 
@@ -3431,7 +3458,7 @@ func (c *Compiler) compileCall(expr *ASTExpr) error {
 				return err
 			}
 		}
-		attrName := string(c.src[calleeExpr.Start:calleeExpr.End])
+		attrName := mangleNameInScope(c.scope, string(c.src[calleeExpr.Start:calleeExpr.End]))
 		_, idx := c.constPool.InternName(attrName)
 		c.emitOp(vm.OP_CALL_METHOD_PIC, uint8(len(posArgs)), idx)
 		return nil
@@ -3559,7 +3586,7 @@ func (c *Compiler) compTargetNames(idx uint32) []string {
 		}
 		switch e.Kind {
 		case ExprKindName:
-			n := string(c.src[e.Start:e.End])
+			n := mangleNameInScope(c.scope, string(c.src[e.Start:e.End]))
 			if !seen[n] {
 				seen[n] = true
 				names = append(names, n)
@@ -4305,9 +4332,9 @@ func (c *Compiler) peephole() {
 	}
 }
 
-func decodeTemplateLiteral(s string, raw bool) string {
+func decodeTemplateLiteral(s string, raw bool) (string, error) {
 	if s == "{{" || s == "}}" {
-		return s[:1]
+		return s[:1], nil
 	}
 	return decodeFStringPart(s, raw)
 }
@@ -4321,20 +4348,27 @@ func (c *Compiler) compileTemplate(fs *ASTFString) error {
 		}
 	}
 	i := 0
-	emitRun := func() {
+	emitRun := func() error {
 		var b strings.Builder
 		for i < len(pieces) {
 			e := c.arena.GetExpr(pieces[i])
 			if e == nil || e.Kind != ExprKindString {
 				break
 			}
-			b.WriteString(decodeTemplateLiteral(string(c.src[e.Start:e.End]), fs.Raw))
+			s, err := decodeTemplateLiteral(string(c.src[e.Start:e.End]), fs.Raw)
+			if err != nil {
+				return err
+			}
+			b.WriteString(s)
 			i++
 		}
 		idx := c.constPool.Add(val.NewStringVal(b.String()))
 		c.emitOp(vm.OP_LOAD_CONST, 0, idx)
+		return nil
 	}
-	emitRun()
+	if err := emitRun(); err != nil {
+		return err
+	}
 	for i < len(pieces) {
 		e := c.arena.GetExpr(pieces[i])
 		if e == nil || e.Kind != ExprKindFormattedValue {
@@ -4365,15 +4399,17 @@ func (c *Compiler) compileTemplate(fs *ASTFString) error {
 			specIdx := c.constPool.Add(val.NewStringVal(""))
 			c.emitOp(vm.OP_LOAD_CONST, 0, specIdx)
 		}
-		emitRun()
+		if err := emitRun(); err != nil {
+			return err
+		}
 	}
 	c.emitOp(vm.OP_BUILD_TEMPLATE, 0, uint16(n))
 	return nil
 }
 
-func parseStringLiteral(s string) string { return decodeStringToken(s) }
+func parseStringLiteral(s string) (string, error) { return decodeStringToken(s) }
 
-func parseBytesLiteral(s string) []byte { return decodeBytesToken(s) }
+func parseBytesLiteral(s string) ([]byte, error) { return decodeBytesToken(s) }
 
 func (c *Compiler) compileMatchStmt(stmt *ASTStmt) error {
 	matchStmt := c.arena.GetMatchStmt(stmt.Extra)
@@ -4769,7 +4805,7 @@ func (c *Compiler) compileDeleteTarget(targetID ExprID) error {
 	}
 	switch expr.Kind {
 	case ExprKindName:
-		name := string(c.src[expr.Start:expr.End])
+		name := mangleNameInScope(c.scope, string(c.src[expr.Start:expr.End]))
 		sym := c.scope.Symbols[name]
 		switch {
 		case sym != nil && sym.Storage == StorageFastLocal:
@@ -4785,7 +4821,7 @@ func (c *Compiler) compileDeleteTarget(targetID ExprID) error {
 		if err := c.compileExpr(expr.Left); err != nil {
 			return err
 		}
-		attrName := string(c.src[expr.Start:expr.End])
+		attrName := mangleNameInScope(c.scope, string(c.src[expr.Start:expr.End]))
 		_, idx := c.constPool.InternName(attrName)
 		c.emitOp(vm.OP_DELETE_ATTR, 0, idx)
 	case ExprKindSubscript:

@@ -2078,3 +2078,262 @@ print(isinstance([], array), isinstance(5, array))
 print(isinstance(l, list))
 `)
 }
+
+// TestStep26NameMangling covers CPython private-name mangling on the CVM:
+// Namespace-style __getattribute__ recursion, nested/underscore classes,
+// keyword-argument non-mangling, and comprehension/walrus bindings.
+func TestStep26NameMangling(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Namespace:
+    def __init__(self, **kw):
+        object.__setattr__(self, "__attrs", dict(kw))
+    def __getattribute__(self, name):
+        if name in ("__attrs", "__dict__", "__class__"):
+            return object.__getattribute__(self, name)
+        try:
+            return object.__getattribute__(self, "__attrs")[name]
+        except KeyError:
+            raise AttributeError(name)
+    def __setattr__(self, name, value):
+        if name == "__attrs":
+            object.__setattr__(self, name, value)
+        else:
+            object.__getattribute__(self, "__attrs")[name] = value
+ns = Namespace(a=1)
+ns.b = 2
+print(ns.a, ns.b)
+class C:
+    __cv = 10
+    def __m(self, __p=3):
+        return __p
+    def call(self):
+        return self.__m()
+    def kw(self):
+        def f(__p=9):
+            return __p
+        out = []
+        for lab, fn in [("a", lambda: f(__p=4)), ("b", lambda: f(_C__p=4)), ("c", lambda: f(1))]:
+            try:
+                out.append(fn())
+            except TypeError:
+                out.append("TypeError")
+        return out
+    def comp(self):
+        xs = [__q for __q in range(3)]
+        ys = [(__w := i) for i in range(3)]
+        return xs, ys, __w
+c = C()
+print(c.call(), c.kw(), c._C__cv)
+xs, ys, w = c.comp()
+print(xs, ys, w)
+print(sorted(k for k in vars(C) if "C__" in k))
+print(C.__dict__["_C__m"].__name__, C.__dict__["_C__m"].__qualname__)
+print(list(C.__dict__["_C__m"].__code__.co_varnames))
+class Outer:
+    class __Inner:
+        def m(self):
+            self.__y = 2
+            return self.__y
+        def has(self):
+            return sorted(vars(self))
+i = Outer._Outer__Inner()
+print(i.m(), i.has(), type(i).__name__)
+class _Foo:
+    def m(self):
+        self.__z = 1
+        return self.__z
+f = _Foo()
+print(f.m(), sorted(vars(f)))
+class ___:
+    def m(self):
+        self.__z = 7
+        return self.__z
+u = ___()
+print(u.m(), sorted(vars(u)))
+`)
+}
+
+// TestStep26EvalAndEscapes covers strict eval EOF, leading-indent errors,
+// truncated source escapes, and truncated unicode_escape decoding.
+func TestStep26EvalAndEscapes(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def probe(label, fn):
+    try:
+        print(label, "OK", fn())
+    except Exception as e:
+        print(label, type(e).__name__)
+probe("trailing", lambda: compile("False )", "", "eval"))
+probe("trailing2", lambda: compile("mit)", "", "eval"))
+probe("leadspace", lambda: compile(" 1+1", "", "eval"))
+probe("leadnl", lambda: eval("\n1+1"))
+probe("trailnl", lambda: eval("1+1\n\n"))
+probe("lit-trunc-x", lambda: compile(r'"\x"', "", "eval"))
+probe("lit-trunc-u", lambda: compile(r'"\u12"', "", "eval"))
+probe("lit-illegal-U", lambda: compile(r'"\U00110000"', "", "eval"))
+probe("bytes-trunc-x", lambda: compile(r'b"\x"', "", "eval"))
+probe("codec-trunc-x", lambda: b"\\x".decode("unicode_escape"))
+probe("codec-trunc-u", lambda: b"\\u12".decode("unicode_escape"))
+probe("codec-illegal-U", lambda: b"\\U00110000".decode("unicode_escape"))
+probe("codec-ok", lambda: b"\\x41\\u00e9".decode("unicode_escape"))
+import ast
+probe("ast-trailing", lambda: ast.parse("1+1 2", mode="eval"))
+probe("ast-leadspace", lambda: ast.parse(" 1+1", mode="eval"))
+`)
+}
+
+// TestStep26WithTraceback verifies __exit__ receives the real traceback.
+func TestStep26WithTraceback(t *testing.T) {
+	runParityCaseNoLeak(t, `
+seen = []
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, et, ev, tb):
+        seen.append((et.__name__ if et else None, tb is not None, type(tb).__name__ if tb else None, tb.tb_lineno if tb else None, tb.tb_frame.f_code.co_name if tb else None, ev.args[0] if ev else None))
+        return False
+try:
+    with CM():
+        raise ValueError("boom")
+except ValueError:
+    pass
+entry = seen[0]
+print(entry[0], entry[1], entry[2], entry[3], entry[4], entry[5])
+import types
+class CM2:
+    def __enter__(self):
+        return self
+    def __exit__(self, et, ev, tb):
+        print(isinstance(tb, types.TracebackType))
+        return True
+with CM2():
+    raise RuntimeError("x")
+`)
+}
+
+// TestStep26FdopenAndEncoding covers os.fdopen, text encoding/error
+// enforcement, TemporaryFile encoding, and closefd semantics.
+func TestStep26FdopenAndEncoding(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import os, io, tempfile
+d = tempfile.mkdtemp()
+p = os.path.join(d, "x.txt")
+def probe(label, fn):
+    try:
+        print(label, "OK", fn())
+    except Exception as e:
+        print(label, type(e).__name__)
+def w_ascii():
+    with open(p, "w", encoding="ascii") as fh:
+        fh.write("café")
+probe("ascii-write", w_ascii)
+probe("bin-enc", lambda: open(p, "wb", encoding="utf-8"))
+probe("bin-errs", lambda: open(p, "wb", errors="strict"))
+probe("bogus-enc", lambda: open(p, "w", encoding="bogus-xyz"))
+def latin():
+    with open(p, "w", encoding="latin-1") as fh:
+        fh.write("café")
+    return repr(open(p, encoding="latin-1").read())
+probe("latin1", latin)
+def repl():
+    with open(p, "w", encoding="ascii", errors="replace") as fh:
+        fh.write("café")
+    return repr(open(p, encoding="ascii").read())
+probe("replace", repl)
+probe("bogus-handler", lambda: open(p, "w", encoding="ascii", errors="bogus-handler").write("é"))
+fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+fh = os.fdopen(fd, "w+", encoding="utf-8")
+fh.write("héllo")
+fh.seek(0)
+print("fdopen-text:", repr(fh.read()))
+fh.close()
+p2 = os.path.join(d, "y.txt")
+fd = os.open(p2, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+fh = os.fdopen(fd, "r+", encoding="utf-8", closefd=False)
+fh.write("HI")
+fh.close()
+print("closefd=False fd open:", os.fstat(fd) is not None)
+fh2 = os.fdopen(os.dup(fd), "r")
+fh2.seek(0)
+print("closefd=False content:", repr(fh2.read(2)))
+fh2.close()
+os.close(fd)
+fd = os.open(p, os.O_RDWR)
+fh = os.fdopen(fd, "r+b")
+print("fdopen-binary:", list(fh.read(2)))
+fh.close()
+probe("fdopen-bad-mode", lambda: os.fdopen(0, mode="q"))
+probe("fdopen-unbuffered", lambda: os.fdopen(0, "r", buffering=0))
+def tf():
+    t = tempfile.TemporaryFile(mode="w+", encoding="ascii")
+    try:
+        t.write("é")
+    finally:
+        t.close()
+probe("tempfile-ascii", tf)
+def io_pos():
+    h = io.open(p, "w", -1, "ascii")
+    try:
+        h.write("é")
+    finally:
+        h.close()
+probe("io-positional", io_pos)
+`)
+}
+
+// TestStep26MarshalCodeAndArray covers marshal code-object round-trips
+// through the bridge and array repr quoting.
+func TestStep26MarshalCodeAndArray(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import marshal
+from array import array
+print(repr(array("i", [1, 2])))
+print(repr(array("d", [])))
+src = "def f(a, b=2):\n    return a + b\n"
+co = compile(src, "", "exec")
+data = marshal.dumps(co)
+print(type(data).__name__, len(data) > 0)
+co2 = marshal.loads(data)
+print(marshal.loads(data) is not None)
+ns = {}
+exec(co2, ns)
+print(ns["f"](40))
+src2 = "def outer():\n    def inner(x):\n        return x * 3\n    return inner\n"
+ns2 = {}
+exec(marshal.loads(marshal.dumps(compile(src2, "", "exec"))), ns2)
+print(ns2["outer"]()(14))
+`)
+}
+
+// TestStep26ZipSequentialAndImport covers sequential zip archives in one
+// process and zipimport load_module readback.
+func TestStep26ZipSequentialAndImport(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import zipfile, zipimport, os, tempfile
+d = tempfile.mkdtemp()
+for trial in range(3):
+    path = os.path.join(d, "a%d.zip" % trial)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mod.py", "VALUE = %d\n" % trial)
+    print("write", trial, os.path.exists(path))
+zi = zipimport.zipimporter(os.path.join(d, "a1.zip"))
+code = zi.get_code("mod")
+ns = {}
+exec(code, ns)
+print("get_code VALUE:", ns["VALUE"])
+if hasattr(zi, "load_module"):
+    mod = zi.load_module("mod")
+else:
+    import sys
+    sys.path.insert(0, os.path.join(d, "a1.zip"))
+    import mod
+print("load_module VALUE:", mod.VALUE)
+with zipfile.ZipFile(os.path.join(d, "a2.zip")) as z:
+    print("zipread:", z.read("mod.py").decode())
+p2 = os.path.join(d, "b.zip")
+with open(p2, "wb") as raw:
+    with zipfile.ZipFile(raw, "w") as z:
+        z.writestr("t.txt", "hello")
+with zipfile.ZipFile(p2) as z:
+    print("raw zipread:", z.read("t.txt").decode())
+`)
+}

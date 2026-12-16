@@ -1936,7 +1936,27 @@ func (vm *VM) initBuiltins() {
 		} else if v, ok := kwArg(args, kwnames, "opener"); ok {
 			openerVal = v
 		}
-		return openFileBuiltinValCtxEx(ctx, val.NewStringVal(file), mode, newlineVal, hasNewline, openerVal)
+		var encVal = val.NoneVal()
+		hasEnc := false
+		if len(pa) >= 4 {
+			encVal, hasEnc = pa[3], true
+		} else if v, ok := kwArg(args, kwnames, "encoding"); ok {
+			encVal, hasEnc = v, true
+		}
+		var errsVal = val.NoneVal()
+		hasErrs := false
+		if len(pa) >= 5 {
+			errsVal, hasErrs = pa[4], true
+		} else if v, ok := kwArg(args, kwnames, "errors"); ok {
+			errsVal, hasErrs = v, true
+		}
+		keepFD := false
+		if len(pa) >= 7 {
+			keepFD = !pa[6].IsTruthy()
+		} else if v, ok := kwArg(args, kwnames, "closefd"); ok {
+			keepFD = !v.IsTruthy()
+		}
+		return openFileBuiltinValCtxEx(ctx, val.NewStringVal(file), mode, newlineVal, hasNewline, openerVal, encVal, hasEnc, errsVal, hasErrs, keepFD)
 	}))
 
 	// Built-in exception types

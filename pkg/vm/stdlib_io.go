@@ -262,6 +262,13 @@ type pyFile struct {
 	newlineMode uint8
 	// synthFD is the synthetic fdMap key when this file wraps a synthetic fd (0 = none).
 	synthFD int
+	// keepFD is true for os.fdopen(..., closefd=False): closing this file
+	// leaves the underlying descriptor open.
+	keepFD bool
+	// encName/errsName mirror the text-mode encoding/errors attributes for
+	// the Go write/read paths (shape-slot GetAttr is not reliable here).
+	encName  string
+	errsName string
 }
 
 const (
@@ -637,19 +644,47 @@ func (pf *pyFile) readResultVal(data []byte) val.Value {
 
 //go:noinline
 func pyFileEncErrs(pf *pyFile) (string, string) {
-	enc := "utf-8"
-	errs := "strict"
-	if v, ok := pf.inst.GetAttr(nameEncoding); ok && v.IsAnyString() {
-		enc = v.AsString()
+	enc := pf.encName
+	errs := pf.errsName
+	if enc == "" {
+		if v, ok := pf.inst.GetAttr(nameEncoding); ok && v.IsAnyString() {
+			enc = v.AsString()
+		}
 	}
-	if v, ok := pf.inst.GetAttr(nameErrors); ok && v.IsAnyString() {
-		errs = v.AsString()
+	if errs == "" {
+		if v, ok := pf.inst.GetAttr(nameErrors); ok && v.IsAnyString() {
+			errs = v.AsString()
+		}
 	}
 	if enc == "" {
 		enc = "utf-8"
 	}
 	if errs == "" {
 		errs = "strict"
+	}
+	if enc == "" {
+		enc = "utf-8"
+	}
+	if errs == "" {
+		errs = "strict"
+	}
+	return enc, errs
+}
+
+// pyFileEncErrsOf resolves text encoding/errors for a file operation.
+// Python-level attributes on self are authoritative when a context is
+// available: method binding may hand the Go implementation a pyFile whose
+// inst shape slots do not reflect attributes set at open/reconfigure time,
+// while ordinary getattr(self, ...) does.
+func pyFileEncErrsOf(ctx *val.ExecContext, self val.Value, pf *pyFile) (string, string) {
+	enc, errs := pyFileEncErrs(pf)
+	if ctx != nil && self.HeaderPtr() != nil {
+		if v, ok := getAttrOrNone(ctx, self, nameEncoding); ok && v.IsAnyString() && v.AsString() != "" {
+			enc = v.AsString()
+		}
+		if v, ok := getAttrOrNone(ctx, self, nameErrors); ok && v.IsAnyString() && v.AsString() != "" {
+			errs = v.AsString()
+		}
 	}
 	return enc, errs
 }
@@ -672,6 +707,10 @@ func decodePyTextBytes(ctx *val.ExecContext, data []byte, enc, errs string) val.
 			return val.NoneVal()
 		}
 		if detail, ok := err.(*val.UnicodeDecodeDetail); ok {
+			if !isKnownCodecErrsHandler(errs) {
+				ctx.Raise(val.NewException(val.LookupErrorType, "unknown error handler name '"+errs+"'"))
+				return val.NoneVal()
+			}
 			return val.RaiseUnicodeDecodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
 		}
 		if ctx != nil {
@@ -682,18 +721,52 @@ func decodePyTextBytes(ctx *val.ExecContext, data []byte, enc, errs string) val.
 	return val.NewStringVal(s)
 }
 
+// ioClosedGetter backs the IOBase/FileType "closed" property: the instance
+// slot set by close() implementations, defaulting to False.
+func ioClosedGetter(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) (ret val.Value) {
+	ret = val.BoolVal(false)
+	if len(args) == 0 || args[0].HeaderPtr() == nil {
+		return ret
+	}
+	defer func() {
+		if recover() != nil {
+			ret = val.BoolVal(false)
+		}
+	}()
+	inst := args[0].AsInstanceChecked()
+	if inst == nil {
+		inst = args[0].AsInstance()
+		if v, ok := inst.GetAttr(nameClosed); ok && v.IsBool() {
+			return v
+		}
+		return ret
+	}
+	if v, ok := inst.GetAttr(nameClosed); ok {
+		return v
+	}
+	return ret
+}
+
 //go:noinline
 func applyTextEncErrs(pf *pyFile, encVal val.Value, hasEnc bool, errsVal val.Value, hasErrs bool) {
 	if hasEnc && !encVal.IsNone() && encVal.IsAnyString() {
-		pf.inst.SetAttr(nameEncoding, val.NewStringVal(encVal.AsString()))
+		encName := encVal.AsString()
+		if strings.EqualFold(encName, "locale") {
+			// CPython resolves encoding="locale" to the locale encoding;
+			// fython's locale is UTF-8 (see io.text_encoding handling).
+			encName = "utf-8"
+		}
+		pf.inst.SetAttr(nameEncoding, val.NewStringVal(encName))
+		pf.encName = encName
 	}
 	if hasErrs && !errsVal.IsNone() && errsVal.IsAnyString() {
 		pf.inst.SetAttr(nameErrors, val.NewStringVal(errsVal.AsString()))
+		pf.errsName = errsVal.AsString()
 	}
 }
 
 //go:noinline
-func (pf *pyFile) readResultValCtx(ctx *val.ExecContext, data []byte) val.Value {
+func (pf *pyFile) readResultValCtx(ctx *val.ExecContext, self val.Value, data []byte) val.Value {
 	if pf.binary {
 		if len(data) == 0 {
 			return val.NewBytesVal(nil)
@@ -703,7 +776,7 @@ func (pf *pyFile) readResultValCtx(ctx *val.ExecContext, data []byte) val.Value 
 	if ctx == nil {
 		// No context to raise on: decode losslessly when possible,
 		// otherwise signal failure with None rather than a lossy string.
-		enc, errs := pyFileEncErrs(pf)
+		enc, errs := pyFileEncErrsOf(ctx, self, pf)
 		s, derr := val.DecodeBytesWithErrors(normalizeUniversalNewlines(data), enc, errs)
 		if derr != nil {
 			return val.NoneVal()
@@ -713,7 +786,7 @@ func (pf *pyFile) readResultValCtx(ctx *val.ExecContext, data []byte) val.Value 
 		}
 		return val.NewStringVal(s)
 	}
-	enc, errs := pyFileEncErrs(pf)
+	enc, errs := pyFileEncErrsOf(ctx, self, pf)
 	return decodePyTextBytes(ctx, data, enc, errs)
 }
 
@@ -919,6 +992,21 @@ func pyFileReadTextSized(ctx *val.ExecContext, rdr *bufio.Reader, n int, enc, er
 	return val.ObjectVal(&ps.Header)
 }
 
+// isKnownCodecErrsHandler reports whether errs names a built-in codec
+// error handler (or one registered via codecs.register_error). CPython
+// only consults the handler when an encode/decode error occurs, and an
+// unknown name raises LookupError at that point.
+func isKnownCodecErrsHandler(errs string) bool {
+	norm := strings.ToLower(errs)
+	norm = strings.NewReplacer("-", "", "_", "", " ", "").Replace(norm)
+	switch norm {
+	case "strict", "ignore", "replace", "surrogateescape",
+		"xmlcharrefreplace", "backslashreplace", "namereplace", "surrogatepass":
+		return true
+	}
+	return false
+}
+
 //go:noinline
 func encodePyTextBytes(ctx *val.ExecContext, s, enc, errs string) ([]byte, bool) {
 	if enc == "" {
@@ -930,6 +1018,10 @@ func encodePyTextBytes(ctx *val.ExecContext, s, enc, errs string) ([]byte, bool)
 	b, err := val.EncodeStringToBytes(s, enc, errs)
 	if err != nil {
 		if detail, ok := err.(*val.UnicodeEncodeDetail); ok {
+			if !isKnownCodecErrsHandler(errs) {
+				ctx.Raise(val.NewException(val.LookupErrorType, "unknown error handler name '"+errs+"'"))
+				return nil, false
+			}
 			val.RaiseUnicodeEncodeError(ctx, detail.Encoding, detail.Object, detail.Start, detail.End, detail.Reason)
 			return nil, false
 		}
@@ -1991,15 +2083,18 @@ func initIOTypes() {
 					pf.writeBuf = nil
 				}
 				if pf.f != os.Stdin && pf.f != os.Stdout && pf.f != os.Stderr {
-					if pf.synthFD > 0 {
+					if !pf.keepFD && pf.synthFD > 0 {
 						fdMutex.Lock()
 						if fdMap[pf.synthFD] == pf.f {
 							delete(fdMap, pf.synthFD)
 						}
 						fdMutex.Unlock()
 					}
-					_ = pf.f.Close()
+					if !pf.keepFD {
+						_ = pf.f.Close()
+					}
 					pf.isClosed = true
+					pf.inst.SetAttr(nameClosed, val.BoolVal(true))
 				}
 			}
 			pf.mu.Unlock()
@@ -2029,7 +2124,7 @@ func initIOTypes() {
 					}
 					return val.NewStringVal("")
 				}
-				return pf.readResultValCtx(ctx, content)
+				return pf.readResultValCtx(ctx, args[0], content)
 			}
 			if isMT {
 				pf.mu.Lock()
@@ -2068,7 +2163,7 @@ func initIOTypes() {
 				}
 				return val.NewBytesVal(buf[:readN])
 			}
-			enc, errs := pyFileEncErrs(pf)
+			enc, errs := pyFileEncErrsOf(ctx, args[0], pf)
 			rdr := pf.ensureReader()
 			if isMT {
 				// Copy needed state under lock, invoke outside? Decoding does
@@ -2100,7 +2195,7 @@ func initIOTypes() {
 				}
 				return val.NewStringVal("")
 			}
-			return pf.readResultValCtx(ctx, line)
+			return pf.readResultValCtx(ctx, args[0], line)
 		}))
 
 		FileType.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2120,7 +2215,7 @@ func initIOTypes() {
 			for {
 				line, err := rdr.ReadBytes('\n')
 				if len(line) > 0 {
-					v := pf.readResultValCtx(ctx, line)
+					v := pf.readResultValCtx(ctx, args[0], line)
 					if ctx.HasException() {
 						return val.NoneVal()
 					}
@@ -2245,7 +2340,7 @@ func initIOTypes() {
 				}
 				s := v.AsString()
 				nrunes := countRunes(s)
-				enc, errs := pyFileEncErrs(pf)
+				enc, errs := pyFileEncErrsOf(ctx, args[0], pf)
 				payload, ok := encodePyTextBytes(ctx, s, enc, errs)
 				if !ok {
 					if isMT {
@@ -2308,7 +2403,11 @@ func initIOTypes() {
 
 		FileType.Dict.Set(val.InternString("encoding"), val.NewStringVal("utf-8"))
 		FileType.Dict.Set(val.InternString("errors"), val.NewStringVal("strict"))
-		FileType.Dict.Set(val.InternString("closed"), val.BoolVal(false))
+		FileType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
+			val.NewBuiltinFuncVal("closed", ioClosedGetter),
+			val.NoneVal(),
+			val.NoneVal(),
+		))
 		FileType.Dict.Set(val.InternString("mode"), val.NewStringVal("r"))
 		FileType.Dict.Set(val.InternString("name"), val.NewStringVal(""))
 		FileType.Dict.Set(val.InternString("reconfigure"), val.NewBuiltinFuncVal("reconfigure", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2317,11 +2416,21 @@ func initIOTypes() {
 				return val.NoneVal()
 			}
 			inst := args[0].AsInstance()
+			pf := (*pyFile)(val.AsPointer(args[0]))
 			if v, ok := kwArg(args, kwnames, "encoding"); ok && !v.IsNone() {
 				inst.SetAttr(nameEncoding, v)
+				if v.IsAnyString() {
+					pf.encName = v.AsString()
+					if strings.EqualFold(pf.encName, "locale") {
+						pf.encName = "utf-8"
+					}
+				}
 			}
 			if v, ok := kwArg(args, kwnames, "errors"); ok && !v.IsNone() {
 				inst.SetAttr(nameErrors, v)
+				if v.IsAnyString() {
+					pf.errsName = v.AsString()
+				}
 			}
 			return val.NoneVal()
 		}))
@@ -2360,7 +2469,7 @@ func initIOTypes() {
 				if pf.binary {
 					return val.NewBytesVal(line), true
 				}
-				v := pf.readResultValCtx(ctx, line)
+				v := pf.readResultValCtx(ctx, o, line)
 				if ctx.HasException() {
 					return val.NoneVal(), false
 				}
@@ -2386,15 +2495,18 @@ func initIOTypes() {
 					pf.writeBuf = nil
 				}
 				if pf.f != os.Stdin && pf.f != os.Stdout && pf.f != os.Stderr {
-					if pf.synthFD > 0 {
+					if !pf.keepFD && pf.synthFD > 0 {
 						fdMutex.Lock()
 						if fdMap[pf.synthFD] == pf.f {
 							delete(fdMap, pf.synthFD)
 						}
 						fdMutex.Unlock()
 					}
-					_ = pf.f.Close()
+					if !pf.keepFD {
+						_ = pf.f.Close()
+					}
 					pf.isClosed = true
+					pf.inst.SetAttr(nameClosed, val.BoolVal(true))
 				}
 			}
 			pf.mu.Unlock()
@@ -2455,16 +2567,26 @@ func openFileBuiltinCtx(ctx *val.ExecContext, file string, mode string) val.Valu
 }
 
 func openFileBuiltinValCtx(ctx *val.ExecContext, fileVal val.Value, mode string) val.Value {
-	return openFileBuiltinValCtxEx(ctx, fileVal, mode, val.NoneVal(), false, val.NoneVal())
+	return openFileBuiltinValCtxEx(ctx, fileVal, mode, val.NoneVal(), false, val.NoneVal(), val.NoneVal(), false, val.NoneVal(), false, false)
 }
 
-func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode string, newlineVal val.Value, hasNewline bool, openerVal val.Value) val.Value {
+func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode string, newlineVal val.Value, hasNewline bool, openerVal val.Value, encVal val.Value, hasEnc bool, errsVal val.Value, hasErrs bool, keepFD bool) val.Value {
 	initIOTypes()
 	if mode == "" {
 		mode = "r"
 	}
 	var flag int
 	binary := strings.Contains(mode, "b")
+	if binary {
+		if hasEnc && !encVal.IsNone() {
+			ctx.Raise(val.NewException(val.ValueErrorType, "binary mode doesn't take an encoding argument"))
+			return val.NoneVal()
+		}
+		if hasErrs && !errsVal.IsNone() {
+			ctx.Raise(val.NewException(val.ValueErrorType, "binary mode doesn't take an errors argument"))
+			return val.NoneVal()
+		}
+	}
 
 	var f *os.File
 	var err error
@@ -2567,6 +2689,7 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 		pooledBuf:   pooledBuf,
 		newlineMode: nlMode,
 		synthFD:     synthFD,
+		keepFD:      keepFD,
 	}
 	pf.inst.SetAttr(nameMode, val.NewStringVal(mode))
 	if fileVal.IsAnyString() {
@@ -2580,11 +2703,33 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 			writeBuf: writeBuf,
 			binary:   true,
 			synthFD:  synthFD,
+			keepFD:   keepFD,
 		}
 		bufPf.inst.SetAttr(nameMode, val.NewStringVal(mode+"b"))
 		pf.inst.SetAttr(nameBuffer, val.ObjectVal(&bufPf.inst.Header))
 		pf.inst.SetAttr(nameEncoding, val.NewStringVal("utf-8"))
 		pf.inst.SetAttr(nameErrors, val.NewStringVal("strict"))
+		applyTextEncErrs(pf, encVal, hasEnc, errsVal, hasErrs)
+		if hasEnc && !encVal.IsNone() && encVal.IsAnyString() {
+			encName := encVal.AsString()
+			if strings.EqualFold(encName, "locale") {
+				encName = "utf-8"
+			}
+			if _, derr := val.DecodeBytesWithErrors(nil, encName, "strict"); derr != nil && strings.HasPrefix(derr.Error(), "LookupError: ") {
+				if synthFD > 0 {
+					fdMutex.Lock()
+					if fdMap[synthFD] == f {
+						delete(fdMap, synthFD)
+					}
+					fdMutex.Unlock()
+				}
+				if f != nil && !keepFD {
+					_ = f.Close()
+				}
+				ctx.Raise(val.NewException(val.LookupErrorType, strings.TrimPrefix(derr.Error(), "LookupError: ")))
+				return val.NoneVal()
+			}
+		}
 	}
 
 	return val.ObjectVal(&pf.inst.Header)
@@ -2616,6 +2761,8 @@ func newStdStream(f *os.File, name string, writable bool) val.Value {
 		f:          f,
 		unbuffered: writable,
 		name:       name,
+		encName:    "utf-8",
+		errsName:   "surrogateescape",
 	}
 	pf.inst.SetAttr(nameAttrName, val.NewStringVal(name))
 	pf.inst.SetAttr(nameMode, val.NewStringVal(mode))
@@ -2640,7 +2787,11 @@ func (e *Engine) createIOModule() val.Value {
 	ioMod.Dict.Set(val.InternString("BufferedRandom"), val.TypeVal(FileType))
 	ioMod.Dict.Set(val.InternString("FileIO"), val.TypeVal(FileType))
 	ioBaseType := val.MustNewType("IOBase", []*val.PyType{val.ObjectType}, nil)
-	ioBaseType.Dict.Set(val.InternString("closed"), val.BoolVal(false))
+	ioBaseType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
+		val.NewBuiltinFuncVal("closed", ioClosedGetter),
+		val.NoneVal(),
+		val.NoneVal(),
+	))
 	ioBaseType.Dict.Set(val.InternString("__enter__"), val.NewBuiltinFuncVal("__enter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			return args[0]
@@ -3923,7 +4074,27 @@ func (e *Engine) createIOModule() val.Value {
 		} else if v, ok := kwArg(args, kwnames, "opener"); ok {
 			openerVal = v
 		}
-		return openFileBuiltinValCtxEx(ctx, targetVal, mode, newlineVal, hasNewline, openerVal)
+		var encVal = val.NoneVal()
+		hasEnc := false
+		if len(pa) >= 4 {
+			encVal, hasEnc = pa[3], true
+		} else if v, ok := kwArg(args, kwnames, "encoding"); ok {
+			encVal, hasEnc = v, true
+		}
+		var errsVal = val.NoneVal()
+		hasErrs := false
+		if len(pa) >= 5 {
+			errsVal, hasErrs = pa[4], true
+		} else if v, ok := kwArg(args, kwnames, "errors"); ok {
+			errsVal, hasErrs = v, true
+		}
+		keepFD := false
+		if len(pa) >= 7 {
+			keepFD = !pa[6].IsTruthy()
+		} else if v, ok := kwArg(args, kwnames, "closefd"); ok {
+			keepFD = !v.IsTruthy()
+		}
+		return openFileBuiltinValCtxEx(ctx, targetVal, mode, newlineVal, hasNewline, openerVal, encVal, hasEnc, errsVal, hasErrs, keepFD)
 	})
 
 	ioMod.Dict.Set(val.InternString("open"), openFn)

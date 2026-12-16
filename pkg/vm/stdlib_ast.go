@@ -917,8 +917,14 @@ func compileSourceWithOptimize(ctx *val.ExecContext, src []byte, filename, mode 
 	co, err := vmInstance.engine.CompileDynamicWithOptimize(src, filename, m, optimize)
 	if err != nil {
 		msg := err.Error()
-		msg = strings.TrimPrefix(msg, "SyntaxError: ")
-		ctx.Raise(val.NewException(val.SyntaxErrorType, msg))
+		excType := val.SyntaxErrorType
+		if strings.HasPrefix(msg, "IndentationError: ") {
+			excType = val.IndentationErrorType
+			msg = strings.TrimPrefix(msg, "IndentationError: ")
+		} else {
+			msg = strings.TrimPrefix(msg, "SyntaxError: ")
+		}
+		ctx.Raise(val.NewException(excType, msg))
 		return val.NoneVal()
 	}
 	return NewCodeVal(co)

@@ -101,9 +101,11 @@ static inline void cvm_list_prepend(CvmVM *vm, CvmList *lst, CvmValue val) {
 import "C"
 
 import (
+	"archive/zip"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -1580,6 +1582,73 @@ func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgD
 	return "", "", false, false
 }
 
+// findInZipPaths searches zip archives named by search path entries
+// (optionally with a "/prefix" after the .zip component) for leaf.py or
+// leaf/__init__.py, mirroring findOnSearchPaths for the importlib
+// zipimporter hook. Returns the __file__-style origin path and source.
+func findInZipPaths(searchPaths []string, leaf string) (origin string, src []byte, pkgDir string, isPkg bool, found bool) {
+	for _, dir := range searchPaths {
+		archivePath := dir
+		prefix := ""
+		if idx := strings.Index(dir, ".zip/"); idx >= 0 {
+			archivePath = dir[:idx+4]
+			prefix = strings.TrimSuffix(dir[idx+5:], "/")
+		} else if !strings.HasSuffix(dir, ".zip") {
+			continue
+		}
+		info, err := os.Stat(archivePath)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		zr, err := zip.OpenReader(archivePath)
+		if err != nil {
+			continue
+		}
+		readEntry := func(name string) ([]byte, bool) {
+			for _, zf := range zr.File {
+				if zf.Name != name {
+					continue
+				}
+				rc, err := zf.Open()
+				if err != nil {
+					return nil, false
+				}
+				data, err := io.ReadAll(rc)
+				rc.Close()
+				if err != nil {
+					return nil, false
+				}
+				return data, true
+			}
+			return nil, false
+		}
+		joinEntry := func(parts ...string) string {
+			var kept []string
+			for _, p := range parts {
+				if p != "" {
+					kept = append(kept, p)
+				}
+			}
+			return strings.Join(kept, "/")
+		}
+		initName := joinEntry(prefix, leaf, "__init__.py")
+		if data, ok := readEntry(initName); ok {
+			origin = archivePath + "/" + initName
+			pkgDir = archivePath + "/" + joinEntry(prefix, leaf)
+			zr.Close()
+			return origin, data, pkgDir, true, true
+		}
+		modName := joinEntry(prefix, leaf+".py")
+		if data, ok := readEntry(modName); ok {
+			origin = archivePath + "/" + modName
+			zr.Close()
+			return origin, data, "", false, true
+		}
+		zr.Close()
+	}
+	return "", nil, "", false, false
+}
+
 func (v *VM) execPurePythonModule(currName, filePath, pkgDir string, isPkg bool, co *vm.CodeObject) (C.CvmValue, error) {
 	cCode, err := v.lowerCodeObject(co)
 	if err != nil {
@@ -1890,6 +1959,26 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 					return -1
 				}
 				loaded = modV
+			} else if zOrigin, zSrc, zPkgDir, zIsPkg, zFound := findInZipPaths(searchPaths, leaf); zFound {
+				// 2b. Zip archive entry on the search path (zipimport hook).
+				opt := 0
+				if v.hasRuntimeCfg {
+					opt = v.runtimeCfg.Optimize
+				}
+				co, err := compiler.CompileSourceModeWithOptimize(zSrc, zOrigin, compiler.ModeExec, opt)
+				if err != nil {
+					setCvmException(v.cvm, "SyntaxError", err.Error())
+					return -1
+				}
+				modV, err := v.execPurePythonModule(currName, zOrigin, zPkgDir, zIsPkg, co)
+				if err != nil {
+					setCvmException(v.cvm, "ImportError", err.Error())
+					return -1
+				}
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
 			} else if vfsPath, isPkg, found := stdlib.FindModule(currName); found {
 				// 3. Embedded Lib/ (pkg/stdlib, TestZeroOverlays intact).
 				cCode, err := v.loadOrCompileStdlibPyC(vfsPath)
@@ -1960,6 +2049,13 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			if pm := C.cvm_val_as_module(loaded); pm != nil {
 				if md := C.cvm_mod_dict(pm); md != nil {
 					C.cvm_markup_install_escape(v.cvm, md)
+				}
+			}
+		}
+		if currName == "marshal" {
+			if pm := C.cvm_val_as_module(loaded); pm != nil {
+				if md := C.cvm_mod_dict(pm); md != nil {
+					C.cvm_marshal_install_file_io(v.cvm, md)
 				}
 			}
 		}
@@ -2137,7 +2233,15 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 	}
 	co, err := compiler.CompileSourceModeWithOptimize([]byte(srcStr), fnameStr, compMode, opt)
 	if err != nil {
-		setCvmException(v.cvm, "SyntaxError", err.Error())
+		msg := err.Error()
+		excName := "SyntaxError"
+		if strings.HasPrefix(msg, "IndentationError: ") {
+			excName = "IndentationError"
+			msg = strings.TrimPrefix(msg, "IndentationError: ")
+		} else {
+			msg = strings.TrimPrefix(msg, "SyntaxError: ")
+		}
+		setCvmException(v.cvm, excName, msg)
 		return -1
 	}
 	cCode, err := v.lowerCodeObject(co)

@@ -4238,6 +4238,11 @@ func (vm *VM) opCallMethodPICSlow(st *loopState, inst uint32, ip, sp int) (int, 
 		case FileType:
 			pf := (*pyFile)(val.AsPointer(receiver))
 			if !pf.isClosed && !pf.binary {
+				// The raw-bytes fast path is only valid for UTF-8 text
+				// files; other encodings go through FileType.write.
+				if enc, _ := pyFileEncErrs(pf); !pyTextIsUTF8(enc) {
+					break
+				}
 				arg := stack[newBase+1]
 				if !arg.IsAnyString() {
 					break

@@ -1403,6 +1403,117 @@ static void reg_io_closed_property(CvmVM *vm, CvmType *tp, CvmNativeFn fn) {
     cvm_decref(vm, k);
 }
 
+/* --- Generic IOBase members for Python subclasses of the native
+ * _io._IOBase type (e.g. zipfile._ZipWriteFile): closed state lives in the
+ * instance attribute "__io_closed__" so subclasses that only override
+ * close()/flush() observe CPython IOBase semantics. --- */
+
+static bool iobase_is_closed(CvmVM *vm, CvmValue self) {
+    CvmValue k = cvm_string_new(vm, "__io_closed__", 13);
+    CvmValue v = cvm_getattr(vm, self, k);
+    cvm_decref(vm, k);
+    if (v == CVM_UNBOUND) {
+        cvm_clear_exception(vm);
+        return false;
+    }
+    bool t = cvm_val_truthy(v);
+    cvm_decref(vm, v);
+    return t;
+}
+
+static CvmValue iobase_m_closed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    (void)argc;
+    if (argc == 0) return CVM_UNBOUND;
+    return iobase_is_closed(vm, args[0]) ? CVM_TRUE : CVM_FALSE;
+}
+
+static CvmValue iobase_m_close(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    (void)argc;
+    if (argc == 0) return CVM_UNBOUND;
+    CvmValue self = args[0];
+    if (iobase_is_closed(vm, self)) return CVM_NONE;
+    {
+        CvmValue k = cvm_string_new(vm, "__io_closed__", 13);
+        cvm_setattr(vm, self, k, CVM_TRUE);
+        cvm_decref(vm, k);
+        if (vm->exc_pending) return CVM_UNBOUND;
+    }
+    {
+        CvmValue fk = cvm_string_new(vm, "flush", 5);
+        CvmValue fv = cvm_getattr(vm, self, fk);
+        cvm_decref(vm, fk);
+        if (fv == CVM_UNBOUND) {
+            cvm_clear_exception(vm);
+            return CVM_NONE;
+        }
+        CvmValue r = cvm_call_value(vm, fv, NULL, 0, NULL);
+        cvm_decref(vm, fv);
+        if (r == CVM_UNBOUND) return CVM_UNBOUND;
+        cvm_decref(vm, r);
+    }
+    return CVM_NONE;
+}
+
+static CvmValue iobase_m_flush(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm;
+    (void)args;
+    (void)kw;
+    (void)argc;
+    return CVM_NONE;
+}
+
+static CvmValue iobase_m_exit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    (void)argc;
+    if (args == NULL || argc == 0) return CVM_NONE;
+    CvmValue fk = cvm_string_new(vm, "close", 5);
+    CvmValue fv = cvm_getattr(vm, args[0], fk);
+    cvm_decref(vm, fk);
+    if (fv == CVM_UNBOUND) {
+        cvm_clear_exception(vm);
+        return CVM_NONE;
+    }
+    CvmValue r = cvm_call_value(vm, fv, NULL, 0, NULL);
+    cvm_decref(vm, fv);
+    if (r == CVM_UNBOUND) return CVM_UNBOUND;
+    cvm_decref(vm, r);
+    return CVM_NONE;
+}
+
+static CvmValue iobase_m_seek(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args;
+    (void)argc;
+    (void)kw;
+    cvm_set_exception(vm, "UnsupportedOperation", "seek");
+    return CVM_UNBOUND;
+}
+
+static CvmValue iobase_m_tell(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args;
+    (void)argc;
+    (void)kw;
+    cvm_set_exception(vm, "UnsupportedOperation", "tell");
+    return CVM_UNBOUND;
+}
+
+static CvmValue iobase_m_read(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args;
+    (void)argc;
+    (void)kw;
+    cvm_set_exception(vm, "UnsupportedOperation", "read");
+    return CVM_UNBOUND;
+}
+
+static CvmValue iobase_m_false(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm;
+    (void)args;
+    (void)kw;
+    (void)argc;
+    return CVM_FALSE;
+}
+
 /* --- Bridge snapshot API (see cvm_bridge.go) --- */
 
 CvmValue cvm_stringio_from_snapshot(CvmVM *vm, const uint8_t *buf, uint32_t len, int64_t charpos) {
@@ -1453,6 +1564,20 @@ bool cvm_bytesio_snapshot(CvmVM *vm, CvmValue inst, uint8_t **out_buf, uint32_t 
 
 void cvm_io_register_methods(CvmVM *vm) {
     if (vm->type_stringio == NULL || vm->type_bytesio == NULL) return;
+    if (vm->type_iobase != NULL) {
+        CvmType *ibt = vm->type_iobase;
+        reg_io_closed_property(vm, ibt, iobase_m_closed);
+        reg_io_method(vm, ibt, "close", iobase_m_close);
+        reg_io_method(vm, ibt, "flush", iobase_m_flush);
+        reg_io_method(vm, ibt, "__enter__", io_m_enter);
+        reg_io_method(vm, ibt, "__exit__", iobase_m_exit);
+        reg_io_method(vm, ibt, "seek", iobase_m_seek);
+        reg_io_method(vm, ibt, "tell", iobase_m_tell);
+        reg_io_method(vm, ibt, "read", iobase_m_read);
+        reg_io_method(vm, ibt, "readable", iobase_m_false);
+        reg_io_method(vm, ibt, "writable", iobase_m_false);
+        reg_io_method(vm, ibt, "seekable", iobase_m_false);
+    }
     CvmType *st = vm->type_stringio;
     reg_io_method(vm, st, "__init__", sio_m_init);
     reg_io_method(vm, st, "write", sio_m_write);

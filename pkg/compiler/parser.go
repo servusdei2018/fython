@@ -109,6 +109,34 @@ func (p *Parser) tokenText(tok Token) string {
 	return string(p.src[tok.Start:tok.End])
 }
 
+// expectEOF verifies the parser has consumed the whole input, skipping any
+// trailing NEWLINE tokens (accepted in eval/single mode by CPython).
+func (p *Parser) expectEOF() error {
+	for p.cur.Type == TOKEN_NEWLINE {
+		p.advance()
+	}
+	if p.cur.Type == TOKEN_EOF {
+		return nil
+	}
+	switch p.cur.Type {
+	case TOKEN_RPAREN, TOKEN_RBRACKET, TOKEN_RBRACE:
+		return fmt.Errorf("SyntaxError: unmatched '%s' at line %d, col %d", p.cur.Type, p.cur.Line, p.cur.Col)
+	case TOKEN_INDENT:
+		return fmt.Errorf("IndentationError: unexpected indent at line %d, col %d", p.cur.Line, p.cur.Col)
+	case TOKEN_DEDENT:
+		return fmt.Errorf("IndentationError: unindent does not match any outer indentation level at line %d, col %d", p.cur.Line, p.cur.Col)
+	}
+	return fmt.Errorf("SyntaxError: invalid syntax at line %d, col %d", p.cur.Line, p.cur.Col)
+}
+
+// skipLeadingNewlines consumes NEWLINE tokens at the head of the input
+// (blank lines are accepted before the expression in CPython eval mode).
+func (p *Parser) skipLeadingNewlines() {
+	for p.cur.Type == TOKEN_NEWLINE {
+		p.advance()
+	}
+}
+
 // ParseModule parses the entire source buffer into a top-level slice of StmtIDs.
 func (p *Parser) ParseModule() ([]StmtID, error) {
 	p.stmts = p.stmts[:0]
@@ -1912,7 +1940,12 @@ func (p *Parser) mappingKeysEqual(a, b ExprID) bool {
 	if ea.Kind == ExprKindString && eb.Kind == ExprKindString {
 		sa := string(p.src[ea.Start:ea.End])
 		sb := string(p.src[eb.Start:eb.End])
-		return decodeStringToken(sa) == decodeStringToken(sb)
+		da, errA := decodeStringToken(sa)
+		db, errB := decodeStringToken(sb)
+		if errA != nil || errB != nil {
+			return sa == sb
+		}
+		return da == db
 	}
 	if ea.Kind == ExprKindNoneLit && eb.Kind == ExprKindNoneLit {
 		return true
@@ -1930,7 +1963,9 @@ func (p *Parser) mappingKeyRepr(exprID ExprID) string {
 		return ""
 	}
 	if e.Kind == ExprKindString {
-		return decodeStringToken(string(p.src[e.Start:e.End]))
+		if s, err := decodeStringToken(string(p.src[e.Start:e.End])); err == nil {
+			return s
+		}
 	}
 	return string(p.src[e.Start:e.End])
 }
@@ -3641,6 +3676,12 @@ func (p *Parser) parseAtom() (ExprID, error) {
 		}), nil
 
 	default:
+		if tok.Type == TOKEN_INDENT {
+			return ExprNone, fmt.Errorf("IndentationError: unexpected indent at line %d, col %d", tok.Line, tok.Col)
+		}
+		if tok.Type == TOKEN_DEDENT {
+			return ExprNone, fmt.Errorf("IndentationError: unindent does not match any outer indentation level at line %d, col %d", tok.Line, tok.Col)
+		}
 		return ExprNone, fmt.Errorf("SyntaxError: unexpected token %s at line %d, col %d", tok.Type, tok.Line, tok.Col)
 	}
 }

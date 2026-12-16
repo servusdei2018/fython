@@ -713,3 +713,124 @@ void cvm_module_register_builtins(CvmVM *vm) {
     reg_mod_bi(vm, "__import__", bi_dunder_import);
     reg_mod_bi(vm, "__build_lazy_import__", bi_build_lazy_import);
 }
+
+/* Native marshal.dump/load intercepts: the Go-host implementations reach
+ * file objects through Go attribute lookup, which cannot invoke Python
+ * __getattr__ on CVM instances (e.g. tempfile._TemporaryFileWrapper).
+ * Route through the CVM-side getattr/call instead; (de)serialization
+ * itself still goes through the Go-host marshal builtins. */
+static CvmValue marshal_m_dump(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "dump() takes at least 2 arguments");
+        return CVM_UNBOUND;
+    }
+    CvmValue dumps = CVM_UNBOUND;
+    {
+        CvmValue km = cvm_string_new(vm, "marshal", 7);
+        CvmValue mm = CVM_UNBOUND;
+        if (cvm_dict_get(vm->modules, km, &mm) && cvm_is_obj(mm)) {
+            CvmValue kd = cvm_string_new(vm, "dumps", 5);
+            dumps = cvm_getattr(vm, mm, kd);
+            cvm_decref(vm, kd);
+            if (dumps == CVM_UNBOUND) cvm_clear_exception(vm);
+        }
+        cvm_decref(vm, km);
+    }
+    if (dumps == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "dump() requires marshal.dumps");
+        return CVM_UNBOUND;
+    }
+    CvmValue data = cvm_call_value(vm, dumps, args, 1, NULL);
+    cvm_decref(vm, dumps);
+    if (data == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue kw2 = cvm_string_new(vm, "write", 5);
+    CvmValue write = cvm_getattr(vm, args[1], kw2);
+    cvm_decref(vm, kw2);
+    if (write == CVM_UNBOUND) {
+        cvm_decref(vm, data);
+        return CVM_UNBOUND;
+    }
+    CvmValue r = cvm_call_value(vm, write, &data, 1, NULL);
+    cvm_decref(vm, write);
+    cvm_decref(vm, data);
+    if (r == CVM_UNBOUND) return CVM_UNBOUND;
+    cvm_decref(vm, r);
+    return CVM_NONE;
+}
+
+static CvmValue marshal_m_load(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "load() takes at least 1 argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue loads = CVM_UNBOUND;
+    {
+        CvmValue km = cvm_string_new(vm, "marshal", 7);
+        CvmValue mm = CVM_UNBOUND;
+        if (cvm_dict_get(vm->modules, km, &mm) && cvm_is_obj(mm)) {
+            CvmValue kd = cvm_string_new(vm, "loads", 5);
+            loads = cvm_getattr(vm, mm, kd);
+            cvm_decref(vm, kd);
+            if (loads == CVM_UNBOUND) cvm_clear_exception(vm);
+        }
+        cvm_decref(vm, km);
+    }
+    if (loads == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "load() requires marshal.loads");
+        return CVM_UNBOUND;
+    }
+    CvmValue kr = cvm_string_new(vm, "read", 4);
+    CvmValue read = cvm_getattr(vm, args[0], kr);
+    cvm_decref(vm, kr);
+    if (read == CVM_UNBOUND) {
+        cvm_decref(vm, loads);
+        return CVM_UNBOUND;
+    }
+    CvmValue data = cvm_call_value(vm, read, NULL, 0, NULL);
+    cvm_decref(vm, read);
+    if (data == CVM_UNBOUND) {
+        cvm_decref(vm, loads);
+        return CVM_UNBOUND;
+    }
+    CvmValue r = cvm_call_value(vm, loads, &data, 1, NULL);
+    cvm_decref(vm, loads);
+    cvm_decref(vm, data);
+    return r;
+}
+
+void cvm_marshal_install_file_io(CvmVM *vm, CvmDict *mod_dict) {
+    if (mod_dict == NULL) return;
+    CvmValue kh = cvm_string_new(vm, "__fython_dumps__", 17);
+    CvmValue existing = CVM_UNBOUND;
+    if (cvm_dict_get(mod_dict, kh, &existing)) {
+        cvm_decref(vm, kh);
+        return;
+    }
+    CvmValue kd = cvm_string_new(vm, "dumps", 5);
+    CvmValue dv = CVM_UNBOUND;
+    if (cvm_dict_get(mod_dict, kd, &dv)) {
+        cvm_dict_set(vm, mod_dict, kh, dv);
+    }
+    cvm_decref(vm, kd);
+    cvm_decref(vm, kh);
+    CvmValue kh2 = cvm_string_new(vm, "__fython_loads__", 17);
+    CvmValue kl = cvm_string_new(vm, "loads", 5);
+    CvmValue lv = CVM_UNBOUND;
+    if (cvm_dict_get(mod_dict, kl, &lv)) {
+        cvm_dict_set(vm, mod_dict, kh2, lv);
+    }
+    cvm_decref(vm, kl);
+    cvm_decref(vm, kh2);
+    CvmValue kdump = cvm_string_new(vm, "dump", 4);
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, marshal_m_dump, kdump);
+    cvm_dict_set(vm, mod_dict, kdump, cvm_from_obj(bf));
+    cvm_decref(vm, cvm_from_obj(bf));
+    cvm_decref(vm, kdump);
+    CvmValue kload = cvm_string_new(vm, "load", 4);
+    CvmBuiltinFn *bl = cvm_builtin_fn_new(vm, marshal_m_load, kload);
+    cvm_dict_set(vm, mod_dict, kload, cvm_from_obj(bl));
+    cvm_decref(vm, cvm_from_obj(bl));
+    cvm_decref(vm, kload);
+}

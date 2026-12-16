@@ -41,13 +41,21 @@ func (c *Compiler) evalConstExpr(id ExprID) (val.Value, bool) {
 	case ExprKindString:
 		rawStr := string(c.src[expr.Start:expr.End])
 		if expr.Op&1 == 0 && isBytesToken(rawStr) {
-			return val.NewBytesVal(parseBytesLiteral(rawStr)), true
+			bs, err := parseBytesLiteral(rawStr)
+			if err != nil {
+				return val.Value{}, false
+			}
+			return val.NewBytesVal(bs), true
 		}
 		var parsedStr string
+		var derr error
 		if expr.Op&1 != 0 {
-			parsedStr = decodeFStringPart(rawStr, expr.Op&2 != 0)
+			parsedStr, derr = decodeFStringPart(rawStr, expr.Op&2 != 0)
 		} else {
-			parsedStr = parseStringLiteral(rawStr)
+			parsedStr, derr = parseStringLiteral(rawStr)
+		}
+		if derr != nil {
+			return val.Value{}, false
 		}
 		return val.NewStringVal(parsedStr), true
 	case ExprKindUnary:

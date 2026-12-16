@@ -1812,6 +1812,7 @@ CvmFrameObj  *cvm_frame_obj_new(CvmVM *vm, CvmValue code, CvmValue globals_v,
                                 CvmValue locals_v, CvmValue back,
                                 int64_t lineno, int64_t lasti);
 void          cvm_markup_install_escape(CvmVM *vm, CvmDict *mod_dict);
+void          cvm_marshal_install_file_io(CvmVM *vm, CvmDict *mod_dict);
 CvmValue      cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name);
 CvmValue      cvm_exc_with_traceback(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
 CvmValue      cvm_exc_add_note(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);

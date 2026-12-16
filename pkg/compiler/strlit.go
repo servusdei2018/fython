@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -33,32 +34,40 @@ func splitLiteral(s string) (body string, raw, isBytes bool) {
 }
 
 // decodeStringToken decodes a complete str literal token (with prefix and quotes).
-func decodeStringToken(tok string) string {
+func decodeStringToken(tok string) (string, error) {
 	body, raw, _ := splitLiteral(tok)
 	if raw {
-		return body
+		return body, nil
 	}
-	return string(decodeEscapes([]byte(body), false))
+	out, err := decodeEscapes([]byte(body), false)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 // decodeBytesToken decodes a complete bytes literal token.
-func decodeBytesToken(tok string) []byte {
+func decodeBytesToken(tok string) ([]byte, error) {
 	body, raw, _ := splitLiteral(tok)
 	if raw {
-		return []byte(body)
+		return []byte(body), nil
 	}
 	return decodeEscapes([]byte(body), true)
 }
 
 // decodeFStringPart decodes a literal chunk of an f/t-string (no quotes).
-func decodeFStringPart(s string, raw bool) string {
+func decodeFStringPart(s string, raw bool) (string, error) {
 	if s == "{{" || s == "}}" {
-		return s[:1]
+		return s[:1], nil
 	}
 	if raw {
-		return s
+		return s, nil
 	}
-	return string(decodeEscapes([]byte(s), false))
+	out, err := decodeEscapes([]byte(s), false)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 func isOct(c byte) bool { return c >= '0' && c <= '7' }
@@ -90,9 +99,30 @@ func parseHexN(s []byte, i, n int) (int, bool) {
 	return v, true
 }
 
-func decodeEscapes(s []byte, isBytes bool) []byte {
+func decodeEscapes(s []byte, isBytes bool) ([]byte, error) {
 	if !containsByte(s, '\\') {
-		return s
+		return s, nil
+	}
+	hexDigits := func(from, n int) int {
+		k := 0
+		for k < n && from+k < len(s) && hexVal(s[from+k]) >= 0 {
+			k++
+		}
+		return k
+	}
+	truncErr := func(start int, e byte, n int) error {
+		if isBytes {
+			return fmt.Errorf("SyntaxError: (value error) invalid \\x escape at position %d", start)
+		}
+		end := start + 1 + hexDigits(start+2, n)
+		name := `\xXX`
+		switch e {
+		case 'u':
+			name = `\uXXXX`
+		case 'U':
+			name = `\UXXXXXXXX`
+		}
+		return fmt.Errorf("SyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes in position %d-%d: truncated %s escape", start, end, name)
 	}
 	out := make([]byte, 0, len(s))
 	putRune := func(r int) {
@@ -149,7 +179,7 @@ func decodeEscapes(s []byte, isBytes bool) []byte {
 				i += 2
 				putRune(v)
 			} else {
-				out = append(out, '\\', 'x')
+				return nil, truncErr(i-1, 'x', 2)
 			}
 		case 'u', 'U':
 			if isBytes {
@@ -161,9 +191,11 @@ func decodeEscapes(s []byte, isBytes bool) []byte {
 				n = 8
 			}
 			v, ok := parseHexN(s, i+1, n)
-			if !ok || v > 0x10FFFF {
-				out = append(out, '\\', e)
-				break
+			if !ok {
+				return nil, truncErr(i-1, e, n)
+			}
+			if v > 0x10FFFF {
+				return nil, fmt.Errorf("SyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes in position %d-%d: illegal Unicode character", i-1, i-1+1+n)
 			}
 			i += n
 			if v >= 0xD800 && v < 0xDC00 && i+6 < len(s) && s[i+1] == '\\' && s[i+2] == 'u' {
@@ -192,7 +224,7 @@ func decodeEscapes(s []byte, isBytes bool) []byte {
 			out = append(out, '\\', e)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func containsByte(s []byte, b byte) bool {

@@ -102,6 +102,65 @@ static inline CvmValue cvm_run_coro_c(CvmVM *vm, CvmValue coro_v) {
 static inline CvmValue cvm_dict_as_val(CvmDict *d) {
     return cvm_from_obj(d);
 }
+
+static inline const CvmCodeObject *cvm_code_of(CvmValue v) {
+    return (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_CODE)
+        ? (const CvmCodeObject *)cvm_as_obj(v) : NULL;
+}
+static inline uint32_t cvm_code_word_at(const CvmCodeObject *co, uint32_t i) { return co->code[i]; }
+static inline CvmValue cvm_code_const_at(const CvmCodeObject *co, uint32_t i) { return co->consts[i]; }
+static inline CvmValue cvm_code_varname_at(const CvmCodeObject *co, uint32_t i) { return co->varnames[i]; }
+static inline CvmValue cvm_code_param_at(const CvmCodeObject *co, uint32_t i) { return co->param_names[i]; }
+static inline CvmValue cvm_code_cellvar_at(const CvmCodeObject *co, uint32_t i) { return co->cellvars[i]; }
+static inline CvmValue cvm_code_freevar_at(const CvmCodeObject *co, uint32_t i) { return co->freevars[i]; }
+static inline CvmValue cvm_code_name_val(const CvmCodeObject *co) { return co->name; }
+static inline CvmValue cvm_code_qualname_val(const CvmCodeObject *co) { return co->qualname; }
+static inline CvmValue cvm_code_filename_val(const CvmCodeObject *co) { return co->filename; }
+static inline int32_t cvm_code_cellparam_at(const CvmCodeObject *co, uint32_t i) { return co->cell_param_indices[i]; }
+static inline void cvm_code_exc_at(const CvmCodeObject *co, uint32_t i,
+                                   int32_t *start, int32_t *end, int32_t *target,
+                                   int32_t *depth, uint8_t *push) {
+    *start = co->exc_table[i].start_ip;
+    *end = co->exc_table[i].end_ip;
+    *target = co->exc_table[i].target_ip;
+    *depth = co->exc_table[i].target_stack_depth;
+    *push = co->exc_table[i].push_lasti;
+}
+static inline void cvm_code_line_at(const CvmCodeObject *co, uint32_t i,
+                                    uint32_t *start, uint32_t *end, uint32_t *line, uint32_t *col) {
+    *start = co->line_table[i].start_ip;
+    *end = co->line_table[i].end_ip;
+    *line = co->line_table[i].line;
+    *col = co->line_table[i].col;
+}
+// scalars out indexes: 0 code_len 1 consts_len 2 varnames_len 3 param_len
+// 4 cellvars_len 5 freevars_len 6 cellparam_len 7 exc_len 8 line_len
+// 9 num_locals 10 num_params 11 posonly 12 kwonly 13 pos_param
+// 14 direct_base 15 direct_count 16 varargs 17 varkw 18 max_stack
+// 19 first_lineno 20 flags (varargs/varkw sign-extended).
+static inline void cvm_code_scalars(const CvmCodeObject *co, int32_t *out) {
+    out[0] = (int32_t)co->code_len;
+    out[1] = (int32_t)co->consts_len;
+    out[2] = (int32_t)co->varnames_len;
+    out[3] = (int32_t)co->param_names_len;
+    out[4] = (int32_t)co->cellvars_len;
+    out[5] = (int32_t)co->freevars_len;
+    out[6] = (int32_t)co->cell_param_indices_len;
+    out[7] = (int32_t)co->exc_len;
+    out[8] = (int32_t)co->line_len;
+    out[9] = (int32_t)co->num_locals;
+    out[10] = (int32_t)co->num_params;
+    out[11] = (int32_t)co->posonly_argcount;
+    out[12] = (int32_t)co->kwonly_argcount;
+    out[13] = (int32_t)co->pos_param_count;
+    out[14] = (int32_t)co->direct_capture_base;
+    out[15] = (int32_t)co->direct_capture_count;
+    out[16] = (int32_t)co->varargs_idx;
+    out[17] = (int32_t)co->varkw_idx;
+    out[18] = (int32_t)co->max_stack;
+    out[19] = (int32_t)co->first_lineno;
+    out[20] = (int32_t)co->co_flags;
+}
 */
 import "C"
 
@@ -611,6 +670,93 @@ func (v *VM) tryFspathConvert(cv C.CvmValue) (val.Value, bool) {
 	return val.NoneVal(), false
 }
 
+// cvmCodeObjectToGoVal reconstructs a Go *vm.CodeObject from a CVM-native
+// code object (cold path only; e.g. marshal.dumps of a compiled code object).
+// Nested code constants recurse through cvmValToGoVal.
+func (v *VM) cvmCodeObjectToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
+	co := C.cvm_code_of(cv)
+	if co == nil {
+		return val.NoneVal()
+	}
+	var sc [21]C.int32_t
+	C.cvm_code_scalars(co, &sc[0])
+	strOf := func(cval C.CvmValue) string {
+		gv := v.cvmValToGoVal(cval, syncs)
+		if gv.IsAnyString() {
+			return gv.AsString()
+		}
+		return ""
+	}
+	valsOf := func(n C.int32_t, at func(uint32) C.CvmValue) []val.Value {
+		if n <= 0 {
+			return nil
+		}
+		out := make([]val.Value, n)
+		for i := range n {
+			out[i] = v.cvmValToGoVal(at(uint32(i)), syncs)
+		}
+		return out
+	}
+	flags := uint32(sc[20])
+	gco := &vm.CodeObject{
+		Name:               strOf(C.cvm_code_name_val(co)),
+		QualName:           strOf(C.cvm_code_qualname_val(co)),
+		FileName:           strOf(C.cvm_code_filename_val(co)),
+		FirstLineNo:        int(sc[19]),
+		PosOnlyArgCount:    int(sc[11]),
+		KWOnlyArgCount:     int(sc[12]),
+		NumLocals:          int(sc[9]),
+		NumParams:          int(sc[10]),
+		DirectCaptureBase:  int(sc[14]),
+		DirectCaptureCount: int(sc[15]),
+		MaxStackSize:       int(sc[18]),
+		Flags:              flags,
+		IsGenerator:        flags&vm.CO_GENERATOR != 0,
+		IsCoroutine:        flags&vm.CO_COROUTINE != 0,
+		IsAsyncGenerator:   flags&vm.CO_ASYNC_GENERATOR != 0,
+		Consts:             valsOf(sc[1], func(i uint32) C.CvmValue { return C.cvm_code_const_at(co, C.uint32_t(i)) }),
+		VarNames:           valsOf(sc[2], func(i uint32) C.CvmValue { return C.cvm_code_varname_at(co, C.uint32_t(i)) }),
+		ParamNames:         valsOf(sc[3], func(i uint32) C.CvmValue { return C.cvm_code_param_at(co, C.uint32_t(i)) }),
+		CellVars:           valsOf(sc[4], func(i uint32) C.CvmValue { return C.cvm_code_cellvar_at(co, C.uint32_t(i)) }),
+		FreeVars:           valsOf(sc[5], func(i uint32) C.CvmValue { return C.cvm_code_freevar_at(co, C.uint32_t(i)) }),
+	}
+	if sc[0] > 0 {
+		gco.Code = make([]uint32, sc[0])
+		for i := range gco.Code {
+			gco.Code[i] = uint32(C.cvm_code_word_at(co, C.uint32_t(i)))
+		}
+	}
+	if sc[6] > 0 {
+		gco.CellParamIndices = make([]int, sc[6])
+		for i := range gco.CellParamIndices {
+			gco.CellParamIndices[i] = int(C.cvm_code_cellparam_at(co, C.uint32_t(i)))
+		}
+	}
+	if sc[7] > 0 {
+		gco.ExceptionTable = make([]vm.ExceptionEntry, sc[7])
+		for i := range gco.ExceptionTable {
+			var start, end, target, depth C.int32_t
+			var push C.uint8_t
+			C.cvm_code_exc_at(co, C.uint32_t(i), &start, &end, &target, &depth, &push)
+			gco.ExceptionTable[i] = vm.ExceptionEntry{
+				StartIP: int(start), EndIP: int(end), TargetIP: int(target),
+				TargetStackDepth: int(depth), PushLasti: push != 0,
+			}
+		}
+	}
+	if sc[8] > 0 {
+		gco.LineSpans = make([]vm.LineSpanEntry, sc[8])
+		for i := range gco.LineSpans {
+			var start, end, line, col C.uint32_t
+			C.cvm_code_line_at(co, C.uint32_t(i), &start, &end, &line, &col)
+			gco.LineSpans[i] = vm.LineSpanEntry{
+				StartIP: uint32(start), EndIP: uint32(end), Line: uint32(line), Col: uint32(col),
+			}
+		}
+	}
+	return vm.NewCodeVal(gco.Init())
+}
+
 // cvmValToGoVal converts a borrowed CvmValue into a Go val.Value.
 // Mutable containers are recorded in syncs so in-place mutations in Go propagate back to C.
 func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
@@ -853,6 +999,8 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	case C.CVM_OBJ_BOUND_METHOD:
 		// Bound methods already carry their receiver; the C call path binds it.
 		return v.wrapCvmCallableForGo(cv)
+	case C.CVM_OBJ_CODE:
+		return v.cvmCodeObjectToGoVal(cv, syncs)
 	case C.CVM_OBJ_FUNC, C.CVM_OBJ_BUILTIN_FN,
 		C.CVM_OBJ_METHOD_DESCR, C.CVM_OBJ_TYPE,
 		C.CVM_OBJ_PARTIAL, C.CVM_OBJ_LRU_CACHE:
