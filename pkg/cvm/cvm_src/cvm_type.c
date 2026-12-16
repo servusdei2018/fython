@@ -527,6 +527,7 @@ void cvm_type_modified(CvmVM *vm, CvmType *t) {
 }
 
 void cvm_type_dealloc(CvmVM *vm, CvmType *t) {
+    cvm_weakrefs_fire_for(vm, t);
     cvm_type_unregister_from_bases(t);
     if (t->bases != NULL) {
         CvmTuple *b = t->bases;
@@ -865,6 +866,13 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
     case CVM_OBJ_PARTIAL: {
         CvmType *pt = ((const CvmPartial *)h)->type;
         return (pt != NULL) ? pt : ((vm->type_partial != NULL) ? vm->type_partial : vm->type_object);
+    }
+    case CVM_OBJ_WEAKREF: {
+        const CvmWeakRef *wr = (const CvmWeakRef *)h;
+        if (wr->is_proxy) {
+            return (vm->type_weakref_proxy != NULL) ? vm->type_weakref_proxy : vm->type_object;
+        }
+        return (vm->type_weakref_ref != NULL) ? vm->type_weakref_ref : vm->type_object;
     }
     case CVM_OBJ_LRU_CACHE: return (vm->type_lru_cache != NULL) ? vm->type_lru_cache : vm->type_object;
     case CVM_OBJ_SLICE:     return vm->type_slice;
@@ -1535,8 +1543,13 @@ CvmValue cvm_proxy_base_of(CvmValue v) {
 }
 
 static bool type_chain_contains(CvmType *tp, CvmType *target);
+static bool cvm_weakref_hash_vm(CvmVM *vm, CvmValue key, uint32_t *out);
 
 uint32_t cvm_val_hash_vm(CvmVM *vm, CvmValue key) {
+    if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_WEAKREF) {
+        uint32_t wh = 0;
+        if (cvm_weakref_hash_vm(vm, key, &wh)) return wh;
+    }
     {
         CvmValue prox = cvm_proxy_base_of(key);
         if (prox != CVM_UNBOUND) {
@@ -1646,6 +1659,10 @@ static CvmValue call_eq_slot(CvmVM *vm, CvmValue fn, CvmValue *cargs) {
 
 bool cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b) {
     if (a == b) return true;
+    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_WEAKREF) ||
+        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_WEAKREF)) {
+        return cvm_weakref_equal_vm(vm, a, b);
+    }
     {
         CvmValue pa = cvm_proxy_base_of(a);
         CvmValue pb = cvm_proxy_base_of(b);
@@ -3132,12 +3149,32 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
 }
 
 CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
+    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_WEAKREF) {
+        CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(obj);
+        if (wr->is_proxy) {
+            if (wr->referent == CVM_UNBOUND) {
+                cvm_set_exception(vm, "ReferenceError", "weakly-referenced object no longer exists");
+                return CVM_UNBOUND;
+            }
+            return cvm_getattr(vm, wr->referent, name);
+        }
+    }
     return cvm_getattr_impl(vm, obj, name, false);
 }
 
 /* Raw attribute lookup bypassing a Python-level __getattribute__ override
  * (CPython object.__getattribute__ semantics). */
 CvmValue cvm_getattr_raw(CvmVM *vm, CvmValue obj, CvmValue name) {
+    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_WEAKREF) {
+        CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(obj);
+        if (wr->is_proxy) {
+            if (wr->referent == CVM_UNBOUND) {
+                cvm_set_exception(vm, "ReferenceError", "weakly-referenced object no longer exists");
+                return CVM_UNBOUND;
+            }
+            return cvm_getattr_raw(vm, wr->referent, name);
+        }
+    }
     return cvm_getattr_impl(vm, obj, name, true);
 }
 
@@ -3150,6 +3187,17 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
 
     if (h->kind == CVM_OBJ_GO_PROXY) {
         return cvm_proxy_setattr(vm, (CvmGoProxy *)h, name, val);
+    }
+
+    if (h->kind == CVM_OBJ_WEAKREF) {
+        CvmWeakRef *wr = (CvmWeakRef *)h;
+        if (wr->is_proxy) {
+            if (wr->referent == CVM_UNBOUND) {
+                cvm_set_exception(vm, "ReferenceError", "weakly-referenced object no longer exists");
+                return false;
+            }
+            return cvm_setattr(vm, wr->referent, name, val);
+        }
     }
 
     if (h->kind == CVM_OBJ_TYPE) {
@@ -3421,6 +3469,17 @@ bool cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name) {
 
     if (h->kind == CVM_OBJ_GO_PROXY) {
         return cvm_proxy_delattr(vm, (CvmGoProxy *)h, name);
+    }
+
+    if (h->kind == CVM_OBJ_WEAKREF) {
+        CvmWeakRef *wr = (CvmWeakRef *)h;
+        if (wr->is_proxy) {
+            if (wr->referent == CVM_UNBOUND) {
+                cvm_set_exception(vm, "ReferenceError", "weakly-referenced object no longer exists");
+                return false;
+            }
+            return cvm_delattr(vm, wr->referent, name);
+        }
     }
 
     if (h->kind == CVM_OBJ_TYPE) {
@@ -6410,6 +6469,428 @@ static CvmValue ctor_module(CvmVM *vm, CvmValue cls, const CvmValue *args, uint3
     return cvm_from_obj(m);
 }
 
+/* module.__init__: seed the CPython module dict defaults on the instance.
+ * Direct ModuleType(name) goes through ctor_module above, but subclasses
+ * (e.g. jinja2's _TemplateModule(ModuleType)) create plain instances whose
+ * __init__ resolves here through the MRO. */
+static CvmValue module_m_init(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "module() missing required argument 'name' (pos 1)");
+        return CVM_UNBOUND;
+    }
+    if (argc > 3) {
+        cvm_set_exception(vm, "TypeError", "module() takes at most 2 arguments");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    CvmValue name = args[1];
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (!cvm_str_view(name, tmp, &p, &l)) {
+        cvm_set_exception(vm, "TypeError", "module() argument 'name' must be str, not int");
+        return CVM_UNBOUND;
+    }
+    const char *seed_keys[] = { "__name__", "__doc__", "__package__", "__loader__", "__spec__" };
+    for (size_t i = 0; i < 5; i++) {
+        CvmValue kk = make_cstr(vm, seed_keys[i]);
+        CvmValue vv = CVM_NONE;
+        if (i == 0) vv = name;
+        else if (i == 1 && argc > 2) vv = args[2];
+        cvm_setattr(vm, self, kk, vv);
+        cvm_decref(vm, kk);
+        if (vm->exc_pending) return CVM_UNBOUND;
+    }
+    return CVM_NONE;
+}
+
+/* --- Native weak references -------------------------------------------
+ * Live objects chain on vm->weakref_head. The referent is borrowed, so a
+ * referent can deallocate while references exist; cvm_weakrefs_fire_for
+ * (called from dealloc paths) marks them dead and fires callbacks. */
+static void reg_obj_meth(CvmVM *vm, CvmType *tp, const char *name, CvmNativeFn fn);
+
+static CvmValue weakref_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    (void)argc;
+    if (argc < 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_WEAKREF) {
+        return cvm_string_new(vm, "<weakref>", 9);
+    }
+    CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(args[0]);
+    char buf[96];
+    if (wr->is_proxy) {
+        if (wr->referent == CVM_UNBOUND) {
+            snprintf(buf, sizeof(buf), "<weakproxy at %p (dead)>", (void *)wr);
+        } else {
+            snprintf(buf, sizeof(buf), "<weakproxy at %p; to %p>", (void *)wr, (void *)cvm_as_obj(wr->referent));
+        }
+    } else if (wr->referent == CVM_UNBOUND) {
+        snprintf(buf, sizeof(buf), "<weakref at %p; dead>", (void *)wr);
+    } else {
+        snprintf(buf, sizeof(buf), "<weakref at %p>", (void *)wr);
+    }
+    return cvm_string_new(vm, buf, (uint32_t)strlen(buf));
+}
+
+static CvmValue weakref_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) return CVM_NOT_IMPL;
+    return cvm_weakref_equal_vm(vm, args[0], args[1]) ? CVM_TRUE : CVM_FALSE;
+}
+
+static CvmValue weakref_m_ne(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) return CVM_NOT_IMPL;
+    return cvm_weakref_equal_vm(vm, args[0], args[1]) ? CVM_FALSE : CVM_TRUE;
+}
+
+static CvmValue weakref_m_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_WEAKREF) {
+        return cvm_from_smi(0);
+    }
+    uint32_t h = 0;
+    if (cvm_weakref_hash_vm(vm, args[0], &h)) {
+        return cvm_int_from_i64(vm, (int64_t)h);
+    }
+    return cvm_from_smi(0);
+}
+
+static void weakref_ensure_types(CvmVM *vm) {
+    if (vm->type_weakref_ref == NULL) {
+        vm->type_weakref_ref = make_builtin_type(vm, "ReferenceType", vm->type_object, CVM_TPFLAG_BASETYPE);
+        CvmValue km = make_cstr(vm, "__module__");
+        CvmValue kv = cvm_string_new(vm, "weakref", 7);
+        cvm_dict_set(vm, vm->type_weakref_ref->dict, km, kv);
+        cvm_decref(vm, km);
+        cvm_decref(vm, kv);
+        reg_obj_meth(vm, vm->type_weakref_ref, "__repr__", weakref_m_repr);
+        reg_obj_meth(vm, vm->type_weakref_ref, "__eq__", weakref_m_eq);
+        reg_obj_meth(vm, vm->type_weakref_ref, "__ne__", weakref_m_ne);
+        reg_obj_meth(vm, vm->type_weakref_ref, "__hash__", weakref_m_hash);
+        cvm_type_modified(vm, vm->type_weakref_ref);
+    }
+    if (vm->type_weakref_proxy == NULL) {
+        vm->type_weakref_proxy = make_builtin_type(vm, "ProxyType", vm->type_object, CVM_TPFLAG_BASETYPE);
+        CvmValue km = make_cstr(vm, "__module__");
+        CvmValue kv = cvm_string_new(vm, "weakref", 7);
+        cvm_dict_set(vm, vm->type_weakref_proxy->dict, km, kv);
+        cvm_decref(vm, km);
+        cvm_decref(vm, kv);
+        reg_obj_meth(vm, vm->type_weakref_proxy, "__repr__", weakref_m_repr);
+        reg_obj_meth(vm, vm->type_weakref_proxy, "__eq__", weakref_m_eq);
+        reg_obj_meth(vm, vm->type_weakref_proxy, "__ne__", weakref_m_ne);
+        reg_obj_meth(vm, vm->type_weakref_proxy, "__hash__", weakref_m_hash);
+        cvm_type_modified(vm, vm->type_weakref_proxy);
+    }
+}
+
+static uint32_t weakref_ptr_hash(const void *p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static void weakref_buckets_grow(CvmVM *vm) {
+    uint32_t newcap = (vm->weak_bucket_count > 0) ? vm->weak_bucket_count * 2U : 16U;
+    CvmWeakRef **nb = (CvmWeakRef **)malloc((size_t)newcap * sizeof(CvmWeakRef *));
+    if (nb == NULL) abort();
+    memset(nb, 0, (size_t)newcap * sizeof(CvmWeakRef *));
+    for (CvmWeakRef *wr = vm->weakref_head; wr != NULL; wr = wr->next) {
+        wr->bucket_next = NULL;
+        if (wr->referent == CVM_UNBOUND || !cvm_is_obj(wr->referent)) continue;
+        uint32_t idx = weakref_ptr_hash((const void *)cvm_as_obj(wr->referent)) & (newcap - 1U);
+        wr->bucket_next = nb[idx];
+        nb[idx] = wr;
+    }
+    free(vm->weak_buckets);
+    vm->weak_buckets = nb;
+    vm->weak_bucket_count = newcap;
+}
+
+CvmWeakRef *cvm_weakref_new(CvmVM *vm, CvmValue referent, CvmValue callback, bool is_proxy) {
+    weakref_ensure_types(vm);
+    size_t total = sizeof(CvmGCHead) + sizeof(CvmWeakRef);
+    uint8_t cls = 0;
+    CvmGCHead *gc = (CvmGCHead *)cvm_raw_alloc(&vm->alloc, total, &cls);
+    gc->gc_next = NULL;
+    gc->gc_prev_gen = 0;
+    CvmWeakRef *wr = (CvmWeakRef *)cvm_gc_to_obj(gc);
+    cvm_hdr_init(&wr->hdr, CVM_OBJ_WEAKREF, 0, cls, 0);
+    wr->referent = referent; /* borrowed: never incref'd */
+    wr->callback = (callback == CVM_UNBOUND) ? CVM_NONE : callback;
+    if (wr->callback != CVM_NONE) cvm_incref(wr->callback);
+    wr->hash = cvm_val_hash_vm(vm, referent);
+    if (vm->exc_pending) cvm_clear_exception(vm);
+    wr->is_proxy = is_proxy ? 1 : 0;
+    if (vm->weak_bucket_count == 0 || (vm->weak_live + 1U) > vm->weak_bucket_count) {
+        weakref_buckets_grow(vm);
+    }
+    uint32_t idx = weakref_ptr_hash((const void *)cvm_as_obj(referent)) & (vm->weak_bucket_count - 1U);
+    wr->bucket_next = vm->weak_buckets[idx];
+    vm->weak_buckets[idx] = wr;
+    wr->prev = NULL;
+    wr->next = vm->weakref_head;
+    if (vm->weakref_head != NULL) vm->weakref_head->prev = wr;
+    vm->weakref_head = wr;
+    vm->weak_live++;
+    cvm_gc_track(vm, &wr->hdr);
+    return wr;
+}
+
+void cvm_weakref_dealloc(CvmVM *vm, CvmWeakRef *wr) {
+    if (wr->prev != NULL) {
+        wr->prev->next = wr->next;
+    } else if (vm->weakref_head == wr) {
+        vm->weakref_head = wr->next;
+    }
+    if (wr->next != NULL) wr->next->prev = wr->prev;
+    wr->prev = NULL;
+    wr->next = NULL;
+    if (wr->referent != CVM_UNBOUND && cvm_is_obj(wr->referent) &&
+        vm->weak_buckets != NULL && vm->weak_bucket_count > 0) {
+        uint32_t idx = weakref_ptr_hash((const void *)cvm_as_obj(wr->referent)) & (vm->weak_bucket_count - 1U);
+        CvmWeakRef **pp = &vm->weak_buckets[idx];
+        while (*pp != NULL) {
+            if (*pp == wr) {
+                *pp = wr->bucket_next;
+                break;
+            }
+            pp = &(*pp)->bucket_next;
+        }
+    }
+    wr->bucket_next = NULL;
+    if (vm->weak_live > 0) vm->weak_live--;
+    CvmValue cb = wr->callback;
+    wr->callback = CVM_NONE;
+    wr->referent = CVM_UNBOUND;
+    if (cb != CVM_NONE && cb != CVM_UNBOUND) cvm_decref(vm, cb);
+}
+
+/* Weakref module callables (C-native hot path for CVM-owned referents).
+ * Non-CVM-owned referents fall back to the Go-hosted implementation so
+ * Go proxies retain their existing behavior. */
+static bool weakref_is_callable(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v)) return false;
+    uint8_t k = cvm_as_obj(v)->kind;
+    if (k == CVM_OBJ_FUNC || k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_METHOD_DESCR ||
+        k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE || k == CVM_OBJ_GO_PROXY ||
+        k == CVM_OBJ_PARTIAL || k == CVM_OBJ_LRU_CACHE || k == CVM_OBJ_STATICMETHOD) {
+        return true;
+    }
+    if (k == CVM_OBJ_INSTANCE) {
+        CvmType *t = ((CvmInstance *)cvm_as_obj(v))->type;
+        if (t != NULL) {
+            CvmValue kc = make_cstr(vm, "__call__");
+            CvmValue fn = cvm_type_lookup_mro(t, kc);
+            cvm_decref(vm, kc);
+            return fn != CVM_UNBOUND;
+        }
+    }
+    return false;
+}
+
+static CvmValue weakref_builtin_call(CvmVM *vm, bool is_proxy, const CvmValue *args,
+                                     uint32_t argc, CvmDict *kw) {
+    CvmValue fallback = is_proxy ? vm->weakref_go_proxy : vm->weakref_go_ref;
+    if (kw != NULL || argc < 1 || argc > 2) {
+        if (fallback != CVM_UNBOUND) return cvm_call_value(vm, fallback, args, argc, kw);
+        cvm_set_exception(vm, "TypeError", is_proxy ? "weakref.proxy expected 1 or 2 arguments"
+                                                    : "weakref.ref expected 1 or 2 arguments");
+        return CVM_UNBOUND;
+    }
+    CvmValue referent = args[0];
+    if (cvm_is_obj(referent)) {
+        uint8_t k = cvm_as_obj(referent)->kind;
+        if (k == CVM_OBJ_INSTANCE || k == CVM_OBJ_TYPE || k == CVM_OBJ_FUNC || k == CVM_OBJ_MODULE) {
+            CvmValue cb = (argc >= 2) ? args[1] : CVM_NONE;
+            if (cb != CVM_NONE && !weakref_is_callable(vm, cb)) {
+                cvm_set_exception(vm, "TypeError", "callback must be callable or None");
+                return CVM_UNBOUND;
+            }
+            CvmWeakRef *wr = cvm_weakref_new(vm, referent, cb, is_proxy);
+            if (wr == NULL) return CVM_UNBOUND;
+            return cvm_from_obj(wr);
+        }
+    }
+    if (fallback != CVM_UNBOUND) return cvm_call_value(vm, fallback, args, argc, kw);
+    cvm_set_exception(vm, "TypeError", "cannot create weak reference to the given object");
+    return CVM_UNBOUND;
+}
+
+static CvmValue weakref_ref_m(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return weakref_builtin_call(vm, false, args, argc, kw);
+}
+
+static CvmValue weakref_proxy_m(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return weakref_builtin_call(vm, true, args, argc, kw);
+}
+
+CvmValue cvm_weakref_builtin(CvmVM *vm, int is_proxy, CvmValue fallback, CvmValue name) {
+    CvmValue *slot = is_proxy ? &vm->weakref_go_proxy : &vm->weakref_go_ref;
+    if (*slot != CVM_UNBOUND && *slot != fallback) {
+        cvm_decref(vm, *slot);
+        *slot = CVM_UNBOUND;
+    }
+    if (*slot == CVM_UNBOUND) {
+        cvm_incref(fallback);
+        *slot = fallback;
+    }
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, is_proxy ? weakref_proxy_m : weakref_ref_m, name);
+    return cvm_from_obj(bf);
+}
+
+static void weakref_fire_one(CvmVM *vm, CvmWeakRef *wr) {
+    CvmValue cb = wr->callback;
+    if (cb != CVM_NONE && cb != CVM_UNBOUND) {
+        CvmValue wv = cvm_from_obj(wr);
+        cvm_incref(wv);
+        CvmValue r = cvm_call_value(vm, cb, &wv, 1, NULL);
+        if (r != CVM_UNBOUND) cvm_decref(vm, r);
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        cvm_decref(vm, wv);
+    }
+}
+
+static void weakref_enqueue_pending(CvmVM *vm, CvmWeakRef *wr) {
+    if (vm->weak_pending_len == vm->weak_pending_cap) {
+        uint32_t new_cap = (vm->weak_pending_cap == 0) ? 16U : vm->weak_pending_cap * 2U;
+        CvmWeakRef **nb = (CvmWeakRef **)realloc(
+            vm->weak_pending, (size_t)new_cap * sizeof(CvmWeakRef *));
+        if (nb == NULL) abort();
+        vm->weak_pending = nb;
+        vm->weak_pending_cap = new_cap;
+    }
+    cvm_incref(cvm_from_obj(wr));
+    vm->weak_pending[vm->weak_pending_len++] = wr;
+}
+
+void cvm_weakref_drain_pending(CvmVM *vm) {
+    if (vm->weakref_draining) return;
+    vm->weakref_draining = true;
+    while (vm->weak_pending_len > 0) {
+        CvmWeakRef **pending_set = vm->weak_pending;
+        uint32_t n = vm->weak_pending_len;
+        vm->weak_pending = NULL;
+        vm->weak_pending_len = 0;
+        vm->weak_pending_cap = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            CvmWeakRef *wr = pending_set[i];
+            weakref_fire_one(vm, wr);
+            cvm_decref(vm, cvm_from_obj(wr));
+        }
+        free(pending_set);
+    }
+    vm->weakref_draining = false;
+}
+
+void cvm_weakrefs_fire_for(CvmVM *vm, const void *referent) {
+    if (vm->weak_live == 0 || vm->weak_buckets == NULL || vm->weak_bucket_count == 0) return;
+    uint32_t idx = weakref_ptr_hash(referent) & (vm->weak_bucket_count - 1U);
+    CvmWeakRef *dead = NULL;
+    CvmWeakRef **pp = &vm->weak_buckets[idx];
+    while (*pp != NULL) {
+        CvmWeakRef *wr = *pp;
+        if (wr->referent != CVM_UNBOUND && cvm_is_obj(wr->referent) &&
+            (const void *)cvm_as_obj(wr->referent) == referent) {
+            *pp = wr->bucket_next;
+            wr->referent = CVM_UNBOUND;
+            wr->bucket_next = dead;
+            dead = wr;
+        } else {
+            pp = &wr->bucket_next;
+        }
+    }
+    if (dead == NULL) return;
+    if (vm->destroying) {
+        while (dead != NULL) {
+            CvmWeakRef *wr = dead;
+            dead = wr->bucket_next;
+            wr->bucket_next = NULL;
+        }
+        return;
+    }
+    while (dead != NULL) {
+        CvmWeakRef *wr = dead;
+        dead = wr->bucket_next;
+        wr->bucket_next = NULL;
+        if (wr->callback == CVM_NONE || wr->callback == CVM_UNBOUND) continue;
+        // Always defer: referents die inside deallocation/GC sweep, where
+        // handler sp/locals may live in registers and vm->sp_cursor is
+        // stale. Callbacks drain at dispatch-safe boundaries (and at the
+        // end of explicit gc.collect(), which runs in a safe builtin call).
+        weakref_enqueue_pending(vm, wr);
+    }
+}
+
+CvmValue cvm_weakref_call(CvmVM *vm, CvmWeakRef *wr, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    if (wr->is_proxy) {
+        if (wr->referent == CVM_UNBOUND) {
+            cvm_set_exception(vm, "ReferenceError", "weakly-referenced object no longer exists");
+            return CVM_UNBOUND;
+        }
+        return cvm_call_value(vm, wr->referent, args, argc, kwargs);
+    }
+    if (argc > 0 || kwargs != NULL) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "weakref expected 0 arguments, got %u", (unsigned)argc);
+        cvm_set_exception(vm, "TypeError", msg);
+        return CVM_UNBOUND;
+    }
+    if (wr->referent == CVM_UNBOUND) return CVM_NONE;
+    cvm_incref(wr->referent);
+    return wr->referent;
+}
+
+static bool cvm_weakref_hash_vm(CvmVM *vm, CvmValue key, uint32_t *out) {
+    if (!cvm_is_obj(key) || cvm_as_obj(key)->kind != CVM_OBJ_WEAKREF) return false;
+    CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(key);
+    if (wr->is_proxy && wr->referent != CVM_UNBOUND) {
+        uint32_t h = cvm_val_hash_vm(vm, wr->referent);
+        if (!vm->exc_pending) {
+            *out = h;
+            return true;
+        }
+        cvm_clear_exception(vm);
+    }
+    *out = wr->hash;
+    return true;
+}
+
+static CvmValue weakref_unwrap_proxy(CvmValue v) {
+    while (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_WEAKREF) {
+        CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(v);
+        if (!wr->is_proxy || wr->referent == CVM_UNBOUND) break;
+        v = wr->referent;
+    }
+    return v;
+}
+
+bool cvm_weakref_equal_vm(CvmVM *vm, CvmValue a, CvmValue b) {
+    bool a_is_wr = cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_WEAKREF;
+    bool b_is_wr = cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_WEAKREF;
+    bool a_is_ref = a_is_wr && !((CvmWeakRef *)cvm_as_obj(a))->is_proxy;
+    bool b_is_ref = b_is_wr && !((CvmWeakRef *)cvm_as_obj(b))->is_proxy;
+    if (a_is_ref && b_is_ref) {
+        CvmWeakRef *wa = (CvmWeakRef *)cvm_as_obj(a);
+        CvmWeakRef *wb = (CvmWeakRef *)cvm_as_obj(b);
+        if (wa->referent == CVM_UNBOUND || wb->referent == CVM_UNBOUND) return a == b;
+        return cvm_val_equal_vm(vm, wa->referent, wb->referent);
+    }
+    if (a_is_ref || b_is_ref) return false;
+    {
+        CvmValue ua = weakref_unwrap_proxy(a);
+        CvmValue ub = weakref_unwrap_proxy(b);
+        /* Dead proxies do not unwrap; only identical objects compare equal. */
+        if ((cvm_is_obj(ua) && cvm_as_obj(ua)->kind == CVM_OBJ_WEAKREF) ||
+            (cvm_is_obj(ub) && cvm_as_obj(ub)->kind == CVM_OBJ_WEAKREF)) {
+            return ua == ub;
+        }
+        return cvm_val_equal_vm(vm, ua, ub);
+    }
+}
+
 static CvmValue module_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_MODULE) {
@@ -7374,6 +7855,7 @@ void cvm_types_init(CvmVM *vm) {
     reg_obj_meth(vm, vm->type_complex, "__str__", cx_m_repr);
     cvm_type_modified(vm, vm->type_complex);
     vm->type_module->tp_call = ctor_module;
+    reg_obj_meth(vm, vm->type_module, "__init__", module_m_init);
     reg_obj_meth(vm, vm->type_module, "__repr__", module_m_repr);
     reg_obj_meth(vm, vm->type_module, "__str__", module_m_repr);
     cvm_type_modified(vm, vm->type_module);
@@ -7522,6 +8004,8 @@ void cvm_types_destroy(CvmVM *vm) {
     RELEASE_TYPE_SLOT(vm, type_placeholder);
     RELEASE_TYPE_SLOT(vm, type_lru_cache);
     RELEASE_TYPE_SLOT(vm, type_partial);
+    RELEASE_TYPE_SLOT(vm, type_weakref_ref);
+    RELEASE_TYPE_SLOT(vm, type_weakref_proxy);
     RELEASE_TYPE_SLOT(vm, type_datetime);
     RELEASE_TYPE_SLOT(vm, type_time);
     RELEASE_TYPE_SLOT(vm, type_date);

@@ -215,6 +215,14 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         }
         break;
     }
+    case CVM_OBJ_WEAKREF: {
+        /* Borrowed referent is not a GC edge; the owned callback is. */
+        CvmWeakRef *wr = (CvmWeakRef *)h;
+        if (wr->callback != CVM_NONE && wr->callback != CVM_UNBOUND) {
+            visit(wr->callback, ctx);
+        }
+        break;
+    }
     case CVM_OBJ_GEN:
     case CVM_OBJ_COROUTINE:
     case CVM_OBJ_ASYNC_GEN: {
@@ -505,6 +513,15 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         mp->mapping = CVM_UNBOUND;
         if (v != CVM_UNBOUND) {
             cvm_decref(vm, v);
+        }
+        break;
+    }
+    case CVM_OBJ_WEAKREF: {
+        CvmWeakRef *wr = (CvmWeakRef *)h;
+        CvmValue cb = wr->callback;
+        wr->callback = CVM_NONE;
+        if (cb != CVM_NONE && cb != CVM_UNBOUND) {
+            cvm_decref(vm, cb);
         }
         break;
     }
@@ -948,7 +965,11 @@ uint64_t cvm_gc_collect(CvmVM *vm) {
     if (!vm->destroying) {
         cvm_gen_finalize_drain(vm);
     }
-    return collect_generation(vm, CVM_GC_NUM_GENS - 1);
+    uint64_t n = collect_generation(vm, CVM_GC_NUM_GENS - 1);
+    if (!vm->destroying) {
+        cvm_weakref_drain_pending(vm);
+    }
+    return n;
 }
 
 /* Destroy-time sweep: dismantle every remaining GC-list object through
@@ -963,6 +984,18 @@ void cvm_gc_force_collect_all(CvmVM *vm) {
 
 uint64_t cvm_live_objects(const CvmVM *vm) {
     return vm->alloc.live_objects;
+}
+
+static CvmValue gc_m_collect(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)args; (void)argc; (void)kwargs;
+    uint64_t n = cvm_gc_collect(vm);
+    return cvm_int_from_i64(vm, (int64_t)n);
+}
+
+CvmValue cvm_gc_collect_builtin(CvmVM *vm, CvmValue name) {
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, gc_m_collect, name);
+    if (bf == NULL) return CVM_UNBOUND;
+    return cvm_from_obj(bf);
 }
 
 /* gc.get_objects(): snapshot list of live GC objects. */

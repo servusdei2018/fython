@@ -56,6 +56,8 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     memset(vm, 0, sizeof(*vm));
     vm->exc_val = CVM_UNBOUND;
     vm->active_exc = CVM_UNBOUND;
+    vm->weakref_go_ref = CVM_UNBOUND;
+    vm->weakref_go_proxy = CVM_UNBOUND;
     cvm_slab_init(&vm->alloc);
     cvm_gc_init(vm);
     vm->vm_id = vm_id;
@@ -92,6 +94,16 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
 
 void cvm_vm_destroy(CvmVM *vm) {
     vm->destroying = true;
+    if (vm->weakref_go_ref != CVM_UNBOUND) {
+        CvmValue v = vm->weakref_go_ref;
+        vm->weakref_go_ref = CVM_UNBOUND;
+        cvm_decref(vm, v);
+    }
+    if (vm->weakref_go_proxy != CVM_UNBOUND) {
+        CvmValue v = vm->weakref_go_proxy;
+        vm->weakref_go_proxy = CVM_UNBOUND;
+        cvm_decref(vm, v);
+    }
     /* Release deferred-finalize pins without closing (teardown path:
      * dealloc_slow skips finalization while destroying is set). */
     while (vm->fin_len > 0) {
@@ -137,6 +149,18 @@ void cvm_vm_destroy(CvmVM *vm) {
     vm->dead_go_handles = NULL;
     vm->dead_go_len = 0;
     vm->dead_go_cap = 0;
+    while (vm->weak_pending_len > 0) {
+        CvmWeakRef *wr = vm->weak_pending[--vm->weak_pending_len];
+        cvm_decref(vm, cvm_from_obj(wr));
+    }
+    free(vm->weak_pending);
+    vm->weak_pending = NULL;
+    vm->weak_pending_len = 0;
+    vm->weak_pending_cap = 0;
+    free(vm->weak_buckets);
+    vm->weak_buckets = NULL;
+    vm->weak_bucket_count = 0;
+    vm->weak_live = 0;
     cvm_slab_destroy(&vm->alloc);
 #ifdef CVM_PGO_GEN
     extern int __llvm_profile_write_file(void);

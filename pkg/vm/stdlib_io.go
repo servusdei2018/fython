@@ -3856,8 +3856,50 @@ func (e *Engine) createIOModule() val.Value {
 	}))
 	textIOWrapperType.Dict.Set(val.InternString("encoding"), val.NewStringVal("utf-8"))
 	textIOWrapperType.Dict.Set(val.InternString("errors"), val.NewStringVal("strict"))
-	textIOWrapperType.Dict.Set(val.InternString("name"), val.NewStringVal(""))
-	textIOWrapperType.Dict.Set(val.InternString("mode"), val.NewStringVal("r"))
+	// name/mode forward to the underlying buffer (CPython getset behavior),
+	// falling back to the historical defaults when the buffer lacks them.
+	// Setters forward best-effort (tokenize.open assigns text.mode = 'r').
+	forwardSetter := func(attrName string) val.Value {
+		return val.NewBuiltinFuncVal(attrName, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) > 1 {
+				if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+					val.SetAttrCtx(ctx, bufVal, val.InternString(attrName), args[1])
+					if ctx.HasException() {
+						ctx.ClearException()
+					}
+				}
+			}
+			return val.NoneVal()
+		})
+	}
+	textIOWrapperType.Dict.Set(val.InternString("name"), val.NewPropertyVal(
+		val.NewBuiltinFuncVal("name", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) > 0 {
+				if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+					if nv, ok := getAttrOrNone(ctx, bufVal, val.InternString("name")); ok && !nv.IsNone() {
+						return nv
+					}
+				}
+			}
+			return val.NewStringVal("")
+		}),
+		forwardSetter("name"),
+		val.NoneVal(),
+	))
+	textIOWrapperType.Dict.Set(val.InternString("mode"), val.NewPropertyVal(
+		val.NewBuiltinFuncVal("mode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) > 0 {
+				if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+					if mv, ok := getAttrOrNone(ctx, bufVal, val.InternString("mode")); ok && !mv.IsNone() {
+						return mv
+					}
+				}
+			}
+			return val.NewStringVal("r")
+		}),
+		forwardSetter("mode"),
+		val.NoneVal(),
+	))
 	textIOWrapperType.Dict.Set(val.InternString("isatty"), val.NewBuiltinFuncVal("isatty", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {

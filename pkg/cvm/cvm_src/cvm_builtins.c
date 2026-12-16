@@ -1363,6 +1363,18 @@ static CvmValue bi_chr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     return cvm_string_new(vm, buf, len);
 }
 
+static bool bi_to_double(CvmValue v, double *out) {
+    if (cvm_is_int_like(v)) {
+        *out = cvm_int_to_double(v);
+        return true;
+    }
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_FLOAT) {
+        *out = ((const CvmFloat *)cvm_as_obj(v))->val;
+        return true;
+    }
+    return false;
+}
+
 static CvmValue bi_divmod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 2) { cvm_set_exception(vm, "TypeError", "divmod expected 2 arguments"); return CVM_UNBOUND; }
@@ -1373,6 +1385,47 @@ static CvmValue bi_divmod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
         t->items[0] = q;
         t->items[1] = r;
         return cvm_from_obj(t);
+    }
+    /* __divmod__ / __rdivmod__ slot dispatch (Fraction, Decimal, custom). */
+    for (int side = 0; side < 2; side++) {
+        CvmValue target = (side == 0) ? args[0] : args[1];
+        if (!cvm_is_obj(target)) continue;
+        CvmType *t = cvm_val_type(vm, target);
+        if (t == NULL) continue;
+        const char *slot_name = (side == 0) ? "__divmod__" : "__rdivmod__";
+        CvmValue k = cvm_string_new(vm, slot_name, (uint32_t)strlen(slot_name));
+        CvmValue fn = cvm_type_lookup_mro(t, k);
+        cvm_decref(vm, k);
+        if (fn == CVM_UNBOUND) continue;
+        CvmValue call_args[2] = { args[0], args[1] };
+        if (side == 1) {
+            call_args[0] = args[1];
+            call_args[1] = args[0];
+        }
+        CvmValue r = cvm_call_value(vm, fn, call_args, 2, NULL);
+        if (r == CVM_UNBOUND) return CVM_UNBOUND;
+        if (r != CVM_NOT_IMPL) return r;
+        cvm_decref(vm, r);
+    }
+    {
+        double da = 0.0, db = 0.0;
+        if (bi_to_double(args[0], &da) && bi_to_double(args[1], &db)) {
+            if (db == 0.0) {
+                cvm_set_exception(vm, "ZeroDivisionError", "float divmod()");
+                return CVM_UNBOUND;
+            }
+            double qd = da / db;
+            if (qd > -9.0e18 && qd < 9.0e18) {
+                double trunc_q = (double)(int64_t)qd;
+                if (trunc_q > qd) trunc_q -= 1.0;
+                qd = trunc_q;
+            }
+            double rd = da - qd * db;
+            CvmTuple *t = cvm_tuple_new(vm, 2);
+            t->items[0] = cvm_float_new(vm, qd);
+            t->items[1] = cvm_float_new(vm, rd);
+            return cvm_from_obj(t);
+        }
     }
     cvm_set_exception(vm, "TypeError", "unsupported operand type(s) for divmod()");
     return CVM_UNBOUND;

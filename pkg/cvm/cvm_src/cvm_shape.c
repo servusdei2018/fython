@@ -365,6 +365,7 @@ CvmDict *cvm_instance_get_dict(CvmVM *vm, CvmInstance *inst) {
 }
 
 void cvm_instance_dealloc(CvmVM *vm, CvmInstance *inst) {
+    cvm_weakrefs_fire_for(vm, inst);
     if (inst->slots != NULL) {
         for (uint16_t i = 0; i < inst->slot_cap; i++) {
             CvmValue v = inst->slots[i];

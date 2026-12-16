@@ -3,6 +3,7 @@
 package cvm_test
 
 import (
+	"archive/zip"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2569,5 +2570,192 @@ total = 0.0
 for _ in range(80):
     total += rec(120)
 print(int(total * 2))
+`)
+}
+
+// TestStep30ZipPackageSpec covers zip-origin module identity: find_spec
+// must return a zipimport.zipimporter loader with proper
+// submodule_search_locations, resources.files() must traverse the
+// archive, and _get_files must expose the archive TOC.
+func TestStep30ZipPackageSpec(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "pkg.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	entries := map[string]string{
+		"t_pack/__init__.py":             "",
+		"t_pack/templates/test.html":     "BAR\n",
+		"t_pack/templates/foo/test.html": "FOO\n",
+	}
+	for name, body := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip entry: %v", err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("zip write: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("zip file close: %v", err)
+	}
+	src := fmt.Sprintf(`
+import sys, zipimport, importlib, importlib.util, importlib.resources
+sys.path.insert(0, %q)
+importlib.import_module("t_pack")
+spec = importlib.util.find_spec("t_pack")
+print("loader is zipimporter:", isinstance(spec.loader, zipimport.zipimporter))
+print("archive basename:", spec.loader.archive.replace("\\", "/").rsplit("/", 1)[-1])
+print("locs endswith t_pack:", spec.submodule_search_locations[0].endswith("t_pack"))
+print("get_data:", spec.loader.get_data(spec.submodule_search_locations[0] + "/templates/test.html").decode().strip())
+print("toc has templates:", "t_pack/templates/test.html" in spec.loader._get_files())
+root = importlib.resources.files("t_pack")
+print("resource read:", root.joinpath("templates/foo/test.html").read_text(encoding="utf-8").strip())
+names = sorted(p.name for p in root.iterdir())
+print("resource children:", names)
+`, zipPath)
+	runParityCaseNoLeak(t, src)
+}
+
+// TestStep30WeakrefLifecycle covers native weakref death semantics:
+// referents die after del + gc.collect() (including cycles), callbacks
+// fire exactly once, proxies release sys.modules entries, and dict-key
+// hash/eq delegation holds.
+func TestStep30WeakrefLifecycle(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gc, sys, types, weakref
+fired = []
+class Plain:
+    pass
+o = Plain()
+r = weakref.ref(o, lambda ref: fired.append("plain"))
+print("alive:", r() is o)
+del o
+gc.collect()
+print("cleared:", r() is None, "fired:", fired)
+class Cyc:
+    pass
+def make_cycle():
+    c = Cyc()
+    c.self = c
+    return weakref.ref(c, lambda ref: fired.append("cycle"))
+rc = make_cycle()
+gc.collect()
+print("cycle cleared:", rc() is None, "fired:", fired)
+class MyMod(types.ModuleType):
+    pass
+m = MyMod("wmod")
+print("mod name:", m.__name__, "seeded:", sorted(m.__dict__.keys()) == sorted(["__name__", "__doc__", "__package__", "__loader__", "__spec__"]))
+sys.modules["wmod"] = weakref.proxy(m, lambda ref: sys.modules.pop("wmod", None))
+del m
+gc.collect()
+print("sys.modules cleaned:", "wmod" not in sys.modules)
+w1 = weakref.ref(Cyc())
+e = Cyc()
+w1 = weakref.ref(e)
+w2 = weakref.ref(e)
+print("eq/hash:", w1 == w2, hash(w1) == hash(w2) == hash(e), {(w1, "k"): 9}[(w2, "k")])
+`)
+}
+
+// TestStep30TextIOWrapperReader covers a RawIOBase subclass wrapping a
+// binary file handle, read through io.TextIOWrapper (rich _Reader shape),
+// including name forwarding and close propagation.
+func TestStep30TextIOWrapperReader(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io, os, tempfile
+class MyReader(io.RawIOBase):
+    def __init__(self, handle):
+        self.handle = handle
+        self._closed = False
+    @property
+    def closed(self):
+        return self._closed
+    def readable(self):
+        return True
+    def read(self, size=-1):
+        return self.handle.read(size)
+    def readinto(self, b):
+        return self.handle.readinto(b)
+    @property
+    def name(self):
+        return self.handle.name
+    def close(self):
+        self._closed = True
+        self.handle.close()
+        super().close()
+fd, filename = tempfile.mkstemp()
+with os.fdopen(fd, "wb") as f:
+    f.write(b"Hello, World!")
+try:
+    reader = MyReader(io.open(filename, "rb"))
+    tw = io.TextIOWrapper(reader, encoding="utf-8")
+    print("read:", tw.read())
+    print("name forwards:", tw.name == filename)
+    tw.close()
+    print("reader closed:", reader.closed)
+finally:
+    os.remove(filename)
+`)
+}
+
+// TestStep30DivmodSlots covers divmod dispatch to __divmod__/__rdivmod__
+// and float operands.
+func TestStep30DivmodSlots(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from fractions import Fraction
+q, r = divmod(Fraction(7, 2), 1)
+print(q, str(r))
+a, b = divmod(7.5, 2)
+print(str(a), str(b))
+a, b = divmod(-7.5, 2)
+print(str(a), str(b))
+a, b = divmod(7, 2.0)
+print(str(a), str(b))
+class D:
+    def __divmod__(self, other):
+        return ("divmod", other)
+class R:
+    def __rdivmod__(self, other):
+        return ("rdivmod", other)
+res = divmod(D(), 3)
+print(res[0], res[1])
+res = divmod(3, R())
+print(res[0], res[1])
+try:
+    divmod(1.0, 0.0)
+except ZeroDivisionError:
+    print("zero div ok")
+`)
+}
+
+// TestStep30ZipLongestCustomIterable covers itertools.zip_longest over a
+// Python-level iterable instance crossing to the Go implementation.
+func TestStep30ZipLongestCustomIterable(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from itertools import zip_longest
+class Lines:
+    def __init__(self, items):
+        self.items = items
+    def __iter__(self):
+        return iter(self.items)
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return Lines(self.items[i])
+        return self.items[i]
+lines = Lines([1, 2, 3])
+words = Lines([10, 20])
+for row in zip_longest(lines, words):
+    print(row[0], row[1])
+for row in zip_longest(words, words[1:]):
+    print(row[0], row[1])
+for row in zip_longest([1], [], fillvalue="x"):
+    print(row[0], row[1])
 `)
 }

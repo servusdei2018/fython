@@ -1176,6 +1176,36 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			C.cvm_decref(v.cvm, cv)
 			return val.NoneVal()
 		}
+		if name == "gc" && attrName == "collect" {
+			// The Go-hosted gc module only runs Go's GC; expose a C-native
+			// collect that drives the CVM cycle collector synchronously.
+			an := v.newCvmString(attrName)
+			cv := C.cvm_gc_collect_builtin(v.cvm, an)
+			C.cvm_decref(v.cvm, an)
+			ck := C.CString(attrName)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+			C.free(unsafe.Pointer(ck))
+			C.cvm_decref(v.cvm, cv)
+			return val.NoneVal()
+		}
+		if (name == "_weakref" || name == "weakref") && (attrName == "ref" || attrName == "proxy") {
+			if gv, ok := goMod.Dict.Get(val.InternString(attrName)); ok {
+				orig := v.goValToCvm(gv, name, attrName)
+				an := v.newCvmString(attrName)
+				proxyFlag := C.int(0)
+				if attrName == "proxy" {
+					proxyFlag = 1
+				}
+				cv := C.cvm_weakref_builtin(v.cvm, proxyFlag, orig, an)
+				C.cvm_decref(v.cvm, orig)
+				C.cvm_decref(v.cvm, an)
+				ck := C.CString(attrName)
+				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+				C.free(unsafe.Pointer(ck))
+				C.cvm_decref(v.cvm, cv)
+				return val.NoneVal()
+			}
+		}
 		if name == "math" && attrName == "isclose" {
 			cv := v.goValToCvm(mathIscloseValue(), name, attrName)
 			ck := C.CString(attrName)
@@ -1696,6 +1726,24 @@ func (v *VM) execPurePythonModuleC(currName, filePath, pkgDir string, isPkg bool
 		setStr("__package__", pkg)
 	}
 
+	// Zip-origin modules need a zipimporter-backed __spec__/__loader__ so
+	// importlib.resources and jinja2 PackageLoader recognize the archive
+	// loader. Disk and stdlib origins keep the lazy spec construction.
+	if goVM, _ := v.ensureGoHost(); goVM != nil {
+		if loaderVal, specVal, zipOK := goVM.ZipOriginModuleSpec(currName, filePath, isPkg); zipOK {
+			for _, kv := range []struct {
+				k  string
+				gv val.Value
+			}{{"__loader__", loaderVal}, {"__spec__", specVal}} {
+				cv := v.goValToCvm(kv.gv, currName, kv.k)
+				ck := C.CString(kv.k)
+				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(kv.k)), cv)
+				C.free(unsafe.Pointer(ck))
+				C.cvm_decref(v.cvm, cv)
+			}
+		}
+	}
+
 	kBuiltins := C.CString("__builtins__")
 	C.cvm_dict_set_cstr(v.cvm, cDict, kBuiltins, 12, C.cvm_vm_builtins_val(v.cvm))
 	C.free(unsafe.Pointer(kBuiltins))
@@ -1822,6 +1870,20 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 						C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), existing)
 					}
 					C.free(unsafe.Pointer(cl))
+				} else {
+					ck := v.newCvmString(leaf)
+					if gv := C.cvm_getattr(v.cvm, parentVal, ck); gv == C.cvm_val_unbound() {
+						if C.cvm_vm_has_exc(v.cvm) != 0 {
+							C.cvm_clear_exception(v.cvm)
+						}
+						C.cvm_setattr(v.cvm, parentVal, ck, existing)
+						if C.cvm_vm_has_exc(v.cvm) != 0 {
+							C.cvm_clear_exception(v.cvm)
+						}
+					} else {
+						C.cvm_decref(v.cvm, gv)
+					}
+					C.cvm_decref(v.cvm, ck)
 				}
 			}
 			if parentVal != C.cvm_val_unbound() {
@@ -2066,6 +2128,15 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				cl := C.CString(leaf)
 				C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), loaded)
 				C.free(unsafe.Pointer(cl))
+			} else {
+				// Non-module parents (ModuleType subclasses, weakref
+				// proxies in sys.modules) still receive the attribute.
+				ck := v.newCvmString(leaf)
+				C.cvm_setattr(v.cvm, parentVal, ck, loaded)
+				C.cvm_decref(v.cvm, ck)
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					C.cvm_clear_exception(v.cvm)
+				}
 			}
 		}
 

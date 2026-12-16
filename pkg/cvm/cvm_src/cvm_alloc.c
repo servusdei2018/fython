@@ -229,6 +229,7 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_EXC:          return gc_pad + sizeof(CvmException);
     case CVM_OBJ_TRACEBACK:    return gc_pad + sizeof(CvmTraceback);
     case CVM_OBJ_FRAME:        return gc_pad + sizeof(CvmFrameObj);
+    case CVM_OBJ_WEAKREF:      return gc_pad + sizeof(CvmWeakRef);
     default:                   return gc_pad + sizeof(CvmObjHeader);
     }
 }
@@ -728,6 +729,7 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     }
     case CVM_OBJ_FUNC: {
         CvmFunc *fn = (CvmFunc *)h;
+        cvm_weakrefs_fire_for(vm, h);
         if (fn->code != NULL) {
             cvm_decref(vm, cvm_from_obj(fn->code));
         }
@@ -837,8 +839,12 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         if (sup->obj_type != NULL) cvm_decref(vm, cvm_from_obj(sup->obj_type));
         break;
     }
+    case CVM_OBJ_WEAKREF:
+        cvm_weakref_dealloc(vm, (CvmWeakRef *)h);
+        break;
     case CVM_OBJ_MODULE: {
         CvmModule *m = (CvmModule *)h;
+        cvm_weakrefs_fire_for(vm, h);
         cvm_decref(vm, m->name);
         if (m->dict != NULL) cvm_decref(vm, cvm_from_obj(m->dict));
         break;
@@ -1288,6 +1294,9 @@ uint32_t cvm_val_hash(CvmValue v) {
             return cvm_val_hash(inst->base_val);
         }
     }
+    if (h->kind == CVM_OBJ_WEAKREF) {
+        return ((const CvmWeakRef *)h)->hash;
+    }
     if (h->kind == CVM_OBJ_INT64) {
         uint64_t x = (uint64_t)((const CvmInt64 *)h)->val;
         x ^= x >> 33;
@@ -1424,6 +1433,12 @@ bool cvm_val_truthy(CvmValue v) {
     case CVM_OBJ_SET:
     case CVM_OBJ_FROZENSET: return ((const CvmSet *)h)->count != 0;
     case CVM_OBJ_RANGE:     return cvm_range_len((const CvmRange *)h) != 0;
+    case CVM_OBJ_WEAKREF: {
+        const CvmWeakRef *wr = (const CvmWeakRef *)h;
+        if (!wr->is_proxy) return true;
+        if (wr->referent == CVM_UNBOUND) return false;
+        return cvm_val_truthy(wr->referent);
+    }
     default:                return true;
     }
 }

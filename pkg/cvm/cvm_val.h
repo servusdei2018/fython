@@ -113,6 +113,7 @@ typedef enum : uint8_t {
     CVM_OBJ_STRINGIO     = 48,
     CVM_OBJ_BYTESIO      = 49,
     CVM_OBJ_FRAME        = 50,
+    CVM_OBJ_WEAKREF      = 51,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -587,6 +588,23 @@ typedef struct CvmPartial {
     CvmDict     *attrs;
     uint32_t     phcount;
 } CvmPartial;
+
+/* Native weak reference (ref or proxy) to a CVM-owned referent. The
+ * referent is borrowed (never incref'd) so it can die while references
+ * exist; live objects are chained on vm->weakref_head and are marked
+ * dead (referent = CVM_UNBOUND) by cvm_weakrefs_fire_for when the
+ * referent is deallocated. The callback, when not CVM_NONE, is owned. */
+typedef struct CvmWeakRef CvmWeakRef;
+struct CvmWeakRef {
+    CvmObjHeader hdr;
+    CvmValue     referent; /* borrowed; CVM_UNBOUND once dead */
+    CvmValue     callback; /* owned; CVM_NONE when absent */
+    CvmWeakRef  *next;        /* vm->weakref_head all-live chain */
+    CvmWeakRef  *prev;        /* all-live chain back-link */
+    CvmWeakRef  *bucket_next; /* referent-pointer hash bucket chain */
+    uint32_t     hash;     /* referent hash captured at creation */
+    uint8_t      is_proxy;
+};
 
 /* Doubly-linked LRU ring node for bounded CvmLRUCache. */
 typedef struct CvmLRUNode {
@@ -1414,6 +1432,20 @@ struct CvmVM {
     uint64_t           jit_compile_ns;
     uint64_t           jit_deopts;
     CvmValue           jit_resume_result;
+
+    /* Native weakref support (appended last: hot field offsets unchanged). */
+    CvmType           *type_weakref_ref;
+    CvmType           *type_weakref_proxy;
+    CvmWeakRef        *weakref_head;
+    CvmValue           weakref_go_ref;
+    CvmValue           weakref_go_proxy;
+    CvmWeakRef       **weak_buckets;
+    uint32_t           weak_bucket_count;
+    uint32_t           weak_live;
+    CvmWeakRef       **weak_pending;
+    uint32_t           weak_pending_len;
+    uint32_t           weak_pending_cap;
+    bool               weakref_draining;
 };
 
 /* Value tag helpers */
@@ -1730,6 +1762,14 @@ CvmFunc     *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, C
                              CvmTuple *closure, CvmTuple *direct_captures);
 CvmCell     *cvm_cell_new(CvmVM *vm, CvmValue initial_val);
 CvmMappingProxy *cvm_mappingproxy_new(CvmVM *vm, CvmValue mapping);
+CvmWeakRef *cvm_weakref_new(CvmVM *vm, CvmValue referent, CvmValue callback, bool is_proxy);
+void        cvm_weakrefs_fire_for(CvmVM *vm, const void *referent);
+void        cvm_weakref_drain_pending(CvmVM *vm);
+void        cvm_weakref_dealloc(CvmVM *vm, CvmWeakRef *wr);
+CvmValue    cvm_weakref_call(CvmVM *vm, CvmWeakRef *wr, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
+bool        cvm_weakref_equal_vm(CvmVM *vm, CvmValue a, CvmValue b);
+CvmValue    cvm_weakref_builtin(CvmVM *vm, int is_proxy, CvmValue fallback, CvmValue name);
+CvmValue    cvm_gc_collect_builtin(CvmVM *vm, CvmValue name);
 CvmValue     cvm_complex_new(CvmVM *vm, double re, double im);
 CvmValue     cvm_type_mappingproxy_val(CvmVM *vm);
 void         cvm_iter_register_methods(CvmVM *vm);

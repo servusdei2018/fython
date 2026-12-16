@@ -52,6 +52,11 @@ CVM_COLD_HELPER static void cvm_maybe_drain_gen_fin(CvmVM *vm, CvmValue *sp, Cvm
         vm->active_locals = locals;
         cvm_gen_finalize_drain(vm);
     }
+    if (CVM_UNLIKELY(vm->weak_pending_len > 0 && !vm->weakref_draining)) {
+        vm->sp_cursor = sp;
+        vm->active_locals = locals;
+        cvm_weakref_drain_pending(vm);
+    }
 }
 
 /* --- Cold out-of-line helpers (preserve_most prevents hot-path register spills) --- */
@@ -1175,6 +1180,7 @@ static bool cvm_seq_has_proxy_shallow(CvmValue v) {
         const CvmTuple *t = (const CvmTuple *)h;
         for (uint32_t i = 0; i < t->len; i++) {
             if (cvm_proxy_base_of(t->items[i]) != CVM_UNBOUND) return true;
+            if (cvm_is_obj(t->items[i]) && cvm_as_obj(t->items[i])->kind == CVM_OBJ_WEAKREF) return true;
         }
         return false;
     }
@@ -1182,6 +1188,7 @@ static bool cvm_seq_has_proxy_shallow(CvmValue v) {
         const CvmList *l = (const CvmList *)h;
         for (uint32_t i = 0; i < l->len; i++) {
             if (cvm_proxy_base_of(l->items[i]) != CVM_UNBOUND) return true;
+            if (cvm_is_obj(l->items[i]) && cvm_as_obj(l->items[i])->kind == CVM_OBJ_WEAKREF) return true;
         }
         return false;
     }
@@ -1190,6 +1197,10 @@ static bool cvm_seq_has_proxy_shallow(CvmValue v) {
 
 static bool cvm_val_equal_fast_or_vm(CvmVM *vm, CvmValue a, CvmValue b) {
     if (cvm_val_equal(a, b)) return true;
+    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_WEAKREF) ||
+        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_WEAKREF)) {
+        return cvm_val_equal_vm(vm, a, b);
+    }
     if (cvm_proxy_base_of(a) != CVM_UNBOUND || cvm_proxy_base_of(b) != CVM_UNBOUND ||
         cvm_seq_has_proxy_shallow(a) || cvm_seq_has_proxy_shallow(b)) {
         return cvm_val_equal_vm(vm, a, b);
@@ -1393,7 +1404,11 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
             cvm_decref(vm, b);
             return cvm_from_bool(cmp_op == CVM_CMP_NEQ);
         }
-        if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
+        if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_WEAKREF) ||
+            (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_WEAKREF)) {
+            bool eq = cvm_weakref_equal_vm(vm, a, b);
+            res = (cmp_op == CVM_CMP_EQ) ? eq : !eq;
+        } else if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
             (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
             const char *dunder = (cmp_op == CVM_CMP_EQ) ? "__eq__" : "__ne__";
             CvmValue dr = cvm_instance_richcmp(vm, a, b, cmp_op, dunder, dunder);
@@ -1403,8 +1418,11 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
                 return dr;
             }
         }
-        bool eq = cvm_val_equal_fast_or_vm(vm, a, b);
-        res = (cmp_op == CVM_CMP_EQ) ? eq : !eq;
+        if (!((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_WEAKREF) ||
+              (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_WEAKREF))) {
+            bool eq = cvm_val_equal_fast_or_vm(vm, a, b);
+            res = (cmp_op == CVM_CMP_EQ) ? eq : !eq;
+        }
     } else {
         int c = 0;
         bool ok = false;
@@ -3115,6 +3133,8 @@ CvmValue cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint
         return cvm_json_encoder_call(vm, (CvmJsonEncoder *)h, args, argc);
     case CVM_OBJ_PARTIAL:
         return cvm_partial_call(vm, (CvmPartial *)h, args, argc, kwargs);
+    case CVM_OBJ_WEAKREF:
+        return cvm_weakref_call(vm, (CvmWeakRef *)h, args, argc, kwargs);
     case CVM_OBJ_LRU_CACHE:
         return cvm_lru_cache_call(vm, (CvmLRUCache *)h, args, argc, kwargs);
     case CVM_OBJ_INSTANCE: {
@@ -6404,6 +6424,15 @@ CVM_COLD_HELPER static bool cvm_val_truthy_vm(CvmVM *vm, CvmValue v) {
         uint8_t k = cvm_as_obj(v)->kind;
         if (k == CVM_OBJ_GO_PROXY) {
             return cvm_proxy_bool(vm, (CvmGoProxy *)cvm_as_obj(v));
+        }
+        if (k == CVM_OBJ_WEAKREF) {
+            CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(v);
+            if (!wr->is_proxy) return true;
+            if (wr->referent == CVM_UNBOUND) {
+                cvm_set_exception(vm, "ReferenceError", "weakly-referenced object no longer exists");
+                return false;
+            }
+            return cvm_val_truthy_vm(vm, wr->referent);
         }
         if (k == CVM_OBJ_INSTANCE) {
             CvmInstance *inst = (CvmInstance *)cvm_as_obj(v);
@@ -10668,6 +10697,7 @@ CvmValue cvm_exec_with_globals(CvmVM *vm, CvmCodeObject *entry, CvmDict *globals
     vm->active_locals = prev_loc;
     if (!vm->destroying) {
         cvm_gen_finalize_drain(vm);
+        cvm_weakref_drain_pending(vm);
     }
     return ret;
 }
@@ -10712,6 +10742,7 @@ CvmValue cvm_exec(CvmVM *vm, CvmCodeObject *entry) {
     CvmValue ret = cvm_dispatch_table[first >> 24](vm, ip, sp, locals, consts, first);
     if (!vm->destroying) {
         cvm_gen_finalize_drain(vm);
+        cvm_weakref_drain_pending(vm);
     }
     return ret;
 }

@@ -597,6 +597,31 @@ func initZipImportTypes() {
 			return ctx.Call(zipReaderCls, []val.Value{self, fullname}, nil)
 		}))
 
+		// CPython 3.13+ exposes the archive TOC via _get_files() (the
+		// _zip_directory_cache entry); jinja2 PackageLoader.list_templates
+		// on zip packages depends on it.
+		ZipImporterType.Dict.Set(val.InternString("_get_files"), val.NewBuiltinFuncVal("_get_files", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewDictVal(0)
+			}
+			archPath, _, arch := getZipImporterState(args[0])
+			if arch == nil {
+				return val.NewDictVal(0)
+			}
+			vmInstance, _ := ctx.VM.(*VM)
+			if vmInstance != nil {
+				populateZipDirectoryCache(vmInstance, archPath, arch)
+				if zipModVal, ok := vmInstance.modules.Get(val.InternString("zipimport")); ok && zipModVal.IsModule() {
+					if cacheVal, ok := zipModVal.AsModule().Dict.Get(val.InternString("_zip_directory_cache")); ok && cacheVal.IsDict() {
+						if filesVal, ok := cacheVal.AsDict().Get(val.NewStringVal(archPath)); ok {
+							return filesVal
+						}
+					}
+				}
+			}
+			return val.NewDictVal(0)
+		}))
+
 		ZipImporterType.Dict.Set(val.InternString("invalidate_caches"), val.NewBuiltinFuncVal("invalidate_caches", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) > 0 && args[0].IsInstance() {
 				if arch, ok := args[0].AsInstance().GetAttr(val.InternString("archive")); ok && arch.IsAnyString() {
@@ -645,6 +670,39 @@ func newZipImporterInstance(vm *VM, archivePath, prefix string) val.Value {
 		populateZipDirectoryCache(vm, archivePath, arch)
 	}
 	return instVal
+}
+
+// ZipOriginModuleSpec builds the PEP 451 loader/spec pair for a module whose
+// __file__ lives inside a zip/wheel archive. It mirrors the attachment the
+// pure-Go importer performs in modules.go so hosts embedding this package
+// (the CVM importer) expose identical loader identity: spec.loader is a
+// zipimport.zipimporter instance and submodule_search_locations points at
+// the in-archive package directory. The fast substring gate keeps ordinary
+// disk and stdlib: origins on the existing path (ok == false).
+func (vm *VM) ZipOriginModuleSpec(name, filePath string, isPkg bool) (loaderVal, specVal val.Value, ok bool) {
+	slashPath := filepath.ToSlash(filePath)
+	if !strings.Contains(slashPath, ".zip/") && !strings.Contains(slashPath, ".whl/") &&
+		!strings.Contains(slashPath, ".egg/") && !strings.Contains(slashPath, ".pyz/") {
+		return val.Value{}, val.Value{}, false
+	}
+	archPath, innerPath, arch, found := splitZipArchivePath(filePath)
+	if !found || arch == nil || innerPath == "" {
+		return val.Value{}, val.Value{}, false
+	}
+	loaderDir := path.Dir(innerPath)
+	if isPkg {
+		loaderDir = path.Dir(loaderDir)
+	}
+	if loaderDir == "." || loaderDir == "/" {
+		loaderDir = ""
+	}
+	loaderVal = newZipImporterInstance(vm, archPath, loaderDir)
+	var subSearchLocs []string
+	if isPkg {
+		subSearchLocs = []string{filepath.Dir(filePath)}
+	}
+	specVal = newModuleSpecVal(name, loaderVal, filePath, isPkg, subSearchLocs)
+	return loaderVal, specVal, true
 }
 
 func populateZipDirectoryCache(vm *VM, archivePath string, arch *cachedZipArchive) {

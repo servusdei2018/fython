@@ -978,7 +978,21 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			if bv := C.cvm_instance_base_val(cv); bv != C.cvm_val_unbound() {
 				bk := int(C.cvm_val_kind_go(bv))
 				if bk == int(C.CVM_OBJ_GO_PROXY) {
-					return v.cvmValToGoVal(bv, syncs)
+					gv := v.cvmValToGoVal(bv, syncs)
+					// io-subclass instances (e.g. rich's _Reader) must
+					// cross as mirrors so Go consumers such as
+					// TextIOWrapper can dispatch their Python-level
+					// read/readinto/close methods; the blank Go base
+					// instance carries none of them.
+					if tp := gv.Type(); tp != nil {
+						switch tp.Name {
+						case "RawIOBase", "BufferedIOBase", "TextIOBase", "IOBase":
+							if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+								return mr
+							}
+						}
+					}
+					return gv
 				}
 				if bk == 100 || bk == 101 || bk == int(C.CVM_OBJ_STRING) ||
 					bk == int(C.CVM_OBJ_BIGINT) || bk == int(C.CVM_OBJ_FLOAT) ||
@@ -994,6 +1008,19 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		}
 		if lst, ok := v.tryDrainIterableInstance(cv, syncs); ok {
 			return lst
+		}
+		// Python-iterable instances mirror so Go iteration consumers
+		// (itertools.zip_longest and kin) can dispatch __iter__ back
+		// into CVM instead of receiving an opaque callable wrapper.
+		if tp := C.cvm_instance_type_of(cv); tp != nil {
+			kn := v.newCvmString("__iter__")
+			found := C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound()
+			C.cvm_decref(v.cvm, kn)
+			if found {
+				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+					return mr
+				}
+			}
 		}
 		return v.wrapCvmCallableForGo(cv)
 	case C.CVM_OBJ_BOUND_METHOD:
@@ -1137,6 +1164,28 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		}
 		val.RaiseAttributeError(ctx, selfType, nameVal)
 		return val.NoneVal()
+	}
+	// TpIter delegates __iter__ to the CVM source object so Go iteration
+	// consumers (itertools.zip_longest and kin) work on mirrored
+	// instances. Absent __iter__ yields None (no exception) so iterFor
+	// falls through to its sequence-protocol/TypeError handling.
+	pt.Slots.TpIter = func(ctx *val.ExecContext, obj val.Value) val.Value {
+		vmSelf.pendingMu.Lock()
+		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+		vmSelf.pendingMu.Unlock()
+		if !hasSrc {
+			return val.NoneVal()
+		}
+		cn := vmSelf.newCvmString("__iter__")
+		res := C.cvm_getattr(vmSelf.cvm, src, cn)
+		C.cvm_decref(vmSelf.cvm, cn)
+		if res == C.cvm_val_unbound() {
+			C.cvm_clear_exception(vmSelf.cvm)
+			return val.NoneVal()
+		}
+		iterFn := vmSelf.cvmValToGoVal(res, nil)
+		C.cvm_decref(vmSelf.cvm, res)
+		return ctx.Invoke0(iterFn)
 	}
 	pt.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, nameVal, value val.Value) val.Value {
 		inst := obj.AsInstanceChecked()
