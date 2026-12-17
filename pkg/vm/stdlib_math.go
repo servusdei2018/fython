@@ -38,6 +38,14 @@ func toFloat(ctx *val.ExecContext, v val.Value) (float64, bool) {
 	if v.IsInt64() {
 		return float64(v.AsInt64()), true
 	}
+	if v.IsBigInt() {
+		f, _ := new(big.Float).SetInt(&v.AsBigInt().Val).Float64()
+		if math.IsInf(f, 0) {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "int too large to convert to float"))
+			return 0, false
+		}
+		return f, true
+	}
 	if v.IsBool() {
 		if v.AsBool() {
 			return 1.0, true
@@ -458,7 +466,12 @@ func (e *Engine) createMathModule() val.Value {
 			return val.NoneVal()
 		}
 		e := args[1].AsInt64()
-		return val.Float64Val(math.Ldexp(x, int(e)))
+		r := math.Ldexp(x, int(e))
+		if math.IsInf(r, 0) && !math.IsInf(x, 0) {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "math range error"))
+			return val.NoneVal()
+		}
+		return val.Float64Val(r)
 	}))
 
 	// modf(x)

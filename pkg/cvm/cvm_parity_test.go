@@ -2966,3 +2966,154 @@ for bad in [123, ("a", 123)]:
 print("".join(["hello", " ", "world"]), "-".join(("a", "b", "c")))
 `)
 }
+
+func TestTextIOWrapperAndOpenFDParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io, os, tempfile
+
+tw = io.TextIOWrapper(io.BytesIO(b"a\nb\n"), write_through=True, line_buffering=False, encoding="utf-8", errors="strict")
+assert next(tw) == "a\n"
+assert list(tw) == ["b\n"]
+
+class NamedWrapper(io.TextIOWrapper):
+    def __init__(self, buffer, name, **kwargs):
+        super().__init__(buffer, **kwargs)
+        self._name = name
+
+nw = NamedWrapper(io.BytesIO(b"x\ny\n"), name="<stdin>", encoding="utf-8")
+assert next(nw) == "x\n"
+assert list(nw) == ["y\n"]
+
+fd, path = tempfile.mkstemp()
+try:
+    with open(fd, "w", encoding="utf-8", errors="strict") as f:
+        f.write("hello-fd")
+    with open(path, "r", encoding="utf-8") as f:
+        assert f.read() == "hello-fd"
+finally:
+    if os.path.exists(path):
+        os.remove(path)
+print("io-fd-ok")
+`)
+}
+
+func TestObjectReprModulePrefixParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Sample:
+    pass
+
+Sample.__module__ = "demo.pkg"
+r = repr(Sample())
+print(r.startswith("<demo.pkg.Sample object at 0x"), r.endswith(">"))
+`)
+}
+
+func TestBytesPercentFormatParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+assert (b"%%%02X" % 32) == b"%20"
+assert (b"%b:%d:%x:%X:%c" % (b"ok", 42, 255, 255, 65)) == b"ok:42:ff:FF:A"
+assert (b"%(k)b=%(v)04d" % {b"k": b"n", b"v": 7}) == b"n=0007"
+ba = bytearray(b"v=%s") % b"1"
+assert type(ba).__name__ == "bytearray" and bytes(ba) == b"v=1"
+print("bytes-mod-ok")
+`)
+}
+
+func TestDescriptorDunderDispatchParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from unittest import mock
+
+m = mock.MagicMock()
+m.flags |= 0x20
+print(bool(m), isinstance(str(m), str))
+
+class D:
+    pass
+
+try:
+    _ = D() | 1
+except TypeError as e:
+    print("'D'" in str(e), "'int'" in str(e))
+`)
+}
+
+func TestSSLContextAndCodecsStreamWriterParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import codecs, io, math, ssl
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+print(ctx.minimum_version == ssl.TLSVersion.TLSv1_2, ctx.hostname_checks_common_name)
+ctx.hostname_checks_common_name = False
+print(ctx.hostname_checks_common_name)
+
+buf = io.BytesIO()
+w = codecs.lookup("utf-8")[3](buf)
+w.write("hi")
+assert buf.getvalue() == b"hi"
+print("streamwriter-ok")
+
+try:
+    math.ldexp(10 ** 400, 1)
+except OverflowError:
+    print("overflow-ok")
+`)
+}
+
+func TestRelativeImportCachedFastPathParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sys, types
+
+pkg = types.ModuleType("relpkg")
+pkg.__path__ = []
+sub = types.ModuleType("relpkg.sub")
+sub.__path__ = []
+leaf = types.ModuleType("relpkg.sub.leaf")
+leaf.VAL = 42
+sib = types.ModuleType("relpkg.sib")
+sib.TAG = "ok"
+
+sys.modules["relpkg"] = pkg
+sys.modules["relpkg.sub"] = sub
+sys.modules["relpkg.sub.leaf"] = leaf
+sys.modules["relpkg.sib"] = sib
+sys.modules["relpkg.halted"] = None
+
+try:
+    # 1. Cached level-1 relative import from package
+    g1 = {"__name__": "relpkg.sub", "__package__": "relpkg.sub"}
+    exec("from .leaf import VAL\nres = VAL", g1)
+    assert g1["res"] == 42
+
+    # 2. Cached level-2 relative import to sibling
+    g2 = {"__name__": "relpkg.sub.mod", "__package__": "relpkg.sub"}
+    exec("from ..sib import TAG\nres = TAG", g2)
+    assert g2["res"] == "ok"
+
+    # 3. Fallback when __package__ is None (uses __name__ + __path__)
+    g3 = {"__name__": "relpkg.sub", "__package__": None, "__path__": []}
+    exec("from .leaf import VAL\nres = VAL", g3)
+    assert g3["res"] == 42
+
+    # 4. Beyond top-level package must raise ImportError
+    g4 = {"__name__": "relpkg.mod", "__package__": "relpkg"}
+    try:
+        exec("from ..leaf import VAL", g4)
+        assert False, "expected ImportError"
+    except ImportError:
+        pass
+
+    # 5. None entry in sys.modules must raise ModuleNotFoundError
+    g5 = {"__name__": "relpkg.mod", "__package__": "relpkg"}
+    try:
+        exec("from .halted import X", g5)
+        assert False, "expected ModuleNotFoundError"
+    except ModuleNotFoundError:
+        pass
+
+    print("rel-import-ok")
+finally:
+    for k in ("relpkg", "relpkg.sub", "relpkg.sub.leaf", "relpkg.sib", "relpkg.halted"):
+        sys.modules.pop(k, None)
+`)
+}

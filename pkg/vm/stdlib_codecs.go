@@ -272,19 +272,208 @@ func makeIncrementalDecoderType(codecName string) *val.PyType {
 	return t
 }
 
+func makeStreamWriterType(modName string) *val.PyType {
+	t := val.MustNewType("StreamWriter", []*val.PyType{val.ObjectType}, nil)
+	t.Dict.Set(val.DunderInit, val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "StreamWriter.__init__() missing required argument 'stream'"))
+			return val.NoneVal()
+		}
+		self := pa[0].AsInstance()
+		self.SetAttr(val.InternString("stream"), pa[1])
+		errs := "strict"
+		if v, ok := kwArg(args, kwnames, "errors"); ok && v.IsAnyString() {
+			errs = v.AsString()
+		} else if len(pa) >= 3 && pa[2].IsAnyString() {
+			errs = pa[2].AsString()
+		}
+		self.SetAttr(val.InternString("errors"), val.NewStringVal(errs))
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("encode"), makeCodecEncodeFunc(modName))
+	t.Dict.Set(val.InternString("write"), val.NewBuiltinFuncVal("write", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "write() missing required argument 'object'"))
+			return val.NoneVal()
+		}
+		self := args[0].AsInstance()
+		obj := args[1]
+		errs := "strict"
+		if ev, ok := self.GetAttr(val.InternString("errors")); ok && ev.IsAnyString() {
+			errs = ev.AsString()
+		}
+		if !obj.IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "encode() argument 1 must be str, not "+obj.Type().Name))
+			return val.NoneVal()
+		}
+		encoded, ok := encodePyTextBytes(ctx, obj.AsString(), modName, errs)
+		if !ok {
+			return val.NoneVal()
+		}
+		stream, ok := self.GetAttr(val.InternString("stream"))
+		if !ok {
+			ctx.Raise(val.NewException(val.AttributeErrorType, "'StreamWriter' object has no attribute 'stream'"))
+			return val.NoneVal()
+		}
+		writeMeth := val.GetAttrCtx(ctx, stream, val.InternString("write"))
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		ctx.Invoke1(writeMeth, val.NewBytesVal(encoded))
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("writelines"), val.NewBuiltinFuncVal("writelines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "writelines() missing required argument 'list'"))
+			return val.NoneVal()
+		}
+		selfVal := args[0]
+		seqVal := args[1]
+		var items []val.Value
+		if seqVal.IsList() {
+			items = seqVal.AsList().Items
+		} else if seqVal.IsTuple() {
+			items = seqVal.AsTuple().Items
+		} else if tpIter := seqVal.Type().Slots.TpIter; tpIter != nil {
+			itVal := tpIter(ctx, seqVal)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if itNext := itVal.Type().Slots.TpIterNext; itNext != nil {
+				for {
+					item, status := itNext(ctx, itVal)
+					if status == val.IterError || ctx.HasException() {
+						return val.NoneVal()
+					}
+					if status == val.IterExhausted {
+						break
+					}
+					items = append(items, item)
+				}
+			}
+		} else {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'"+seqVal.Type().Name+"' object is not iterable"))
+			return val.NoneVal()
+		}
+		var sb strings.Builder
+		for _, item := range items {
+			if !item.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "write() argument must be str, not "+item.Type().Name))
+				return val.NoneVal()
+			}
+			sb.WriteString(item.AsString())
+		}
+		writeMeth := val.GetAttrCtx(ctx, selfVal, val.InternString("write"))
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		ctx.Invoke1(writeMeth, val.NewStringVal(sb.String()))
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("reset"), val.NewBuiltinFuncVal("reset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("__getattr__"), val.NewBuiltinFuncVal("__getattr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			return val.NoneVal()
+		}
+		stream, ok := args[0].AsInstance().GetAttr(val.InternString("stream"))
+		if !ok {
+			ctx.Raise(val.NewException(val.AttributeErrorType, "'StreamWriter' object has no attribute '"+args[1].AsString()+"'"))
+			return val.NoneVal()
+		}
+		return val.GetAttrCtx(ctx, stream, val.InternString(args[1].AsString()))
+	}))
+	t.InvalidateVersion()
+	return t
+}
+
+func makeStreamReaderType(modName string) *val.PyType {
+	t := val.MustNewType("StreamReader", []*val.PyType{val.ObjectType}, nil)
+	t.Dict.Set(val.DunderInit, val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "StreamReader.__init__() missing required argument 'stream'"))
+			return val.NoneVal()
+		}
+		self := pa[0].AsInstance()
+		self.SetAttr(val.InternString("stream"), pa[1])
+		errs := "strict"
+		if v, ok := kwArg(args, kwnames, "errors"); ok && v.IsAnyString() {
+			errs = v.AsString()
+		} else if len(pa) >= 3 && pa[2].IsAnyString() {
+			errs = pa[2].AsString()
+		}
+		self.SetAttr(val.InternString("errors"), val.NewStringVal(errs))
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("decode"), makeCodecDecodeFunc(modName))
+	t.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NoneVal()
+		}
+		self := args[0].AsInstance()
+		errs := "strict"
+		if ev, ok := self.GetAttr(val.InternString("errors")); ok && ev.IsAnyString() {
+			errs = ev.AsString()
+		}
+		stream, ok := self.GetAttr(val.InternString("stream"))
+		if !ok {
+			ctx.Raise(val.NewException(val.AttributeErrorType, "'StreamReader' object has no attribute 'stream'"))
+			return val.NoneVal()
+		}
+		readMeth := val.GetAttrCtx(ctx, stream, val.InternString("read"))
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		var raw val.Value
+		if len(args) >= 2 && !args[1].IsNone() {
+			raw = ctx.Invoke1(readMeth, args[1])
+		} else {
+			raw = ctx.Invoke0(readMeth)
+		}
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		if raw.IsBytes() {
+			return decodePyTextBytes(ctx, raw.AsBytes().Data, modName, errs)
+		}
+		return raw
+	}))
+	t.Dict.Set(val.InternString("reset"), val.NewBuiltinFuncVal("reset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+	t.Dict.Set(val.InternString("__getattr__"), val.NewBuiltinFuncVal("__getattr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			return val.NoneVal()
+		}
+		stream, ok := args[0].AsInstance().GetAttr(val.InternString("stream"))
+		if !ok {
+			ctx.Raise(val.NewException(val.AttributeErrorType, "'StreamReader' object has no attribute '"+args[1].AsString()+"'"))
+			return val.NoneVal()
+		}
+		return val.GetAttrCtx(ctx, stream, val.InternString(args[1].AsString()))
+	}))
+	t.InvalidateVersion()
+	return t
+}
+
 func makeCodecInfoForName(modName, codecInfoName string) val.Value {
 	initCodecInfoType()
 	encFn := makeCodecEncodeFunc(modName)
 	decFn := makeCodecDecodeFunc(modName)
 	incEnc := makeIncrementalEncoderType(modName)
 	incDec := makeIncrementalDecoderType(modName)
+	sw := makeStreamWriterType(modName)
+	sr := makeStreamReaderType(modName)
 	v := val.NewInstanceOfType(codecInfoType)
 	inst := v.AsInstance()
 	inst.SetAttr(val.InternString("name"), val.NewStringVal(codecInfoName))
 	inst.SetAttr(val.InternString("encode"), encFn)
 	inst.SetAttr(val.InternString("decode"), decFn)
-	inst.SetAttr(val.InternString("streamreader"), val.NoneVal())
-	inst.SetAttr(val.InternString("streamwriter"), val.NoneVal())
+	inst.SetAttr(val.InternString("streamreader"), val.TypeVal(sr))
+	inst.SetAttr(val.InternString("streamwriter"), val.TypeVal(sw))
 	inst.SetAttr(val.InternString("incrementalencoder"), val.TypeVal(incEnc))
 	inst.SetAttr(val.InternString("incrementaldecoder"), val.TypeVal(incDec))
 	return v

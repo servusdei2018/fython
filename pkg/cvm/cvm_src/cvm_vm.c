@@ -318,8 +318,7 @@ CVM_COLD_HELPER static CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmVal
         CvmValue fn = cvm_type_lookup_mro(ia->type, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
-            CvmValue args[2] = { a, b };
-            CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
+            CvmValue r = cvm_call_type_dunder(vm, a, fn, &b, 1);
             if (r != CVM_NOT_IMPL) return r;
             cvm_decref(vm, r);
         }
@@ -330,8 +329,7 @@ CVM_COLD_HELPER static CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmVal
         CvmValue fn = cvm_type_lookup_mro(ib->type, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
-            CvmValue args[2] = { b, a };
-            CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
+            CvmValue r = cvm_call_type_dunder(vm, b, fn, &a, 1);
             if (r != CVM_NOT_IMPL) return r;
             cvm_decref(vm, r);
         }
@@ -681,6 +679,12 @@ CVM_COLD_HELPER static CvmValue cvm_mod_slow(CvmVM *vm, CvmValue a, CvmValue b) 
         cvm_decref(vm, b);
         return r;
     }
+    if (cvm_is_obj(a) && (cvm_as_obj(a)->kind == CVM_OBJ_BYTES || cvm_as_obj(a)->kind == CVM_OBJ_BYTEARRAY)) {
+        CvmValue r = cvm_bytes_mod_format(vm, a, b);
+        cvm_decref(vm, a);
+        cvm_decref(vm, b);
+        return r;
+    }
     bool af = cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_FLOAT;
     bool bf = cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_FLOAT;
     if ((af || cvm_is_int_like(a)) && (bf || cvm_is_int_like(b))) {
@@ -961,8 +965,7 @@ CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
         CvmValue fn = cvm_type_lookup_mro(inst->type, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
-            CvmValue argv[2] = { a, b };
-            CvmValue r = cvm_call_value(vm, fn, argv, 2, NULL);
+            CvmValue r = cvm_call_type_dunder(vm, a, fn, &b, 1);
             if (r != CVM_NOT_IMPL) {
                 cvm_decref(vm, a);
                 cvm_decref(vm, b);
@@ -977,8 +980,7 @@ CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
         CvmValue fn = cvm_type_lookup_mro(inst->type, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
-            CvmValue argv[2] = { b, a };
-            CvmValue r = cvm_call_value(vm, fn, argv, 2, NULL);
+            CvmValue r = cvm_call_type_dunder(vm, b, fn, &a, 1);
             if (r != CVM_NOT_IMPL) {
                 cvm_decref(vm, a);
                 cvm_decref(vm, b);
@@ -987,10 +989,22 @@ CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
             cvm_decref(vm, r);
         }
     }
-    cvm_decref(vm, a);
-    cvm_decref(vm, b);
-    cvm_set_exception(vm, "TypeError", "unsupported operand type(s) for |");
-    return CVM_UNBOUND;
+    {
+        CvmType *ta = cvm_val_type(vm, a);
+        CvmType *tb = cvm_val_type(vm, b);
+        char tmpa[8], tmpb[8];
+        const char *na = "object", *nb = "object";
+        uint32_t la = 6, lb = 6;
+        if (ta != NULL) cvm_str_view(ta->name, tmpa, &na, &la);
+        if (tb != NULL) cvm_str_view(tb->name, tmpb, &nb, &lb);
+        char msg[192];
+        snprintf(msg, sizeof(msg), "unsupported operand type(s) for |: '%.*s' and '%.*s'",
+                 (int)(la < 64 ? la : 64), na, (int)(lb < 64 ? lb : 64), nb);
+        cvm_decref(vm, a);
+        cvm_decref(vm, b);
+        cvm_set_exception(vm, "TypeError", msg);
+        return CVM_UNBOUND;
+    }
 }
 
 CVM_COLD_HELPER static CvmValue cvm_xor_slow(CvmVM *vm, CvmValue a, CvmValue b) {
@@ -6443,7 +6457,7 @@ CVM_COLD_HELPER static bool cvm_val_truthy_vm(CvmVM *vm, CvmValue v) {
                 cvm_decref(vm, kb);
             }
             if (bf != CVM_UNBOUND) {
-                CvmValue r = cvm_call_value(vm, bf, &v, 1, NULL);
+                CvmValue r = cvm_call_type_dunder(vm, v, bf, NULL, 0);
                 if (r == CVM_UNBOUND && vm->exc_pending) return false;
                 bool t = (r == CVM_TRUE);
                 cvm_decref(vm, r);
@@ -6456,7 +6470,7 @@ CVM_COLD_HELPER static bool cvm_val_truthy_vm(CvmVM *vm, CvmValue v) {
                 cvm_decref(vm, kl);
             }
             if (lf != CVM_UNBOUND) {
-                CvmValue r = cvm_call_value(vm, lf, &v, 1, NULL);
+                CvmValue r = cvm_call_type_dunder(vm, v, lf, NULL, 0);
                 if (r == CVM_UNBOUND && vm->exc_pending) return false;
                 int64_t n = 0;
                 cvm_val_as_i64(r, &n);

@@ -33,6 +33,113 @@ static CvmModule *ensure_builtins_module(CvmVM *vm) {
     return m;
 }
 
+/* Pure cache-hit fast path for relative imports (level > 0, non-empty name).
+ * Returns CVM_UNBOUND without setting an exception on any miss, None entry,
+ * missing/non-str package metadata, or level beyond top-level so vm->go_import
+ * retains exact error messages and edge-case semantics. */
+__attribute__((noinline))
+static CvmValue cvm_import_relative_cached(CvmVM *vm, const char *p, uint32_t l,
+                                           uint8_t level, bool return_leaf, CvmDict *globals) {
+    if (globals == NULL || level == 0 || l == 0) {
+        return CVM_UNBOUND;
+    }
+
+    char btmp[8];
+    const char *base_p = NULL;
+    uint32_t base_l = 0;
+
+    CvmValue k_pkg = cvm_string_new(vm, "__package__", 11);
+    CvmValue pkg_v = CVM_UNBOUND;
+    bool has_pkg = cvm_dict_get(globals, k_pkg, &pkg_v);
+    cvm_decref(vm, k_pkg);
+    if (has_pkg && cvm_str_view(pkg_v, btmp, &base_p, &base_l) && base_l > 0) {
+        /* use __package__ */
+    } else {
+        base_p = NULL;
+        base_l = 0;
+        CvmValue k_name = cvm_string_new(vm, "__name__", 8);
+        CvmValue name_v = CVM_UNBOUND;
+        bool has_name = cvm_dict_get(globals, k_name, &name_v);
+        cvm_decref(vm, k_name);
+        if (!has_name || !cvm_str_view(name_v, btmp, &base_p, &base_l) || base_l == 0) {
+            return CVM_UNBOUND;
+        }
+        CvmValue k_path = cvm_string_new(vm, "__path__", 8);
+        CvmValue path_v = CVM_UNBOUND;
+        bool has_path = cvm_dict_get(globals, k_path, &path_v);
+        cvm_decref(vm, k_path);
+        if (!has_path) {
+            /* Non-package module: strip last component after '.'. */
+            uint32_t last_dot = base_l;
+            for (uint32_t i = base_l; i > 0; i--) {
+                if (base_p[i - 1U] == '.') {
+                    last_dot = i - 1U;
+                    break;
+                }
+            }
+            if (last_dot == base_l || last_dot == 0) {
+                return CVM_UNBOUND;
+            }
+            base_l = last_dot;
+        }
+    }
+
+    /* Walk up (level - 1) dot-separated components from base_pkg. */
+    uint32_t steps = (uint32_t)level - 1U;
+    uint32_t eff_l = base_l;
+    while (steps > 0) {
+        uint32_t dot_pos = eff_l;
+        for (uint32_t i = eff_l; i > 0; i--) {
+            if (base_p[i - 1U] == '.') {
+                dot_pos = i - 1U;
+                break;
+            }
+        }
+        if (dot_pos == eff_l || dot_pos == 0) {
+            return CVM_UNBOUND;
+        }
+        eff_l = dot_pos;
+        steps--;
+    }
+
+    uint32_t canon_l = eff_l + 1U + l;
+    if (canon_l >= 256U) {
+        return CVM_UNBOUND;
+    }
+    char canon_buf[256];
+    memcpy(canon_buf, base_p, eff_l);
+    canon_buf[eff_l] = '.';
+    memcpy(canon_buf + eff_l + 1U, p, l);
+
+    CvmValue canon_key = cvm_string_new(vm, canon_buf, canon_l);
+    CvmValue cached = CVM_UNBOUND;
+    bool found = cvm_dict_get(vm->modules, canon_key, &cached);
+    cvm_decref(vm, canon_key);
+    if (!found || cached == CVM_NONE) {
+        return CVM_UNBOUND;
+    }
+
+    if (return_leaf) {
+        cvm_incref(cached);
+        return cached;
+    }
+    const char *dot = (const char *)memchr(canon_buf, '.', canon_l);
+    if (dot == NULL) {
+        cvm_incref(cached);
+        return cached;
+    }
+    uint32_t top_len = (uint32_t)(dot - canon_buf);
+    CvmValue top_key = cvm_string_new(vm, canon_buf, top_len);
+    CvmValue top_mod = CVM_UNBOUND;
+    bool ok_top = cvm_dict_get(vm->modules, top_key, &top_mod);
+    cvm_decref(vm, top_key);
+    if (ok_top && top_mod != CVM_NONE) {
+        cvm_incref(top_mod);
+        return top_mod;
+    }
+    return CVM_UNBOUND;
+}
+
 /* C-native sys.modules fast path: 0 CGO crossings on cache hits. */
 CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals) {
     char tmp[8];
@@ -41,6 +148,13 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
     if (!cvm_str_view(name, tmp, &p, &l)) {
         cvm_set_exception(vm, "ImportError", "module name must be str");
         return CVM_UNBOUND;
+    }
+
+    if (level > 0 && l > 0 && globals != NULL) {
+        CvmValue rel = cvm_import_relative_cached(vm, p, l, level, return_leaf, globals);
+        if (rel != CVM_UNBOUND) {
+            return rel;
+        }
     }
 
     if (level == 0 && l > 0) {

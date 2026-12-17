@@ -418,6 +418,9 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
             }
             return r;
         }
+        if (((const CvmInstance *)h)->base_val != CVM_UNBOUND) {
+            return cvm_iter_next(vm, ((const CvmInstance *)h)->base_val, exhausted);
+        }
         cvm_set_exception(vm, "TypeError", "object is not an iterator");
         return CVM_UNBOUND;
     }

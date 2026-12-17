@@ -1916,7 +1916,16 @@ func (vm *VM) initBuiltins() {
 				return val.NoneVal()
 			}
 		}
-		file := pathArg(ctx, pa[0])
+		var fileVal val.Value
+		if pa[0].IsInt64() {
+			fileVal = pa[0]
+		} else {
+			file := pathArg(ctx, pa[0])
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			fileVal = val.NewStringVal(file)
+		}
 		mode := "r"
 		if len(pa) >= 2 && pa[1].IsAnyString() {
 			mode = pa[1].AsString()
@@ -1956,7 +1965,7 @@ func (vm *VM) initBuiltins() {
 		} else if v, ok := kwArg(args, kwnames, "closefd"); ok {
 			keepFD = !v.IsTruthy()
 		}
-		return openFileBuiltinValCtxEx(ctx, val.NewStringVal(file), mode, newlineVal, hasNewline, openerVal, encVal, hasEnc, errsVal, hasErrs, keepFD)
+		return openFileBuiltinValCtxEx(ctx, fileVal, mode, newlineVal, hasNewline, openerVal, encVal, hasEnc, errsVal, hasErrs, keepFD)
 	}))
 
 	// Built-in exception types

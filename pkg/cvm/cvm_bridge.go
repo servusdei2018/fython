@@ -1933,6 +1933,19 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		return 0
 
 	case C.CVM_PROXY_CALL:
+		// Native subclass calling GoBase.__new__(cls, ...) where GoBase inherits object.__new__:
+		// allocate a CVM instance of cls directly (cvm_type_call_direct attaches base_val).
+		if pv.IsBuiltinFunc() && pv.AsBuiltinFunc().Name == "object.__new__" && argc >= 1 {
+			arg0 := C.cvm_arg_at(args, 0)
+			if int(C.cvm_val_kind_go(arg0)) == int(C.CVM_OBJ_TYPE) {
+				inst := C.cvm_instance_new_from_type(v.cvm, arg0)
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				*outRes = inst
+				return 0
+			}
+		}
 		// Fast path: _weakref.proxy(cvm_obj) returns a transparent reference to the CVM object.
 		if (modName == "_weakref" || modName == "weakref") && symName == "proxy" && argc >= 1 && kwargs == nil {
 			arg0 := C.cvm_arg_at(args, 0)

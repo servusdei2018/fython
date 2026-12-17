@@ -762,7 +762,7 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
         CvmValue fn = cvm_type_lookup_mro(inst->type, k_repr);
         cvm_decref(vm, k_repr);
         if (fn != CVM_UNBOUND) {
-            CvmValue rv = cvm_call_value(vm, fn, &v, 1, NULL);
+            CvmValue rv = cvm_call_type_dunder(vm, v, fn, NULL, 0);
             if (rv != CVM_UNBOUND) {
                 char tmp[8]; const char *p = NULL; uint32_t l = 0;
                 if (cvm_str_view(rv, tmp, &p, &l)) sb_append(sb, p, l);
@@ -955,7 +955,7 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
             cvm_decref(vm, k_str);
         }
         if (fn != CVM_UNBOUND) {
-            return cvm_call_value(vm, fn, &v, 1, NULL);
+            return cvm_call_type_dunder(vm, v, fn, NULL, 0);
         }
         if (inst->base_val != CVM_UNBOUND) {
             CvmValue bv = inst->base_val;
@@ -1441,6 +1441,291 @@ static CvmValue str_m_mod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
         return CVM_UNBOUND;
     }
     return cvm_str_mod_format(vm, args[0], args[1]);
+}
+
+__attribute__((noinline))
+CvmValue cvm_bytes_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
+    const uint8_t *pf = NULL;
+    uint32_t lf = 0;
+    if (!cvm_bytes_view(fmt, &pf, &lf)) {
+        cvm_set_exception(vm, "TypeError", "expected bytes for % formatting");
+        return CVM_UNBOUND;
+    }
+    bool as_ba = cvm_is_obj(fmt) && cvm_as_obj(fmt)->kind == CVM_OBJ_BYTEARRAY;
+
+    const CvmValue *args = &arg;
+    uint32_t nargs = 1;
+    CvmDict *mapping = NULL;
+    CvmValue eff_arg = arg;
+    if (cvm_is_obj(eff_arg) && cvm_as_obj(eff_arg)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((CvmInstance *)cvm_as_obj(eff_arg))->base_val;
+        if (bv != CVM_UNBOUND) eff_arg = bv;
+    }
+    if (cvm_is_obj(eff_arg)) {
+        uint8_t k = cvm_as_obj(eff_arg)->kind;
+        if (k == CVM_OBJ_TUPLE) {
+            const CvmTuple *t = (const CvmTuple *)cvm_as_obj(eff_arg);
+            args = t->items;
+            nargs = t->len;
+        } else if (k == CVM_OBJ_DICT) {
+            mapping = (CvmDict *)cvm_as_obj(eff_arg);
+        }
+    }
+
+    StrBuf sb;
+    sb_init(&sb, lf + 16);
+    uint32_t arg_idx = 0;
+
+    for (uint32_t i = 0; i < lf; i++) {
+        if (pf[i] != '%') {
+            sb_append_char(&sb, (char)pf[i]);
+            continue;
+        }
+        if (i + 1 < lf && pf[i + 1] == '%') {
+            sb_append_char(&sb, '%');
+            i++;
+            continue;
+        }
+        i++;
+        CvmValue cur = CVM_UNBOUND;
+        bool cur_owned = false;
+        if (i < lf && pf[i] == '(') {
+            i++;
+            uint32_t kstart = i;
+            while (i < lf && pf[i] != ')') i++;
+            if (i >= lf || mapping == NULL) {
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "format requires a mapping");
+                return CVM_UNBOUND;
+            }
+            CvmValue kv = cvm_from_obj(cvm_bytes_new(vm, pf + kstart, i - kstart));
+            bool found = cvm_dict_get(mapping, kv, &cur);
+            cvm_decref(vm, kv);
+            if (!found) {
+                free(sb.data);
+                cvm_set_exception(vm, "KeyError", "format key not found");
+                return CVM_UNBOUND;
+            }
+            i++; /* skip ')' */
+        }
+
+        /* Parse flags: #, 0, -, space, + */
+        bool flag_alt = false, flag_zero = false, flag_left = false, flag_space = false, flag_plus = false;
+        while (i < lf) {
+            uint8_t fc = pf[i];
+            if (fc == '#') flag_alt = true;
+            else if (fc == '0') flag_zero = true;
+            else if (fc == '-') flag_left = true;
+            else if (fc == ' ') flag_space = true;
+            else if (fc == '+') flag_plus = true;
+            else break;
+            i++;
+        }
+        int width = 0;
+        if (i < lf && pf[i] == '*') {
+            i++;
+            if (arg_idx >= nargs) {
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
+                return CVM_UNBOUND;
+            }
+            int64_t w = 0;
+            if (!cvm_val_as_i64(args[arg_idx++], &w)) {
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "* wants int");
+                return CVM_UNBOUND;
+            }
+            if (w < 0) { flag_left = true; w = -w; }
+            width = (int)w;
+        } else {
+            while (i < lf && pf[i] >= '0' && pf[i] <= '9') {
+                width = width * 10 + (int)(pf[i] - '0');
+                i++;
+            }
+        }
+        int prec = -1;
+        if (i < lf && pf[i] == '.') {
+            i++;
+            if (i < lf && pf[i] == '*') {
+                i++;
+                if (arg_idx >= nargs) {
+                    free(sb.data);
+                    cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
+                    return CVM_UNBOUND;
+                }
+                int64_t p = 0;
+                if (!cvm_val_as_i64(args[arg_idx++], &p)) {
+                    free(sb.data);
+                    cvm_set_exception(vm, "TypeError", "* wants int");
+                    return CVM_UNBOUND;
+                }
+                prec = p < 0 ? 0 : (int)p;
+            } else {
+                prec = 0;
+                while (i < lf && pf[i] >= '0' && pf[i] <= '9') {
+                    prec = prec * 10 + (int)(pf[i] - '0');
+                    i++;
+                }
+            }
+        }
+        if (i < lf && (pf[i] == 'h' || pf[i] == 'l' || pf[i] == 'L')) i++;
+        if (i >= lf) {
+            free(sb.data);
+            cvm_set_exception(vm, "ValueError", "incomplete format");
+            return CVM_UNBOUND;
+        }
+        uint8_t conv = pf[i];
+        if (cur == CVM_UNBOUND) {
+            if (arg_idx >= nargs) {
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
+                return CVM_UNBOUND;
+            }
+            cur = args[arg_idx++];
+        }
+
+        if (conv == 'b' || conv == 's') {
+            const uint8_t *bp = NULL;
+            uint32_t bl = 0;
+            if (!cvm_bytes_view(cur, &bp, &bl)) {
+                if (cur_owned) cvm_decref(vm, cur);
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "%b requires a bytes-like object, or an object that implements __bytes__");
+                return CVM_UNBOUND;
+            }
+            uint32_t out_len = (prec >= 0 && (uint32_t)prec < bl) ? (uint32_t)prec : bl;
+            int pad = (width > (int)out_len) ? (width - (int)out_len) : 0;
+            if (!flag_left) { for (int k = 0; k < pad; k++) sb_append_char(&sb, ' '); }
+            if (out_len > 0) sb_append(&sb, (const char *)bp, out_len);
+            if (flag_left)  { for (int k = 0; k < pad; k++) sb_append_char(&sb, ' '); }
+        } else if (conv == 'a' || conv == 'r') {
+            CvmValue rv = cvm_val_to_repr(vm, cur);
+            if (rv == CVM_UNBOUND) {
+                if (cur_owned) cvm_decref(vm, cur);
+                free(sb.data);
+                return CVM_UNBOUND;
+            }
+            char tmp[8]; const char *rp = NULL; uint32_t rl = 0;
+            cvm_str_view(rv, tmp, &rp, &rl);
+            uint32_t out_len = (prec >= 0 && (uint32_t)prec < rl) ? (uint32_t)prec : rl;
+            int pad = (width > (int)out_len) ? (width - (int)out_len) : 0;
+            if (!flag_left) { for (int k = 0; k < pad; k++) sb_append_char(&sb, ' '); }
+            if (out_len > 0) sb_append(&sb, rp, out_len);
+            if (flag_left)  { for (int k = 0; k < pad; k++) sb_append_char(&sb, ' '); }
+            cvm_decref(vm, rv);
+        } else if (conv == 'c') {
+            uint8_t ch = 0;
+            int64_t iv = 0;
+            const uint8_t *bp = NULL; uint32_t bl = 0;
+            if (cvm_val_as_i64(cur, &iv)) {
+                if (iv < 0 || iv > 255) {
+                    if (cur_owned) cvm_decref(vm, cur);
+                    free(sb.data);
+                    cvm_set_exception(vm, "OverflowError", "%c arg not in range(256)");
+                    return CVM_UNBOUND;
+                }
+                ch = (uint8_t)iv;
+            } else if (cvm_bytes_view(cur, &bp, &bl) && bl == 1) {
+                ch = bp[0];
+            } else {
+                if (cur_owned) cvm_decref(vm, cur);
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "%c requires an integer in range(256) or a single byte");
+                return CVM_UNBOUND;
+            }
+            int pad = (width > 1) ? (width - 1) : 0;
+            if (!flag_left) { for (int k = 0; k < pad; k++) sb_append_char(&sb, ' '); }
+            sb_append_char(&sb, (char)ch);
+            if (flag_left)  { for (int k = 0; k < pad; k++) sb_append_char(&sb, ' '); }
+        } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X') {
+            int64_t iv = 0;
+            if (!cvm_val_as_i64(cur, &iv)) {
+                if (cvm_is_obj(cur) && cvm_as_obj(cur)->kind == CVM_OBJ_FLOAT) {
+                    iv = (int64_t)((const CvmFloat *)cvm_as_obj(cur))->val;
+                } else {
+                    if (cur_owned) cvm_decref(vm, cur);
+                    free(sb.data);
+                    cvm_set_exception(vm, "TypeError", "%d format: a real number is required");
+                    return CVM_UNBOUND;
+                }
+            }
+            char cfmt[32];
+            int fi = 0;
+            cfmt[fi++] = '%';
+            if (flag_alt) cfmt[fi++] = '#';
+            if (flag_left) cfmt[fi++] = '-';
+            else if (flag_zero && prec < 0) cfmt[fi++] = '0';
+            if (flag_plus) cfmt[fi++] = '+';
+            else if (flag_space) cfmt[fi++] = ' ';
+            if (width > 0) fi += snprintf(cfmt + fi, sizeof(cfmt) - (size_t)fi, "%d", width);
+            if (prec >= 0) fi += snprintf(cfmt + fi, sizeof(cfmt) - (size_t)fi, ".%d", prec);
+            char buf[128];
+            int n = 0;
+            if (conv == 'o' || conv == 'x' || conv == 'X') {
+                bool neg = iv < 0;
+                uint64_t uv = neg ? (uint64_t)(-(iv + 1)) + 1ULL : (uint64_t)iv;
+                cfmt[fi++] = 'l'; cfmt[fi++] = 'l'; cfmt[fi++] = (char)conv; cfmt[fi] = '\0';
+                if (neg) {
+                    char tmp2[128];
+                    int m = snprintf(tmp2, sizeof(tmp2), "%c%s", '-', "");
+                    (void)m;
+                    char num[96];
+                    int nn = snprintf(num, sizeof(num), (conv == 'o') ? "%llo" : (conv == 'x' ? "%llx" : "%llX"), (unsigned long long)uv);
+                    n = snprintf(buf, sizeof(buf), "-%.*s", nn, num);
+                } else {
+                    n = snprintf(buf, sizeof(buf), cfmt, (unsigned long long)uv);
+                }
+            } else {
+                cfmt[fi++] = 'l'; cfmt[fi++] = 'l'; cfmt[fi++] = 'd'; cfmt[fi] = '\0';
+                n = snprintf(buf, sizeof(buf), cfmt, (long long)iv);
+            }
+            if (n > 0) sb_append(&sb, buf, (uint32_t)n);
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+            double dv = 0.0;
+            int64_t iv = 0;
+            if (cvm_is_obj(cur) && cvm_as_obj(cur)->kind == CVM_OBJ_FLOAT) {
+                dv = ((const CvmFloat *)cvm_as_obj(cur))->val;
+            } else if (cvm_val_as_i64(cur, &iv)) {
+                dv = (double)iv;
+            } else {
+                if (cur_owned) cvm_decref(vm, cur);
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "must be real number");
+                return CVM_UNBOUND;
+            }
+            char cfmt[32];
+            int fi = 0;
+            cfmt[fi++] = '%';
+            if (flag_alt) cfmt[fi++] = '#';
+            if (flag_left) cfmt[fi++] = '-';
+            else if (flag_zero) cfmt[fi++] = '0';
+            if (flag_plus) cfmt[fi++] = '+';
+            else if (flag_space) cfmt[fi++] = ' ';
+            if (width > 0) fi += snprintf(cfmt + fi, sizeof(cfmt) - (size_t)fi, "%d", width);
+            if (prec >= 0) fi += snprintf(cfmt + fi, sizeof(cfmt) - (size_t)fi, ".%d", prec);
+            cfmt[fi++] = (char)conv; cfmt[fi] = '\0';
+            char buf[256];
+            int n = snprintf(buf, sizeof(buf), cfmt, dv);
+            if (n > 0) sb_append(&sb, buf, (uint32_t)n);
+        } else {
+            if (cur_owned) cvm_decref(vm, cur);
+            free(sb.data);
+            cvm_set_exception(vm, "ValueError", "unsupported format character");
+            return CVM_UNBOUND;
+        }
+        if (cur_owned) cvm_decref(vm, cur);
+    }
+
+    if (mapping == NULL && arg_idx < nargs) {
+        free(sb.data);
+        cvm_set_exception(vm, "TypeError", "not all arguments converted during bytes formatting");
+        return CVM_UNBOUND;
+    }
+
+    CvmValue res = as_ba ? cvm_from_obj(cvm_bytearray_new(vm, (const uint8_t *)sb.data, sb.len))
+                         : cvm_from_obj(cvm_bytes_new(vm, (const uint8_t *)sb.data, sb.len));
+    free(sb.data);
+    return res;
 }
 
 static CvmValue str_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {

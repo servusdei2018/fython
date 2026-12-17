@@ -2959,16 +2959,24 @@ func (e *Engine) createIOModule() val.Value {
 		return line, true
 	}
 	ioBaseType.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
-		return val.NewIterValWithNext(func() (val.Value, bool) {
-			return ioBaseIterNext(ctx, o)
-		})
+		return o
+	}
+	ioBaseType.Slots.TpIterNext = func(ctx *val.ExecContext, o val.Value) (val.Value, val.IterStatus) {
+		v, ok := ioBaseIterNext(ctx, o)
+		if !ok {
+			if ctx.HasException() {
+				return val.NoneVal(), val.IterError
+			}
+			return val.NoneVal(), val.IterExhausted
+		}
+		return v, val.IterYielded
 	}
 	ioBaseType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "__iter__() missing self"))
 			return val.NoneVal()
 		}
-		return ioBaseType.Slots.TpIter(ctx, args[0])
+		return args[0]
 	}))
 	ioBaseType.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
@@ -3032,78 +3040,12 @@ func (e *Engine) createIOModule() val.Value {
 	rawIOBaseType := val.MustNewType("RawIOBase", []*val.PyType{ioBaseType}, nil)
 	bufferedIOBaseType := val.MustNewType("BufferedIOBase", []*val.PyType{ioBaseType}, nil)
 	textIOBaseType := val.MustNewType("TextIOBase", []*val.PyType{ioBaseType}, nil)
+	// RawIOBase, BufferedIOBase, and TextIOBase inherit readline, readlines,
+	// __iter__, and __next__ from ioBaseType so subclass readline() overrides
+	// (such as TextIOWrapper.readline) are honored via MRO dispatch.
 	for _, baseTp := range []*val.PyType{rawIOBaseType, bufferedIOBaseType, textIOBaseType} {
-		baseTp.Dict.Set(val.InternString("readline"), ioBaseReadlineFn)
-		baseTp.Dict.Set(val.InternString("readlines"), val.NewBuiltinFuncVal("readlines", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			if len(args) == 0 {
-				ctx.Raise(val.NewException(val.TypeErrorType, "readlines() missing self"))
-				return val.NoneVal()
-			}
-			hint := parseReadSize(args, 1)
-			var lines []val.Value
-			var total int
-			for {
-				line := ioBaseReadline(ctx, args[0], -1)
-				if ctx.HasException() {
-					return val.NoneVal()
-				}
-				if line.IsBytes() && len(line.AsBytes().Data) == 0 {
-					break
-				}
-				if line.IsAnyString() && len(line.AsString()) == 0 {
-					break
-				}
-				lines = append(lines, line)
-				if line.IsBytes() {
-					total += len(line.AsBytes().Data)
-				} else if line.IsAnyString() {
-					total += len(line.AsString())
-				}
-				if hint > 0 && total >= hint {
-					break
-				}
-			}
-			return val.NewListVal(lines...)
-		}))
-		baseTp.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			if len(args) < 1 {
-				ctx.Raise(val.NewException(val.TypeErrorType, "__iter__() missing self"))
-				return val.NoneVal()
-			}
-			self := args[0]
-			return val.NewIterValWithNext(func() (val.Value, bool) {
-				line := ioBaseReadline(ctx, self, -1)
-				if ctx.HasException() {
-					return val.NoneVal(), false
-				}
-				if line.IsBytes() && len(line.AsBytes().Data) == 0 {
-					return val.NoneVal(), false
-				}
-				if line.IsAnyString() && len(line.AsString()) == 0 {
-					return val.NoneVal(), false
-				}
-				return line, true
-			})
-		}))
-		baseTp.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			if len(args) < 1 {
-				ctx.Raise(val.NewException(val.TypeErrorType, "__next__() missing self"))
-				return val.NoneVal()
-			}
-			line := ioBaseReadline(ctx, args[0], -1)
-			if ctx.HasException() {
-				return val.NoneVal()
-			}
-			if line.IsBytes() && len(line.AsBytes().Data) == 0 {
-				ctx.Raise(val.NewException(val.StopIterationType, ""))
-				return val.NoneVal()
-			}
-			if line.IsAnyString() && len(line.AsString()) == 0 {
-				ctx.Raise(val.NewException(val.StopIterationType, ""))
-				return val.NoneVal()
-			}
-			return line
-		}))
+		baseTp.Slots.TpIter = ioBaseType.Slots.TpIter
+		baseTp.Slots.TpIterNext = ioBaseType.Slots.TpIterNext
 	}
 	bufferedIOBaseType.Dict.Set(val.InternString("read1"), val.NewBuiltinFuncVal("read1", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) == 0 {
@@ -3784,6 +3726,8 @@ func (e *Engine) createIOModule() val.Value {
 
 	// TextIOWrapper
 	textIOWrapperType := val.MustNewType("TextIOWrapper", []*val.PyType{textIOBaseType}, nil)
+	textIOWrapperType.Slots.TpIter = ioBaseType.Slots.TpIter
+	textIOWrapperType.Slots.TpIterNext = ioBaseType.Slots.TpIterNext
 	textIOWrapperType.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		cls := textIOWrapperType
 		if len(args) > 0 && args[0].IsType() {
@@ -3811,33 +3755,41 @@ func (e *Engine) createIOModule() val.Value {
 		return val.NewInstanceOfType(cls)
 	}))
 	textIOWrapperType.Dict.Set(val.DunderInit, val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 2 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "TextIOWrapper.__init__() missing required argument 'buffer'"))
-			return val.NoneVal()
+		pa := posArgs(args, kwnames)
+		if len(pa) < 2 {
+			if len(pa) == 1 {
+				if bv, ok := kwArg(args, kwnames, "buffer"); ok {
+					pa = []val.Value{pa[0], bv}
+				}
+			}
+			if len(pa) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "TextIOWrapper.__init__() missing required argument 'buffer'"))
+				return val.NoneVal()
+			}
 		}
-		self := args[0].AsInstance()
-		bufVal := args[1]
+		self := pa[0].AsInstance()
+		bufVal := pa[1]
 		self.SetAttr(nameBuffer, bufVal)
 		enc := "utf-8"
 		if v, ok := kwArg(args, kwnames, "encoding"); ok && !v.IsNone() {
 			enc = v.AsString()
-		} else if len(args) > 2 && !args[2].IsNone() {
-			enc = args[2].AsString()
+		} else if len(pa) > 2 && !pa[2].IsNone() {
+			enc = pa[2].AsString()
 		}
 		self.SetAttr(nameEncoding, val.NewStringVal(enc))
 		errs := "strict"
 		if v, ok := kwArg(args, kwnames, "errors"); ok && !v.IsNone() {
 			errs = v.AsString()
-		} else if len(args) > 3 && !args[3].IsNone() {
-			errs = args[3].AsString()
+		} else if len(pa) > 3 && !pa[3].IsNone() {
+			errs = pa[3].AsString()
 		}
 		self.SetAttr(nameErrors, val.NewStringVal(errs))
 		var nlVal = val.NoneVal()
 		hasNl := false
 		if v, ok := kwArg(args, kwnames, "newline"); ok {
 			nlVal, hasNl = v, true
-		} else if len(args) > 4 {
-			nlVal, hasNl = args[4], true
+		} else if len(pa) > 4 {
+			nlVal, hasNl = pa[4], true
 		}
 		if hasNl {
 			if _, ok := parseNewlineMode(nlVal, true); !ok {
@@ -3930,12 +3882,18 @@ func (e *Engine) createIOModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "read() missing self"))
 			return val.NoneVal()
 		}
-		bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer)
+		selfVal := args[0]
+		var sizeArg val.Value
+		hasSize := len(args) > 1
+		if hasSize {
+			sizeArg = args[1]
+		}
+		bufVal, ok := getAttrOrNone(ctx, selfVal, nameBuffer)
 		var res val.Value
 		if ok && !bufVal.IsNone() {
 			if meth, ok := getAttrOrNone(ctx, bufVal, nameRead); ok {
-				if len(args) > 1 {
-					res = ctx.Invoke1(meth, args[1])
+				if hasSize {
+					res = ctx.Invoke1(meth, sizeArg)
 				} else {
 					res = ctx.Invoke0(meth)
 				}
@@ -3944,10 +3902,10 @@ func (e *Engine) createIOModule() val.Value {
 		if res.IsBytes() {
 			enc := "utf-8"
 			errs := "strict"
-			if ev, ok := getAttrOrNone(ctx, args[0], nameEncoding); ok && ev.IsAnyString() {
+			if ev, ok := getAttrOrNone(ctx, selfVal, nameEncoding); ok && ev.IsAnyString() {
 				enc = ev.AsString()
 			}
-			if ev, ok := getAttrOrNone(ctx, args[0], nameErrors); ok && ev.IsAnyString() {
+			if ev, ok := getAttrOrNone(ctx, selfVal, nameErrors); ok && ev.IsAnyString() {
 				errs = ev.AsString()
 			}
 			return decodePyTextBytes(ctx, res.AsBytes().Data, enc, errs)
@@ -3959,12 +3917,18 @@ func (e *Engine) createIOModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "readline() missing self"))
 			return val.NoneVal()
 		}
-		bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer)
+		selfVal := args[0]
+		var sizeArg val.Value
+		hasSize := len(args) > 1
+		if hasSize {
+			sizeArg = args[1]
+		}
+		bufVal, ok := getAttrOrNone(ctx, selfVal, nameBuffer)
 		var res val.Value
 		if ok && !bufVal.IsNone() {
 			if meth, ok := getAttrOrNone(ctx, bufVal, nameReadline); ok {
-				if len(args) > 1 {
-					res = ctx.Invoke1(meth, args[1])
+				if hasSize {
+					res = ctx.Invoke1(meth, sizeArg)
 				} else {
 					res = ctx.Invoke0(meth)
 				}
@@ -3973,10 +3937,10 @@ func (e *Engine) createIOModule() val.Value {
 		if res.IsBytes() {
 			enc := "utf-8"
 			errs := "strict"
-			if ev, ok := getAttrOrNone(ctx, args[0], nameEncoding); ok && ev.IsAnyString() {
+			if ev, ok := getAttrOrNone(ctx, selfVal, nameEncoding); ok && ev.IsAnyString() {
 				enc = ev.AsString()
 			}
-			if ev, ok := getAttrOrNone(ctx, args[0], nameErrors); ok && ev.IsAnyString() {
+			if ev, ok := getAttrOrNone(ctx, selfVal, nameErrors); ok && ev.IsAnyString() {
 				errs = ev.AsString()
 			}
 			return decodePyTextBytes(ctx, res.AsBytes().Data, enc, errs)
@@ -3988,19 +3952,21 @@ func (e *Engine) createIOModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "write() takes 1 argument"))
 			return val.NoneVal()
 		}
-		if !args[1].IsAnyString() {
-			ctx.Raise(val.NewException(val.TypeErrorType, "write() argument must be str, not"+args[1].Type().Name))
+		selfVal := args[0]
+		textArg := args[1]
+		if !textArg.IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "write() argument must be str, not"+textArg.Type().Name))
 			return val.NoneVal()
 		}
-		bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer)
-		strData := args[1].AsString()
+		bufVal, ok := getAttrOrNone(ctx, selfVal, nameBuffer)
+		strData := textArg.AsString()
 		nrunes := countRunes(strData)
 		enc := "utf-8"
 		errs := "strict"
-		if ev, ok := getAttrOrNone(ctx, args[0], nameEncoding); ok && ev.IsAnyString() {
+		if ev, ok := getAttrOrNone(ctx, selfVal, nameEncoding); ok && ev.IsAnyString() {
 			enc = ev.AsString()
 		}
-		if ev, ok := getAttrOrNone(ctx, args[0], nameErrors); ok && ev.IsAnyString() {
+		if ev, ok := getAttrOrNone(ctx, selfVal, nameErrors); ok && ev.IsAnyString() {
 			errs = ev.AsString()
 		}
 		payload, okEnc := encodePyTextBytes(ctx, strData, enc, errs)
@@ -4008,7 +3974,7 @@ func (e *Engine) createIOModule() val.Value {
 			return val.NoneVal()
 		}
 		mode := fileNewlineNone
-		if nlVal, ok := getAttrOrNone(ctx, args[0], nameNewline); ok && !nlVal.IsNone() {
+		if nlVal, ok := getAttrOrNone(ctx, selfVal, nameNewline); ok && !nlVal.IsNone() {
 			if m, valid := parseNewlineMode(nlVal, true); valid {
 				mode = m
 			}

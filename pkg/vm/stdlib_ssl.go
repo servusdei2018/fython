@@ -28,6 +28,7 @@ type sslContextState struct {
 	verifyMode     int
 	options        int64
 	verifyFlags    int64
+	hostFlags      int64
 	minVersion     int // raw TLSVersion: -2 (minimum supported), -1 (maximum supported), 768..772
 	maxVersion     int // raw TLSVersion; defaults 771 / -1
 	alpnProtocols  []string
@@ -392,6 +393,7 @@ func (e *Engine) createSSLModule() val.Value {
 	mod.Dict.Set(val.InternString("VERIFY_CRL_CHECK_LEAF"), val.Int64Val(0x4))
 	mod.Dict.Set(val.InternString("VERIFY_CRL_CHECK_CHAIN"), val.Int64Val(0xc))
 	mod.Dict.Set(val.InternString("VERIFY_X509_STRICT"), val.Int64Val(0x20))
+	mod.Dict.Set(val.InternString("HOSTFLAG_NEVER_CHECK_SUBJECT"), val.Int64Val(0x20))
 	mod.Dict.Set(val.InternString("VERIFY_X509_PARTIAL_CHAIN"), val.Int64Val(0x80000))
 
 	mod.Dict.Set(val.InternString("CERT_NONE"), val.Int64Val(0))
@@ -687,6 +689,7 @@ func (e *Engine) createSSLModule() val.Value {
 			protocol:      proto,
 			checkHostname: false,
 			verifyMode:    0, // CERT_NONE
+			hostFlags:     4, // X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
 			minVersion:    sslProtoTLSv1_2,
 			maxVersion:    sslProtoMaxSupported,
 		}
@@ -800,9 +803,27 @@ func (e *Engine) createSSLModule() val.Value {
 			return true
 		},
 	)
+	makeCtxProp("_host_flags",
+		func(st *sslContextState) val.Value { return val.Int64Val(st.hostFlags) },
+		func(ctx *val.ExecContext, st *sslContextState, v val.Value) bool {
+			n, ok := socketInt64(ctx, v, "_host_flags")
+			if !ok {
+				return false
+			}
+			st.hostFlags = n
+			return true
+		},
+	)
 	makeCtxProp("hostname_checks_common_name",
-		func(st *sslContextState) val.Value { return val.BoolVal(false) },
-		func(ctx *val.ExecContext, st *sslContextState, v val.Value) bool { return true },
+		func(st *sslContextState) val.Value { return val.BoolVal((st.hostFlags & 0x20) == 0) },
+		func(ctx *val.ExecContext, st *sslContextState, v val.Value) bool {
+			if v.IsTruthy() {
+				st.hostFlags &^= 0x20
+			} else {
+				st.hostFlags |= 0x20
+			}
+			return true
+		},
 	)
 	makeCtxProp("keylog_filename",
 		func(st *sslContextState) val.Value {

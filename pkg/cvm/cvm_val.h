@@ -1660,6 +1660,7 @@ CvmValue     cvm_str_slice(CvmVM *vm, CvmValue s, CvmValue start, CvmValue stop,
 CvmValue     cvm_str_getitem(CvmVM *vm, CvmValue s, int64_t idx);
 bool         cvm_str_contains(CvmValue haystack, CvmValue needle);
 CvmValue     cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg);
+CvmValue     cvm_bytes_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg);
 CvmValue     cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conversion);
 CvmValue     cvm_val_to_str(CvmVM *vm, CvmValue v);
 CvmValue     cvm_val_to_repr(CvmVM *vm, CvmValue v);
@@ -1787,6 +1788,9 @@ CvmShape    *cvm_shape_transition(CvmVM *vm, CvmShape *shape, CvmValue attr_name
 int32_t      cvm_shape_lookup(const CvmShape *shape, CvmValue attr_name);
 void         cvm_shape_dealloc(CvmVM *vm, CvmShape *shape);
 CvmInstance *cvm_instance_new(CvmVM *vm, CvmType *type);
+CvmValue     cvm_instance_new_from_type(CvmVM *vm, CvmValue cls_val);
+CvmValue     cvm_call_type_dunder(CvmVM *vm, CvmValue obj, CvmValue fn,
+                                  const CvmValue *extra_args, uint32_t extra_argc);
 CvmValue     cvm_make_interpolation_obj(CvmVM *vm, CvmValue value, CvmValue expr, CvmValue conv, CvmValue spec);
 CvmValue     cvm_make_union2(CvmVM *vm, CvmValue x, CvmValue y);
 CvmValue     cvm_make_template_parts(CvmVM *vm, const CvmValue *items, uint32_t ninterps);
