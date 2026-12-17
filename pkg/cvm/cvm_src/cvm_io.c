@@ -1612,6 +1612,15 @@ void cvm_io_register_methods(CvmVM *vm) {
     reg_io_method(vm, st, "__enter__", io_m_enter);
     reg_io_method(vm, st, "__exit__", sio_m_exit);
     reg_io_closed_property(vm, st, sio_m_closed);
+    {
+        CvmValue kenc = cvm_string_new(vm, "encoding", 8);
+        CvmValue kerr = cvm_string_new(vm, "errors", 6);
+        cvm_dict_set(vm, st->dict, kenc, CVM_NONE);
+        cvm_dict_set(vm, st->dict, kerr, CVM_NONE);
+        cvm_decref(vm, kenc);
+        cvm_decref(vm, kerr);
+        cvm_type_modified(vm, st);
+    }
 
     CvmType *bt = vm->type_bytesio;
     reg_io_method(vm, bt, "__init__", bio_m_init);

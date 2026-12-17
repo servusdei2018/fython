@@ -86,8 +86,52 @@ func isPowIntLike(v val.Value) bool {
 	return v.IsInt64() || v.IsBool() || v.Type() == val.BigIntType
 }
 
+var systemExitInitOnce sync.Once
+
+func normalizeExitCodeValue(code val.Value) val.Value {
+	if code.IsInstance() && code.Type() != nil && (code.Type().Flags&val.FlagIsIntSub) != 0 {
+		if prim, ok := code.AsInstance().GetAttr(val.InternString("\x00prim")); ok && prim.IsInt64() {
+			return prim
+		}
+	}
+	return code
+}
+
+// installSystemExitCodeNormalize keeps SystemExit.code comparable with plain
+// integer exit statuses for CLI consumers when an int subclass is raised.
+func installSystemExitCodeNormalize() {
+	systemExitInitOnce.Do(func() {
+		initName := val.InternString("__init__")
+		codeName := val.InternString("code")
+		orig, ok := val.SystemExitType.Dict.Get(initName)
+		if !ok || orig.HeaderPtr() == nil || !orig.IsBuiltinFunc() {
+			return
+		}
+		base := orig
+		val.SystemExitType.Dict.Set(initName, val.NewBuiltinFuncVal("SystemExit.__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			res := base.AsBuiltinFunc().Fn(ctx, base, args, kwnames)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if len(args) >= 2 {
+				code := args[1]
+				if norm := normalizeExitCodeValue(code); norm.HeaderPtr() != nil {
+					if args[0].IsInstance() {
+						args[0].AsInstance().SetAttr(codeName, norm)
+					}
+				}
+			}
+			return res
+		}))
+		val.SystemExitType.SyncDunderSlots()
+	})
+}
+
 func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	installSetReduce()
+	installObjectGetStateReduce()
+	installSystemExitCodeNormalize()
+	installUnicodeDecodeErrorStr()
 	installBytesPredicates()
 	// Constants
 	d.Set(val.InternString("True"), val.BoolVal(true))
@@ -281,7 +325,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 			if i > 0 {
 				sb.WriteString(sep)
 			}
-			sb.WriteString(val.PyStr(ctx, arg))
+			sb.WriteString(pyStrInContext(ctx, arg))
 		}
 		sb.WriteString(end)
 		if !file.IsNone() {
@@ -686,7 +730,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "repr() takes exactly one argument")
 		}
-		return val.NewStringVal(val.PyRepr(ctx, args[0]))
+		return val.NewStringVal(pyReprInContext(ctx, args[0]))
 	}))
 
 	d.Set(val.InternString("ascii"), val.NewBuiltinFuncVal("ascii", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1551,12 +1595,10 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		switch {
 		case expr.Kind() == val.KindCode:
 			co = AsCodeObject(expr)
-		case expr.IsAnyString() || expr.IsBytes():
-			var srcBytes []byte
-			if expr.IsAnyString() {
-				srcBytes = []byte(expr.AsString())
-			} else {
-				srcBytes = expr.AsBytes().Data
+		case expr.IsAnyString() || expr.IsBytes() || expr.IsByteArray() || expr.IsMemoryView():
+			srcBytes, _, derr := decodePythonSourceValue(expr)
+			if derr != nil {
+				return val.RaiseException(ctx, val.SyntaxErrorType, derr.Error())
 			}
 			compiled, err := vmInstance.engine.CompileDynamic(srcBytes, "<string>", 1)
 			if err != nil {
@@ -1647,12 +1689,10 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		switch {
 		case codeObj.Kind() == val.KindCode:
 			co = AsCodeObject(codeObj)
-		case codeObj.IsAnyString() || codeObj.IsBytes():
-			var srcBytes []byte
-			if codeObj.IsAnyString() {
-				srcBytes = []byte(codeObj.AsString())
-			} else {
-				srcBytes = codeObj.AsBytes().Data
+		case codeObj.IsAnyString() || codeObj.IsBytes() || codeObj.IsByteArray() || codeObj.IsMemoryView():
+			srcBytes, _, derr := decodePythonSourceValue(codeObj)
+			if derr != nil {
+				return val.RaiseException(ctx, val.SyntaxErrorType, derr.Error())
 			}
 			compiled, err := vmInstance.engine.CompileDynamic(srcBytes, "<string>", 0)
 			if err != nil {

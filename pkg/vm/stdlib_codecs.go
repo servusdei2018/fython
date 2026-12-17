@@ -665,24 +665,10 @@ func (e *Engine) createCodecsModule() val.Value {
 		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(utf8.RuneCountInString(s))))
 	}))
 
-	mod.Dict.Set(val.InternString("utf_8_decode"), val.NewModuleFuncVal("utf_8_decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "utf_8_decode() takes at least 1 argument"))
-			return val.NoneVal()
-		}
-		var b []byte
-		switch {
-		case args[0].IsBytes():
-			b = args[0].AsBytes().Data
-		case args[0].IsByteArray():
-			b = args[0].AsByteArray().Data
-		case args[0].IsMemoryView():
-			b = args[0].AsMemoryView().Buf
-		default:
-			b = []byte(args[0].AsString())
-		}
-		return val.NewTupleVal(val.NewStringVal(string(b)), val.Int64Val(int64(len(b))))
-	}))
+	mod.Dict.Set(val.InternString("utf_8_decode"), makeUTFDecodeFunc("utf_8"))
+	mod.Dict.Set(val.InternString("utf_16_decode"), makeUTFDecodeFunc("utf_16"))
+	mod.Dict.Set(val.InternString("utf_16_le_decode"), makeUTFDecodeFunc("utf_16_le"))
+	mod.Dict.Set(val.InternString("utf_16_be_decode"), makeUTFDecodeFunc("utf_16_be"))
 
 	// Latin-1 (ISO-8859-1)
 	mod.Dict.Set(val.InternString("latin_1_encode"), val.NewModuleFuncVal("latin_1_encode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

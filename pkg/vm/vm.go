@@ -6024,11 +6024,11 @@ func (vm *VM) formatValueSafe(v val.Value, spec string, conversion uint8) val.Va
 	ctx := &vm.execCtx
 	switch conversion {
 	case 'r':
-		v = val.NewStringVal(val.PyRepr(ctx, v))
+		v = val.NewStringVal(vm.pyReprCtx(ctx, v))
 	case 's':
-		v = val.NewStringVal(val.PyStr(ctx, v))
+		v = val.NewStringVal(vm.pyStrCtx(ctx, v))
 	case 'a':
-		v = val.NewStringVal(val.PyASCII(ctx, v))
+		v = val.NewStringVal(vm.pyASCIICtx(ctx, v))
 	}
 	return val.NewStringVal(val.PyFormat(ctx, v, spec))
 }

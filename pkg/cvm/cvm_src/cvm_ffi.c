@@ -94,6 +94,10 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
 
 void cvm_vm_destroy(CvmVM *vm) {
     vm->destroying = true;
+    free(vm->repr_active);
+    vm->repr_active = NULL;
+    vm->repr_active_len = 0;
+    vm->repr_active_cap = 0;
     if (vm->weakref_go_ref != CVM_UNBOUND) {
         CvmValue v = vm->weakref_go_ref;
         vm->weakref_go_ref = CVM_UNBOUND;

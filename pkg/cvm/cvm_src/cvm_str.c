@@ -225,28 +225,32 @@ static void str_cp_index_insert(CvmVM *vm, const CvmString *s, uint32_t *offsets
     if (vm->str_cp_cap == 0 || (vm->str_cp_len + 1U) * 3U >= vm->str_cp_cap * 2U) {
         str_cp_index_grow(vm);
     }
-    uint32_t mask = vm->str_cp_cap - 1U;
-    uint32_t slot = str_cp_ptr_hash(s) & mask;
-    uint32_t first_tomb = UINT32_MAX;
     for (;;) {
-        CvmStrCpEntry *e = &vm->str_cp_entries[slot];
-        if (e->str == NULL) {
-            uint32_t dst = (first_tomb != UINT32_MAX) ? first_tomb : slot;
-            vm->str_cp_entries[dst].str = s;
-            vm->str_cp_entries[dst].offsets = offsets;
-            vm->str_cp_entries[dst].count = count;
-            vm->str_cp_len++;
-            return;
+        uint32_t mask = vm->str_cp_cap - 1U;
+        uint32_t slot = str_cp_ptr_hash(s) & mask;
+        uint32_t first_tomb = UINT32_MAX;
+        for (uint32_t probes = 0; probes < vm->str_cp_cap; probes++) {
+            CvmStrCpEntry *e = &vm->str_cp_entries[slot];
+            if (e->str == NULL) {
+                uint32_t dst = (first_tomb != UINT32_MAX) ? first_tomb : slot;
+                vm->str_cp_entries[dst].str = s;
+                vm->str_cp_entries[dst].offsets = offsets;
+                vm->str_cp_entries[dst].count = count;
+                vm->str_cp_len++;
+                return;
+            }
+            if (e->str == CVM_STR_CP_TOMBSTONE) {
+                if (first_tomb == UINT32_MAX) first_tomb = slot;
+            } else if (e->str == s) {
+                free(e->offsets);
+                e->offsets = offsets;
+                e->count = count;
+                return;
+            }
+            slot = (slot + 1U) & mask;
         }
-        if (e->str == CVM_STR_CP_TOMBSTONE) {
-            if (first_tomb == UINT32_MAX) first_tomb = slot;
-        } else if (e->str == s) {
-            free(e->offsets);
-            e->offsets = offsets;
-            e->count = count;
-            return;
-        }
-        slot = (slot + 1U) & mask;
+        /* Every slot is live or a tombstone: rehash to restore empty slots. */
+        str_cp_index_grow(vm);
     }
 }
 
@@ -914,7 +918,8 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
     }
 }
 
-CvmValue cvm_val_to_repr(CvmVM *vm, CvmValue v) {
+__attribute__((noinline))
+static CvmValue cvm_val_to_repr_inner(CvmVM *vm, CvmValue v) {
     StrBuf sb;
     sb_init(&sb, 32);
     CvmValue anc[64];
@@ -926,6 +931,113 @@ CvmValue cvm_val_to_repr(CvmVM *vm, CvmValue v) {
         return CVM_UNBOUND;
     }
     return sb_finish(vm, &sb);
+}
+
+/* Container identity currently being rendered; recursive container repr
+ * returns CPython's placeholder instead of re-entering the elements. */
+__attribute__((noinline))
+static bool cvm_repr_guard_enter(CvmVM *vm, CvmValue v, const char **marker,
+                                 uint32_t *mlen, bool *already) {
+    *already = false;
+    if (!cvm_is_obj(v)) return false;
+    uint8_t kind = cvm_as_obj(v)->kind;
+    switch (kind) {
+    case CVM_OBJ_LIST: *marker = "[...]"; *mlen = 5; break;
+    case CVM_OBJ_TUPLE: *marker = "(...)"; *mlen = 5; break;
+    case CVM_OBJ_DICT: *marker = "{...}"; *mlen = 5; break;
+    case CVM_OBJ_SET: *marker = "set(...)"; *mlen = 8; break;
+    case CVM_OBJ_FROZENSET: *marker = "frozenset(...)"; *mlen = 14; break;
+    case CVM_OBJ_DICT_VIEW: *marker = "..."; *mlen = 3; break;
+    case CVM_OBJ_MAPPINGPROXY: *marker = "mappingproxy(...)"; *mlen = 17; break;
+    default: return false;
+    }
+    for (uint32_t i = 0; i < vm->repr_active_len; i++) {
+        if (vm->repr_active[i] == v) { *already = true; return true; }
+    }
+    if (vm->repr_active_len == vm->repr_active_cap) {
+        uint32_t nc = vm->repr_active_cap ? vm->repr_active_cap * 2 : 8;
+        CvmValue *na = (CvmValue *)realloc(vm->repr_active, (size_t)nc * sizeof(CvmValue));
+        if (na == NULL) abort();
+        vm->repr_active = na;
+        vm->repr_active_cap = nc;
+    }
+    vm->repr_active[vm->repr_active_len++] = v;
+    return true;
+}
+
+__attribute__((noinline))
+static void cvm_repr_guard_leave(CvmVM *vm) {
+    if (vm->repr_active_len > 0) vm->repr_active_len--;
+}
+
+__attribute__((noinline))
+CvmValue cvm_val_to_repr(CvmVM *vm, CvmValue v) {
+    const char *marker = "...";
+    uint32_t mlen = 3;
+    bool already = false;
+    bool guarded = cvm_repr_guard_enter(vm, v, &marker, &mlen, &already);
+    if (guarded && already) {
+        return cvm_string_new(vm, marker, mlen);
+    }
+    CvmValue res = cvm_val_to_repr_inner(vm, v);
+    if (guarded) cvm_repr_guard_leave(vm);
+    return res;
+}
+
+__attribute__((noinline))
+static CvmValue cvm_unicode_decode_error_str(CvmVM *vm, CvmValue self) {
+    CvmValue k_enc = cvm_string_new(vm, "encoding", 8);
+    CvmValue v_enc = cvm_getattr(vm, self, k_enc);
+    cvm_decref(vm, k_enc);
+    if (v_enc == CVM_UNBOUND) { if (vm->exc_pending) cvm_clear_exception(vm); return CVM_UNBOUND; }
+    CvmValue k_reason = cvm_string_new(vm, "reason", 6);
+    CvmValue v_reason = cvm_getattr(vm, self, k_reason);
+    cvm_decref(vm, k_reason);
+    if (v_reason == CVM_UNBOUND) { cvm_decref(vm, v_enc); if (vm->exc_pending) cvm_clear_exception(vm); return CVM_UNBOUND; }
+    CvmValue k_start = cvm_string_new(vm, "start", 5);
+    CvmValue v_start = cvm_getattr(vm, self, k_start);
+    cvm_decref(vm, k_start);
+    CvmValue k_end = cvm_string_new(vm, "end", 3);
+    CvmValue v_end = cvm_getattr(vm, self, k_end);
+    cvm_decref(vm, k_end);
+    CvmValue k_obj = cvm_string_new(vm, "object", 6);
+    CvmValue v_obj = cvm_getattr(vm, self, k_obj);
+    cvm_decref(vm, k_obj);
+    if (v_start == CVM_UNBOUND || v_end == CVM_UNBOUND || v_obj == CVM_UNBOUND) {
+        if (v_enc != CVM_UNBOUND) cvm_decref(vm, v_enc);
+        if (v_reason != CVM_UNBOUND) cvm_decref(vm, v_reason);
+        if (v_start != CVM_UNBOUND) cvm_decref(vm, v_start);
+        if (v_end != CVM_UNBOUND) cvm_decref(vm, v_end);
+        if (v_obj != CVM_UNBOUND) cvm_decref(vm, v_obj);
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        return CVM_UNBOUND;
+    }
+    char etmp[8], rtmp[8]; const char *ep = "ascii", *rp = "ordinal not in range(128)";
+    uint32_t el = 5, rl = 25;
+    if (!cvm_str_view(v_enc, etmp, &ep, &el)) { ep = "ascii"; el = 5; }
+    if (!cvm_str_view(v_reason, rtmp, &rp, &rl)) { rp = "ordinal not in range(128)"; rl = 25; }
+    int64_t start = 0, end = 0;
+    if (!cvm_val_as_i64(v_start, &start)) start = 0;
+    if (!cvm_val_as_i64(v_end, &end)) end = start;
+    const uint8_t *objp = NULL; uint32_t objl = 0;
+    if (!cvm_bytes_view(v_obj, &objp, &objl)) { objp = NULL; objl = 0; }
+    char buf[1024];
+    int n;
+    if (end - start > 1) {
+        n = snprintf(buf, sizeof(buf), "'%.*s' codec can't decode bytes in position %lld-%lld: %.*s",
+                     (int)(el < 128 ? el : 128), ep, (long long)start, (long long)(end - 1),
+                     (int)(rl < 512 ? rl : 512), rp);
+    } else {
+        unsigned b = (start >= 0 && (uint64_t)start < (uint64_t)objl) ? objp[start] : 0U;
+        n = snprintf(buf, sizeof(buf), "'%.*s' codec can't decode byte 0x%02x in position %lld: %.*s",
+                     (int)(el < 128 ? el : 128), ep, b, (long long)start,
+                     (int)(rl < 512 ? rl : 512), rp);
+    }
+    cvm_decref(vm, v_enc); cvm_decref(vm, v_reason); cvm_decref(vm, v_start);
+    cvm_decref(vm, v_end); cvm_decref(vm, v_obj);
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    return cvm_string_new(vm, buf, (uint32_t)n);
 }
 
 CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
@@ -974,6 +1086,12 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
     }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_EXC) {
         const CvmException *exc = (const CvmException *)cvm_as_obj(v);
+        if (exc->exc_type != NULL && vm->type_unicode_decode_error != NULL &&
+            (exc->exc_type == vm->type_unicode_decode_error ||
+             cvm_type_is_subclass(exc->exc_type, vm->type_unicode_decode_error))) {
+            CvmValue us = cvm_unicode_decode_error_str(vm, v);
+            if (us != CVM_UNBOUND) return us;
+        }
         if (exc->args == NULL || exc->args->len == 0) {
             return cvm_string_new(vm, "", 0);
         }

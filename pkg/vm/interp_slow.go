@@ -848,7 +848,7 @@ func (vm *VM) opBinarySlowMode(st *loopState, op Opcode, ip, sp int, inPlace boo
 	case OP_BINARY_FLOOR_DIV:
 		res = val.FloorDivCtx(&vm.execCtx, a, b)
 	case OP_BINARY_MOD:
-		res = val.ModCtx(&vm.execCtx, a, b)
+		res = vm.modCtx(&vm.execCtx, a, b)
 	case OP_BINARY_POW:
 		res = val.PowCtx(&vm.execCtx, a, b)
 	case OP_BINARY_AND:

@@ -1246,6 +1246,7 @@ type VM struct {
 	// unchanged.
 	regGenUnpackHint   uint8
 	regGenUnpackTarget *val.PyGenerator
+	reprActive         []*val.ObjectHeader
 }
 
 // loadWindow returns the instruction window of co as a base pointer and a
@@ -1751,6 +1752,10 @@ func (vm *VM) Reset() {
 	vm.decimalCtxHost = nil
 	vm.regGenUnpackHint = 0
 	vm.regGenUnpackTarget = nil
+	for i := range vm.reprActive {
+		vm.reprActive[i] = nil
+	}
+	vm.reprActive = vm.reprActive[:0]
 }
 
 // ActiveContext returns the context ContextVar reads and writes on this VM.

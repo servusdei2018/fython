@@ -3373,3 +3373,322 @@ except OSError as e:
     print(isinstance(e, IsADirectoryError), isinstance(e, OSError))
 `)
 }
+
+func TestTier3CompilerIOStreamParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io, os, tempfile
+
+s = io.StringIO("x")
+print("stringio", s.encoding is None, s.errors is None)
+b = io.BytesIO(b"x")
+print("bytesio", hasattr(b, "encoding"), hasattr(b, "errors"))
+
+fd, path = tempfile.mkstemp()
+os.close(fd)
+try:
+    for mode in ["r", "w", "a", "r+"]:
+        f = open(path, mode)
+        print("text", mode, f.encoding, f.errors)
+        f.close()
+    for mode in ["rb", "wb", "ab", "r+b"]:
+        f = open(path, mode)
+        print("bin", mode, hasattr(f, "encoding"), hasattr(f, "errors"))
+        f.close()
+    f = open(path, "r", encoding="latin-1", errors="replace")
+    print("custom", f.encoding, f.errors)
+    f.reconfigure(encoding="utf-8", errors="ignore")
+    print("reconf", f.encoding, f.errors)
+    f.close()
+    raw = io.BytesIO(b"xy")
+    tw = io.TextIOWrapper(raw, encoding="latin-1", errors="replace")
+    print("tw", tw.encoding, tw.errors, tw.seekable())
+    tw.close()
+finally:
+    os.unlink(path)
+
+for mode in ["r", "rb"]:
+    r, w = os.pipe()
+    os.write(w, b"abc")
+    os.close(w)
+    f = os.fdopen(r, mode)
+    print("pipe", mode, f.seekable())
+    try:
+        f.seek(0)
+        print("seek", mode, "ok")
+    except io.UnsupportedOperation as e:
+        print("seek", mode, str(e))
+    finally:
+        f.close()
+`)
+}
+
+func TestTier3CompilerSourceCompileParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import ast
+d = {}
+print("basic", eval(b"1+2"), eval(bytearray(b"1+2")), eval(memoryview(b"1+2")))
+assert compile(b"1+2", "<s>", "eval") is not None
+assert compile(bytearray(b"1+2"), "<s>", "eval") is not None
+print("compile", True)
+exec(b"\xef\xbb\xbfx=7", d)
+exec(b"# coding: latin-1\nx=\"caf\xe9\"", d)
+print("cookies", d["x"])
+exec(b"# comment\n# coding: latin-1\nx=\"caf\xe9\"", d)
+print("line2", d["x"])
+exec(b"# coding: cp1252\nx=\"\x80\"", d)
+print("cp1252", d["x"])
+try:
+    eval("\ufeff1+2")
+    print("bom", False)
+except SyntaxError as e:
+    print("bom", "non-printable" in str(e))
+try:
+    compile(b"\xef\xbb\xbf# coding: latin-1\nx=1", "<s>", "exec")
+    print("bom_cookie", False)
+except SyntaxError as e:
+    print("bom_cookie", "encoding problem: iso-8859-1 with BOM" in str(e))
+try:
+    compile(b"# coding: bogus-xyz\nx=1", "<s>", "exec")
+    print("unknown", False)
+except SyntaxError as e:
+    print("unknown", "unknown encoding: bogus-xyz" in str(e))
+for src in [b"x=1\x00", "x=1\x00"]:
+    try:
+        compile(src, "<s>", "exec")
+        print("null", False)
+    except SyntaxError as e:
+        print("null", "null bytes" in str(e))
+try:
+    compile(b"x=\"caf\xe9\"", "<s>", "exec")
+    print("invalid", False)
+except SyntaxError as e:
+    print("invalid", "Non-UTF-8 code" in str(e))
+try:
+    compile(b"x=1\n\xef\xbb\xbfy=2", "<s>", "exec")
+    print("bom_mid", False)
+except SyntaxError as e:
+    print("bom_mid", "non-printable" in str(e))
+compile('x=1\ny="\ufeff"', "<s>", "exec")
+print("feff_string", True)
+t = ast.parse("1+2", mode="eval")
+assert compile(t, "<s>", "eval") is not None
+assert compile(ast.parse("1+2", mode="eval"), filename="<s>", mode="eval") is not None
+print("ast", True)
+`)
+}
+
+func TestTier3CompilerImportNoneWalkParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sys, importlib, importlib.resources, os, tempfile, shutil
+
+saved = sys.modules.get("json", "MISSING")
+sys.modules["json"] = None
+for label, fn in [
+    ("import_module", lambda: importlib.import_module("json")),
+    ("resources", lambda: importlib.resources.files("json")),
+    ("import_child", lambda: importlib.import_module("json.decoder")),
+]:
+    try:
+        fn()
+        print(label, "ok")
+    except ModuleNotFoundError as e:
+        print(label, "err", str(e))
+if saved == "MISSING":
+    sys.modules.pop("json", None)
+else:
+    sys.modules["json"] = saved
+
+base = tempfile.mkdtemp()
+try:
+    for z in ["Fictional/Liliput", "right/Fictional/Liliput",
+              "posix/Fictional/Liliput", "Fictional/right/NotExcluded", "UTC"]:
+        p = os.path.join(base, *z.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"x")
+    out = set()
+    it = os.walk(base)
+    print("walk_type", type(it).__name__, "selfiter", iter(it) is it)
+    for root, dirs, files in it:
+        if root == base:
+            if "right" in dirs:
+                dirs.remove("right")
+            if "posix" in dirs:
+                dirs.remove("posix")
+        for name in files:
+            out.add(os.path.relpath(os.path.join(root, name), base))
+    print("out", sorted(out))
+finally:
+    shutil.rmtree(base)
+`)
+}
+
+func TestTier3CompilerCodecsUTF16Parity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import codecs
+
+ok_cases = [
+    ("utf_16_le_decode", b"\xff\xfeA\x00", "strict", False, "\ufeffA", 4),
+    ("utf_16_le_decode", b"\xff\xfeA\x00", "strict", True, "\ufeffA", 4),
+    ("utf_16_le_decode", b"A\x00", "strict", False, "A", 2),
+    ("utf_16_le_decode", b"\x00\xd8\x00\xdc", "strict", True, "\U00010000", 4),
+    ("utf_16_le_decode", b"\x00\xd8A\x00", "replace", True, "\ufffdA", 4),
+    ("utf_16_be_decode", b"\x00A", "strict", False, "A", 2),
+    ("utf_16_be_decode", b"\xd8\x00\xdc\x00", "strict", True, "\U00010000", 4),
+    ("utf_16_decode", b"\xff\xfeA\x00", "strict", False, "A", 4),
+    ("utf_16_decode", b"\xfe\xff\x00A", "strict", True, "A", 4),
+]
+for name, data, errs, final, want, want_n in ok_cases:
+    got, got_n = getattr(codecs, name)(data, errs, final)
+    print(name, got == want, got_n == want_n)
+
+err_cases = [
+    ("utf_16_le_decode", b"A", True, 0, 1, "truncated data"),
+    ("utf_16_le_decode", b"\x00\xd8", True, 0, 2, "unexpected end of data"),
+    ("utf_16_le_decode", b"\x00\xd8A\x00", False, 0, 2, "illegal UTF-16 surrogate"),
+    ("utf_16_le_decode", b"\x00\xdc", True, 0, 2, "illegal encoding"),
+    ("utf_16_be_decode", b"\xd8\x00", True, 0, 2, "unexpected end of data"),
+    ("utf_16_be_decode", b"\xd8\x00A\x00", True, 0, 2, "illegal UTF-16 surrogate"),
+]
+for name, data, final, start, end, reason in err_cases:
+    try:
+        getattr(codecs, name)(data, "strict", final)
+        print(name, "ok")
+    except UnicodeDecodeError as e:
+        print(name, e.encoding, e.start, e.end, e.reason, str(e))
+`)
+}
+
+func TestTier3CompilerCodecsUTF8Parity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import codecs
+
+ok_cases = [
+    (b"abc", "strict", False, "abc", 3),
+    (b"\x80", "replace", True, "\ufffd", 1),
+    (b"\xc3", "strict", False, "", 0),
+    (b"\xc3", "replace", True, "\ufffd", 1),
+    (b"\xe2\x82", "strict", False, "", 0),
+    (b"\xe2\x82", "replace", True, "\ufffd", 2),
+    (b"\xe2\x82A", "replace", False, "\ufffdA", 3),
+    (b"\xed\xa0\x80", "replace", False, "\ufffd\ufffd\ufffd", 3),
+]
+for data, errs, final, want, want_n in ok_cases:
+    got, got_n = codecs.utf_8_decode(data, errs, final)
+    print("ok", data.hex(), errs, final, got == want, got_n == want_n)
+
+err_cases = [
+    (b"\x80", True, 0, 1, "invalid start byte",
+     "'utf-8' codec can't decode byte 0x80 in position 0: invalid start byte"),
+    (b"\xc3", True, 0, 1, "unexpected end of data",
+     "'utf-8' codec can't decode byte 0xc3 in position 0: unexpected end of data"),
+    (b"\xe2\x82", True, 0, 2, "unexpected end of data",
+     "'utf-8' codec can't decode bytes in position 0-1: unexpected end of data"),
+    (b"\xe2\x82A", False, 0, 2, "invalid continuation byte",
+     "'utf-8' codec can't decode bytes in position 0-1: invalid continuation byte"),
+    (b"\xed\xa0\x80", False, 0, 1, "invalid continuation byte",
+     "'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte"),
+]
+for data, final, start, end, reason, msg in err_cases:
+    try:
+        codecs.utf_8_decode(data, "strict", final)
+        print("err", data.hex(), "ok")
+    except UnicodeDecodeError as e:
+        print("err", data.hex(), e.encoding, e.start, e.end, e.reason, str(e), e.start == start, e.end == end, e.reason == reason, str(e) == msg)
+`)
+}
+
+func TestTier3CompilerHashableAndReduceParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from collections.abc import Hashable
+
+vals = [[], {}, set(), bytearray(), {}.keys(), {}.items()]
+print([isinstance(v, Hashable) for v in vals])
+for v in vals:
+    try:
+        hash(v)
+        print("bad")
+    except TypeError:
+        print("typeerr")
+for v in [(), frozenset(), "s", b"b", 1, {}.values()]:
+    print(isinstance(v, Hashable))
+
+class MyInt(int):
+    pass
+class MyList(list):
+    pass
+class MyDict(dict):
+    pass
+for x in [MyInt(3), MyList([1, 2]), MyDict({1: 2})]:
+    r = x.__reduce_ex__(2)
+    print(type(x).__name__, r[1][0].__name__ == type(x).__name__, r[2] is None,
+          len(r) > 3 and r[3] is not None, len(r) > 4 and r[4] is not None)
+
+class E:
+    pass
+class O:
+    def __init__(self):
+        self.a = 1
+class S:
+    __slots__ = ("a", "b")
+    def __init__(self):
+        self.a = 1
+        self.b = 2
+print(E().__getstate__() is None, O().__getstate__() == {"a": 1},
+      S().__getstate__() == (None, {"a": 1, "b": 2}))
+
+c = 0.5 + 0.5j
+def f(data):
+    return data.imag
+print(f(c), f(c), f(c))
+`)
+}
+
+func TestTier3CompilerRecursiveReprParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class A:
+    def __init__(self, x):
+        self.x = x
+    def __repr__(self):
+        try:
+            return "A(foo=%r, bar=%r)" % (self.x, self.x)
+        except RuntimeError:
+            return "A(...)"
+
+v = {}
+a = A(v)
+v[a] = a
+print(0, repr(v), str(v), ascii(v))
+
+v = []
+a = A(v)
+v.append(a)
+print(1, repr(v), str(v), ascii(v))
+
+v = set()
+a = A(v)
+v.add(a)
+print(2, repr(v), str(v), ascii(v))
+
+v = {}
+a = A(v)
+v["k"] = v
+print(3, repr(v), str(v), ascii(v))
+
+l = []
+a = A(l)
+v = (l,)
+l.append(v)
+print(4, repr(v), str(v), ascii(v))
+`)
+}
+
+func TestTier3CompilerStrCheckpointTombstones(t *testing.T) {
+	runParityCaseNoLeak(t, `
+out = []
+for i in range(96):
+    s = ("\u00e9" * 80) + str(i)
+    out.append(s[i % len(s)])
+print("".join(out), len(out))
+`)
+}

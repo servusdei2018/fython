@@ -237,27 +237,68 @@ func (c *Compiler) setSourcePos(pos uint32) {
 	}
 }
 
-func (c *Compiler) nextChildScope(kind ScopeKind, name string) *Scope {
-	// Direct children only: symtab appends each lambda/function/genexp as a
-	// direct child of its enclosing scope in visit order. Recursing into
-	// sibling subtrees (old findNestedScope fallback) could return a scope
-	// from the wrong branch and desync the cursor after constant-fold pruning.
-	// Callers must handle nil (return SyntaxError) instead of dereferencing.
-	for i := c.nextChildIdx; i < len(c.scope.Children); i++ {
-		child := c.scope.Children[i]
+func (c *Compiler) nextChildScope(kind ScopeKind, name string, stmtOrigin StmtID, exprOrigin ExprID) *Scope {
+	if c.scope == nil {
+		return nil
+	}
+	// Prefer the defining AST node identity. Comprehensions compile inline in
+	// the enclosing frame without switching compiler scope, while symtab still
+	// parents nested genexpr/lambda scopes under ScopeComprehension; origin
+	// lookup finds them regardless of nesting or constant-fold pruning.
+	if stmtOrigin != 0 || exprOrigin != 0 {
+		var find func(s *Scope) *Scope
+		find = func(s *Scope) *Scope {
+			for _, child := range s.Children {
+				if child.Kind == kind && (name == "" || child.Name == name) &&
+					child.StmtOrigin == stmtOrigin && child.ExprOrigin == exprOrigin {
+					return child
+				}
+				if found := find(child); found != nil {
+					return found
+				}
+			}
+			return nil
+		}
+		if found := find(c.scope); found != nil {
+			return found
+		}
+	}
+	// Compatibility fallback for synthetic scopes without an AST origin:
+	// treat inlined comprehension scopes as transparent.
+	children := inlineChildScopes(c.scope)
+	for i := c.nextChildIdx; i < len(children); i++ {
+		child := children[i]
 		if child.Kind == kind && (name == "" || child.Name == name) {
 			c.nextChildIdx = i + 1
 			return child
 		}
 	}
-	for i := 0; i < c.nextChildIdx && i < len(c.scope.Children); i++ {
-		child := c.scope.Children[i]
+	for i := 0; i < c.nextChildIdx && i < len(children); i++ {
+		child := children[i]
 		if child.Kind == kind && (name == "" || child.Name == name) {
 			c.nextChildIdx = i + 1
 			return child
 		}
 	}
 	return nil
+}
+
+// inlineChildScopes returns children visible to a compiler scope, descending
+// through ScopeComprehension nodes because comprehensions are inlined.
+func inlineChildScopes(s *Scope) []*Scope {
+	var out []*Scope
+	var walk func(cur *Scope)
+	walk = func(cur *Scope) {
+		for _, child := range cur.Children {
+			if child.Kind == ScopeComprehension {
+				walk(child)
+				continue
+			}
+			out = append(out, child)
+		}
+	}
+	walk(s)
+	return out
 }
 
 func (c *Compiler) addExceptionRange(startIP, endIP, targetIP, targetDepth int, pushLasti bool) {
@@ -922,7 +963,7 @@ func (c *Compiler) compileStmt(stmtID StmtID) error {
 		// No-op
 
 	case StmtKindFuncDef, StmtKindAsyncFuncDef:
-		return c.compileFuncDef(stmt)
+		return c.compileFuncDef(stmtID, stmt)
 
 	case StmtKindAsyncFor:
 		return c.compileAsyncForStmt(stmt)
@@ -931,7 +972,7 @@ func (c *Compiler) compileStmt(stmtID StmtID) error {
 		return c.compileAsyncWithStmt(stmt)
 
 	case StmtKindClassDef:
-		return c.compileClassDef(stmt)
+		return c.compileClassDef(stmtID, stmt)
 
 	case StmtKindGlobal, StmtKindNonlocal:
 		// Handled in symbol table pass
@@ -1259,7 +1300,7 @@ func (c *Compiler) compileNameLoad(name string) error {
 	}
 	if sym == nil {
 		_, idx := c.constPool.InternName(name)
-		if c.scope.Kind == ScopeClass || (c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]) {
+		if !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || c.scope.Kind == ScopeModule) {
 			c.emitOp(vm.OP_LOAD_NAME, 0, idx)
 		} else {
 			c.emitOp(vm.OP_LOAD_GLOBAL, 0, idx)
@@ -1273,14 +1314,14 @@ func (c *Compiler) compileNameLoad(name string) error {
 		c.emitOp(vm.OP_LOAD_DEREF, 0, uint16(sym.Offset))
 	case StorageGlobal:
 		_, idx := c.constPool.InternName(name)
-		if c.scope.Kind == ScopeClass || (c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]) {
+		if !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || c.scope.Kind == ScopeModule) {
 			c.emitOp(vm.OP_LOAD_NAME, 0, idx)
 		} else {
 			c.emitOp(vm.OP_LOAD_GLOBAL, 0, idx)
 		}
 	default:
 		_, idx := c.constPool.InternName(name)
-		if c.scope.Kind == ScopeClass || (c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]) {
+		if !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || c.scope.Kind == ScopeModule) {
 			c.emitOp(vm.OP_LOAD_NAME, 0, idx)
 		} else {
 			c.emitOp(vm.OP_LOAD_GLOBAL, 0, idx)
@@ -1310,7 +1351,7 @@ func (c *Compiler) compileNameStore(name string) error {
 	sym := c.scope.Symbols[name]
 	if sym == nil {
 		_, idx := c.constPool.InternName(name)
-		if c.scope.Kind == ScopeClass || (c.isExec && c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]) {
+		if !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || (c.isExec && c.scope.Kind == ScopeModule)) {
 			c.emitOp(vm.OP_STORE_NAME, 0, idx)
 		} else {
 			c.emitOp(vm.OP_STORE_GLOBAL, 0, idx)
@@ -1324,14 +1365,14 @@ func (c *Compiler) compileNameStore(name string) error {
 		c.emitOp(vm.OP_STORE_DEREF, 0, uint16(sym.Offset))
 	case StorageGlobal:
 		_, idx := c.constPool.InternName(name)
-		if c.scope.Kind == ScopeClass || (c.isExec && c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]) {
+		if !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || (c.isExec && c.scope.Kind == ScopeModule)) {
 			c.emitOp(vm.OP_STORE_NAME, 0, idx)
 		} else {
 			c.emitOp(vm.OP_STORE_GLOBAL, 0, idx)
 		}
 	default:
 		_, idx := c.constPool.InternName(name)
-		if c.scope.Kind == ScopeClass || (c.isExec && c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]) {
+		if !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || (c.isExec && c.scope.Kind == ScopeModule)) {
 			c.emitOp(vm.OP_STORE_NAME, 0, idx)
 		} else {
 			c.emitOp(vm.OP_STORE_GLOBAL, 0, idx)
@@ -2302,7 +2343,7 @@ func (c *Compiler) firstLineWithDecorators(stmtStart uint32, decorStart uint32) 
 	return line
 }
 
-func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
+func (c *Compiler) compileFuncDef(stmtID StmtID, stmt *ASTStmt) error {
 	fnDef := &c.arena.FuncDefs[stmt.Extra]
 
 	// 1. Evaluate decorators in enclosing scope
@@ -2313,8 +2354,8 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 		}
 	}
 
-	// Find child scope matching function name
-	fnScope := c.nextChildScope(ScopeFunction, fnDef.Name)
+	// Find child scope for this function definition
+	fnScope := c.nextChildScope(ScopeFunction, fnDef.Name, stmtID, 0)
 	if fnScope == nil {
 		return errors.New("SyntaxError: missing function scope")
 	}
@@ -2668,7 +2709,7 @@ func (c *Compiler) compileFuncDef(stmt *ASTStmt) error {
 	return c.compileNameStore(fnDef.Name)
 }
 
-func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
+func (c *Compiler) compileClassDef(stmtID StmtID, stmt *ASTStmt) error {
 	clsDef := &c.arena.ClassDefs[stmt.Extra]
 
 	// 1. Evaluate decorators in enclosing scope
@@ -2679,7 +2720,7 @@ func (c *Compiler) compileClassDef(stmt *ASTStmt) error {
 		}
 	}
 
-	clsScope := c.nextChildScope(ScopeClass, clsDef.Name)
+	clsScope := c.nextChildScope(ScopeClass, clsDef.Name, stmtID, 0)
 	if clsScope == nil {
 		return errors.New("SyntaxError: missing class scope")
 	}
@@ -3363,10 +3404,10 @@ func (c *Compiler) compileExpr(exprID ExprID) error {
 		return c.compileSetComp(expr)
 
 	case ExprKindGeneratorExp:
-		return c.compileGenExp(expr)
+		return c.compileGenExp(exprID, expr)
 
 	case ExprKindLambda:
-		return c.compileLambda(expr)
+		return c.compileLambda(exprID, expr)
 
 	case ExprKindStarred:
 		return c.compileExpr(expr.Left)
@@ -4810,7 +4851,7 @@ func (c *Compiler) compileDeleteTarget(targetID ExprID) error {
 		switch {
 		case sym != nil && sym.Storage == StorageFastLocal:
 			c.emitOp(vm.OP_DELETE_FAST, 0, uint16(sym.Offset))
-		case c.scope.Kind == ScopeClass || (c.scope.Kind == ScopeModule && !c.scope.ExplicitG[name]):
+		case !c.scope.ExplicitG[name] && (c.scope.Kind == ScopeClass || c.scope.Kind == ScopeModule):
 			_, idx := c.constPool.InternName(name)
 			c.emitOp(vm.OP_DELETE_NAME, 0, idx)
 		default:
@@ -4999,7 +5040,7 @@ func (c *Compiler) compileSetComp(expr *ASTExpr) error {
 	return compileClause(expr.Extra, 1, false)
 }
 
-func (c *Compiler) compileGenExp(expr *ASTExpr) error {
+func (c *Compiler) compileGenExp(exprID ExprID, expr *ASTExpr) error {
 	comp := &c.arena.Comps[expr.Extra]
 
 	// 1. Evaluate iter in enclosing frame and store to temp local
@@ -5015,7 +5056,7 @@ func (c *Compiler) compileGenExp(expr *ASTExpr) error {
 	c.emitOp(vm.OP_STORE_FAST, 0, uint16(iterSlot))
 
 	// 2. Find child scope for genexpr
-	genScope := c.nextChildScope(ScopeFunction, "<genexpr>")
+	genScope := c.nextChildScope(ScopeFunction, "<genexpr>", 0, exprID)
 	if genScope == nil {
 		return errors.New("SyntaxError: missing genexpr scope")
 	}
@@ -5246,7 +5287,7 @@ func (c *Compiler) compileGenExp(expr *ASTExpr) error {
 	return nil
 }
 
-func (c *Compiler) compileLambda(expr *ASTExpr) error {
+func (c *Compiler) compileLambda(exprID ExprID, expr *ASTExpr) error {
 	fnDef := &c.arena.FuncDefs[expr.Extra]
 	defaults := c.arena.GetExprSlice(fnDef.Defaults)
 	numDefaults := len(defaults)
@@ -5275,7 +5316,7 @@ func (c *Compiler) compileLambda(expr *ASTExpr) error {
 		c.emitOp(vm.OP_BUILD_MAP, 0, uint16(len(kwDefaults)))
 	}
 
-	lambdaScope := c.nextChildScope(ScopeFunction, "<lambda>")
+	lambdaScope := c.nextChildScope(ScopeFunction, "<lambda>", 0, exprID)
 	if lambdaScope == nil {
 		return errors.New("SyntaxError: missing lambda scope")
 	}

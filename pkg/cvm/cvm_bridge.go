@@ -1650,7 +1650,12 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 	excMsg := ""
 	useProxy := false
 	var ownerVM *VM
+	var argsVal val.Value
+	hasArgs := false
 	if exc.IsInstance() {
+		vmRegMu.RLock()
+		ownerVM = vmReg[uint64(cvm.vm_id)]
+		vmRegMu.RUnlock()
 		if t := exc.Type(); t != nil && t.Name != "" {
 			excType = t.Name
 			// Preserve exception semantics across the bridge: when the Go
@@ -1662,9 +1667,6 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 			known := C.cvm_exc_type_lookup(cvm, cname) != nil
 			C.free(unsafe.Pointer(cname))
 			if !known {
-				vmRegMu.RLock()
-				ownerVM = vmReg[uint64(cvm.vm_id)]
-				vmRegMu.RUnlock()
 				if ownerVM != nil {
 					useProxy = true
 				} else {
@@ -1684,7 +1686,9 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 				}
 			}
 		}
-		if argsVal, ok := val.LookupAttrOptional(ctx, exc, val.InternString("args")); ok && argsVal.IsTuple() {
+		if av, ok := val.LookupAttrOptional(ctx, exc, val.InternString("args")); ok && av.IsTuple() {
+			argsVal = av
+			hasArgs = true
 			items := argsVal.AsTuple().Items
 			if len(items) == 1 {
 				excMsg = items[0].String()
@@ -1705,7 +1709,46 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 		C.free(unsafe.Pointer(cm))
 		return
 	}
+	if ownerVM != nil && hasArgs && (excType == "UnicodeDecodeError" ||
+		excType == "UnicodeEncodeError" || excType == "UnicodeTranslateError") &&
+		len(argsVal.AsTuple().Items) >= 5 {
+		setStructuredCVMException(cvm, ownerVM, argsVal, excType, excMsg)
+		return
+	}
 	setCvmException(cvm, excType, excMsg)
+}
+
+func setStructuredCVMException(cvm *C.CvmVM, ownerVM *VM, argsVal val.Value, excType, excMsg string) {
+	ct := C.CString(excType)
+	tp := C.cvm_exc_type_by_name(cvm, ct)
+	if tp == nil {
+		C.free(unsafe.Pointer(ct))
+		setCvmException(cvm, excType, excMsg)
+		return
+	}
+	excObj := C.cvm_exception_new(cvm, tp, nil)
+	excVal := C.cvm_from_obj(unsafe.Pointer(excObj))
+	setAttr := func(name string, cv C.CvmValue) {
+		kn := ownerVM.newCvmString(name)
+		C.cvm_setattr(cvm, excVal, kn, cv)
+		C.cvm_decref(cvm, kn)
+	}
+	argsCv := ownerVM.goValToCvm(argsVal, "", "")
+	setAttr("args", argsCv)
+	C.cvm_decref(cvm, argsCv)
+	items := argsVal.AsTuple().Items
+	for i, name := range []string{"encoding", "object", "start", "end", "reason"} {
+		if i >= len(items) {
+			break
+		}
+		cv := ownerVM.goValToCvm(items[i], "", "")
+		setAttr(name, cv)
+		C.cvm_decref(cvm, cv)
+	}
+	cm := C.CString(excMsg)
+	C.cvm_set_exception_val(cvm, excVal, ct, cm)
+	C.free(unsafe.Pointer(ct))
+	C.free(unsafe.Pointer(cm))
 }
 
 func goTypeForCvmType(cvm *C.CvmVM, cls C.CvmValue) *val.PyType {

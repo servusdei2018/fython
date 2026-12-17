@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -996,44 +997,70 @@ func installPosix(osMod *val.PyModule) {
 		if v, ok := kwArg(args, kwnames, "followlinks"); ok {
 			followlinks = v.IsTruthy()
 		}
-		var walkTuples []val.Value
-		var walkDir func(current string)
-		walkDir = func(current string) {
-			entries, err := os.ReadDir(current)
-			if err != nil {
-				return
-			}
-			var dirnames []val.Value
-			var filenames []val.Value
-			for _, ent := range entries {
-				name := ent.Name()
-				isDir := ent.IsDir()
-				if !isDir && followlinks && ent.Type()&fs.ModeSymlink != 0 {
-					if info, err := os.Stat(filepath.Join(current, name)); err == nil {
-						isDir = info.IsDir()
+		type walkFrame struct {
+			path     string
+			emit     bool
+			tuple    val.Value
+			children *val.PyList
+			parent   string
+		}
+		stack := []walkFrame{{path: top}}
+		return val.NewIterValWithNext(func() (val.Value, bool) {
+			for len(stack) > 0 {
+				frame := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if frame.emit {
+					return frame.tuple, true
+				}
+				if frame.children != nil {
+					// Top-down resumed after the caller had a chance to
+					// prune/reorder dirnames in place.
+					items := frame.children.Items
+					for _, item := range slices.Backward(items) {
+						if item.HeaderPtr() != nil && item.IsAnyString() {
+							stack = append(stack, walkFrame{path: filepath.Join(frame.parent, item.AsString())})
+						}
+					}
+					continue
+				}
+				entries, err := os.ReadDir(frame.path)
+				if err != nil {
+					continue
+				}
+				dirnames := make([]val.Value, 0, len(entries))
+				var filenames []val.Value
+				for _, ent := range entries {
+					name := ent.Name()
+					isDir := ent.IsDir()
+					if !isDir && followlinks && ent.Type()&fs.ModeSymlink != 0 {
+						if info, err := os.Stat(filepath.Join(frame.path, name)); err == nil {
+							isDir = info.IsDir()
+						}
+					}
+					if isDir {
+						dirnames = append(dirnames, val.NewStringVal(name))
+					} else {
+						filenames = append(filenames, val.NewStringVal(name))
 					}
 				}
-				if isDir {
-					dirnames = append(dirnames, val.NewStringVal(name))
-				} else {
-					filenames = append(filenames, val.NewStringVal(name))
+				dirsList := val.NewListVal(dirnames...)
+				tuple := val.NewTupleVal(val.NewStringVal(frame.path), dirsList, val.NewListVal(filenames...))
+				if topdown {
+					// Yield the tuple now; children are queued only when the
+					// iterator is advanced again so caller pruning applies.
+					stack = append(stack, walkFrame{children: dirsList.AsList(), parent: frame.path})
+					return tuple, true
+				}
+				stack = append(stack, walkFrame{emit: true, tuple: tuple})
+				items := dirsList.AsList().Items
+				for _, item := range slices.Backward(items) {
+					if item.IsAnyString() {
+						stack = append(stack, walkFrame{path: filepath.Join(frame.path, item.AsString())})
+					}
 				}
 			}
-			tuple := val.NewTupleVal(val.NewStringVal(current), val.NewListVal(dirnames...), val.NewListVal(filenames...))
-			if topdown {
-				walkTuples = append(walkTuples, tuple)
-				for _, d := range dirnames {
-					walkDir(filepath.Join(current, d.AsString()))
-				}
-			} else {
-				for _, d := range dirnames {
-					walkDir(filepath.Join(current, d.AsString()))
-				}
-				walkTuples = append(walkTuples, tuple)
-			}
-		}
-		walkDir(top)
-		return val.NewIterVal(val.NewTupleVal(walkTuples...))
+			return val.NoneVal(), false
+		})
 	})
 
 	set("scandir", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

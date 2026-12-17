@@ -449,6 +449,9 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 	// Check if already fully imported in sys.modules
 	internedFull := val.InternString(canonicalName)
 	if existing, ok := vm.modules.Get(internedFull); ok {
+		if existing.IsNone() {
+			return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: import of %s halted; None in sys.modules", canonicalName)
+		}
 		if returnLeaf {
 			return existing, nil
 		}
@@ -474,6 +477,13 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 		internedCurr := val.InternString(currName)
 
 		if existing, ok := vm.modules.Get(internedCurr); ok {
+			if existing.IsNone() {
+				if i < len(parts)-1 {
+					child := currName + "." + parts[i+1]
+					return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: No module named '%s'; '%s' is not a package", child, currName)
+				}
+				return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: import of %s halted; None in sys.modules", currName)
+			}
 			if i > 0 && parentVal.IsModule() {
 				leafName := val.InternString(parts[i])
 				if _, linked := parentVal.AsModule().Dict.Get(leafName); !linked {

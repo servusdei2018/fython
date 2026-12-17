@@ -2,7 +2,6 @@ package vm
 
 import (
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -796,6 +795,9 @@ func sourceBytes(v val.Value) ([]byte, bool) {
 	if v.IsByteArray() {
 		return append([]byte(nil), v.AsByteArray().Data...), true
 	}
+	if v.IsMemoryView() {
+		return append([]byte(nil), v.AsMemoryView().Buf...), true
+	}
 	return nil, false
 }
 
@@ -873,17 +875,14 @@ func builtinCompile(ctx *val.ExecContext, callable val.Value, args []val.Value, 
 	if srcVal.Kind() == val.KindCode {
 		return srcVal
 	}
-	src, ok := sourceBytes(srcVal)
+	src, ok, derr := decodePythonSourceValue(srcVal)
 	if !ok {
 		ctx.Raise(val.NewException(val.TypeErrorType, "compile() arg 1 must be a string, bytes or AST object"))
 		return val.NoneVal()
 	}
-	if slices.Contains(src, 0) {
-		ctx.Raise(val.NewException(val.ValueErrorType, "source code string cannot contain null bytes"))
+	if derr != nil {
+		ctx.Raise(val.NewException(val.SyntaxErrorType, derr.Error()))
 		return val.NoneVal()
-	}
-	if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
-		src = src[3:]
 	}
 	if flags&pyCFOnlyAST != 0 {
 		return parseToAST(ctx, src, filename, mode)

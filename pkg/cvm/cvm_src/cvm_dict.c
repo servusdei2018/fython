@@ -625,7 +625,12 @@ bool dict_key_unhashable(CvmValue key) {
     if (!cvm_is_obj(key)) return false;
     uint8_t k = cvm_as_obj(key)->kind;
     if (k == CVM_OBJ_STRING) return false;
-    if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET || k == CVM_OBJ_DICT_VIEW) return true;
+    if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT || k == CVM_OBJ_SET ||
+        k == CVM_OBJ_BYTEARRAY) return true;
+    if (k == CVM_OBJ_DICT_VIEW) {
+        const CvmDictView *dv = (const CvmDictView *)cvm_as_obj(key);
+        return dv->hdr.aux != CVM_DICT_VIEW_VALUES;
+    }
     if (k == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(key);
         for (uint32_t i = 0; i < t->len; i++) {
@@ -2106,10 +2111,11 @@ static void reg_dictview_common(CvmVM *vm, CvmType *t, bool setops) {
     reg_dictview_method(vm, t, "__iter__", dv_m_iter);
     reg_dictview_method(vm, t, "__reversed__", dv_m_reversed);
     reg_dictview_method(vm, t, "__repr__", dv_m_repr);
-    {
+    if (setops) {
         CvmValue kh = cvm_string_new(vm, "__hash__", 8);
         cvm_dict_set(vm, t->dict, kh, CVM_NONE);
         cvm_decref(vm, kh);
+        cvm_type_modified(vm, t);
     }
     {
         CvmValue km = cvm_string_new(vm, "mapping", 7);

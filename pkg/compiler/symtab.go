@@ -101,6 +101,11 @@ type Scope struct {
 	// CompID identifies an inlined comprehension (its arena index) so the
 	// compiler can find the hidden slots that preserve shadowed locals.
 	CompID uint32
+	// StmtOrigin / ExprOrigin identify the defining AST node for function,
+	// class, lambda, and generator-expression scopes so compiler lookup does
+	// not depend on child visitation order (including inlined comprehensions).
+	StmtOrigin StmtID
+	ExprOrigin ExprID
 
 	// Direct-capture analysis metadata (for provably immutable single-site captures).
 	HasDynamicHazard  bool
@@ -338,6 +343,7 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 
 		// Function scope
 		fnScope := NewScope(ScopeFunction, fnDef.Name, st.cur)
+		fnScope.StmtOrigin = stmtID
 		st.stmtSeq++
 		fnScope.ChildDefInLoop = st.loopDepth > 0 || st.condDepth > 0
 		fnScope.ChildDefOrder = st.stmtSeq
@@ -409,6 +415,7 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 
 		// Class scope
 		clsScope := NewScope(ScopeClass, clsDef.Name, st.cur)
+		clsScope.StmtOrigin = stmtID
 		st.Scopes = append(st.Scopes, clsScope)
 
 		// Type parameters
@@ -1000,6 +1007,7 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 			return err
 		}
 		genScope := NewScope(ScopeFunction, "<genexpr>", st.cur)
+		genScope.ExprOrigin = exprID
 		genScope.IsGenerator = true
 		genScope.ParamNames = []string{".0"}
 		genScope.Bound[".0"] = true
@@ -1039,6 +1047,7 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 			}
 		}
 		lambdaScope := NewScope(ScopeFunction, "<lambda>", st.cur)
+		lambdaScope.ExprOrigin = exprID
 		st.stmtSeq++
 		lambdaScope.ChildDefInLoop = st.loopDepth > 0 || st.condDepth > 0
 		lambdaScope.ChildDefOrder = st.stmtSeq
@@ -1244,6 +1253,10 @@ func (st *SymbolTable) resolveScope(s *Scope) error {
 			s.Symbols[name] = &Symbol{Name: name, Storage: StorageGlobal}
 		}
 		for name := range s.Used {
+			if s.ExplicitG[name] {
+				s.Symbols[name] = &Symbol{Name: name, Storage: StorageGlobal}
+				continue
+			}
 			if s.Bound[name] || containsString(s.FreeVars, name) {
 				continue
 			}
@@ -1262,7 +1275,7 @@ func (st *SymbolTable) resolveScope(s *Scope) error {
 				continue
 			}
 			s.ClosureSlots[fv] = off
-			if s.Bound[fv] {
+			if s.Bound[fv] || s.ExplicitG[fv] {
 				continue
 			}
 			s.Symbols[fv] = &Symbol{Name: fv, Storage: StorageFree, Offset: off}
@@ -1444,11 +1457,11 @@ func (st *SymbolTable) resolveScope(s *Scope) error {
 
 	// 3. Process variables used but not bound locally
 	for name := range s.Used {
-		if s.Symbols[name] != nil {
-			continue
-		}
 		if s.ExplicitG[name] {
 			s.Symbols[name] = &Symbol{Name: name, Storage: StorageGlobal}
+			continue
+		}
+		if s.Symbols[name] != nil {
 			continue
 		}
 		// Look up in lexical ancestor functions
@@ -1543,6 +1556,13 @@ func (st *SymbolTable) markAncestorCell(start *Scope, name string) {
 			}
 			continue
 		}
+		if p.ExplicitG[name] {
+			// A global declaration makes this the nearest enclosing function
+			// scope for the name: nested functions resolve it globally rather
+			// than capturing an outer local. Class scopes were handled above
+			// and do not block a method's free-variable lookup.
+			return
+		}
 		if p.Bound[name] {
 			// Found defining scope: mark as Cell
 			sym := p.Symbols[name]
@@ -1587,6 +1607,9 @@ func (st *SymbolTable) isBoundInFunctionAncestors(start *Scope, name string) boo
 			continue
 		}
 		if p.Kind == ScopeFunction || p.Kind == ScopeComprehension {
+			if p.ExplicitG[name] {
+				return false
+			}
 			if p.Bound[name] {
 				return true
 			}

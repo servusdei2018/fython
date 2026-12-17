@@ -118,6 +118,7 @@ import (
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/compiler"
+	"github.com/servusdei2018/fython/pkg/pyast"
 	"github.com/servusdei2018/fython/pkg/stdlib"
 	"github.com/servusdei2018/fython/pkg/val"
 	"github.com/servusdei2018/fython/pkg/vm"
@@ -1136,6 +1137,44 @@ func (v *VM) resolveNativeModuleAttr(modName, attrName string, goMod *val.PyModu
 	return 0, false, false
 }
 
+const cvmOSWalkSrc = `def walk(top, topdown=True, onerror=None, followlinks=False):
+    import os
+    try:
+        names = os.listdir(top)
+    except OSError as err:
+        if onerror is not None:
+            onerror(err)
+        return
+    dirs = []
+    nondirs = []
+    for name in names:
+        full = os.path.join(top, name)
+        try:
+            is_dir = os.path.isdir(full)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            dirs.append(name)
+        else:
+            nondirs.append(name)
+    if topdown:
+        yield top, dirs, nondirs
+        for name in dirs:
+            full = os.path.join(top, name)
+            if not followlinks and os.path.islink(full):
+                continue
+            for item in walk(full, topdown, onerror, followlinks):
+                yield item
+    else:
+        for name in dirs:
+            full = os.path.join(top, name)
+            if not followlinks and os.path.islink(full):
+                continue
+            for item in walk(full, topdown, onerror, followlinks):
+                yield item
+        yield top, dirs, nondirs
+`
+
 func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	v.ensureSysGoExtras()
 	goVM, _ := v.ensureGoHost()
@@ -1233,6 +1272,28 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			C.free(unsafe.Pointer(ck))
 			if releaseOwned {
 				C.cvm_decref(v.cvm, cv)
+			}
+		}
+		if name == "os" && attrName == "walk" {
+			if co, err := compiler.CompileString(cvmOSWalkSrc); err == nil {
+				if cCode, err := v.lowerCodeObject(co); err == nil {
+					res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+					if res != C.cvm_val_unbound() {
+						C.cvm_decref(v.cvm, res)
+					}
+					if C.cvm_vm_has_exc(v.cvm) != 0 {
+						C.cvm_clear_exception(v.cvm)
+					}
+					C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+					ck := C.CString("walk")
+					var exists C.int
+					wv := C.cvm_dict_get_cstr(v.cvm, cDict, ck, 4, &exists)
+					C.free(unsafe.Pointer(ck))
+					if exists != 0 {
+						C.cvm_decref(v.cvm, wv)
+						return val.NoneVal()
+					}
+				}
 			}
 		}
 		if cv, releaseOwned, handled := v.resolveNativeModuleAttr(name, attrName, goMod); handled {
@@ -2604,7 +2665,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		if existing, ok := v.lookupCachedModule(currName); ok {
 			if existing == C.cvm_val_none() {
 				C.cvm_decref(v.cvm, existing)
-				setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("import of %s halted; None in sys.modules", currName))
+				if i < len(parts)-1 {
+					childName := currName + "." + parts[i+1]
+					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'; '%s' is not a package", childName, currName))
+				} else {
+					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("import of %s halted; None in sys.modules", currName))
+				}
 				return -1
 			}
 			if i > 0 && parentVal != C.cvm_val_unbound() {
@@ -2979,6 +3045,117 @@ func (v *VM) lowerGoAstValue(gv val.Value) C.CvmValue {
 	return v.goValToCvm(gv, "_ast", "compile")
 }
 
+var (
+	cvmASTSpecOnce sync.Once
+	cvmASTSpecMap  map[string]*pyast.Spec
+)
+
+func cvmASTSpecForName(name string) *pyast.Spec {
+	cvmASTSpecOnce.Do(func() {
+		specs := pyast.EnsureSpecs()
+		cvmASTSpecMap = make(map[string]*pyast.Spec, len(specs))
+		for _, sp := range specs {
+			cvmASTSpecMap[sp.Name] = sp
+		}
+	})
+	return cvmASTSpecMap[name]
+}
+
+func (v *VM) cvmTypeNameOf(cv C.CvmValue) string {
+	tp := C.cvm_val_type(v.cvm, cv)
+	if tp == nil {
+		return ""
+	}
+	if s, ok := cvmValToGo(tp.name).(string); ok {
+		return s
+	}
+	return ""
+}
+
+// cvmASTToGoValue converts a native CVM _ast node tree into the Go _ast
+// val.Value representation consumed by builtins.compile.
+func (v *VM) cvmASTToGoValue(cv C.CvmValue, astMod *val.PyModule, depth int) (val.Value, bool) {
+	if depth > 512 {
+		return val.NoneVal(), false
+	}
+	kind := int(C.cvm_val_kind_go(cv))
+	switch kind {
+	case int(C.CVM_OBJ_LIST):
+		n := int(C.cvm_list_len(cv))
+		items := make([]val.Value, n)
+		for i := 0; i < n; i++ {
+			iv := C.cvm_list_item(cv, C.uint32_t(i))
+			gv, ok := v.cvmASTToGoValue(iv, astMod, depth+1)
+			if !ok {
+				return val.NoneVal(), false
+			}
+			items[i] = gv
+		}
+		return val.NewListVal(items...), true
+	case int(C.CVM_OBJ_TUPLE):
+		n := int(C.cvm_tuple_len(cv))
+		items := make([]val.Value, n)
+		for i := 0; i < n; i++ {
+			iv := C.cvm_tuple_item(cv, C.uint32_t(i))
+			gv, ok := v.cvmASTToGoValue(iv, astMod, depth+1)
+			if !ok {
+				return val.NoneVal(), false
+			}
+			items[i] = gv
+		}
+		return val.NewTupleVal(items...), true
+	case int(C.CVM_OBJ_INSTANCE):
+		name := v.cvmTypeNameOf(cv)
+		sp := cvmASTSpecForName(name)
+		if sp == nil || !sp.Concrete {
+			return v.cvmValToGoVal(cv, nil), true
+		}
+		tv, ok := astMod.Dict.Get(val.InternString(name))
+		if !ok || !tv.IsType() {
+			return val.NoneVal(), false
+		}
+		gv := val.NewInstanceOfType(tv.AsType())
+		inst := gv.AsInstance()
+		attrVal := func(attr string) (val.Value, bool) {
+			k := v.newCvmString(attr)
+			av := C.cvm_getattr(v.cvm, cv, k)
+			C.cvm_decref(v.cvm, k)
+			if av == C.cvm_val_unbound() {
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					C.cvm_clear_exception(v.cvm)
+				}
+				return val.NoneVal(), false
+			}
+			out, ok := v.cvmASTToGoValue(av, astMod, depth+1)
+			C.cvm_decref(v.cvm, av)
+			return out, ok
+		}
+		for _, f := range sp.Fields {
+			fv, ok := attrVal(f.Name)
+			if !ok {
+				if f.List {
+					fv = val.NewListVal()
+				} else {
+					fv = val.NoneVal()
+				}
+			} else if f.List && fv.IsNone() {
+				fv = val.NewListVal()
+			}
+			inst.SetAttr(val.InternString(f.Name), fv)
+		}
+		for _, a := range sp.Attrs {
+			av, ok := attrVal(a)
+			if !ok || av.IsNone() {
+				continue
+			}
+			inst.SetAttr(val.InternString(a), av)
+		}
+		return gv, true
+	default:
+		return v.cvmValToGoVal(cv, nil), true
+	}
+}
+
 //export cvmGoCompileSource
 func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 	mode C.CvmValue, flags C.int64_t, outCode *C.CvmValue) C.int {
@@ -3023,9 +3200,79 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 		}
 	}
 
-	srcStr, ok := cvmValToGo(source).(string)
-	if !ok {
-		setCvmException(v.cvm, "TypeError", "compile() arg 1 must be a string")
+	if int(C.cvm_val_kind_go(source)) == int(C.CVM_OBJ_INSTANCE) {
+		if cvmASTSpecForName(v.cvmTypeNameOf(source)) != nil {
+			goVM, goCtx := v.ensureGoHost()
+			if astModVal, err := goVM.ImportModule("_ast", 0, true, nil); err == nil && astModVal.IsModule() {
+				if goSrc, ok := v.cvmASTToGoValue(source, astModVal.AsModule(), 0); ok {
+					if goCompile, ok := goVM.Builtins().Get(val.InternString("compile")); ok && goCompile.Kind() == val.KindBuiltinFunc {
+						fnVal := v.cvmValToGoVal(filename, nil)
+						modeVal := v.cvmValToGoVal(mode, nil)
+						res := goCompile.AsBuiltinFunc().Fn(goCtx, val.NoneVal(), []val.Value{goSrc, fnVal, modeVal, val.Int64Val(int64(flags))}, nil)
+						if goCtx.HasException() {
+							propagateGoCtxExcToCvm(v.cvm, goCtx)
+							return -1
+						}
+						if res.IsCode() {
+							cCode, err := v.lowerCodeObject(vm.AsCodeObject(res))
+							if err != nil {
+								setCvmException(v.cvm, "RuntimeError", err.Error())
+								return -1
+							}
+							*outCode = C.cvm_code_as_val(cCode)
+							return 0
+						}
+						*outCode = v.lowerGoAstValue(res)
+						return 0
+					}
+				}
+			}
+		}
+	}
+	srcVal := v.cvmValToGoVal(source, nil)
+	var srcBytes []byte
+	isStr := false
+	switch {
+	case srcVal.IsAnyString():
+		srcBytes = []byte(srcVal.AsString())
+		isStr = true
+	case srcVal.IsBytes():
+		srcBytes = srcVal.AsBytes().Data
+	case srcVal.IsByteArray():
+		srcBytes = append([]byte(nil), srcVal.AsByteArray().Data...)
+	case srcVal.IsMemoryView():
+		srcBytes = append([]byte(nil), srcVal.AsMemoryView().Buf...)
+	default:
+		// AST / code objects and other compile() source forms are handled
+		// by the Go builtins.compile implementation.
+		if goVM, goCtx := v.ensureGoHost(); goVM != nil {
+			if goCompile, ok := goVM.Builtins().Get(val.InternString("compile")); ok && goCompile.Kind() == val.KindBuiltinFunc {
+				fnVal := v.cvmValToGoVal(filename, nil)
+				modeVal := v.cvmValToGoVal(mode, nil)
+				res := goCompile.AsBuiltinFunc().Fn(goCtx, val.NoneVal(), []val.Value{srcVal, fnVal, modeVal, val.Int64Val(int64(flags))}, nil)
+				if goCtx.HasException() {
+					propagateGoCtxExcToCvm(v.cvm, goCtx)
+					return -1
+				}
+				if res.IsCode() {
+					cCode, err := v.lowerCodeObject(vm.AsCodeObject(res))
+					if err != nil {
+						setCvmException(v.cvm, "RuntimeError", err.Error())
+						return -1
+					}
+					*outCode = C.cvm_code_as_val(cCode)
+					return 0
+				}
+				*outCode = v.lowerGoAstValue(res)
+				return 0
+			}
+		}
+		setCvmException(v.cvm, "TypeError", "compile() arg 1 must be a string, bytes or AST object")
+		return -1
+	}
+	decodedSrc, derr := vm.DecodePythonSource(srcBytes, isStr)
+	if derr != nil {
+		setCvmException(v.cvm, "SyntaxError", derr.Error())
 		return -1
 	}
 	fnameStr, _ := cvmValToGo(filename).(string)
@@ -3050,7 +3297,7 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 	if v.hasRuntimeCfg {
 		opt = v.runtimeCfg.Optimize
 	}
-	co, err := compiler.CompileSourceModeWithOptimize([]byte(srcStr), fnameStr, compMode, opt)
+	co, err := compiler.CompileSourceModeWithOptimize(decodedSrc, fnameStr, compMode, opt)
 	if err != nil {
 		msg := err.Error()
 		excName := "SyntaxError"

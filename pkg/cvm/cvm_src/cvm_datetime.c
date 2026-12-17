@@ -1967,6 +1967,32 @@ static CvmValue dt_dt_timetuple(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return dt_make_struct_time(vm, y, m, d, h, mi, s, wday, yday, isdst);
 }
 __attribute__((noinline))
+static CvmValue dt_dt_utctimetuple(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int y, m, d, h, mi, s, us, f; CvmValue tz;
+    dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f);
+    int64_t off_us = 0; bool err = false;
+    if (dt_get_utcoffset_us(vm, tz, args[0], &off_us, &err)) {
+        int64_t wall_us = (((dt_ymd_to_ord(y, m, d) - 719163LL) * 86400LL +
+                            (int64_t)h * 3600 + (int64_t)mi * 60 + s) * 1000000LL + us);
+        int64_t utc_us = wall_us - off_us;
+        int64_t days = utc_us / 86400000000LL;
+        int64_t rem = utc_us - days * 86400000000LL;
+        if (rem < 0) { rem += 86400000000LL; days--; }
+        dt_ord_to_ymd(days + 719163LL, &y, &m, &d);
+        h = (int)(rem / 3600000000LL);
+        mi = (int)((rem / 60000000LL) % 60);
+        s = (int)((rem / 1000000LL) % 60);
+    } else if (err) {
+        return CVM_UNBOUND;
+    }
+    int64_t ord = dt_ymd_to_ord(y, m, d);
+    int wday = (int)((ord + 6) % 7);
+    int yday = (int)(ord - dt_ymd_to_ord(y, 1, 1) + 1);
+    return dt_make_struct_time(vm, y, m, d, h, mi, s, wday, yday, 0);
+}
+
+__attribute__((noinline))
 static CvmValue dt_dt_ctime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw; (void)argc;
     int y, m, d, h, mi, s, us, f; CvmValue tz;
@@ -2872,6 +2898,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_classmethod(vm, dt_tp, "fromordinal", dt_dt_fromordinal);
     dt_reg_classmethod(vm, dt_tp, "fromisoformat", dt_dt_fromisoformat);
     dt_reg_method(vm, dt_tp, "timetuple", dt_dt_timetuple);
+    dt_reg_method(vm, dt_tp, "utctimetuple", dt_dt_utctimetuple);
     dt_reg_method(vm, dt_tp, "ctime", dt_dt_ctime);
     dt_reg_method(vm, dt_tp, "isoformat", dt_dt_isoformat);
     dt_reg_method(vm, dt_tp, "strftime", dt_dt_strftime);

@@ -7306,6 +7306,50 @@ static CvmValue object_m_sizeof(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return cvm_from_smi(48);
 }
 
+__attribute__((noinline))
+static CvmValue object_default_state(CvmVM *vm, CvmInstance *inst) {
+    CvmType *tp = inst->type;
+    CvmValue dict_state = CVM_NONE;
+    if ((tp->tp_flags & CVM_TPFLAG_HAS_SLOTS) == 0) {
+        CvmDict *copy = NULL;
+        if (inst->dict != NULL) {
+            if (cvm_dict_nentries(inst->dict) > 0) copy = cvm_dict_copy(vm, inst->dict);
+        } else if (inst->shape != NULL && inst->shape->num_slots > 0) {
+            CvmDict *d = cvm_dict_new(vm, inst->shape->num_slots + 2U);
+            uint32_t n = 0;
+            for (const CvmShape *s = inst->shape; s != NULL && s->slot_idx != 0xFFFFU; s = s->parent) {
+                if (s->slot_idx < inst->slot_cap && inst->slots[s->slot_idx] != CVM_UNBOUND) {
+                    cvm_dict_set(vm, d, s->attr_name, inst->slots[s->slot_idx]);
+                    n++;
+                }
+            }
+            if (n > 0) copy = d; else cvm_decref(vm, cvm_from_obj(d));
+        }
+        if (copy != NULL) dict_state = cvm_from_obj(copy);
+    } else if (inst->dict != NULL && cvm_dict_nentries(inst->dict) > 0) {
+        dict_state = cvm_from_obj(cvm_dict_copy(vm, inst->dict));
+    }
+    CvmDict *slot_dict = NULL;
+    if ((tp->tp_flags & CVM_TPFLAG_HAS_SLOTS) != 0 && tp->slot_names != NULL) {
+        for (uint16_t i = 0; i < tp->num_fixed_slots && i < inst->slot_cap; i++) {
+            CvmValue nm = tp->slot_names[i];
+            if (val_eq_cstr(nm, "__dict__") || val_eq_cstr(nm, "__weakref__")) continue;
+            CvmValue v = inst->slots[i];
+            if (v == CVM_UNBOUND) continue;
+            if (slot_dict == NULL) slot_dict = cvm_dict_new(vm, 4);
+            cvm_dict_set(vm, slot_dict, nm, v);
+        }
+    }
+    if (slot_dict != NULL) {
+        CvmTuple *pair = cvm_tuple_new(vm, 2);
+        cvm_incref(dict_state);
+        pair->items[0] = dict_state;
+        pair->items[1] = cvm_from_obj(slot_dict);
+        return cvm_from_obj(pair);
+    }
+    return dict_state;
+}
+
 static CvmValue object_m_getstate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 1) { cvm_set_exception(vm, "TypeError", "__getstate__() requires an object"); return CVM_UNBOUND; }
@@ -7314,33 +7358,7 @@ static CvmValue object_m_getstate(CvmVM *vm, const CvmValue *args, uint32_t argc
         cvm_incref(CVM_NONE);
         return CVM_NONE;
     }
-    CvmInstance *inst = (CvmInstance *)cvm_as_obj(self);
-    CvmValue dict_state = CVM_NONE;
-    bool has_dict = false;
-    if (inst->dict != NULL && cvm_dict_nentries(inst->dict) > 0) {
-        CvmDict *copy = cvm_dict_copy(vm, inst->dict);
-        dict_state = cvm_from_obj(copy);
-        has_dict = true;
-    }
-    CvmDict *slot_state = NULL;
-    if (inst->shape != NULL) {
-        for (const CvmShape *s = inst->shape; s != NULL && s->slot_idx != 0xFFFFU; s = s->parent) {
-            if (s->slot_idx < inst->slot_cap && inst->slots[s->slot_idx] != CVM_UNBOUND) {
-                if (slot_state == NULL) slot_state = cvm_dict_new(vm, 4);
-                cvm_dict_set(vm, slot_state, s->attr_name, inst->slots[s->slot_idx]);
-            }
-        }
-    }
-    if (slot_state != NULL) {
-        CvmTuple *pair = cvm_tuple_new(vm, 2);
-        pair->items[0] = dict_state; /* steals ref (CVM_NONE needs care below) */
-        if (dict_state == CVM_NONE) cvm_incref(CVM_NONE);
-        pair->items[1] = cvm_from_obj(slot_state);
-        return cvm_from_obj(pair);
-    }
-    if (has_dict) return dict_state;
-    cvm_incref(CVM_NONE);
-    return CVM_NONE;
+    return object_default_state(vm, (CvmInstance *)cvm_as_obj(self));
 }
 
 static CvmValue object_m_ordering(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -7525,6 +7543,7 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
             have_custom_state = true;
         }
     }
+    if (!have_custom_state) state = object_default_state(vm, inst);
     /* __newobj__ from copyreg */
     CvmValue mod_name = make_cstr(vm, "copyreg");
     CvmValue mod = cvm_import_name(vm, mod_name);
@@ -7535,53 +7554,34 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
     cvm_decref(vm, k_newobj);
     cvm_decref(vm, mod);
     if (newobj == CVM_UNBOUND) return CVM_UNBOUND;
-    if (!have_custom_state) {
-    /* state: instance __dict__ copy and/or slot values */
-    CvmValue dict_state = CVM_NONE;
-    {
-        CvmDict *state_dict = NULL;
-        if (inst->dict != NULL) state_dict = cvm_dict_copy(vm, inst->dict);
-        if (inst->shape != NULL) {
-            for (CvmShape *s = inst->shape; s != NULL && s->slot_idx != 0xFFFFU; s = s->parent) {
-                CvmValue v = CVM_UNBOUND;
-                if (cvm_instance_get_slot(inst, s->attr_name, &v, NULL)) {
-                    if (state_dict == NULL) state_dict = cvm_dict_new(vm, 4);
-                    cvm_dict_set(vm, state_dict, s->attr_name, v);
-                }
+    /* Builtin base value and collection items for subclasses. */
+    CvmValue listitems = CVM_UNBOUND;
+    CvmValue dictitems = CVM_UNBOUND;
+    CvmValue base_arg = CVM_UNBOUND;
+    if (inst->base_val != CVM_UNBOUND) {
+        CvmValue bv = inst->base_val;
+        if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_LIST) {
+            cvm_incref(bv);
+            listitems = bv;
+        } else if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_DICT) {
+            CvmDict *bd = (CvmDict *)cvm_as_obj(bv);
+            uint32_t n = cvm_dict_nentries(bd);
+            CvmList *pairs = cvm_list_new(vm, n);
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (!cvm_dict_entry_at_idx(bd, i, &k, &v)) continue;
+                CvmValue pair_items[2] = {k, v};
+                cvm_incref(k);
+                cvm_incref(v);
+                CvmTuple *pair = cvm_tuple_new_items(vm, pair_items, 2);
+                cvm_list_append(vm, pairs, cvm_from_obj(pair));
+                cvm_decref(vm, cvm_from_obj(pair));
             }
+            dictitems = cvm_from_obj(pairs);
+        } else {
+            cvm_incref(bv);
+            base_arg = bv;
         }
-        if (state_dict != NULL) dict_state = cvm_from_obj(state_dict);
-    }
-    bool has_slots = false;
-    CvmDict *slot_dict = NULL;
-    CvmType *tp = inst->type;
-    if (tp != NULL && tp->slot_names != NULL && tp->num_fixed_slots > 0) {
-        slot_dict = cvm_dict_new(vm, 4);
-        for (uint16_t i = 0; i < tp->num_fixed_slots; i++) {
-            CvmValue nm = tp->slot_names[i];
-            if (val_eq_cstr(nm, "__dict__") || val_eq_cstr(nm, "__weakref__")) continue;
-            CvmValue v = CVM_UNBOUND;
-            if (cvm_instance_get_slot(inst, nm, &v, NULL)) {
-                has_slots = true;
-                cvm_dict_set(vm, slot_dict, nm, v);
-            }
-        }
-        if (!has_slots) {
-            cvm_decref(vm, cvm_from_obj(slot_dict));
-            slot_dict = NULL;
-        }
-    }
-    if (has_slots) {
-        CvmTuple *st = cvm_tuple_new(vm, 2);
-        cvm_incref(dict_state);
-        st->items[0] = dict_state;
-        st->items[1] = cvm_from_obj(slot_dict);
-        state = cvm_from_obj(st);
-    } else {
-        state = dict_state;
-        cvm_incref(state);
-    }
-    if (dict_state != CVM_NONE) cvm_decref(vm, dict_state);
     }
     /* Constructor args via __getnewargs_ex__/__getnewargs__ if defined. */
     CvmValue extra_args = CVM_UNBOUND;
@@ -7621,12 +7621,11 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
             }
         }
     }
-    uint32_t n_extra = 0;
-    if (extra_args != CVM_UNBOUND && cvm_is_obj(extra_args) &&
-        cvm_as_obj(extra_args)->kind == CVM_OBJ_TUPLE) {
-        n_extra = ((const CvmTuple *)cvm_as_obj(extra_args))->len;
-    }
-    CvmTuple *cls_args = cvm_tuple_new(vm, (1 + n_extra));
+    bool has_extra_args = extra_args != CVM_UNBOUND && cvm_is_obj(extra_args) &&
+                          cvm_as_obj(extra_args)->kind == CVM_OBJ_TUPLE;
+    uint32_t n_extra = has_extra_args ? ((const CvmTuple *)cvm_as_obj(extra_args))->len : 0;
+    uint32_t n_added = has_extra_args ? n_extra : (base_arg != CVM_UNBOUND ? 1U : 0U);
+    CvmTuple *cls_args = cvm_tuple_new(vm, (1 + n_added));
     cvm_incref(cvm_from_obj(tp));
     cls_args->items[0] = cvm_from_obj(tp);
     for (uint32_t i = 0; i < n_extra; i++) {
@@ -7635,6 +7634,11 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
         cls_args->items[1 + i] = v;
     }
     if (extra_args != CVM_UNBOUND) cvm_decref(vm, extra_args);
+    if (!has_extra_args && base_arg != CVM_UNBOUND) {
+        cls_args->items[1] = base_arg;
+        base_arg = CVM_UNBOUND;
+    }
+    if (base_arg != CVM_UNBOUND) cvm_decref(vm, base_arg);
     bool have_kwargs = extra_kwargs != CVM_UNBOUND && cvm_is_obj(extra_kwargs) &&
                        cvm_as_obj(extra_kwargs)->kind == CVM_OBJ_DICT &&
                        ((const CvmDict *)cvm_as_obj(extra_kwargs))->count > 0;
@@ -7657,9 +7661,21 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
         out_ex->items[0] = newobj_ex;
         out_ex->items[1] = cvm_from_obj(ex_args);
         out_ex->items[2] = state;
+        if (base_arg != CVM_UNBOUND) cvm_decref(vm, base_arg);
+        if (listitems != CVM_UNBOUND) cvm_decref(vm, listitems);
+        if (dictitems != CVM_UNBOUND) cvm_decref(vm, dictitems);
         return cvm_from_obj(out_ex);
     }
     if (extra_kwargs != CVM_UNBOUND) cvm_decref(vm, extra_kwargs);
+    if (listitems != CVM_UNBOUND || dictitems != CVM_UNBOUND) {
+        CvmTuple *out = cvm_tuple_new(vm, 5);
+        out->items[0] = newobj;
+        out->items[1] = cvm_from_obj(cls_args);
+        out->items[2] = state;
+        out->items[3] = (listitems != CVM_UNBOUND) ? listitems : CVM_NONE;
+        out->items[4] = (dictitems != CVM_UNBOUND) ? dictitems : CVM_NONE;
+        return cvm_from_obj(out);
+    }
     CvmTuple *out = cvm_tuple_new(vm, 3);
     out->items[0] = newobj;
     out->items[1] = cvm_from_obj(cls_args);
@@ -8250,6 +8266,18 @@ void cvm_types_init(CvmVM *vm) {
     register_builtin_fn(vm, "delattr", builtin_delattr);
     register_builtin_fn(vm, "hasattr", builtin_hasattr);
 
+    {
+        CvmType *unhashables[6] = {
+            vm->type_list, vm->type_dict, vm->type_set,
+            vm->type_bytearray, vm->type_dict_keys, vm->type_dict_items,
+        };
+        CvmValue kh = make_cstr(vm, "__hash__");
+        for (int i = 0; i < 6; i++) {
+            cvm_dict_set(vm, unhashables[i]->dict, kh, CVM_NONE);
+            cvm_type_modified(vm, unhashables[i]);
+        }
+        cvm_decref(vm, kh);
+    }
     vm->str___contains__ = cvm_string_new_ascii(vm, "__contains__", 12);
     vm->ast_module = CVM_UNBOUND;
     vm->ast_load_singleton = CVM_UNBOUND;

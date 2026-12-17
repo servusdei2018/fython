@@ -3518,6 +3518,8 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                     e->shape_id = inst->hdr.aux;
                     e->cached_val = cls_attr; /* borrowed, guarded by type_ver */
                 } else if (cls_attr == CVM_UNBOUND && inst->dict == NULL &&
+                           !(vm->type_complex != NULL && cvm_type_is_subclass(tp, vm->type_complex) &&
+                             (val_eq_cstr(name, "real") || val_eq_cstr(name, "imag"))) &&
                            cvm_proxy_base_of(obj) == CVM_UNBOUND &&
                            !cvm_type_has_proxy_base(tp)) {
                     e->kind = CVM_IC_ATTR_MISS;

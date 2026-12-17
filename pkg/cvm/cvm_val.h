@@ -1455,6 +1455,11 @@ struct CvmVM {
 
     /* Native threading.local type (appended last: hot field offsets unchanged). */
     CvmType           *type_thread_local;
+
+    /* Active container repr stack (appended last: hot field offsets unchanged). */
+    CvmValue          *repr_active;
+    uint32_t           repr_active_len;
+    uint32_t           repr_active_cap;
 };
 
 /* Value tag helpers */
@@ -1951,6 +1956,7 @@ void          cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObjec
 CvmValue      cvm_exc_tb_locals_snapshot(CvmVM *vm, const CvmCodeObject *co,
                                          const CvmValue *locals, uint16_t nlocals);
 CvmValue      cvm_builtin_dir(CvmVM *vm, CvmValue obj);
+CvmDict      *cvm_frame_locals_dict(CvmVM *vm);
 CvmFrameObj  *cvm_frame_obj_new(CvmVM *vm, CvmValue code, CvmValue globals_v,
                                 CvmValue locals_v, CvmValue back,
                                 int64_t lineno, int64_t lasti);

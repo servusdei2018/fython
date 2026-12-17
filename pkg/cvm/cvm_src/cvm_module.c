@@ -526,32 +526,60 @@ bool cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals) {
 
 /* --- Builtins: compile, exec, eval, __import__ --- */
 
+__attribute__((noinline))
+static bool mod_kw_get(CvmVM *vm, CvmDict *kw, const char *name, CvmValue *out) {
+    if (kw == NULL || kw->count == 0) return false;
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    bool found = cvm_dict_get(kw, k, out);
+    cvm_decref(vm, k);
+    return found;
+}
+
 static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    if (argc < 3) {
-        cvm_set_exception(vm, "TypeError", "compile() requires at least 3 arguments");
-        return CVM_UNBOUND;
+    if (argc > 3) {
+        /* Extra positional arguments are handled by go_compile/standard
+         * call validation only for flags; reject beyond supported arity. */
+        if (argc > 6) {
+            cvm_set_exception(vm, "TypeError", "compile() takes at most 6 positional arguments");
+            return CVM_UNBOUND;
+        }
     }
+    CvmValue source = (argc >= 1) ? args[0] : CVM_UNBOUND;
+    CvmValue filename = (argc >= 2) ? args[1] : CVM_UNBOUND;
+    CvmValue mode = (argc >= 3) ? args[2] : CVM_UNBOUND;
     int64_t flags = 0;
     if (argc >= 4) {
         cvm_val_as_i64(args[3], &flags);
-    } else if (kw != NULL) {
-        CvmValue kf = cvm_string_new(vm, "flags", 5);
-        CvmValue fv = CVM_UNBOUND;
-        if (cvm_dict_get(kw, kf, &fv)) {
-            cvm_val_as_i64(fv, &flags);
-        }
-        cvm_decref(vm, kf);
+    }
+    CvmValue v;
+    if (mod_kw_get(vm, kw, "source", &v)) source = v;
+    if (mod_kw_get(vm, kw, "filename", &v)) filename = v;
+    if (mod_kw_get(vm, kw, "mode", &v)) mode = v;
+    if (mod_kw_get(vm, kw, "flags", &v)) {
+        cvm_val_as_i64(v, &flags);
+    }
+    if (source == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "compile() missing required argument 'source' (pos 1)");
+        return CVM_UNBOUND;
+    }
+    if (filename == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "compile() missing required argument 'filename' (pos 2)");
+        return CVM_UNBOUND;
+    }
+    if (mode == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "compile() missing required argument 'mode' (pos 3)");
+        return CVM_UNBOUND;
     }
     /* Fast path: PyCF_ONLY_AST (0x400) in mode="eval" on str source -> native C literal parser (0 CGO). */
     if ((flags & 0x400) != 0 && (flags & ~0x8400LL) == 0) {
         char mtmp[8];
         const char *mp = NULL;
         uint32_t ml = 0;
-        if (cvm_str_view(args[2], mtmp, &mp, &ml) && ml == 4 && memcmp(mp, "eval", 4) == 0) {
+        if (cvm_str_view(mode, mtmp, &mp, &ml) && ml == 4 && memcmp(mp, "eval", 4) == 0) {
             char stmp[8];
             const char *sp = NULL;
             uint32_t sl = 0;
-            if (cvm_str_view(args[0], stmp, &sp, &sl)) {
+            if (cvm_str_view(source, stmp, &sp, &sl)) {
                 CvmValue ast_out = CVM_UNBOUND;
                 if (cvm_ast_try_parse_literal_eval(vm, sp, sl, &ast_out)) {
                     return ast_out;
@@ -564,7 +592,7 @@ static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         return CVM_UNBOUND;
     }
     CvmValue out = CVM_UNBOUND;
-    int rc = vm->go_compile(vm->vm_id, args[0], args[1], args[2], flags, &out);
+    int rc = vm->go_compile(vm->vm_id, source, filename, mode, flags, &out);
     if (rc != 0) {
         if (!vm->exc_pending) {
             cvm_set_exception(vm, "SyntaxError", "compile failed");
@@ -574,15 +602,30 @@ static CvmValue bi_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     return out;
 }
 
-static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, bool is_eval) {
-    if (argc < 1 || argc > 3) {
+__attribute__((noinline))
+static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, bool is_eval, CvmDict *kw) {
+    if (argc > 3) {
         cvm_set_exception(vm, "TypeError", is_eval ? "eval() takes 1 to 3 arguments" : "exec() takes 1 to 3 arguments");
+        return CVM_UNBOUND;
+    }
+    CvmValue src = (argc >= 1) ? args[0] : CVM_UNBOUND;
+    CvmValue gv = (argc >= 2) ? args[1] : CVM_NONE;
+    CvmValue lv = (argc >= 3) ? args[2] : CVM_NONE;
+    CvmValue v;
+    if (mod_kw_get(vm, kw, "source", &v) ||
+        mod_kw_get(vm, kw, is_eval ? "expression" : "code", &v)) {
+        src = v;
+    }
+    if (mod_kw_get(vm, kw, "globals", &v)) gv = v;
+    if (mod_kw_get(vm, kw, "locals", &v)) lv = v;
+    if (src == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", is_eval ? "eval() missing required argument 'source'" : "exec() missing required argument 'source'");
         return CVM_UNBOUND;
     }
     CvmCodeObject *co = NULL;
     bool owns_co = false;
-    if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_CODE) {
-        co = (CvmCodeObject *)cvm_as_obj(args[0]);
+    if (cvm_is_obj(src) && cvm_as_obj(src)->kind == CVM_OBJ_CODE) {
+        co = (CvmCodeObject *)cvm_as_obj(src);
     } else {
         if (vm->go_compile == NULL) {
             cvm_set_exception(vm, "RuntimeError", "compiler bridge not initialized");
@@ -591,7 +634,7 @@ static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         CvmValue fname = cvm_string_new(vm, "<string>", 8);
         CvmValue mode = cvm_string_new(vm, is_eval ? "eval" : "exec", 4);
         CvmValue code_v = CVM_UNBOUND;
-        int rc = vm->go_compile(vm->vm_id, args[0], fname, mode, 0, &code_v);
+        int rc = vm->go_compile(vm->vm_id, src, fname, mode, 0, &code_v);
         cvm_decref(vm, fname);
         cvm_decref(vm, mode);
         if (rc != 0 || code_v == CVM_UNBOUND) {
@@ -606,9 +649,10 @@ static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, 
                      ? vm->frames[vm->fp - 1].globals
                      : vm->globals;
     CvmDict *l = NULL;
-    if (argc >= 2 && args[1] != CVM_NONE) {
-        if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_DICT) {
-            g = (CvmDict *)cvm_as_obj(args[1]);
+    CvmValue locals_snap = CVM_UNBOUND;
+    if (gv != CVM_NONE) {
+        if (cvm_is_obj(gv) && cvm_as_obj(gv)->kind == CVM_OBJ_DICT) {
+            g = (CvmDict *)cvm_as_obj(gv);
             l = g;
         } else {
             if (owns_co) cvm_decref(vm, cvm_from_obj(co));
@@ -616,17 +660,31 @@ static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, 
             return CVM_UNBOUND;
         }
     }
-    if (argc >= 3 && args[2] != CVM_NONE) {
-        if (cvm_is_obj(args[2]) && cvm_as_obj(args[2])->kind == CVM_OBJ_DICT) {
-            l = (CvmDict *)cvm_as_obj(args[2]);
+    if (lv != CVM_NONE) {
+        if (cvm_is_obj(lv) && cvm_as_obj(lv)->kind == CVM_OBJ_DICT) {
+            l = (CvmDict *)cvm_as_obj(lv);
         } else {
             if (owns_co) cvm_decref(vm, cvm_from_obj(co));
             cvm_set_exception(vm, "TypeError", "locals must be a dict");
             return CVM_UNBOUND;
         }
+    } else if (gv == CVM_NONE) {
+        /* exec/eval with no explicit namespaces see the current frame's
+         * locals (matching CPython's f_locals snapshot for function frames). */
+        locals_snap = cvm_from_obj(cvm_frame_locals_dict(vm));
+        if (locals_snap != CVM_UNBOUND && cvm_is_obj(locals_snap) &&
+            cvm_as_obj(locals_snap)->kind == CVM_OBJ_DICT) {
+            l = (CvmDict *)cvm_as_obj(locals_snap);
+        } else if (locals_snap != CVM_UNBOUND) {
+            cvm_decref(vm, locals_snap);
+            locals_snap = CVM_UNBOUND;
+        }
     }
 
     CvmValue res = cvm_exec_with_globals(vm, co, g, l);
+    if (locals_snap != CVM_UNBOUND) {
+        cvm_decref(vm, locals_snap);
+    }
     if (owns_co) {
         cvm_decref(vm, cvm_from_obj(co));
     }
@@ -641,13 +699,11 @@ static CvmValue bi_exec_or_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 }
 
 static CvmValue bi_exec(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)kw;
-    return bi_exec_or_eval(vm, args, argc, false);
+    return bi_exec_or_eval(vm, args, argc, false, kw);
 }
 
 static CvmValue bi_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)kw;
-    return bi_exec_or_eval(vm, args, argc, true);
+    return bi_exec_or_eval(vm, args, argc, true, kw);
 }
 
 /* importlib.import_module routed through the native CVM import hook so
@@ -733,6 +789,12 @@ static CvmValue bi_importlib_import_module(CvmVM *vm, const CvmValue *args, uint
         int rc = vm->go_import(vm->vm_id, modname, 0, 1, NULL, &out);
         cvm_decref(vm, modname);
         if (rc == 0) return out;
+    }
+    /* A sys.modules[name] = None sentinel must stop the import with
+     * ModuleNotFoundError; never retry through the stock loader. */
+    if (vm->exc_pending && (strstr(vm->exc_msg, "None in sys.modules") != NULL ||
+                            strstr(vm->exc_msg, "is not a package") != NULL)) {
+        return CVM_UNBOUND;
     }
     /* Fall back to the stock Go import_module for modules the native
      * loader cannot resolve (e.g. on-disk platform _sysconfigdata). */

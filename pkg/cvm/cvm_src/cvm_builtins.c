@@ -1169,6 +1169,21 @@ static CvmValue bi_id(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *k
     return cvm_bigint_from_u64(vm, (uint64_t)args[0], false);
 }
 
+__attribute__((noinline))
+static void cvm_hash_type_error(CvmVM *vm, CvmValue v) {
+    char buf[128];
+    CvmType *tp = cvm_val_type(vm, v);
+    if (tp != NULL) {
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
+        if (cvm_str_view(tp->name, tmp, &p, &l)) {
+            snprintf(buf, sizeof(buf), "unhashable type: '%.*s'", (int)(l < 80 ? l : 80), p);
+            cvm_set_exception(vm, "TypeError", buf);
+            return;
+        }
+    }
+    cvm_set_exception(vm, "TypeError", "unhashable type");
+}
+
 static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 1) {
@@ -1194,7 +1209,7 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
             CvmValue hfn = cvm_type_lookup_mro(inst->type, kh);
             cvm_decref(vm, kh);
             if (hfn == CVM_NONE) {
-                cvm_set_exception(vm, "TypeError", "unhashable type");
+                cvm_hash_type_error(vm, args[0]);
                 return CVM_UNBOUND;
             }
             if (hfn != CVM_UNBOUND &&
@@ -1208,7 +1223,7 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
             }
         }
         if (dict_key_unhashable(args[0])) {
-            cvm_set_exception(vm, "TypeError", "unhashable type");
+            cvm_hash_type_error(vm, args[0]);
             return CVM_UNBOUND;
         }
     }
@@ -1588,6 +1603,7 @@ static CvmValue bi_chr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
         cvm_set_exception(vm, "ValueError", "chr() arg not in range(0x110000)");
         return CVM_UNBOUND;
     }
+    if (code >= 0xD800 && code <= 0xDFFF) code = 0xFFFDU;
     char buf[4];
     uint32_t len = 0;
     if (code < 0x80) {
@@ -1778,7 +1794,8 @@ static CvmValue bi_callable(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
  * Optimized function frames keep locals in the fast array, so a snapshot
  * dict is built from varnames (+ freevars); module/class-body frames
  * return their live namespace dict. */
-static CvmDict *frame_locals_dict(CvmVM *vm) {
+__attribute__((noinline))
+CvmDict *cvm_frame_locals_dict(CvmVM *vm) {
     if (vm->fp == 0) {
         cvm_incref(cvm_from_obj(vm->globals));
         return vm->globals;
@@ -1827,7 +1844,7 @@ static CvmDict *frame_locals_dict(CvmVM *vm) {
 static CvmValue bi_vars(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc == 0) {
-        return cvm_from_obj(frame_locals_dict(vm));
+        return cvm_from_obj(cvm_frame_locals_dict(vm));
     }
     if (argc == 1 && cvm_is_obj(args[0])) {
         CvmObjHeader *h = cvm_as_obj(args[0]);
@@ -1871,7 +1888,7 @@ static CvmValue bi_dir(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     (void)kw;
     CvmSet *names = cvm_set_new(vm, 16, false);
     if (argc == 0) {
-        CvmDict *ld = frame_locals_dict(vm);
+        CvmDict *ld = cvm_frame_locals_dict(vm);
         uint32_t n = cvm_dict_nentries(ld);
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
@@ -3743,7 +3760,7 @@ static CvmValue bi_sentinel(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 
 static CvmValue bi_locals(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)args; (void)argc; (void)kw;
-    return cvm_from_obj(frame_locals_dict(vm));
+    return cvm_from_obj(cvm_frame_locals_dict(vm));
 }
 
 static CvmValue int_m_from_bytes(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {

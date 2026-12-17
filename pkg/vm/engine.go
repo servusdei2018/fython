@@ -427,6 +427,16 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 			code = args[0]
 			items = []val.Value{code}
 		}
+		if code.IsInstance() && code.Type() != nil && (code.Type().Flags&val.FlagIsIntSub) != 0 {
+			inst := code.AsInstance()
+			if inst.Shape != nil {
+				if idx, ok := inst.Shape.Lookup(val.InternString("\x00prim")); ok {
+					if prim, ok := inst.GetSlot(idx); ok && prim.IsInt64() {
+						code = prim
+					}
+				}
+			}
+		}
 		exc := val.NewException(val.SystemExitType, "")
 		inst := exc.AsInstance()
 		inst.SetAttr(nameArgs, val.NewTupleVal(items...))

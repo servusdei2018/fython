@@ -3224,7 +3224,9 @@ func (p *Parser) parseAtom() (ExprID, error) {
 			val, err = strconv.ParseFloat(string(raw), 64)
 		}
 		if err != nil {
-			return ExprNone, fmt.Errorf("SyntaxError: invalid float literal %q", string(raw))
+			if numErr, ok := err.(*strconv.NumError); !ok || numErr.Err != strconv.ErrRange {
+				return ExprNone, fmt.Errorf("SyntaxError: invalid float literal %q", string(raw))
+			}
 		}
 		idx := p.arena.AllocFloat(val)
 		return p.arena.AllocExpr(ASTExpr{
@@ -3245,7 +3247,9 @@ func (p *Parser) parseAtom() (ExprID, error) {
 			val, err = strconv.ParseFloat(string(raw), 64)
 		}
 		if err != nil {
-			return ExprNone, fmt.Errorf("SyntaxError: invalid imaginary literal %q", string(p.src[tok.Start:tok.End]))
+			if numErr, ok := err.(*strconv.NumError); !ok || numErr.Err != strconv.ErrRange {
+				return ExprNone, fmt.Errorf("SyntaxError: invalid imaginary literal %q", string(p.src[tok.Start:tok.End]))
+			}
 		}
 		idx := p.arena.AllocFloat(val)
 		return p.arena.AllocExpr(ASTExpr{

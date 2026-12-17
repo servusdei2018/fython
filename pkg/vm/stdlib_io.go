@@ -16,10 +16,11 @@ import (
 )
 
 var (
-	BytesIOType  *val.PyType
-	StringIOType *val.PyType
-	FileType     *val.PyType
-	ioInitOnce   sync.Once
+	BytesIOType                *val.PyType
+	StringIOType               *val.PyType
+	FileType                   *val.PyType
+	ioUnsupportedOperationType *val.PyType
+	ioInitOnce                 sync.Once
 )
 
 // Compile-time layout assertions: Header must be at offset 0 so that the
@@ -638,6 +639,25 @@ func (pf *pyFile) ensureReader() *bufio.Reader {
 	return pf.reader
 }
 
+func normalizeUniversalNewlinesText(s string) string {
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+			sb.WriteByte('\n')
+		} else {
+			sb.WriteByte(s[i])
+		}
+	}
+	return sb.String()
+}
+
 func normalizeUniversalNewlines(b []byte) []byte {
 	if bytes.IndexByte(b, '\r') < 0 {
 		return b
@@ -733,7 +753,6 @@ func decodePyTextBytes(ctx *val.ExecContext, data []byte, enc, errs string) val.
 	if errs == "" {
 		errs = "strict"
 	}
-	data = normalizeUniversalNewlines(data)
 	if len(data) == 0 {
 		return val.NewStringVal("")
 	}
@@ -754,7 +773,7 @@ func decodePyTextBytes(ctx *val.ExecContext, data []byte, enc, errs string) val.
 		}
 		return val.NoneVal()
 	}
-	return val.NewStringVal(s)
+	return val.NewStringVal(normalizeUniversalNewlinesText(s))
 }
 
 // ioClosedGetter backs the IOBase/FileType "closed" property: the instance
@@ -813,14 +832,14 @@ func (pf *pyFile) readResultValCtx(ctx *val.ExecContext, self val.Value, data []
 		// No context to raise on: decode losslessly when possible,
 		// otherwise signal failure with None rather than a lossy string.
 		enc, errs := pyFileEncErrsOf(ctx, self, pf)
-		s, derr := val.DecodeBytesWithErrors(normalizeUniversalNewlines(data), enc, errs)
+		s, derr := val.DecodeBytesWithErrors(data, enc, errs)
 		if derr != nil {
 			return val.NoneVal()
 		}
 		if len(s) == 0 {
 			return val.NewStringVal("")
 		}
-		return val.NewStringVal(s)
+		return val.NewStringVal(normalizeUniversalNewlinesText(s))
 	}
 	enc, errs := pyFileEncErrsOf(ctx, self, pf)
 	return decodePyTextBytes(ctx, data, enc, errs)
@@ -1112,6 +1131,56 @@ func (pf *pyFile) readAllBytes(isMT bool) (data []byte, closed bool, err error) 
 	return data, false, err
 }
 
+// pyFileSeekable reports whether pf wraps a seekable descriptor without
+// disturbing its logical position.
+func pyFileSeekable(pf *pyFile) bool {
+	if pf == nil || pf.f == nil {
+		return false
+	}
+	_, err := pf.f.Seek(0, io.SeekCurrent)
+	return err == nil
+}
+
+// newIOFileTextAttrGetter builds the data descriptor for text-mode file
+// attributes (encoding/errors). Binary streams must reject attribute access,
+// matching CPython's FileIO/Buffered*/TextIOWrapper split.
+func newIOFileTextAttrGetter(attrName string, name val.Value, isEnc bool, def string) val.Value {
+	return val.NewBuiltinFuncVal(attrName, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 || args[0].HeaderPtr() == nil {
+			if ctx != nil {
+				val.RaiseAttributeErrorMsg(ctx, "'_io.TextIOWrapper' object has no attribute '"+attrName+"'")
+			}
+			return val.NoneVal()
+		}
+		if args[0].Type() == FileType && args[0].Kind() == val.KindInstance {
+			pf := (*pyFile)(val.AsPointer(args[0]))
+			if pf.binary {
+				if ctx != nil {
+					val.RaiseAttributeErrorMsg(ctx, "'_io.TextIOWrapper' object has no attribute '"+attrName+"'")
+				}
+				return val.NoneVal()
+			}
+			if v, ok := pf.inst.GetAttr(name); ok && v.IsAnyString() {
+				return v
+			}
+			if isEnc {
+				if pf.encName != "" {
+					return val.NewStringVal(pf.encName)
+				}
+			} else if pf.errsName != "" {
+				return val.NewStringVal(pf.errsName)
+			}
+			return val.NewStringVal(def)
+		}
+		if inst := args[0].AsInstanceChecked(); inst != nil {
+			if v, ok := inst.GetAttr(name); ok && v.IsAnyString() {
+				return v
+			}
+		}
+		return val.NewStringVal(def)
+	})
+}
+
 // EnsureIOTypes initializes BytesIOType, StringIOType, and FileType.
 func EnsureIOTypes() {
 	initIOTypes()
@@ -1119,6 +1188,8 @@ func EnsureIOTypes() {
 
 func initIOTypes() {
 	ioInitOnce.Do(func() {
+		ioUnsupportedOperationType = val.MustNewType("UnsupportedOperation", []*val.PyType{val.OSErrorType, val.ValueErrorType}, nil)
+		ioUnsupportedOperationType.Dict.Set(val.InternString("__module__"), val.InternString("io"))
 		// BytesIO
 		BytesIOType = val.MustNewType("BytesIO", []*val.PyType{val.ObjectType}, nil)
 		BytesIOType.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2276,6 +2347,14 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
+			if !pyFileSeekable(pf) {
+				msg := "File or stream is not seekable."
+				if !pf.binary {
+					msg = "underlying stream is not seekable"
+				}
+				ctx.Raise(val.NewException(ioUnsupportedOperationType, msg))
+				return val.NoneVal()
+			}
 			if err := pf.flushLocked(); err != nil {
 				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
 				return val.NoneVal()
@@ -2322,8 +2401,59 @@ func initIOTypes() {
 			return val.Int64Val(pos)
 		}))
 
+		FileType.Dict.Set(val.InternString("truncate"), val.NewBuiltinFuncVal("truncate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "truncate() missing self"))
+				return val.NoneVal()
+			}
+			pf := (*pyFile)(val.AsPointer(args[0]))
+			pf.mu.Lock()
+			defer pf.mu.Unlock()
+			if pf.isClosed {
+				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
+				return val.NoneVal()
+			}
+			if err := pf.flushLocked(); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
+			if pf.f == nil {
+				ctx.Raise(val.NewException(val.OSErrorType, "file has no descriptor"))
+				return val.NoneVal()
+			}
+			var size int64
+			if len(args) > 1 && !args[1].IsNone() {
+				if !args[1].IsInt64() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "truncate() argument must be an integer"))
+					return val.NoneVal()
+				}
+				size = args[1].AsInt64()
+			} else {
+				pos, err := pf.f.Seek(0, io.SeekCurrent)
+				if err != nil {
+					ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+					return val.NoneVal()
+				}
+				if pf.reader != nil && pf.reader.Buffered() > 0 {
+					pos -= int64(pf.reader.Buffered())
+				}
+				size = pos
+			}
+			if err := pf.f.Truncate(size); err != nil {
+				ctx.Raise(val.NewException(val.OSErrorType, err.Error()))
+				return val.NoneVal()
+			}
+			if pf.reader != nil {
+				pf.reader.Reset(pf.f)
+			}
+			return val.Int64Val(size)
+		}))
 		FileType.Dict.Set(val.InternString("seekable"), val.NewBuiltinFuncVal("seekable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return val.BoolVal(true)
+			if len(args) == 0 || args[0].HeaderPtr() == nil {
+				return val.BoolVal(false)
+			}
+			pf := (*pyFile)(val.AsPointer(args[0]))
+			return val.BoolVal(pyFileSeekable(pf))
 		}))
 		FileType.Dict.Set(val.InternString("readable"), val.NewBuiltinFuncVal("readable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return val.BoolVal(true)
@@ -2437,8 +2567,16 @@ func initIOTypes() {
 			return val.NoneVal()
 		}))
 
-		FileType.Dict.Set(val.InternString("encoding"), val.NewStringVal("utf-8"))
-		FileType.Dict.Set(val.InternString("errors"), val.NewStringVal("strict"))
+		FileType.Dict.Set(val.InternString("encoding"), val.NewPropertyVal(
+			newIOFileTextAttrGetter("encoding", nameEncoding, true, "utf-8"),
+			val.NoneVal(),
+			val.NoneVal(),
+		))
+		FileType.Dict.Set(val.InternString("errors"), val.NewPropertyVal(
+			newIOFileTextAttrGetter("errors", nameErrors, false, "strict"),
+			val.NoneVal(),
+			val.NoneVal(),
+		))
 		FileType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
 			val.NewBuiltinFuncVal("closed", ioClosedGetter),
 			val.NoneVal(),
@@ -2848,8 +2986,6 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		return val.NoneVal()
 	}))
-	ioUnsupportedOperationType := val.MustNewType("UnsupportedOperation", []*val.PyType{val.OSErrorType, val.ValueErrorType}, nil)
-	ioUnsupportedOperationType.Dict.Set(val.InternString("__module__"), val.InternString("io"))
 
 	ioBaseType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NoneVal()
@@ -3536,6 +3672,22 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedReaderType.Dict.Set(val.InternString("writable"), val.NewBuiltinFuncVal("writable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.BoolVal(false)
 	}))
+	bufferedReaderType.Dict.Set(val.InternString("seekable"), val.NewBuiltinFuncVal("seekable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			return val.BoolVal(false)
+		}
+		if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok && rawVal.HeaderPtr() != nil {
+			if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameSeekable); fn.HeaderPtr() != nil {
+				res := ioInvokeRaw(ctx, rawVal, fn, needsSelf)
+				if ctx.HasException() {
+					ctx.ClearException()
+					return val.BoolVal(false)
+				}
+				return val.BoolVal(res.IsTruthy())
+			}
+		}
+		return val.BoolVal(false)
+	}))
 	bufferedReaderType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
 		val.NewBuiltinFuncVal("closed", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) > 0 {
@@ -3637,6 +3789,22 @@ func (e *Engine) createIOModule() val.Value {
 	}))
 	bufferedWriterType.Dict.Set(val.InternString("writable"), val.NewBuiltinFuncVal("writable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.BoolVal(true)
+	}))
+	bufferedWriterType.Dict.Set(val.InternString("seekable"), val.NewBuiltinFuncVal("seekable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			return val.BoolVal(false)
+		}
+		if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok && rawVal.HeaderPtr() != nil {
+			if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameSeekable); fn.HeaderPtr() != nil {
+				res := ioInvokeRaw(ctx, rawVal, fn, needsSelf)
+				if ctx.HasException() {
+					ctx.ClearException()
+					return val.BoolVal(false)
+				}
+				return val.BoolVal(res.IsTruthy())
+			}
+		}
+		return val.BoolVal(false)
 	}))
 	bufferedWriterType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
 		val.NewBuiltinFuncVal("closed", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -4049,6 +4217,60 @@ func (e *Engine) createIOModule() val.Value {
 			}
 		}
 		ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+		return val.NoneVal()
+	}))
+	textIOWrapperType.Dict.Set(val.InternString("seekable"), val.NewBuiltinFuncVal("seekable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) > 0 {
+			if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+				if fn, needsSelf := ioLookupRaw(ctx, bufVal, nameSeekable); fn.HeaderPtr() != nil {
+					res := ioInvokeRaw(ctx, bufVal, fn, needsSelf)
+					if ctx.HasException() {
+						ctx.ClearException()
+						return val.BoolVal(false)
+					}
+					return val.BoolVal(res.IsTruthy())
+				}
+			}
+		}
+		return val.BoolVal(false)
+	}))
+	textIOWrapperType.Dict.Set(val.InternString("seek"), val.NewBuiltinFuncVal("seek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "seek() missing self"))
+			return val.NoneVal()
+		}
+		if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+			if fn, needsSelf := ioLookupRaw(ctx, bufVal, nameSeek); fn.HeaderPtr() != nil {
+				return ioInvokeRaw(ctx, bufVal, fn, needsSelf, args[1:]...)
+			}
+		}
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "underlying stream is not seekable"))
+		return val.NoneVal()
+	}))
+	textIOWrapperType.Dict.Set(val.InternString("tell"), val.NewBuiltinFuncVal("tell", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "tell() missing self"))
+			return val.NoneVal()
+		}
+		if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+			if fn, needsSelf := ioLookupRaw(ctx, bufVal, nameTell); fn.HeaderPtr() != nil {
+				return ioInvokeRaw(ctx, bufVal, fn, needsSelf)
+			}
+		}
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "tell"))
+		return val.NoneVal()
+	}))
+	textIOWrapperType.Dict.Set(val.InternString("truncate"), val.NewBuiltinFuncVal("truncate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "truncate() missing self"))
+			return val.NoneVal()
+		}
+		if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
+			if fn, needsSelf := ioLookupRaw(ctx, bufVal, val.InternString("truncate")); fn.HeaderPtr() != nil {
+				return ioInvokeRaw(ctx, bufVal, fn, needsSelf, args[1:]...)
+			}
+		}
+		ctx.Raise(val.NewException(ioUnsupportedOperationType, "truncate"))
 		return val.NoneVal()
 	}))
 	textIOWrapperType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
