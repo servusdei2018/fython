@@ -16,6 +16,19 @@ func dup2Impl(oldfd, newfd int) error {
 }
 
 // sysStatInfo fills the fields only the kernel knows on Darwin.
+func rawStatInfoFD(fd int) (statInfo, error) {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return statInfo{}, err
+	}
+	return statInfo{
+		Mode: int64(st.Mode), Ino: int64(st.Ino), Dev: int64(st.Dev),
+		Nlink: int64(st.Nlink), Uid: int64(st.Uid), Gid: int64(st.Gid),
+		Size: st.Size, AtimeNs: st.Atimespec.Sec*1e9 + st.Atimespec.Nsec,
+		MtimeNs: st.Mtimespec.Sec*1e9 + st.Mtimespec.Nsec, CtimeNs: st.Ctimespec.Sec*1e9 + st.Ctimespec.Nsec,
+	}, nil
+}
+
 func sysStatInfo(info fs.FileInfo, si *statInfo) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

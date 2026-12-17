@@ -278,6 +278,9 @@ func runParityCaseNoLeak(t *testing.T, src string) {
 	if n := v.LiveGoHandles(); n != 0 {
 		t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
 	}
+	if n := v.JitLiveArenas(); n != 0 {
+		t.Fatalf("JitLiveArenas after Close = %d, want 0", n)
+	}
 }
 
 // TestModuleMakeSpecBorrowedRefs covers lazy __spec__ construction: the
@@ -3115,5 +3118,258 @@ try:
 finally:
     for k in ("relpkg", "relpkg.sub", "relpkg.sub.leaf", "relpkg.sib", "relpkg.halted"):
         sys.modules.pop(k, None)
+`)
+}
+
+// TestTier3UnicodeBytesCodecsAndMemoryviewParity covers Unicode predicates
+// and case conversion, bytes predicates, str % width/precision, UTF codecs,
+// raw_unicode_escape and memoryview context-manager/cast mutation.
+func TestTier3UnicodeBytesCodecsAndMemoryviewParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+print("Привет".isalpha(), "Привет".lower(), "Привет".upper())
+print("hELLO wORLD".title(), "hello world".capitalize(), "Hello".swapcase())
+print("abc123".isalpha(), "abc123".isalnum(), "123".isdigit(), " \t\n".isspace())
+print(b"123".isdigit(), b"abc".isalpha(), b"a1".isalnum(), b" \t\n".isspace(), b"".isdigit())
+print("%*.*f" % (8,2,3.14159), "%.*s" % (3,"abcdef"), "%*d" % (5,42))
+print(repr("hé".encode("utf-8-sig")), repr("hé".encode("utf-16")), repr("hé".encode("utf-16-le")), repr("hé".encode("utf-32")))
+for enc in ("utf-8-sig", "utf-16", "utf-32"):
+    print(enc, "hé".encode(enc).decode(enc))
+print(repr("中é".encode("raw_unicode_escape")))
+ba = bytearray(b"abc")
+with memoryview(ba) as mv:
+    with mv.cast("B") as v:
+        v[0] = 90
+print(repr(ba), repr(bytes(memoryview(b"xy"))))
+`)
+}
+
+// TestTier3IOMirrorGzipTarfileParity covers mirrored raw method dispatch for
+// BufferedReader, gzip/tarfile roundtrips and OSError bridging.
+func TestTier3IOMirrorGzipTarfileParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gzip, io, os, shutil, tarfile, tempfile
+
+class R(io.RawIOBase):
+    def __init__(self):
+        self.d = b"hello"
+    def readable(self):
+        return True
+    def readinto(self, b):
+        n = min(len(b), len(self.d))
+        b[:n] = self.d[:n]
+        self.d = self.d[n:]
+        return n
+
+r = R()
+br = io.BufferedReader(r)
+print(repr(br.read(3)), repr(br.read()))
+print(isinstance(r, io.RawIOBase), isinstance(r, io.IOBase), isinstance(r, io.BufferedIOBase))
+d = tempfile.mkdtemp()
+try:
+    p = os.path.join(d, "x.gz")
+    with gzip.open(p, "wb") as g:
+        g.write(b"payload")
+    with gzip.open(p, "rb") as g:
+        print("gz", repr(g.read()))
+    tp = os.path.join(d, "x.tar")
+    with tarfile.open(tp, "w") as t:
+        ti = tarfile.TarInfo("a.txt")
+        ti.size = 4
+        t.addfile(ti, io.BytesIO(b"Test"))
+    with tarfile.open(tp) as t:
+        m = t.extractfile("a.txt")
+        print("tar", repr(m.read()))
+    gp = os.path.join(d, "x.tgz")
+    with tarfile.open(gp, "w:gz") as t:
+        ti = tarfile.TarInfo("b.txt")
+        ti.size = 2
+        t.addfile(ti, io.BytesIO(b"ok"))
+    with tarfile.open(gp) as t:
+        m = t.extractfile("b.txt")
+        print("tgz", repr(m.read()))
+    plain = os.path.join(d, "plain")
+    with open(plain, "wb") as f:
+        f.write(b"not gzip")
+    try:
+        with gzip.open(plain, "rb") as g:
+            g.read()
+    except OSError as e:
+        print("gzip-oserror", isinstance(e, OSError))
+finally:
+    shutil.rmtree(d)
+`)
+}
+
+// TestTier3OSEnvironFDNetrcFilecmpStdlibParity covers _Environ write-through,
+// fd namespace collisions after many pipes, filecmp, netrc, zoneinfo and heapq.
+func TestTier3OSEnvironFDNetrcFilecmpStdlibParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import filecmp, heapq, netrc, os, shutil, tempfile, zoneinfo
+
+d = tempfile.mkdtemp()
+pipes = []
+try:
+    f1 = os.path.join(d, "a")
+    f2 = os.path.join(d, "b")
+    f3 = os.path.join(d, "c")
+    for p, data in ((f1, b"hello"), (f2, b"hello"), (f3, b"other")):
+        with open(p, "wb") as f:
+            f.write(data)
+    print(filecmp.cmp(f1, f2, shallow=False), filecmp.cmp(f1, f3, shallow=False))
+    print(filecmp.cmpfiles(d, d, ["a"], shallow=True) == (["a"], [], []))
+    key = "FYTHON_TIER3_CVM_ENV"
+    old = os.environ.get(key)
+    try:
+        os.environ[key] = "abc"
+        assert os.environ[key] == "abc" and os.getenv(key) == "abc"
+        assert os.environ == dict(os.environ)
+        assert os.environ.copy()[key] == "abc"
+        assert os.environ.pop(key) == "abc" and os.getenv(key) is None
+        os.environ.update({key: "u"})
+        assert os.getenv(key) == "u"
+    finally:
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+    np = os.path.join(d, "netrc")
+    with open(np, "w") as f:
+        f.write("machine example.com login aaaa password bbbb\ndefault login d password p\n")
+    n = netrc.netrc(np)
+    print(n.authenticators("example.com") == ("aaaa", "", "bbbb"), n.authenticators("other.com") == ("d", "", "p"))
+    for _ in range(40):
+        pipes.append(os.pipe())
+    fd, path = tempfile.mkstemp()
+    os.write(fd, b"12345")
+    print("fstat", os.fstat(fd).st_size)
+    os.close(fd)
+    with open(path, "rb") as f:
+        print("fstat2", os.fstat(f.fileno()).st_size, repr(f.read()))
+    os.remove(path)
+finally:
+    for rfd, wfd in pipes:
+        try:
+            os.close(rfd)
+        except OSError:
+            pass
+        try:
+            os.close(wfd)
+        except OSError:
+            pass
+    shutil.rmtree(d)
+print(zoneinfo.ZoneInfo("UTC").key)
+h = [3, 1, 2]
+heapq.heapify(h)
+print(str([heapq.heappop(h) for _ in range(3)]))
+`)
+}
+
+// TestTier3DatetimeFoldThreadWeakrefTZParity covers fold-aware arithmetic,
+// zoneinfo astimezone folding, datetime/time pickle reduce, the CVM Thread
+// callback shim, weakref containers and TZ parsing.
+func TestTier3DatetimeFoldThreadWeakrefTZParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import datetime, gc, os, pickle, threading, time, weakref, zoneinfo
+
+class TZ(datetime.tzinfo):
+    def utcoffset(self, dt):
+        return datetime.timedelta(hours=-5 if dt.fold == 0 else -4)
+    def dst(self, dt):
+        return datetime.timedelta(0)
+    def tzname(self, dt):
+        return "X"
+
+tz = TZ()
+d0 = datetime.datetime(2020, 11, 1, 1, 30, tzinfo=tz, fold=0)
+d1 = datetime.datetime(2020, 11, 1, 1, 30, tzinfo=tz, fold=1)
+print(d0.fold, d1.fold, (d1 - d0).total_seconds() == 0.0, str(d0.utcoffset()), str(d1.utcoffset()))
+plus = d0 + datetime.timedelta(hours=1)
+minus = d1 - datetime.timedelta(hours=1)
+print(plus.isoformat(), plus.fold)
+print(minus.isoformat(), minus.fold)
+z = zoneinfo.ZoneInfo("America/New_York")
+du = datetime.datetime(2020, 11, 1, 5, 30, tzinfo=datetime.timezone.utc)
+dl = du.astimezone(z)
+print(dl.isoformat(), dl.fold, str(dl.utcoffset()))
+print(dl.replace(fold=0).isoformat(), dl.replace(fold=1).isoformat())
+print((dl.replace(fold=0) + datetime.timedelta(hours=1)).isoformat())
+print((dl.replace(fold=1) + datetime.timedelta(hours=1)).isoformat())
+tm = datetime.time(12, 30, 45, 123456)
+print(pickle.loads(pickle.dumps(tm)) == tm)
+dd = datetime.datetime(2024, 6, 15, 12, 30, 45, 123456)
+print(pickle.loads(pickle.dumps(dd)) == dd)
+dtz = datetime.datetime(2024, 6, 15, 12, 30, 45, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+print(pickle.loads(pickle.dumps(dtz)) == dtz)
+res = []
+th = threading.Thread(target=res.extend, args=([1, 2, 3],), daemon=True, name="worker")
+print(th.is_alive(), th.name)
+th.start()
+th.join(5)
+print(res, th.is_alive(), th.daemon)
+class K:
+    pass
+k = K()
+wv = weakref.WeakValueDictionary()
+wv["k"] = k
+wk = weakref.WeakKeyDictionary()
+wk[k] = 5
+ws = weakref.WeakSet()
+ws.add(k)
+print(wv["k"] is k, wk[k], k in ws, len(list(ws)))
+del k
+gc.collect()
+print(len(wv), len(wk), len(ws))
+old_tz = os.environ.get("TZ")
+try:
+    os.environ["TZ"] = "GMT"
+    time.tzset()
+    print(str(time.tzname), time.timezone, time.altzone)
+    os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+    time.tzset()
+    print(str(time.tzname), time.localtime(1710054000).tm_isdst)
+finally:
+    if old_tz is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = old_tz
+    time.tzset()
+`)
+}
+
+// TestTier3MetaClassSlotsQualnameAndExceptionParity covers classmethod
+// metaclass hooks, dict-form __slots__, __qualname__ storage and exception
+// hierarchy bridging.
+func TestTier3MetaClassSlotsQualnameAndExceptionParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Meta(type):
+    @classmethod
+    def __instancecheck__(cls, inst):
+        return isinstance(inst, int)
+    @classmethod
+    def __subclasscheck__(cls, sub):
+        return sub is str
+
+class C(metaclass=Meta):
+    pass
+
+print(isinstance(1, C), isinstance("x", C), issubclass(str, C), issubclass(int, C))
+class D:
+    __slots__ = {"x": "docx", "y": "docy"}
+d = D()
+d.x = 1
+d.y = 2
+print(d.x, d.y)
+try:
+    d.z = 3
+except AttributeError:
+    print("slot-attrerr")
+class Outer:
+    class Inner:
+        pass
+print(Outer.Inner.__qualname__, "__qualname__" in Outer.Inner.__dict__)
+try:
+    open("/tmp", "rb")
+except OSError as e:
+    print(isinstance(e, IsADirectoryError), isinstance(e, OSError))
 `)
 }

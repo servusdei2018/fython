@@ -29,6 +29,25 @@ int64_t cvm_range_len(const CvmRange *r) {
     return (r->start - r->stop - 1) / (-r->step) + 1;
 }
 
+__attribute__((noinline))
+static CvmValue range_get_start(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)argc; (void)kw;
+    const CvmRange *r = (const CvmRange *)cvm_as_obj(args[0]);
+    return cvm_int_from_i64(vm, r->start);
+}
+__attribute__((noinline))
+static CvmValue range_get_stop(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)argc; (void)kw;
+    const CvmRange *r = (const CvmRange *)cvm_as_obj(args[0]);
+    return cvm_int_from_i64(vm, r->stop);
+}
+__attribute__((noinline))
+static CvmValue range_get_step(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)argc; (void)kw;
+    const CvmRange *r = (const CvmRange *)cvm_as_obj(args[0]);
+    return cvm_int_from_i64(vm, r->step);
+}
+
 /* --- Unified Native Iterator --- */
 
 static CvmIter *iter_alloc(CvmVM *vm, CvmIterKind kind, uint8_t sub_kind,
@@ -930,6 +949,41 @@ bool cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err) {
             }
             CvmValue v = CVM_UNBOUND;
             return cvm_dict_get(dv->dict, t->items[0], &v) && cvm_val_equal_vm(vm, v, t->items[1]);
+        }
+        return false;
+    }
+    case CVM_OBJ_BYTES:
+    case CVM_OBJ_BYTEARRAY: {
+        const uint8_t *hs = NULL;
+        uint32_t hl = 0;
+        if (h->kind == CVM_OBJ_BYTES) {
+            const CvmBytes *bs = (const CvmBytes *)h;
+            hs = bs->data; hl = bs->len;
+        } else {
+            const CvmByteArray *ba = (const CvmByteArray *)h;
+            hs = ba->data; hl = ba->len;
+        }
+        int64_t iv = 0;
+        if (cvm_val_as_i64(item, &iv)) {
+            if (iv < 0 || iv > 255) {
+                *err = true;
+                cvm_set_exception(vm, "ValueError", "byte must be in range(0, 256)");
+                return false;
+            }
+            for (uint32_t i = 0; i < hl; i++) if (hs[i] == (uint8_t)iv) return true;
+            return false;
+        }
+        const uint8_t *ip = NULL;
+        uint32_t il = 0;
+        if (!cvm_bytes_view(item, &ip, &il)) {
+            *err = true;
+            cvm_set_exception(vm, "TypeError", "a bytes-like object is required");
+            return false;
+        }
+        if (il == 0) return true;
+        if (il > hl) return false;
+        for (uint32_t i = 0; i + il <= hl; i++) {
+            if (memcmp(hs + i, ip, il) == 0) return true;
         }
         return false;
     }
@@ -2637,6 +2691,32 @@ static CvmValue ctor_int(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
                 return ctor_int(vm, cls, &inst->base_val, 1, NULL);
             }
         }
+        if (cvm_is_obj(args[0])) {
+            static const char *const dunders[2] = {"__int__", "__index__"};
+            for (int di = 0; di < 2; di++) {
+                CvmValue k = cvm_string_new(vm, dunders[di], (uint32_t)strlen(dunders[di]));
+                CvmValue fn = cvm_getattr(vm, args[0], k);
+                cvm_decref(vm, k);
+                if (fn == CVM_UNBOUND) {
+                    if (vm->exc_pending) cvm_clear_exception(vm);
+                    continue;
+                }
+                CvmValue r = cvm_call_value(vm, fn, NULL, 0, NULL);
+                cvm_decref(vm, fn);
+                if (r == CVM_UNBOUND) return CVM_UNBOUND;
+                if (cvm_is_int_like(r)) {
+                    if (cvm_is_obj(r) && cvm_as_obj(r)->kind == CVM_OBJ_INSTANCE) {
+                        CvmValue bv = ((const CvmInstance *)cvm_as_obj(r))->base_val;
+                        cvm_decref(vm, r);
+                        return ctor_int(vm, cls, &bv, 1, NULL);
+                    }
+                    return r;
+                }
+                cvm_decref(vm, r);
+                cvm_set_exception(vm, "TypeError", "int() argument must be a string or a number");
+                return CVM_UNBOUND;
+            }
+        }
         cvm_set_exception(vm, "TypeError", "int() argument must be a string or a number");
         return CVM_UNBOUND;
     }
@@ -2760,6 +2840,31 @@ static CvmValue ctor_float(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32
             double d = cvm_int_to_double(iv);
             cvm_decref(vm, iv);
             return cvm_float_new(vm, d);
+        }
+    }
+    if (cvm_is_obj(args[0])) {
+        static const char *const dunders[3] = {"__float__", "__int__", "__index__"};
+        for (int di = 0; di < 3; di++) {
+            CvmValue k = cvm_string_new(vm, dunders[di], (uint32_t)strlen(dunders[di]));
+            CvmValue fn = cvm_getattr(vm, args[0], k);
+            cvm_decref(vm, k);
+            if (fn == CVM_UNBOUND) {
+                if (vm->exc_pending) cvm_clear_exception(vm);
+                continue;
+            }
+            CvmValue r = cvm_call_value(vm, fn, NULL, 0, NULL);
+            cvm_decref(vm, fn);
+            if (r == CVM_UNBOUND) return CVM_UNBOUND;
+            if (cvm_is_obj(r) && cvm_as_obj(r)->kind == CVM_OBJ_FLOAT) {
+                return r;
+            }
+            if (cvm_is_int_like(r)) {
+                double d = cvm_int_to_double(r);
+                cvm_decref(vm, r);
+                return cvm_float_new(vm, d);
+            }
+            cvm_decref(vm, r);
+            break;
         }
     }
     cvm_set_exception(vm, "TypeError", "float() argument must be a string or a number");
@@ -4114,6 +4219,9 @@ void cvm_builtins_init(CvmVM *vm) {
     reg_num_property(vm, vm->type_int, "imag", 4, num_get_imag);
     reg_num_property(vm, vm->type_int, "numerator", 9, num_get_numerator);
     reg_num_property(vm, vm->type_int, "denominator", 11, num_get_denominator);
+    reg_num_property(vm, vm->type_range, "start", 5, range_get_start);
+    reg_num_property(vm, vm->type_range, "stop", 4, range_get_stop);
+    reg_num_property(vm, vm->type_range, "step", 4, range_get_step);
     reg_num_method(vm, vm->type_int, "conjugate", 9, num_m_conjugate);
     reg_num_method(vm, vm->type_int, "is_integer", 10, num_m_is_integer);
     reg_num_method(vm, vm->type_int, "as_integer_ratio", 16, num_m_as_integer_ratio);

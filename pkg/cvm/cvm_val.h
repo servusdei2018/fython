@@ -1016,6 +1016,8 @@ struct CvmType {
     CvmRichCmpFn   tp_richcompare;
     CvmHashFn      tp_hash;
     CvmReprFn      tp_repr;
+    /* CPython stores __qualname__ in a type slot, not in tp_dict. */
+    CvmValue       qualname;
 };
 
 struct CvmInstance {
@@ -1654,6 +1656,7 @@ CvmValue     cvm_int_abs(CvmVM *vm, CvmValue a);
 
 /* String Methods & Formatting API (cvm_str.c) */
 bool         cvm_str_view(CvmValue v, char tmp[8], const char **out_ptr, uint32_t *out_len);
+bool         cvm_instance_is_iobase(CvmVM *vm, CvmValue v);
 int          cvm_str_cmp(CvmValue a, CvmValue b);
 CvmValue     cvm_str_repeat(CvmVM *vm, CvmValue s, int64_t n);
 CvmValue     cvm_str_slice(CvmVM *vm, CvmValue s, CvmValue start, CvmValue stop, CvmValue step);
@@ -1927,6 +1930,7 @@ CvmTraceback *cvm_traceback_new(CvmVM *vm, CvmValue tb_next, uint32_t lineno,
 uint32_t      cvm_code_ip_to_lineno(const CvmCodeObject *co, uint32_t pc);
 CvmType      *cvm_exc_type_by_name(CvmVM *vm, const char *name);
 CvmType      *cvm_exc_type_lookup(CvmVM *vm, const char *name);
+bool          cvm_exc_is_oserror(CvmVM *vm);
 void          cvm_raise_exc(CvmVM *vm, CvmValue exc_obj);
 void          cvm_raise_stop_iteration(CvmVM *vm, CvmValue stop_val);
 bool          cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target);

@@ -284,6 +284,7 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         if (t->bases != NULL)     visit(cvm_from_obj(t->bases), ctx);
         if (t->mro != NULL)       visit(cvm_from_obj(t->mro), ctx);
         if (t->dict != NULL)      visit(cvm_from_obj(t->dict), ctx);
+        if (t->qualname != CVM_UNBOUND) visit(t->qualname, ctx);
         break;
     }
     case CVM_OBJ_INSTANCE: {
@@ -586,11 +587,13 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmTuple *mro   = t->mro;       t->mro = NULL;
         CvmType  *meta  = t->metaclass; t->metaclass = NULL;
         CvmDict  *dict  = t->dict;      t->dict = NULL;
+        CvmValue  qual  = t->qualname;  t->qualname = CVM_NONE;
         if (bases != NULL) cvm_decref(vm, cvm_from_obj(bases));
         if (base != NULL)  cvm_decref(vm, cvm_from_obj(base));
         if (mro != NULL)   cvm_decref(vm, cvm_from_obj(mro));
         if (meta != NULL)  cvm_decref(vm, cvm_from_obj(meta));
         if (dict != NULL)  cvm_decref(vm, cvm_from_obj(dict));
+        if (qual != CVM_NONE) cvm_decref(vm, qual);
         break;
     }
     case CVM_OBJ_INSTANCE: {

@@ -446,16 +446,52 @@ func bufferedClearPeek(self val.Value) {
 	self.AsInstance().SetAttr(bufferedPeekKey(), val.NewBytesVal(nil))
 }
 
+// ioLookupRaw resolves a raw-stream method on either a native Go-host
+// instance (unbound method in type dict; needsSelf=true) or a bridge mirror
+// (TpGetAttr delegates to the CVM source and returns a bound callable).
+func ioLookupRaw(ctx *val.ExecContext, obj, name val.Value) (val.Value, bool) {
+	if fn, _, ok := obj.Type().LookupMRO(name); ok {
+		return fn, true
+	}
+	if obj.HeaderPtr() != nil {
+		fn := val.GetAttrCtx(ctx, obj, name)
+		if ctx != nil && ctx.HasException() {
+			ctx.ClearException()
+			return val.Value{}, false
+		}
+		if fn.HeaderPtr() != nil && !fn.IsNone() {
+			return fn, false
+		}
+	}
+	return val.Value{}, false
+}
+
+func ioInvokeRaw(ctx *val.ExecContext, obj, fn val.Value, needsSelf bool, args ...val.Value) val.Value {
+	if needsSelf {
+		args = append([]val.Value{obj}, args...)
+	}
+	switch len(args) {
+	case 0:
+		return ctx.Invoke0(fn)
+	case 1:
+		return ctx.Invoke1(fn, args[0])
+	case 2:
+		return ctx.Invoke2(fn, args[0], args[1])
+	default:
+		return ctx.Call(fn, args, nil)
+	}
+}
+
 // bufferedReadFromRaw reads up to size bytes from raw (size<0 means all).
 // It prefers readinto when available to match CPython fast paths.
 func bufferedReadFromRaw(ctx *val.ExecContext, rawVal val.Value, size int) val.Value {
-	if readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto); hasReadinto {
+	if readintoFn, needsSelf := ioLookupRaw(ctx, rawVal, nameReadinto); readintoFn.HeaderPtr() != nil {
 		if size >= 0 {
 			if size == 0 {
 				return val.NewBytesVal(nil)
 			}
 			buf := val.NewByteArrayVal(make([]byte, size))
-			nVal := ctx.Invoke2(readintoFn, rawVal, buf)
+			nVal := ioInvokeRaw(ctx, rawVal, readintoFn, needsSelf, buf)
 			if ctx.HasException() {
 				return val.NoneVal()
 			}
@@ -471,7 +507,7 @@ func bufferedReadFromRaw(ctx *val.ExecContext, rawVal val.Value, size int) val.V
 		var out []byte
 		for {
 			chunk := val.NewByteArrayVal(make([]byte, 8192))
-			nVal := ctx.Invoke2(readintoFn, rawVal, chunk)
+			nVal := ioInvokeRaw(ctx, rawVal, readintoFn, needsSelf, chunk)
 			if ctx.HasException() {
 				return val.NoneVal()
 			}
@@ -486,15 +522,15 @@ func bufferedReadFromRaw(ctx *val.ExecContext, rawVal val.Value, size int) val.V
 		}
 		return val.NewBytesVal(out)
 	}
-	if readFn, _, hasRead := rawVal.Type().LookupMRO(nameRead); hasRead {
+	if readFn, needsSelf := ioLookupRaw(ctx, rawVal, nameRead); readFn.HeaderPtr() != nil {
 		if size >= 0 {
-			res := ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(size)))
+			res := ioInvokeRaw(ctx, rawVal, readFn, needsSelf, val.Int64Val(int64(size)))
 			if res.IsBytes() {
 				return res
 			}
 			return res
 		}
-		return ctx.Invoke1(readFn, rawVal)
+		return ioInvokeRaw(ctx, rawVal, readFn, needsSelf)
 	}
 	ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no read or readinto"))
 	return val.NoneVal()
@@ -2994,8 +3030,8 @@ func (e *Engine) createIOModule() val.Value {
 	}))
 
 	invokeIOSeek := func(ctx *val.ExecContext, rawVal val.Value, args []val.Value) val.Value {
-		seekFn, _, ok := rawVal.Type().LookupMRO(nameSeek)
-		if !ok {
+		seekFn, needsSelf := ioLookupRaw(ctx, rawVal, nameSeek)
+		if seekFn.HeaderPtr() == nil {
 			ctx.Raise(val.NewException(ioUnsupportedOperationType, "seek"))
 			return val.NoneVal()
 		}
@@ -3003,38 +3039,30 @@ func (e *Engine) createIOModule() val.Value {
 		if len(args) > 1 {
 			callArgs = args[1:]
 		}
-		if descrGet := seekFn.Type().Slots.TpDescrGet; descrGet != nil {
-			bound := descrGet(ctx, seekFn, rawVal, rawVal.Type())
-			switch len(callArgs) {
-			case 0:
-				return ctx.Invoke0(bound)
-			case 1:
-				return ctx.Invoke1(bound, callArgs[0])
-			default:
-				return ctx.Invoke2(bound, callArgs[0], callArgs[1])
+		if needsSelf {
+			if descrGet := seekFn.Type().Slots.TpDescrGet; descrGet != nil {
+				bound := descrGet(ctx, seekFn, rawVal, rawVal.Type())
+				return ioInvokeRaw(ctx, rawVal, bound, false, callArgs...)
 			}
+			return ioInvokeRaw(ctx, rawVal, seekFn, true, callArgs...)
 		}
-		switch len(callArgs) {
-		case 0:
-			return ctx.Invoke1(seekFn, rawVal)
-		case 1:
-			return ctx.Invoke2(seekFn, rawVal, callArgs[0])
-		default:
-			return ctx.Invoke3(seekFn, rawVal, callArgs[0], callArgs[1])
-		}
+		return ioInvokeRaw(ctx, rawVal, seekFn, false, callArgs...)
 	}
 
 	invokeIOTell := func(ctx *val.ExecContext, rawVal val.Value) val.Value {
-		tellFn, _, ok := rawVal.Type().LookupMRO(nameTell)
-		if !ok {
+		tellFn, needsSelf := ioLookupRaw(ctx, rawVal, nameTell)
+		if tellFn.HeaderPtr() == nil {
 			ctx.Raise(val.NewException(ioUnsupportedOperationType, "tell"))
 			return val.NoneVal()
 		}
-		if descrGet := tellFn.Type().Slots.TpDescrGet; descrGet != nil {
-			bound := descrGet(ctx, tellFn, rawVal, rawVal.Type())
-			return ctx.Invoke0(bound)
+		if needsSelf {
+			if descrGet := tellFn.Type().Slots.TpDescrGet; descrGet != nil {
+				bound := descrGet(ctx, tellFn, rawVal, rawVal.Type())
+				return ioInvokeRaw(ctx, rawVal, bound, false)
+			}
+			return ioInvokeRaw(ctx, rawVal, tellFn, true)
 		}
-		return ctx.Invoke1(tellFn, rawVal)
+		return ioInvokeRaw(ctx, rawVal, tellFn, false)
 	}
 
 	rawIOBaseType := val.MustNewType("RawIOBase", []*val.PyType{ioBaseType}, nil)
@@ -3177,7 +3205,7 @@ func (e *Engine) createIOModule() val.Value {
 		line = append(line, peeked...)
 		bufferedClearPeek(self)
 		// Prefer raw.readline when available (handles BytesIO efficiently).
-		if readlineFn, _, hasReadline := rawVal.Type().LookupMRO(nameReadline); hasReadline {
+		if readlineFn, needsSelf := ioLookupRaw(ctx, rawVal, nameReadline); readlineFn.HeaderPtr() != nil {
 			// Drain remaining limit via raw.readline in chunks.
 			for {
 				want := -1
@@ -3189,9 +3217,9 @@ func (e *Engine) createIOModule() val.Value {
 				}
 				var res val.Value
 				if want >= 0 {
-					res = ctx.Invoke2(readlineFn, rawVal, val.Int64Val(int64(want)))
+					res = ioInvokeRaw(ctx, rawVal, readlineFn, needsSelf, val.Int64Val(int64(want)))
 				} else {
-					res = ctx.Invoke1(readlineFn, rawVal)
+					res = ioInvokeRaw(ctx, rawVal, readlineFn, needsSelf)
 				}
 				if ctx.HasException() {
 					return val.NoneVal()
@@ -3214,15 +3242,17 @@ func (e *Engine) createIOModule() val.Value {
 			return val.NewBytesVal(line)
 		}
 		// Fallback: readinto(1) or read(1) loop.
-		readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto)
-		readFn, _, hasRead := rawVal.Type().LookupMRO(val.InternString("read"))
+		readintoFn, readintoSelf := ioLookupRaw(ctx, rawVal, nameReadinto)
+		readFn, readSelf := ioLookupRaw(ctx, rawVal, val.InternString("read"))
+		hasReadinto := readintoFn.HeaderPtr() != nil
+		hasRead := readFn.HeaderPtr() != nil
 		for limit < 0 || len(line) < limit {
 			var b byte
 			var ok bool
 			switch {
 			case hasReadinto:
 				one := val.NewByteArrayVal(make([]byte, 1))
-				nVal := ctx.Invoke2(readintoFn, rawVal, one)
+				nVal := ioInvokeRaw(ctx, rawVal, readintoFn, readintoSelf, one)
 				if ctx.HasException() {
 					return val.NoneVal()
 				}
@@ -3233,7 +3263,7 @@ func (e *Engine) createIOModule() val.Value {
 				b = one.AsByteArray().Data[0]
 				ok = true
 			case hasRead:
-				res := ctx.Invoke2(readFn, rawVal, val.Int64Val(1))
+				res := ioInvokeRaw(ctx, rawVal, readFn, readSelf, val.Int64Val(1))
 				if ctx.HasException() {
 					return val.NoneVal()
 				}
@@ -3276,10 +3306,10 @@ func (e *Engine) createIOModule() val.Value {
 		n := copy(dst, peeked)
 		if n < len(dst) {
 			// Read remainder directly into dst[n:].
-			if readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto); hasReadinto {
+			if readintoFn, needsSelf := ioLookupRaw(ctx, rawVal, nameReadinto); readintoFn.HeaderPtr() != nil {
 				// Invoke raw readinto on a temporary then copy (avoid aliasing).
 				tmp := val.NewByteArrayVal(make([]byte, len(dst)-n))
-				nVal := ctx.Invoke2(readintoFn, rawVal, tmp)
+				nVal := ioInvokeRaw(ctx, rawVal, readintoFn, needsSelf, tmp)
 				if ctx.HasException() {
 					// Preserve peeked consumption.
 					bufferedSetPeek(self, peeked[n:])
@@ -3293,8 +3323,8 @@ func (e *Engine) createIOModule() val.Value {
 					}
 				}
 				n += max(m, 0)
-			} else if readFn, _, hasRead := rawVal.Type().LookupMRO(val.InternString("read")); hasRead {
-				res := ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(len(dst)-n)))
+			} else if readFn, needsSelf := ioLookupRaw(ctx, rawVal, val.InternString("read")); readFn.HeaderPtr() != nil {
+				res := ioInvokeRaw(ctx, rawVal, readFn, needsSelf, val.Int64Val(int64(len(dst)-n)))
 				if ctx.HasException() {
 					bufferedSetPeek(self, peeked[n:])
 					return val.NoneVal()
@@ -3340,7 +3370,7 @@ func (e *Engine) createIOModule() val.Value {
 			return val.NewBytesVal(out)
 		}
 		// Single underlying call.
-		if readintoFn, _, hasReadinto := rawVal.Type().LookupMRO(nameReadinto); hasReadinto {
+		if readintoFn, needsSelf := ioLookupRaw(ctx, rawVal, nameReadinto); readintoFn.HeaderPtr() != nil {
 			want := size
 			if want < 0 {
 				want = 8192
@@ -3349,7 +3379,7 @@ func (e *Engine) createIOModule() val.Value {
 				return val.NewBytesVal(nil)
 			}
 			buf := val.NewByteArrayVal(make([]byte, want))
-			nVal := ctx.Invoke2(readintoFn, rawVal, buf)
+			nVal := ioInvokeRaw(ctx, rawVal, readintoFn, needsSelf, buf)
 			if ctx.HasException() {
 				return val.NoneVal()
 			}
@@ -3362,11 +3392,11 @@ func (e *Engine) createIOModule() val.Value {
 			}
 			return val.NewBytesVal(buf.AsByteArray().Data[:n])
 		}
-		if readFn, _, hasRead := rawVal.Type().LookupMRO(val.InternString("read")); hasRead {
+		if readFn, needsSelf := ioLookupRaw(ctx, rawVal, val.InternString("read")); readFn.HeaderPtr() != nil {
 			if size >= 0 {
-				return ctx.Invoke2(readFn, rawVal, val.Int64Val(int64(size)))
+				return ioInvokeRaw(ctx, rawVal, readFn, needsSelf, val.Int64Val(int64(size)))
 			}
-			return ctx.Invoke1(readFn, rawVal)
+			return ioInvokeRaw(ctx, rawVal, readFn, needsSelf)
 		}
 		ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no read or readinto"))
 		return val.NoneVal()
@@ -3472,8 +3502,8 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedReaderType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok {
-				if fn, _, has := rawVal.Type().LookupMRO(nameFlush); has {
-					return ctx.Invoke1(fn, rawVal)
+				if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameFlush); fn.HeaderPtr() != nil {
+					return ioInvokeRaw(ctx, rawVal, fn, needsSelf)
 				}
 			}
 		}
@@ -3482,8 +3512,8 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedReaderType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok {
-				if fn, _, has := rawVal.Type().LookupMRO(nameClose); has {
-					return ctx.Invoke1(fn, rawVal)
+				if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameClose); fn.HeaderPtr() != nil {
+					return ioInvokeRaw(ctx, rawVal, fn, needsSelf)
 				}
 			}
 		}
@@ -3492,8 +3522,8 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedReaderType.Dict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok {
-				if fn, _, has := rawVal.Type().LookupMRO(nameFileno); has {
-					return ctx.Invoke1(fn, rawVal)
+				if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameFileno); fn.HeaderPtr() != nil {
+					return ioInvokeRaw(ctx, rawVal, fn, needsSelf)
 				}
 			}
 		}
@@ -3565,8 +3595,8 @@ func (e *Engine) createIOModule() val.Value {
 			return val.NoneVal()
 		}
 		rawVal, _ := args[0].AsInstance().GetAttr(nameRaw)
-		if fn, _, ok := rawVal.Type().LookupMRO(nameWrite); ok {
-			return ctx.Invoke2(fn, rawVal, args[1])
+		if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameWrite); fn.HeaderPtr() != nil {
+			return ioInvokeRaw(ctx, rawVal, fn, needsSelf, args[1])
 		}
 		ctx.Raise(val.NewException(val.AttributeErrorType, "raw object has no write"))
 		return val.NoneVal()
@@ -3574,8 +3604,8 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedWriterType.Dict.Set(val.InternString("flush"), val.NewBuiltinFuncVal("flush", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok {
-				if fn, _, has := rawVal.Type().LookupMRO(nameFlush); has {
-					return ctx.Invoke1(fn, rawVal)
+				if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameFlush); fn.HeaderPtr() != nil {
+					return ioInvokeRaw(ctx, rawVal, fn, needsSelf)
 				}
 			}
 		}
@@ -3584,8 +3614,8 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedWriterType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok {
-				if fn, _, has := rawVal.Type().LookupMRO(nameClose); has {
-					return ctx.Invoke1(fn, rawVal)
+				if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameClose); fn.HeaderPtr() != nil {
+					return ioInvokeRaw(ctx, rawVal, fn, needsSelf)
 				}
 			}
 		}
@@ -3594,8 +3624,8 @@ func (e *Engine) createIOModule() val.Value {
 	bufferedWriterType.Dict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if rawVal, ok := args[0].AsInstance().GetAttr(nameRaw); ok {
-				if fn, _, has := rawVal.Type().LookupMRO(nameFileno); has {
-					return ctx.Invoke1(fn, rawVal)
+				if fn, needsSelf := ioLookupRaw(ctx, rawVal, nameFileno); fn.HeaderPtr() != nil {
+					return ioInvokeRaw(ctx, rawVal, fn, needsSelf)
 				}
 			}
 		}

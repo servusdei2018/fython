@@ -1491,11 +1491,23 @@ static CvmValue iobase_m_seek(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
 }
 
 static CvmValue iobase_m_tell(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)args;
-    (void)argc;
     (void)kw;
-    cvm_set_exception(vm, "UnsupportedOperation", "tell");
-    return CVM_UNBOUND;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "descriptor 'tell' of 'IOBase' object needs an argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue k = cvm_string_new(vm, "seek", 4);
+    CvmValue fn = cvm_getattr(vm, args[0], k);
+    cvm_decref(vm, k);
+    if (fn == CVM_UNBOUND) {
+        cvm_clear_exception(vm);
+        cvm_set_exception(vm, "UnsupportedOperation", "tell");
+        return CVM_UNBOUND;
+    }
+    CvmValue sargs[2] = { cvm_from_smi(0), cvm_from_smi(1) };
+    CvmValue r = cvm_call_value(vm, fn, sargs, 2, NULL);
+    cvm_decref(vm, fn);
+    return r;
 }
 
 static CvmValue iobase_m_read(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {

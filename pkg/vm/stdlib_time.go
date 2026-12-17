@@ -1,8 +1,11 @@
 package vm
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +30,225 @@ func currentLocalLocation() *time.Location {
 	return time.Local
 }
 
+// parsePosixTZ parses the common POSIX TZ syntax used by libc tzset:
+//
+//	stdname offset[dstname[offset][,start[/time],end[/time]]]
+//
+// It builds a Go Location from generated TZif transition data so local time,
+// DST offsets and ambiguous-fold behavior match glibc for dateutil/tz tests.
+func parsePosixTZ(spec string) *time.Location {
+	parseName := func(s string, i int) (string, int) {
+		if i < len(s) && s[i] == '<' {
+			j := strings.IndexByte(s[i+1:], '>')
+			if j < 0 {
+				return "", len(s)
+			}
+			return s[i+1 : i+1+j], i + 2 + j
+		}
+		j := i
+		for j < len(s) && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z')) {
+			j++
+		}
+		if j == i {
+			return "", i
+		}
+		return s[i:j], j
+	}
+	parseOffset := func(s string, i int) (int, int, bool) {
+		if i >= len(s) {
+			return 0, i, false
+		}
+		sign := 1
+		switch s[i] {
+		case '+':
+			i++
+		case '-':
+			sign = -1
+			i++
+		}
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return 0, i, false
+		}
+		hh, _ := strconv.Atoi(s[start:i])
+		mm, ss := 0, 0
+		if i < len(s) && s[i] == ':' {
+			i++
+			start = i
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			mm, _ = strconv.Atoi(s[start:i])
+			if i < len(s) && s[i] == ':' {
+				i++
+				start = i
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+				ss, _ = strconv.Atoi(s[start:i])
+			}
+		}
+		return sign * (hh*3600 + mm*60 + ss), i, true
+	}
+	stdName, i := parseName(spec, 0)
+	if stdName == "" {
+		return nil
+	}
+	posixStd, i, ok := parseOffset(spec, i)
+	if !ok {
+		return nil
+	}
+	stdOff := -posixStd // UTC offset seconds
+	dstName := ""
+	dstOff := 0
+	hasDST := false
+	if i < len(spec) && spec[i] != ',' {
+		dstName, i = parseName(spec, i)
+		if dstName != "" {
+			hasDST = true
+			if i < len(spec) && spec[i] != ',' {
+				if v, ni, ok := parseOffset(spec, i); ok {
+					dstOff = -v
+					i = ni
+				} else {
+					dstOff = stdOff + 3600
+				}
+			} else {
+				dstOff = stdOff + 3600
+			}
+		}
+	}
+	if !hasDST {
+		return time.FixedZone(stdName, stdOff)
+	}
+	type rule struct {
+		month, week, weekday, sec int
+	}
+	parseRule := func(r string) (rule, bool) {
+		out := rule{sec: 2 * 3600}
+		if len(r) < 3 || (r[0] != 'M' && r[0] != 'm') {
+			return out, false
+		}
+		parts := strings.SplitN(r[1:], "/", 2)
+		nums := strings.Split(parts[0], ".")
+		if len(nums) != 3 {
+			return out, false
+		}
+		m, err1 := strconv.Atoi(nums[0])
+		w, err2 := strconv.Atoi(nums[1])
+		d, err3 := strconv.Atoi(nums[2])
+		if err1 != nil || err2 != nil || err3 != nil || m < 1 || m > 12 || w < 1 || w > 5 || d < 0 || d > 6 {
+			return out, false
+		}
+		out.month, out.week, out.weekday = m, w, d
+		if len(parts) == 2 && parts[1] != "" {
+			neg := false
+			t := parts[1]
+			if strings.HasPrefix(t, "-") {
+				neg = true
+				t = t[1:]
+			} else if strings.HasPrefix(t, "+") {
+				t = t[1:]
+			}
+			tp := strings.Split(t, ":")
+			hh, _ := strconv.Atoi(tp[0])
+			mm, ss := 0, 0
+			if len(tp) > 1 {
+				mm, _ = strconv.Atoi(tp[1])
+			}
+			if len(tp) > 2 {
+				ss, _ = strconv.Atoi(tp[2])
+			}
+			out.sec = hh*3600 + mm*60 + ss
+			if neg {
+				out.sec = -out.sec
+			}
+		}
+		return out, true
+	}
+	startRule := rule{month: 3, week: 2, weekday: 0, sec: 2 * 3600}
+	endRule := rule{month: 11, week: 1, weekday: 0, sec: 2 * 3600}
+	if i < len(spec) && spec[i] == ',' {
+		rest := spec[i+1:]
+		parts := strings.SplitN(rest, ",", 2)
+		if len(parts) != 2 {
+			return nil
+		}
+		var ok1, ok2 bool
+		startRule, ok1 = parseRule(parts[0])
+		endRule, ok2 = parseRule(parts[1])
+		if !ok1 || !ok2 {
+			return nil
+		}
+	}
+	ruleDate := func(year int, r rule) int64 {
+		first := time.Date(year, time.Month(r.month), 1, 0, 0, 0, 0, time.UTC)
+		wd := int(first.Weekday()) // Sunday=0
+		day := 1 + (r.weekday-wd+7)%7 + (r.week-1)*7
+		daysInMonth := time.Date(year, time.Month(r.month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		if day > daysInMonth {
+			day -= 7
+		}
+		return time.Date(year, time.Month(r.month), day, 0, 0, 0, 0, time.UTC).Unix() + int64(r.sec)
+	}
+	type trans struct {
+		t   int32
+		typ uint8
+	}
+	var transList []trans
+	for year := 1960; year <= 2037; year++ {
+		start := ruleDate(year, startRule) - int64(stdOff)
+		end := ruleDate(year, endRule) - int64(dstOff)
+		transList = append(transList, trans{int32(start), 1}, trans{int32(end), 0})
+	}
+	sort.Slice(transList, func(a, b int) bool { return transList[a].t < transList[b].t })
+	// Build TZif v1.
+	abbr := stdName + "\x00" + dstName + "\x00"
+	ttisgmt := []byte{0, 0}
+	ttisstd := []byte{0, 0}
+	var buf []byte
+	buf = append(buf, []byte("TZif\x00")...)
+	buf = append(buf, make([]byte, 15)...)
+	writeU32 := func(v uint32) {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], v)
+		buf = append(buf, b[:]...)
+	}
+	writeU32(2) // ttisgmtcnt
+	writeU32(2) // ttisstdcnt
+	writeU32(0) // leapcnt
+	writeU32(uint32(len(transList)))
+	writeU32(2) // typecnt
+	writeU32(uint32(len(abbr)))
+	for _, tr := range transList {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(tr.t))
+		buf = append(buf, b[:]...)
+	}
+	for _, tr := range transList {
+		buf = append(buf, tr.typ)
+	}
+	addType := func(off int32, isdst byte, abbrind byte) {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(off))
+		buf = append(buf, b[:]...)
+		buf = append(buf, isdst, abbrind)
+	}
+	addType(int32(stdOff), 0, 0)
+	addType(int32(dstOff), 1, byte(len(stdName)+1))
+	buf = append(buf, []byte(abbr)...)
+	buf = append(buf, ttisstd...)
+	buf = append(buf, ttisgmt...)
+	loc, err := time.LoadLocationFromTZData("posix:"+spec, buf)
+	if err != nil {
+		return time.FixedZone(stdName, stdOff)
+	}
+	return loc
+}
+
 // refreshLocalLocation reloads the timezone from $TZ (falling back to
 // time.Local when unset or unrecognized) under localZoneMu.
 func refreshLocalLocation() *time.Location {
@@ -34,11 +256,15 @@ func refreshLocalLocation() *time.Location {
 	if tz, ok := os.LookupEnv("TZ"); ok {
 		tzName := strings.TrimPrefix(tz, ":")
 		switch tzName {
-		case "", "UTC", "GMT", "UTC0", "GMT0":
+		case "", "UTC", "UTC0":
 			loc = time.UTC
+		case "GMT", "GMT0":
+			loc = time.FixedZone("GMT", 0)
 		default:
 			if loaded, err := time.LoadLocation(tzName); err == nil {
 				loc = loaded
+			} else if posixLoc := parsePosixTZ(tzName); posixLoc != nil {
+				loc = posixLoc
 			}
 		}
 	}
@@ -498,6 +724,29 @@ func (e *Engine) createTimeModule() val.Value {
 		return val.NewStringVal(formatASCIITime(localTimeFields(t)))
 	}))
 
+	computeTZ := func() (int64, int64, int64, string, string) {
+		loc := refreshLocalLocation()
+		now := time.Now().In(loc)
+		jan := time.Date(now.Year(), time.January, 1, 0, 0, 0, 0, loc)
+		jul := time.Date(now.Year(), time.July, 1, 0, 0, 0, 0, loc)
+		janName, janOff := jan.Zone()
+		julName, julOff := jul.Zone()
+		stdName, stdOff, dstName, dstOff, hasDST := janName, janOff, julName, julOff, int64(0)
+		if janOff != julOff {
+			hasDST = 1
+			if julOff < janOff {
+				stdName, stdOff, dstName, dstOff = julName, julOff, janName, janOff
+			}
+		} else {
+			dstName, dstOff = stdName, stdOff
+		}
+		return int64(-stdOff), int64(-dstOff), hasDST, stdName, dstName
+	}
+	mod.Dict.Set(val.InternString("_tzset_values"), val.NewBuiltinFuncVal("_tzset_values", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		z, az, dl, sn, dn := computeTZ()
+		return val.NewTupleVal(val.Int64Val(z), val.Int64Val(az), val.Int64Val(dl),
+			val.NewTupleVal(val.NewStringVal(sn), val.NewStringVal(dn)))
+	}))
 	// tzset() reloads the timezone from $TZ into Fython's synchronized local
 	// timezone state without mutating Go's global time.Local (safe under -race).
 	mod.Dict.Set(val.InternString("tzset"), val.NewBuiltinFuncVal("tzset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -522,6 +771,28 @@ func (e *Engine) createTimeModule() val.Value {
 		mod.Dict.Set(val.InternString("tzname"), val.NewTupleVal(val.NewStringVal(stdName), val.NewStringVal(dstName)))
 		return val.NoneVal()
 	}))
+
+	{
+		loc := refreshLocalLocation()
+		now := time.Now().In(loc)
+		jan := time.Date(now.Year(), time.January, 1, 0, 0, 0, 0, loc)
+		jul := time.Date(now.Year(), time.July, 1, 0, 0, 0, 0, loc)
+		janName, janOff := jan.Zone()
+		julName, julOff := jul.Zone()
+		stdName, stdOff, dstName, dstOff, hasDST := janName, janOff, julName, julOff, 0
+		if janOff != julOff {
+			hasDST = 1
+			if julOff < janOff {
+				stdName, stdOff, dstName, dstOff = julName, julOff, janName, janOff
+			}
+		} else {
+			dstName, dstOff = stdName, stdOff
+		}
+		mod.Dict.Set(val.InternString("timezone"), val.Int64Val(int64(-stdOff)))
+		mod.Dict.Set(val.InternString("altzone"), val.Int64Val(int64(-dstOff)))
+		mod.Dict.Set(val.InternString("daylight"), val.Int64Val(int64(hasDST)))
+		mod.Dict.Set(val.InternString("tzname"), val.NewTupleVal(val.NewStringVal(stdName), val.NewStringVal(dstName)))
+	}
 
 	initStructTimeType()
 	mod.Dict.Set(val.InternString("struct_time"), val.TypeVal(structTimeType))

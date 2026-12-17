@@ -1355,6 +1355,31 @@ static CvmValue set_m_clear(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     return CVM_NONE;
 }
 
+__attribute__((noinline))
+static CvmValue set_m_reduce(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc < 1 || !cvm_is_obj(args[0]) ||
+        (cvm_as_obj(args[0])->kind != CVM_OBJ_SET && cvm_as_obj(args[0])->kind != CVM_OBJ_FROZENSET)) {
+        cvm_set_exception(vm, "TypeError", "descriptor '__reduce__' of 'set' object needs an argument");
+        return CVM_UNBOUND;
+    }
+    CvmSet *s = (CvmSet *)cvm_as_obj(args[0]);
+    CvmList *items = cvm_list_new(vm, s->count);
+    for (uint32_t i = 0; i < s->cap; i++) {
+        if (s->entries[i].state == 1) cvm_list_append(vm, items, s->entries[i].key);
+    }
+    CvmTuple *rargs = cvm_tuple_new(vm, 1);
+    rargs->items[0] = cvm_from_obj(items);
+    CvmTuple *out = cvm_tuple_new(vm, 3);
+    CvmType *tp = cvm_val_type(vm, args[0]);
+    out->items[0] = cvm_from_obj(tp ? tp : vm->type_set);
+    cvm_incref(out->items[0]);
+    out->items[1] = cvm_from_obj(rargs);
+    out->items[2] = CVM_NONE;
+    cvm_tuple_finalize_gc(vm, out);
+    return cvm_from_obj(out);
+}
+
 static CvmValue set_m_copy(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     CvmSet *s = expect_set_any(vm, args, argc, false);
@@ -2771,6 +2796,7 @@ void cvm_seq_register_methods(CvmVM *vm) {
     reg_type_method(vm, vm->type_set, "pop", set_m_pop);
     reg_type_method(vm, vm->type_set, "clear", set_m_clear);
     reg_type_method(vm, vm->type_set, "copy", set_m_copy);
+    reg_type_method(vm, vm->type_set, "__reduce__", set_m_reduce);
     reg_type_method(vm, vm->type_set, "update", set_m_update);
     reg_type_method(vm, vm->type_set, "union", set_m_union);
     reg_type_method(vm, vm->type_set, "intersection", set_m_intersection);
@@ -2793,6 +2819,7 @@ void cvm_seq_register_methods(CvmVM *vm) {
 
     /* frozenset */
     reg_type_method(vm, vm->type_frozenset, "copy", set_m_copy);
+    reg_type_method(vm, vm->type_frozenset, "__reduce__", set_m_reduce);
     reg_type_method(vm, vm->type_frozenset, "union", set_m_union);
     reg_type_method(vm, vm->type_frozenset, "intersection", set_m_intersection);
     reg_type_method(vm, vm->type_frozenset, "difference", set_m_difference);

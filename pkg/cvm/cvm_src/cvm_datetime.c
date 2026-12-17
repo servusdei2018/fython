@@ -161,6 +161,25 @@ static inline bool dt_is_inst_of(CvmValue v, const CvmType *tp) {
     return cvm_type_is_subclass(((const CvmInstance *)h)->type, tp);
 }
 
+__attribute__((noinline))
+static bool dt_is_tzinfo_compatible(CvmVM *vm, CvmValue tz) {
+    if (tz == CVM_NONE) return true;
+    if (dt_is_inst_of(tz, vm->type_tzinfo)) return true;
+    /* Go-host tzinfo objects (e.g. zoneinfo.ZoneInfo) cross the bridge as
+     * proxies; accept them when they expose the tzinfo protocol. */
+    if (cvm_is_obj(tz) && cvm_as_obj(tz)->kind == CVM_OBJ_GO_PROXY) {
+        CvmValue k = cvm_string_new_ascii(vm, "utcoffset", 9);
+        CvmValue fn = cvm_getattr(vm, tz, k);
+        cvm_decref(vm, k);
+        if (fn != CVM_UNBOUND) {
+            cvm_decref(vm, fn);
+            return true;
+        }
+        if (vm->exc_pending) cvm_clear_exception(vm);
+    }
+    return false;
+}
+
 static bool dt_kw_get(CvmVM *vm, CvmDict *kw, const char *name, CvmValue *out) {
     if (kw == NULL || kw->count == 0) return false;
     CvmValue k = cvm_string_new_ascii(vm, name, (uint32_t)strlen(name));
@@ -918,7 +937,9 @@ static CvmValue dt_date_make(CvmVM *vm, CvmType *tp, int y, int m, int d) {
 
 static inline void dt_date_unpack(CvmValue v, int *y, int *m, int *d) {
     const CvmTuple *t = NULL;
-    if (!dt_base_tuple(v, 3, &t)) { *y = 1; *m = 1; *d = 1; return; }
+    if (!dt_base_tuple(v, 3, &t) && !dt_base_tuple(v, 9, &t)) {
+        *y = 1; *m = 1; *d = 1; return;
+    }
     *y = (int)cvm_as_smi(t->items[0]);
     *m = (int)cvm_as_smi(t->items[1]);
     *d = (int)cvm_as_smi(t->items[2]);
@@ -1157,13 +1178,15 @@ static CvmValue dt_strftime_impl(CvmVM *vm, CvmValue self, const DtFields *f, co
         case 'r': snprintf(num, sizeof(num), "%02d:%02d:%02d %s", hour12, f->mi, f->s, pm ? "PM" : "AM"); dt_appends(&buf, &len, &cap, num); break;
         case 'z': {
             char obuf[32];
-            dt_format_offset(vm, self, f->tz, obuf, sizeof(obuf));
+            CvmValue tz_arg = dt_is_inst_of(self, vm->type_time) ? CVM_NONE : self;
+            dt_format_offset(vm, tz_arg, f->tz, obuf, sizeof(obuf));
             dt_appends(&buf, &len, &cap, obuf);
             break;
         }
         case 'Z': {
             char zbuf[64];
-            dt_format_tzname(vm, self, f->tz, zbuf, sizeof(zbuf));
+            CvmValue tz_arg = dt_is_inst_of(self, vm->type_time) ? CVM_NONE : self;
+            dt_format_tzname(vm, tz_arg, f->tz, zbuf, sizeof(zbuf));
             dt_appends(&buf, &len, &cap, zbuf);
             break;
         }
@@ -1265,6 +1288,26 @@ static CvmValue dt_date_isoweekday(CvmVM *vm, const CvmValue *args, uint32_t arg
     int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
     return cvm_from_smi(((dt_ymd_to_ord(y, m, d) + 6) % 7) + 1);
 }
+__attribute__((noinline))
+static CvmValue dt_date_isocalendar(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
+    int64_t ord = dt_ymd_to_ord(y, m, d);
+    int wday = (int)((ord + 6) % 7); /* Monday=0 */
+    int64_t thu = ord - wday + 3;
+    int iy, im, id;
+    dt_ord_to_ymd(thu, &iy, &im, &id);
+    (void)im; (void)id;
+    int64_t jan1 = dt_ymd_to_ord(iy, 1, 1);
+    int week = (int)((thu - jan1) / 7 + 1);
+    CvmTuple *t = cvm_tuple_new(vm, 3);
+    t->items[0] = cvm_from_smi(iy);
+    t->items[1] = cvm_from_smi(week);
+    t->items[2] = cvm_from_smi(wday + 1);
+    cvm_tuple_finalize_gc(vm, t);
+    return cvm_from_obj(t);
+}
+
 static CvmValue dt_date_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw; (void)argc;
     int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
@@ -1279,6 +1322,67 @@ static CvmValue dt_date_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     snprintf(buf, sizeof(buf), "datetime.date(%d, %d, %d)", y, m, d);
     return cvm_string_new_ascii(vm, buf, (uint32_t)strlen(buf));
 }
+__attribute__((noinline))
+static CvmValue dt_make_struct_time(CvmVM *vm, int y, int mo, int d, int h, int mi, int sec,
+                                    int wday, int yday, int isdst) {
+    CvmTuple *t = cvm_tuple_new(vm, 9);
+    t->items[0] = cvm_from_smi(y);
+    t->items[1] = cvm_from_smi(mo);
+    t->items[2] = cvm_from_smi(d);
+    t->items[3] = cvm_from_smi(h);
+    t->items[4] = cvm_from_smi(mi);
+    t->items[5] = cvm_from_smi(sec);
+    t->items[6] = cvm_from_smi(wday);
+    t->items[7] = cvm_from_smi(yday);
+    t->items[8] = cvm_from_smi(isdst);
+    cvm_tuple_finalize_gc(vm, t);
+    CvmValue tupv = cvm_from_obj(t);
+    CvmValue nm = cvm_string_new_ascii(vm, "time", 4);
+    CvmValue tmod = cvm_import_name_ex(vm, nm, 0, true, NULL);
+    cvm_decref(vm, nm);
+    if (tmod != CVM_UNBOUND) {
+        CvmValue k = cvm_string_new_ascii(vm, "struct_time", 11);
+        CvmValue st = cvm_getattr(vm, tmod, k);
+        cvm_decref(vm, k);
+        cvm_decref(vm, tmod);
+        if (st != CVM_UNBOUND) {
+            CvmValue res = cvm_call_value(vm, st, &tupv, 1, NULL);
+            cvm_decref(vm, st);
+            if (res != CVM_UNBOUND) {
+                cvm_decref(vm, tupv);
+                return res;
+            }
+            if (vm->exc_pending) cvm_clear_exception(vm);
+        } else if (vm->exc_pending) {
+            cvm_clear_exception(vm);
+        }
+    } else if (vm->exc_pending) {
+        cvm_clear_exception(vm);
+    }
+    return tupv;
+}
+
+__attribute__((noinline))
+static CvmValue dt_date_timetuple(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
+    int64_t ord = dt_ymd_to_ord(y, m, d);
+    int wday = (int)((ord + 6) % 7);
+    int yday = (int)(ord - dt_ymd_to_ord(y, 1, 1) + 1);
+    return dt_make_struct_time(vm, y, m, d, 0, 0, 0, wday, yday, -1);
+}
+__attribute__((noinline))
+static CvmValue dt_date_ctime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
+    static const char *const wd[7] = {"Mon","Tue","Wed","Thu","Fri","Sat","Sun"};
+    static const char *const mn[13] = {"","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    int wday = (int)((dt_ymd_to_ord(y, m, d) + 6) % 7);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s %s %2d 00:00:00 %04d", wd[wday], mn[m], d, y);
+    return cvm_string_new_ascii(vm, buf, (uint32_t)strlen(buf));
+}
+
 static CvmValue dt_date_fromordinal(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 2) { cvm_set_exception(vm, "TypeError", "fromordinal() takes exactly 1 argument"); return CVM_UNBOUND; }
@@ -1410,7 +1514,7 @@ static CvmValue dt_date_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 
 static CvmValue dt_time_make(CvmVM *vm, CvmType *tp, int h, int mi, int s, int us, CvmValue tz, int fold) {
     if (!dt_check_time(vm, h, mi, s, us, fold)) return CVM_UNBOUND;
-    if (tz != CVM_NONE && !dt_is_inst_of(tz, vm->type_tzinfo)) {
+    if (tz != CVM_NONE && !dt_is_tzinfo_compatible(vm, tz)) {
         cvm_set_exception(vm, "TypeError", "tzinfo argument must be None or of a tzinfo subclass");
         return CVM_UNBOUND;
     }
@@ -1495,6 +1599,81 @@ static CvmValue dt_time_fold(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &f); return cvm_from_smi(f);
 }
 
+__attribute__((noinline))
+static CvmValue dt_time_utcoffset(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int h, mi, s, us, f; CvmValue tz;
+    dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &f);
+    if (tz == CVM_NONE) return CVM_NONE;
+    if (dt_is_inst_of(tz, vm->type_timezone)) {
+        const CvmTuple *t = (const CvmTuple *)cvm_as_obj(((const CvmInstance *)cvm_as_obj(tz))->base_val);
+        cvm_incref(t->items[0]);
+        return t->items[0];
+    }
+    CvmValue k = cvm_string_new_ascii(vm, "utcoffset", 9);
+    CvmValue fn = cvm_getattr(vm, tz, k);
+    cvm_decref(vm, k);
+    if (fn == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue r = cvm_call_value(vm, fn, &(CvmValue){CVM_NONE}, 1, NULL);
+    cvm_decref(vm, fn);
+    return r;
+}
+__attribute__((noinline))
+static CvmValue dt_time_dst(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int h, mi, s, us, f; CvmValue tz;
+    dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &f);
+    if (tz == CVM_NONE) return CVM_NONE;
+    if (dt_is_inst_of(tz, vm->type_timezone)) return CVM_NONE;
+    CvmValue k = cvm_string_new_ascii(vm, "dst", 3);
+    CvmValue fn = cvm_getattr(vm, tz, k);
+    cvm_decref(vm, k);
+    if (fn == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue r = cvm_call_value(vm, fn, &(CvmValue){CVM_NONE}, 1, NULL);
+    cvm_decref(vm, fn);
+    return r;
+}
+__attribute__((noinline))
+static CvmValue dt_time_tzname(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int h, mi, s, us, f; CvmValue tz;
+    dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &f);
+    if (tz == CVM_NONE) return CVM_NONE;
+    if (dt_is_inst_of(tz, vm->type_timezone)) {
+        const CvmTuple *t = (const CvmTuple *)cvm_as_obj(((const CvmInstance *)cvm_as_obj(tz))->base_val);
+        if (t->items[1] != CVM_NONE) { cvm_incref(t->items[1]); return t->items[1]; }
+        return dt_tz_format_offset(vm, dt_td_total_us(t->items[0]), true);
+    }
+    CvmValue k = cvm_string_new_ascii(vm, "tzname", 6);
+    CvmValue fn = cvm_getattr(vm, tz, k);
+    cvm_decref(vm, k);
+    if (fn == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue r = cvm_call_value(vm, fn, &(CvmValue){CVM_NONE}, 1, NULL);
+    cvm_decref(vm, fn);
+    return r;
+}
+__attribute__((noinline))
+static CvmValue dt_time_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    int h, mi, s, us, f; CvmValue tz;
+    dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &f);
+    if (argc >= 2 && !dt_val_to_int(vm, args[1], &h, "hour")) return CVM_UNBOUND;
+    if (argc >= 3 && !dt_val_to_int(vm, args[2], &mi, "minute")) return CVM_UNBOUND;
+    if (argc >= 4 && !dt_val_to_int(vm, args[3], &s, "second")) return CVM_UNBOUND;
+    if (argc >= 5 && !dt_val_to_int(vm, args[4], &us, "microsecond")) return CVM_UNBOUND;
+    if (argc >= 6) tz = args[5];
+    if (kw != NULL && kw->count > 0) {
+        CvmValue kv = CVM_UNBOUND;
+        if (dt_kw_get(vm, kw, "hour", &kv) && !dt_val_to_int(vm, kv, &h, "hour")) return CVM_UNBOUND;
+        if (dt_kw_get(vm, kw, "minute", &kv) && !dt_val_to_int(vm, kv, &mi, "minute")) return CVM_UNBOUND;
+        if (dt_kw_get(vm, kw, "second", &kv) && !dt_val_to_int(vm, kv, &s, "second")) return CVM_UNBOUND;
+        if (dt_kw_get(vm, kw, "microsecond", &kv) && !dt_val_to_int(vm, kv, &us, "microsecond")) return CVM_UNBOUND;
+        if (dt_kw_get(vm, kw, "tzinfo", &kv)) tz = kv;
+        if (dt_kw_get(vm, kw, "fold", &kv) && !dt_val_to_int(vm, kv, &f, "fold")) return CVM_UNBOUND;
+    }
+    CvmType *tp = ((CvmInstance *)cvm_as_obj(args[0]))->type;
+    return dt_time_make(vm, tp, h, mi, s, us, tz, f);
+}
+
 static CvmValue dt_time_fromisoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 2) { cvm_set_exception(vm, "TypeError", "fromisoformat() takes exactly 1 argument"); return CVM_UNBOUND; }
@@ -1545,11 +1724,15 @@ static CvmValue dt_time_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     if (s != 0 || us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", s);
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", us);
     if (tz != CVM_NONE) {
-        CvmValue tr = dt_tz_repr(vm, &tz, 1, NULL);
-        char tt[8]; const char *tp = NULL; uint32_t tl = 0;
-        cvm_str_view(tr, tt, &tp, &tl);
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", tzinfo=%.*s", (int)tl, tp);
-        cvm_decref(vm, tr);
+        CvmValue tr = dt_is_inst_of(tz, vm->type_timezone)
+            ? dt_tz_repr(vm, &tz, 1, NULL)
+            : cvm_val_to_repr(vm, tz);
+        if (tr != CVM_UNBOUND) {
+            char tt[8]; const char *tp = NULL; uint32_t tl = 0;
+            cvm_str_view(tr, tt, &tp, &tl);
+            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", tzinfo=%.*s", (int)tl, tp);
+            cvm_decref(vm, tr);
+        }
     }
     if (f != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", fold=%d", f);
     snprintf(buf + pos, sizeof(buf) - (size_t)pos, ")");
@@ -1633,7 +1816,7 @@ static CvmValue dt_datetime_make(CvmVM *vm, CvmType *tp, int y, int m, int d,
                                  int h, int mi, int s, int us, CvmValue tz, int fold) {
     if (!dt_check_date(vm, y, m, d)) return CVM_UNBOUND;
     if (!dt_check_time(vm, h, mi, s, us, fold)) return CVM_UNBOUND;
-    if (tz != CVM_NONE && !dt_is_inst_of(tz, vm->type_tzinfo)) {
+    if (tz != CVM_NONE && !dt_is_tzinfo_compatible(vm, tz)) {
         cvm_set_exception(vm, "TypeError", "tzinfo argument must be None or of a tzinfo subclass");
         return CVM_UNBOUND;
     }
@@ -1745,6 +1928,57 @@ static CvmValue dt_dt_fold(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f); return cvm_from_smi(f);
 }
 
+__attribute__((noinline))
+static CvmValue dt_dt_fromordinal(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) { cvm_set_exception(vm, "TypeError", "fromordinal() takes exactly 1 argument"); return CVM_UNBOUND; }
+    int64_t ordn = 0;
+    if (!cvm_val_as_i64(args[1], &ordn) || ordn < 1 || ordn > 3652059) {
+        cvm_set_exception(vm, "ValueError", "ordinal must be in range [1, 3652059]");
+        return CVM_UNBOUND;
+    }
+    int y, m, d;
+    dt_ord_to_ymd(ordn, &y, &m, &d);
+    return dt_datetime_make(vm, (CvmType *)cvm_as_obj(args[0]), y, m, d, 0, 0, 0, 0, CVM_NONE, 0);
+}
+__attribute__((noinline))
+static CvmValue dt_dt_timetuple(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int y, m, d, h, mi, s, us, f; CvmValue tz;
+    dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f);
+    int64_t ord = dt_ymd_to_ord(y, m, d);
+    int wday = (int)((ord + 6) % 7);
+    int yday = (int)(ord - dt_ymd_to_ord(y, 1, 1) + 1);
+    int isdst = -1;
+    if (tz != CVM_NONE) {
+        CvmValue k = cvm_string_new_ascii(vm, "dst", 3);
+        CvmValue fn = cvm_getattr(vm, tz, k);
+        cvm_decref(vm, k);
+        if (fn != CVM_UNBOUND) {
+            CvmValue dv = cvm_call_value(vm, fn, &args[0], 1, NULL);
+            cvm_decref(vm, fn);
+            if (dv == CVM_UNBOUND) return CVM_UNBOUND;
+            if (dv != CVM_NONE && dt_is_inst_of(dv, vm->type_timedelta)) {
+                isdst = dt_td_total_us(dv) != 0 ? 1 : 0;
+            }
+            cvm_decref(vm, dv);
+        } else if (vm->exc_pending) cvm_clear_exception(vm);
+    }
+    return dt_make_struct_time(vm, y, m, d, h, mi, s, wday, yday, isdst);
+}
+__attribute__((noinline))
+static CvmValue dt_dt_ctime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    int y, m, d, h, mi, s, us, f; CvmValue tz;
+    dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f);
+    static const char *const wd[7] = {"Mon","Tue","Wed","Thu","Fri","Sat","Sun"};
+    static const char *const mn[13] = {"","Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    int wday = (int)((dt_ymd_to_ord(y, m, d) + 6) % 7);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s %s %2d %02d:%02d:%02d %04d", wd[wday], mn[m], d, h, mi, s, y);
+    return cvm_string_new_ascii(vm, buf, (uint32_t)strlen(buf));
+}
+
 static CvmValue dt_dt_fromisoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 2) {
@@ -1829,11 +2063,15 @@ static CvmValue dt_dt_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     if (s != 0 || us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", s);
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", us);
     if (tz != CVM_NONE) {
-        CvmValue tr = dt_tz_repr(vm, &tz, 1, NULL);
-        char tt[8]; const char *tp = NULL; uint32_t tl = 0;
-        cvm_str_view(tr, tt, &tp, &tl);
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", tzinfo=%.*s", (int)tl, tp);
-        cvm_decref(vm, tr);
+        CvmValue tr = dt_is_inst_of(tz, vm->type_timezone)
+            ? dt_tz_repr(vm, &tz, 1, NULL)
+            : cvm_val_to_repr(vm, tz);
+        if (tr != CVM_UNBOUND) {
+            char tt[8]; const char *tp = NULL; uint32_t tl = 0;
+            cvm_str_view(tr, tt, &tp, &tl);
+            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", tzinfo=%.*s", (int)tl, tp);
+            cvm_decref(vm, tr);
+        }
     }
     if (f != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", fold=%d", f);
     snprintf(buf + pos, sizeof(buf) - (size_t)pos, ")");
@@ -1874,7 +2112,7 @@ static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc,
     CvmValue tz = CVM_NONE;
     if (argc >= 2) tz = args[1];
     if (kw != NULL) dt_kw_get(vm, kw, "tzinfo", &tz);
-    if (tz != CVM_NONE && tz != CVM_UNBOUND && !dt_is_inst_of(tz, vm->type_tzinfo)) {
+    if (tz != CVM_NONE && tz != CVM_UNBOUND && !dt_is_tzinfo_compatible(vm, tz)) {
         cvm_set_exception(vm, "TypeError", "tzinfo argument must be None or of a tzinfo subclass");
         return CVM_UNBOUND;
     }
@@ -1929,10 +2167,6 @@ static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc,
         return dt_datetime_make(vm, result_tp, ny, nm, nd, nh, nmi, ns, nus, tz, 0);
     }
     {
-        CvmValue td0 = dt_timedelta_make(vm, vm->type_timedelta, 0, 0, 0);
-        CvmValue utc_tz = dt_timezone_make(vm, vm->type_timezone, td0, CVM_NONE);
-        cvm_decref(vm, td0);
-        if (utc_tz == CVM_UNBOUND) return CVM_UNBOUND;
         int64_t days = utc_us / 86400000000LL;
         int64_t rem = utc_us - days * 86400000000LL;
         if (rem < 0) { days -= 1; rem += 86400000000LL; }
@@ -1942,8 +2176,11 @@ static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc,
         int nmi = (int)(rem / 60000000LL); rem %= 60000000LL;
         int ns = (int)(rem / 1000000LL);
         int nus = (int)(rem % 1000000LL);
-        CvmValue utc_dt = dt_datetime_make(vm, vm->type_datetime, ny, nm, nd, nh, nmi, ns, nus, utc_tz, 0);
-        cvm_decref(vm, utc_tz);
+        /* PEP 495 / CPython astimezone contract: the value passed to a
+         * tzinfo subclass's fromutc() carries the target tzinfo while its
+         * wall fields are UTC. Dateutil's _validate_fromutc_inputs checks
+         * dt.tzinfo is self, so the previous UTC-tzinfo argument raised. */
+        CvmValue utc_dt = dt_datetime_make(vm, vm->type_datetime, ny, nm, nd, nh, nmi, ns, nus, tz, 0);
         if (utc_dt == CVM_UNBOUND) return CVM_UNBOUND;
         CvmValue k = cvm_string_new_ascii(vm, "fromutc", 7);
         CvmValue fn = cvm_getattr(vm, tz, k);
@@ -2069,6 +2306,18 @@ static CvmValue dt_dt_today(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     (void)kw; (void)argc;
     return dt_dt_now(vm, args, 1, NULL);
 }
+__attribute__((noinline))
+static CvmValue dt_dt_utcnow(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw; (void)argc;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm gt;
+    gmtime_r(&ts.tv_sec, &gt);
+    int us = (int)(ts.tv_nsec / 1000);
+    return dt_datetime_make(vm, (CvmType *)cvm_as_obj(args[0]),
+                            gt.tm_year + 1900, gt.tm_mon + 1, gt.tm_mday,
+                            gt.tm_hour, gt.tm_min, gt.tm_sec, us, CVM_NONE, 0);
+}
 static CvmValue dt_dt_fromtimestamp(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     if (argc < 2) { cvm_set_exception(vm, "TypeError", "fromtimestamp() missing required argument 'timestamp'"); return CVM_UNBOUND; }
     double ts_f = 0.0;
@@ -2157,7 +2406,7 @@ static int dt_dt_cmp(CvmVM *vm, CvmValue a, CvmValue b, bool eq_only, bool *out_
         *out_err = true;
         return 0;
     }
-    if (!aw1 || off1 == off2) {
+    if (!aw1 || off1 == off2 || (tz1 == tz2 && tz1 != CVM_NONE)) {
         if (y1 != y2) return (y1 < y2) ? -1 : 1;
         if (m1 != m2) return (m1 < m2) ? -1 : 1;
         if (d1 != d2) return (d1 < d2) ? -1 : 1;
@@ -2225,7 +2474,9 @@ static CvmValue dt_dt_add_td(CvmVM *vm, CvmValue dt_v, CvmValue td_v, int sign) 
         cvm_set_exception(vm, "OverflowError", "date value out of range");
         return CVM_UNBOUND;
     }
+    (void)f;
     dt_ord_to_ymd(ord, &y, &m, &d);
+    /* CPython datetime arithmetic yields fold=0 (ignores the source fold). */
     return dt_datetime_make(vm, vm->type_datetime, y, m, d,
                             rem_s / 3600, (rem_s % 3600) / 60, rem_s % 60, new_us, tz, 0);
 }
@@ -2257,7 +2508,8 @@ static CvmValue dt_dt_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
         }
         int64_t dd = dt_ymd_to_ord(y1, m1, d1) - dt_ymd_to_ord(y2, m2, d2);
         int64_t ds = ((int64_t)h1 * 3600 + mi1 * 60 + s1) - ((int64_t)h2 * 3600 + mi2 * 60 + s2);
-        int64_t du = (int64_t)u1 - (int64_t)u2 - (aw1 ? (off1 - off2) : 0);
+        bool same_tz = (tz1 == tz2 && tz1 != CVM_NONE);
+        int64_t du = (int64_t)u1 - (int64_t)u2 - ((aw1 && !same_tz) ? (off1 - off2) : 0);
         return dt_timedelta_make(vm, vm->type_timedelta, dd, ds, du);
     }
     return CVM_NOT_IMPL;
@@ -2343,8 +2595,9 @@ static CvmValue dt_time_reduce(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &fold);
     uint8_t buf[6] = {(uint8_t)h, (uint8_t)mi, (uint8_t)s,
                       (uint8_t)(us >> 16), (uint8_t)(us >> 8), (uint8_t)us};
+    (void)fold;
     return dt_reduce_pack(vm, ((CvmInstance *)cvm_as_obj(args[0]))->type, buf, 6,
-                          tz, cvm_from_smi(fold), 2);
+                          tz, CVM_NONE, (tz == CVM_NONE) ? 0u : 1u);
 }
 
 static CvmValue dt_time_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2374,7 +2627,7 @@ static CvmValue dt_dt_reduce(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
                        (uint8_t)h, (uint8_t)mi, (uint8_t)s,
                        (uint8_t)(us >> 16), (uint8_t)(us >> 8), (uint8_t)us};
     return dt_reduce_pack(vm, ((CvmInstance *)cvm_as_obj(args[0]))->type, buf, 10,
-                          tz, CVM_NONE, 1);
+                          tz, CVM_NONE, (tz == CVM_NONE) ? 0u : 1u);
 }
 
 static CvmValue dt_dt_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2537,6 +2790,9 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, date_tp, "toordinal", dt_date_toordinal);
     dt_reg_method(vm, date_tp, "weekday", dt_date_weekday);
     dt_reg_method(vm, date_tp, "isoweekday", dt_date_isoweekday);
+    dt_reg_method(vm, date_tp, "timetuple", dt_date_timetuple);
+    dt_reg_method(vm, date_tp, "ctime", dt_date_ctime);
+    dt_reg_method(vm, date_tp, "isocalendar", dt_date_isocalendar);
     dt_reg_method(vm, date_tp, "replace", dt_date_replace);
     dt_reg_method(vm, date_tp, "__eq__", dt_date_eq);
     dt_reg_method(vm, date_tp, "__ne__", dt_date_ne);
@@ -2574,6 +2830,10 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_classmethod(vm, time_tp, "fromisoformat", dt_time_fromisoformat);
     dt_reg_method(vm, time_tp, "isoformat", dt_time_isoformat);
     dt_reg_method(vm, time_tp, "strftime", dt_time_strftime);
+    dt_reg_method(vm, time_tp, "utcoffset", dt_time_utcoffset);
+    dt_reg_method(vm, time_tp, "dst", dt_time_dst);
+    dt_reg_method(vm, time_tp, "tzname", dt_time_tzname);
+    dt_reg_method(vm, time_tp, "replace", dt_time_replace);
     dt_reg_method(vm, time_tp, "__eq__", dt_time_eq);
     dt_reg_method(vm, time_tp, "__ne__", dt_time_ne);
     dt_reg_method(vm, time_tp, "__lt__", dt_time_lt);
@@ -2605,10 +2865,14 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_prop(vm, dt_tp, "tzinfo", dt_dt_tzinfo);
     dt_reg_prop(vm, dt_tp, "fold", dt_dt_fold);
     dt_reg_classmethod(vm, dt_tp, "now", dt_dt_now);
+    dt_reg_classmethod(vm, dt_tp, "utcnow", dt_dt_utcnow);
     dt_reg_classmethod(vm, dt_tp, "today", dt_dt_today);
     dt_reg_classmethod(vm, dt_tp, "fromtimestamp", dt_dt_fromtimestamp);
     dt_reg_classmethod(vm, dt_tp, "combine", dt_dt_combine);
+    dt_reg_classmethod(vm, dt_tp, "fromordinal", dt_dt_fromordinal);
     dt_reg_classmethod(vm, dt_tp, "fromisoformat", dt_dt_fromisoformat);
+    dt_reg_method(vm, dt_tp, "timetuple", dt_dt_timetuple);
+    dt_reg_method(vm, dt_tp, "ctime", dt_dt_ctime);
     dt_reg_method(vm, dt_tp, "isoformat", dt_dt_isoformat);
     dt_reg_method(vm, dt_tp, "strftime", dt_dt_strftime);
     dt_reg_method(vm, dt_tp, "timestamp", dt_dt_timestamp);

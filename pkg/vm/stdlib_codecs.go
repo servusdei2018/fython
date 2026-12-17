@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -479,6 +480,66 @@ func makeCodecInfoForName(modName, codecInfoName string) val.Value {
 	return v
 }
 
+var (
+	codecEncodeCallableOnce sync.Once
+	codecEncodeCallableType *val.PyType
+)
+
+// makeCodecEncodeCallable exposes _codecs.encode as a callable instance whose
+// __module__/__name__/__qualname__ agree with CPython's _codecs.encode.
+// Go-native builtin functions report __module__ == "builtins", which made
+// pickle protocol 0-2 fail save_bytes's codecs.encode reference lookup.
+func makeCodecEncodeCallable() val.Value {
+	encodeFn := func(ctx *val.ExecContext, args []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "encode() takes at least 1 argument"))
+			return val.NoneVal()
+		}
+		enc := "utf-8"
+		if len(args) > 1 && !args[1].IsNone() {
+			enc = args[1].AsString()
+		}
+		s := args[0].AsString()
+		switch strings.ToLower(enc) {
+		case "utf-8", "utf8":
+			return val.NewBytesVal([]byte(s))
+		case "latin-1", "latin1", "iso-8859-1":
+			b := make([]byte, 0, len(s))
+			for _, r := range s {
+				b = append(b, byte(r))
+			}
+			return val.NewBytesVal(b)
+		case "ascii":
+			return val.NewBytesVal([]byte(s))
+		default:
+			return val.NewBytesVal([]byte(s))
+		}
+	}
+	codecEncodeCallableOnce.Do(func() {
+		t := val.MustNewType("_codecs.encode", []*val.PyType{val.ObjectType}, nil)
+		t.Dict.Set(val.InternString("__module__"), val.NewStringVal("_codecs"))
+		t.Dict.Set(val.InternString("__name__"), val.NewStringVal("encode"))
+		t.Dict.Set(val.InternString("__qualname__"), val.NewStringVal("encode"))
+		t.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("_codecs.encode.__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return val.NewStringVal("encode")
+		}))
+		callFn := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return encodeFn(ctx, args)
+		}
+		t.Slots.TpCall = callFn
+		t.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal("_codecs.encode.__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__call__' of '_codecs.encode' object needs an argument"))
+				return val.NoneVal()
+			}
+			return encodeFn(ctx, args[1:])
+		}))
+		t.SyncDunderSlots()
+		codecEncodeCallableType = t
+	})
+	return val.NewInstanceOfType(codecEncodeCallableType)
+}
+
 func (e *Engine) createCodecsModule() val.Value {
 	modVal := val.NewModuleVal("_codecs", "Native codec registry and encoders/decoders")
 	mod := modVal.AsModule()
@@ -708,7 +769,18 @@ func (e *Engine) createCodecsModule() val.Value {
 			return val.NoneVal()
 		}
 		s := args[0].AsString()
-		return val.NewTupleVal(val.NewBytesVal([]byte(s)), val.Int64Val(int64(len(s))))
+		var b []byte
+		for _, r := range s {
+			switch {
+			case r < 0x100:
+				b = append(b, byte(r))
+			case r <= 0xFFFF:
+				b = append(b, []byte(fmt.Sprintf("\\u%04x", r))...)
+			default:
+				b = append(b, []byte(fmt.Sprintf("\\U%08x", r))...)
+			}
+		}
+		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(len(b))))
 	}))
 
 	mod.Dict.Set(val.InternString("raw_unicode_escape_decode"), val.NewModuleFuncVal("raw_unicode_escape_decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -728,31 +800,7 @@ func (e *Engine) createCodecsModule() val.Value {
 		return val.NewTupleVal(val.NewStringVal(string(b)), val.Int64Val(int64(len(b))))
 	}))
 
-	mod.Dict.Set(val.InternString("encode"), val.NewModuleFuncVal("encode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "encode() takes at least 1 argument"))
-			return val.NoneVal()
-		}
-		enc := "utf-8"
-		if len(args) > 1 && !args[1].IsNone() {
-			enc = args[1].AsString()
-		}
-		s := args[0].AsString()
-		switch strings.ToLower(enc) {
-		case "utf-8", "utf8":
-			return val.NewBytesVal([]byte(s))
-		case "latin-1", "latin1", "iso-8859-1":
-			b := make([]byte, len(s))
-			for i, r := range s {
-				b[i] = byte(r)
-			}
-			return val.NewBytesVal(b)
-		case "ascii":
-			return val.NewBytesVal([]byte(s))
-		default:
-			return val.NewBytesVal([]byte(s))
-		}
-	}))
+	mod.Dict.Set(val.InternString("encode"), makeCodecEncodeCallable())
 
 	mod.Dict.Set(val.InternString("decode"), val.NewModuleFuncVal("decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {

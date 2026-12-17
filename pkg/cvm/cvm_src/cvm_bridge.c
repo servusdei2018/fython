@@ -23,6 +23,14 @@ static inline int cvm_proxy_dispatch(CvmVM *vm, CvmGoProxy *p, CvmProxyOp op,
                            arg1, arg2, args, argc, kwargs, out_res);
 }
 
+__attribute__((noinline))
+bool cvm_instance_is_iobase(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return false;
+    if (vm->type_iobase == NULL) return false;
+    CvmType *tp = ((const CvmInstance *)cvm_as_obj(v))->type;
+    return cvm_type_is_subclass(tp, vm->type_iobase);
+}
+
 CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue name) {
     /* PathFinder.find_distributions: delegate to the CVM-native
      * MetadataPathFinder (see cx_find_distributions in cvm_module.c). */

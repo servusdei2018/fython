@@ -100,17 +100,18 @@ type VM struct {
 	// no pointer into the buffer).
 	flatScratch []byte
 
-	pendingMu       sync.Mutex
-	pendingDecref   []C.CvmValue
-	callbackHandles []*Handle
-	cvmCallbacks    map[*val.PyBuiltinFunc]*Handle
-	mirrorTypeCache map[unsafe.Pointer]*val.PyType
-	mirrorBackrefs  map[unsafe.Pointer]C.CvmValue
-	mirrorByCv      map[uintptr]val.Value
-	mirrorActive    atomic.Bool
-	closed          bool
-	lastLiveObjects uint64
-	ownerTID        atomic.Uint64
+	pendingMu         sync.Mutex
+	pendingDecref     []C.CvmValue
+	callbackHandles   []*Handle
+	cvmCallbacks      map[*val.PyBuiltinFunc]*Handle
+	mirrorTypeCache   map[unsafe.Pointer]*val.PyType
+	mirrorBackrefs    map[unsafe.Pointer]C.CvmValue
+	mirrorByCv        map[uintptr]val.Value
+	mirrorActive      atomic.Bool
+	closed            bool
+	lastLiveObjects   uint64
+	lastJitLiveArenas uint64
+	ownerTID          atomic.Uint64
 }
 
 var (
@@ -206,6 +207,7 @@ func (v *VM) Close() {
 
 	C.cvm_vm_destroy(v.cvm)
 	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
+	v.lastJitLiveArenas = uint64(C.cvm_jit_live_arenas(v.cvm))
 	v.clearAllGoHandles()
 	v.closeGoHost()
 
@@ -429,6 +431,18 @@ func (v *VM) LiveObjects() uint64 {
 	}
 	v.drainPendingDecrefs()
 	return uint64(C.cvm_live_objects(v.cvm))
+}
+
+// JitLiveArenas returns the number of live JIT code arenas. After Close it
+// reports the count observed at teardown.
+func (v *VM) JitLiveArenas() uint64 {
+	if v == nil {
+		return 0
+	}
+	if v.cvm == nil {
+		return v.lastJitLiveArenas
+	}
+	return uint64(C.cvm_jit_live_arenas(v.cvm))
 }
 
 // Exec lowers a compiled *vm.CodeObject and executes it in the C23 VM.

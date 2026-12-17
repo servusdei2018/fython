@@ -219,6 +219,34 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
     return cvm_import_name(vm, name);
 }
 
+/* Native CVM-bound get_resource_reader for Go-host SourceFileLoader
+ * instances. The Go-host implementation imports importlib.resources.readers
+ * in the Go host VM, yielding a pathlib.Path from a duplicate module graph
+ * (certifi/importlib.resources singledispatch breaks on class identity).
+ * Instantiating the CVM-loaded FileReader keeps everything in CVM modules. */
+__attribute__((noinline))
+static CvmValue cvm_loader_get_resource_reader(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "get_resource_reader() missing loader");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    CvmValue modname = cvm_string_new_ascii(vm, "importlib.resources.readers", 27);
+    CvmValue mod = cvm_import_name_ex(vm, modname, 0, true, NULL);
+    cvm_decref(vm, modname);
+    if (mod == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue k = cvm_string_new_ascii(vm, "FileReader", 10);
+    CvmValue cls = cvm_getattr(vm, mod, k);
+    cvm_decref(vm, k);
+    cvm_decref(vm, mod);
+    if (cls == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue largs[1] = { self };
+    CvmValue r = cvm_call_value(vm, cls, largs, 1, NULL);
+    cvm_decref(vm, cls);
+    return r;
+}
+
 /* Lazily construct __spec__/__loader__/__cached__ for a module on first
  * access (importlib.resources, packaging lazy globs). Uses the already
  * loaded importlib.machinery classes; fails soft (returns false) when
@@ -267,6 +295,16 @@ bool cvm_module_make_spec(CvmVM *vm, CvmModule *m) {
             CvmValue largs[2] = { m->name, filev };
             loader = cvm_call_value(vm, sfl, largs, 2, NULL);
             cvm_decref(vm, sfl);
+            if (loader != CVM_UNBOUND) {
+                CvmValue k_grr = cvm_string_new_ascii(vm, "get_resource_reader", 19);
+                CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, cvm_loader_get_resource_reader, k_grr);
+                CvmBoundMethod *bm = cvm_bound_method_new(vm, cvm_from_obj(bf), loader);
+                cvm_setattr(vm, loader, k_grr, cvm_from_obj(bm));
+                if (vm->exc_pending) cvm_clear_exception(vm);
+                cvm_decref(vm, cvm_from_obj(bm));
+                cvm_decref(vm, cvm_from_obj(bf));
+                cvm_decref(vm, k_grr);
+            }
         }
         if (loader != CVM_UNBOUND) {
             CvmValue k_ms = cvm_string_new(vm, "ModuleSpec", 10);
@@ -615,8 +653,13 @@ static CvmValue bi_eval(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
 /* importlib.import_module routed through the native CVM import hook so
  * modules execute in CvmVM (the stock bootstrap loaders are Go-proxied
  * and would return Go-executed proxy modules). */
+/* Resolve importlib.import_module(name, package) relative names before
+ * crossing into the native CVM importer. Passing a leading-dot name with
+ * level=0 made the Go bridge fail and fall back to the stock importlib
+ * loader, which returns an unregistered proxy module whose classes are
+ * disconnected from the real module graph (dateutil.tz / warnings). */
+__attribute__((noinline))
 static CvmValue bi_importlib_import_module(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)kw;
     if (argc < 1) {
         cvm_set_exception(vm, "TypeError", "import_module() missing required argument 'name'");
         return CVM_UNBOUND;
@@ -625,31 +668,92 @@ static CvmValue bi_importlib_import_module(CvmVM *vm, const CvmValue *args, uint
         cvm_set_exception(vm, "RuntimeError", "import bridge not initialized");
         return CVM_UNBOUND;
     }
-    CvmValue out = CVM_UNBOUND;
-    int rc = vm->go_import(vm->vm_id, args[0], 0, 1, NULL, &out);
-    if (rc != 0) {
-        /* Fall back to the stock Go import_module for modules the native
-         * loader cannot resolve (e.g. on-disk platform _sysconfigdata). */
-        cvm_clear_exception(vm);
-        CvmValue imod = cvm_import_name(vm, cvm_string_new(vm, "importlib", 9));
-        if (imod != CVM_UNBOUND) {
-            CvmValue k = cvm_string_new(vm, "_fython_go_import_module", 24);
-            CvmValue orig = cvm_getattr(vm, imod, k);
-            cvm_decref(vm, k);
-            cvm_decref(vm, imod);
-            if (orig != CVM_UNBOUND) {
-                CvmValue r = cvm_call_value(vm, orig, args, argc, kw);
-                cvm_decref(vm, orig);
-                return r;
-            }
-            cvm_clear_exception(vm);
-        } else {
-            cvm_clear_exception(vm);
-        }
-        if (!vm->exc_pending) cvm_set_exception(vm, "ModuleNotFoundError", "No module named");
+    char ntmp[8]; const char *np = NULL; uint32_t nlen = 0;
+    if (!cvm_str_view(args[0], ntmp, &np, &nlen)) {
+        cvm_set_exception(vm, "TypeError", "import_module() argument 'name' must be str");
         return CVM_UNBOUND;
     }
-    return out;
+    CvmValue pkg_v = CVM_UNBOUND;
+    if (argc >= 2) pkg_v = args[1];
+    if (kw != NULL && kw->count > 0) {
+        CvmValue k = cvm_string_new(vm, "package", 7);
+        CvmValue kv = CVM_UNBOUND;
+        if (cvm_dict_get(kw, k, &kv)) pkg_v = kv;
+        cvm_decref(vm, k);
+    }
+    uint32_t level = 0;
+    while (level < nlen && np[level] == '.') level++;
+    if (level == 0) {
+        CvmValue out = CVM_UNBOUND;
+        int rc = vm->go_import(vm->vm_id, args[0], 0, 1, NULL, &out);
+        if (rc == 0) return out;
+    } else {
+        char ptmp[8]; const char *pp = NULL; uint32_t plen = 0;
+        if (pkg_v == CVM_UNBOUND || pkg_v == CVM_NONE ||
+            !cvm_str_view(pkg_v, ptmp, &pp, &plen) || plen == 0) {
+            cvm_set_exception(vm, "TypeError",
+                              "the 'package' argument is required to perform a relative import");
+            return CVM_UNBOUND;
+        }
+        if (level >= nlen) {
+            cvm_set_exception(vm, "ValueError", "Empty module name");
+            return CVM_UNBOUND;
+        }
+        /* Drop level-1 trailing components from package, then append rest. */
+        uint32_t keep = plen;
+        uint32_t drop = level - 1;
+        while (drop > 0) {
+            if (keep == 0) break;
+            if (pp[keep - 1] == '.') {
+                cvm_set_exception(vm, "ImportError", "attempted relative import beyond top-level package");
+                return CVM_UNBOUND;
+            }
+            keep--;
+            while (keep > 0 && pp[keep - 1] != '.') keep--;
+            if (keep == 0) break;
+            keep--; /* remove dot separator */
+            drop--;
+        }
+        if (drop > 0) {
+            cvm_set_exception(vm, "ImportError", "attempted relative import beyond top-level package");
+            return CVM_UNBOUND;
+        }
+        uint32_t rest_len = nlen - level;
+        uint32_t clen = keep + (keep > 0 && rest_len > 0 ? 1u : 0u) + rest_len;
+        char *canon = (char *)malloc((size_t)clen + 1);
+        if (!canon) abort();
+        uint32_t cp = 0;
+        if (keep > 0) { memcpy(canon, pp, keep); cp = keep; }
+        if (keep > 0 && rest_len > 0) canon[cp++] = '.';
+        if (rest_len > 0) { memcpy(canon + cp, np + level, rest_len); cp += rest_len; }
+        canon[cp] = '\0';
+        CvmValue modname = cvm_string_new(vm, canon, cp);
+        free(canon);
+        CvmValue out = CVM_UNBOUND;
+        int rc = vm->go_import(vm->vm_id, modname, 0, 1, NULL, &out);
+        cvm_decref(vm, modname);
+        if (rc == 0) return out;
+    }
+    /* Fall back to the stock Go import_module for modules the native
+     * loader cannot resolve (e.g. on-disk platform _sysconfigdata). */
+    cvm_clear_exception(vm);
+    CvmValue imod = cvm_import_name(vm, cvm_string_new(vm, "importlib", 9));
+    if (imod != CVM_UNBOUND) {
+        CvmValue k = cvm_string_new(vm, "_fython_go_import_module", 24);
+        CvmValue orig = cvm_getattr(vm, imod, k);
+        cvm_decref(vm, k);
+        cvm_decref(vm, imod);
+        if (orig != CVM_UNBOUND) {
+            CvmValue r = cvm_call_value(vm, orig, args, argc, kw);
+            cvm_decref(vm, orig);
+            return r;
+        }
+        cvm_clear_exception(vm);
+    } else {
+        cvm_clear_exception(vm);
+    }
+    if (!vm->exc_pending) cvm_set_exception(vm, "ModuleNotFoundError", "No module named");
+    return CVM_UNBOUND;
 }
 
 CvmValue cvm_importlib_import_module_fn(CvmVM *vm) {

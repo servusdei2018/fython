@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static bool uni_is_nd(uint32_t cp);
+static bool utf8_decode_cp(const char *ps, uint32_t ls, uint32_t *io_pos, uint32_t *out_cp);
+
 /* --- Dynamic byte buffer helper --- */
 
 typedef struct StrBuf {
@@ -812,10 +815,13 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
             CvmValue k1 = cvm_string_new(vm, "__module__", 10);
             cvm_dict_get(t->dict, k1, &modv);
             cvm_decref(vm, k1);
-            CvmValue k2 = cvm_string_new(vm, "__qualname__", 12);
-            cvm_dict_get(t->dict, k2, &qualv);
-            cvm_decref(vm, k2);
+            if (t->qualname == CVM_UNBOUND || t->qualname == CVM_NONE) {
+                CvmValue k2 = cvm_string_new(vm, "__qualname__", 12);
+                cvm_dict_get(t->dict, k2, &qualv);
+                cvm_decref(vm, k2);
+            }
         }
+        if (t->qualname != CVM_UNBOUND && t->qualname != CVM_NONE) qualv = t->qualname;
         char tmp[8]; const char *p = NULL; uint32_t l = 0;
         bool builtin_mod = true;
         if (modv != CVM_UNBOUND && cvm_str_view(modv, tmp, &p, &l)) {
@@ -1241,6 +1247,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
         /* Optional mapping key %(name)s */
         CvmValue cur = CVM_UNBOUND;
         bool cur_owned = false;
+        bool have_key = false;
         if (i < lf && pf[i] == '(') {
             i++;
             uint32_t kstart = i;
@@ -1268,23 +1275,84 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
                     return CVM_UNBOUND;
                 }
             }
+            have_key = true;
             i++; /* skip ')' */
-        } else {
-            if (arg_idx >= nargs) {
-                free(sb.data);
-                cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
-                return CVM_UNBOUND;
-            }
-            cur = args[arg_idx++];
         }
 
-        /* Collect flags/width/precision into a spec string */
-        uint32_t spec_start = i;
-        while (i < lf && (pf[i] == '-' || pf[i] == '+' || pf[i] == ' ' || pf[i] == '0' || pf[i] == '#')) i++;
-        while (i < lf && pf[i] >= '0' && pf[i] <= '9') i++;
+        /* Collect flags/width/precision into a spec string, supporting
+         * dynamic `*` width/precision arguments (printf order: width,
+         * precision, value). */
+        char spec_buf[128];
+        size_t sp_len = 0;
+        while (i < lf && (pf[i] == '-' || pf[i] == '+' || pf[i] == ' ' || pf[i] == '0' || pf[i] == '#')) {
+            if (sp_len + 2 < sizeof(spec_buf)) spec_buf[sp_len++] = (pf[i] == '-') ? '<' : pf[i];
+            i++;
+        }
+        if (i < lf && pf[i] == '*') {
+            i++;
+            if (!have_key) {
+                if (arg_idx >= nargs) {
+                    free(sb.data);
+                    cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
+                    return CVM_UNBOUND;
+                }
+                int64_t w = 0;
+                if (!cvm_val_as_i64(args[arg_idx++], &w)) {
+                    free(sb.data);
+                    cvm_set_exception(vm, "TypeError", "* wants int");
+                    return CVM_UNBOUND;
+                }
+                if (w < 0) {
+                    if (sp_len + 2 < sizeof(spec_buf)) spec_buf[sp_len++] = '<';
+                    w = -w;
+                }
+                char wb[32];
+                int wn = snprintf(wb, sizeof(wb), "%lld", (long long)w);
+                if (wn > 0) {
+                    if (sp_len + (size_t)wn + 2 < sizeof(spec_buf)) {
+                        memcpy(spec_buf + sp_len, wb, (size_t)wn);
+                        sp_len += (size_t)wn;
+                    }
+                }
+            }
+        } else {
+            while (i < lf && pf[i] >= '0' && pf[i] <= '9') {
+                if (sp_len + 2 < sizeof(spec_buf)) spec_buf[sp_len++] = pf[i];
+                i++;
+            }
+        }
         if (i < lf && pf[i] == '.') {
             i++;
-            while (i < lf && pf[i] >= '0' && pf[i] <= '9') i++;
+            if (i < lf && pf[i] == '*') {
+                i++;
+                if (!have_key) {
+                    if (arg_idx >= nargs) {
+                        free(sb.data);
+                        cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
+                        return CVM_UNBOUND;
+                    }
+                    int64_t p = 0;
+                    if (!cvm_val_as_i64(args[arg_idx++], &p)) {
+                        free(sb.data);
+                        cvm_set_exception(vm, "TypeError", ".* wants int");
+                        return CVM_UNBOUND;
+                    }
+                    if (p >= 0) {
+                        char pb[32];
+                        int pn = snprintf(pb, sizeof(pb), ".%lld", (long long)p);
+                        if (pn > 0 && sp_len + (size_t)pn + 2 < sizeof(spec_buf)) {
+                            memcpy(spec_buf + sp_len, pb, (size_t)pn);
+                            sp_len += (size_t)pn;
+                        }
+                    }
+                }
+            } else {
+                if (sp_len + 2 < sizeof(spec_buf)) spec_buf[sp_len++] = '.';
+                while (i < lf && pf[i] >= '0' && pf[i] <= '9') {
+                    if (sp_len + 2 < sizeof(spec_buf)) spec_buf[sp_len++] = pf[i];
+                    i++;
+                }
+            }
         }
         if (i >= lf) {
             free(sb.data);
@@ -1293,11 +1361,13 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
         }
         char conv = pf[i];
         uint8_t fconv = 0;
-        char spec_buf[64];
-        size_t sp_len = 0;
-        /* Convert '-' flag to '<' alignment */
-        for (uint32_t k = spec_start; k < i && sp_len + 2 < sizeof(spec_buf); k++) {
-            spec_buf[sp_len++] = (pf[k] == '-') ? '<' : pf[k];
+        if (!have_key) {
+            if (arg_idx >= nargs) {
+                free(sb.data);
+                cvm_set_exception(vm, "TypeError", "not enough arguments for format string");
+                return CVM_UNBOUND;
+            }
+            cur = args[arg_idx++];
         }
         /* %d/%i/%u of a float truncate toward zero in CPython. */
         if ((conv == 'd' || conv == 'i' || conv == 'u') &&
@@ -2527,82 +2597,249 @@ static CvmValue str_m_count(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     return cvm_from_smi(cnt);
 }
 
+
+/* --- Unicode case mapping and classification (shared by string methods) --- */
+
+__attribute__((noinline))
+static uint32_t cvm_uni_lower_cp(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 32;
+    if (cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7) return cp + 32;
+    if (cp == 0x0178) return 0x00FF;
+    if ((cp >= 0x0100 && cp <= 0x0137) || (cp >= 0x014A && cp <= 0x0177) ||
+        (cp >= 0x0460 && cp <= 0x0481) || (cp >= 0x048A && cp <= 0x04BF) ||
+        (cp >= 0x04D0 && cp <= 0x052F)) {
+        if ((cp & 1U) == 0) return cp + 1;
+        return cp;
+    }
+    if ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017E) ||
+        (cp >= 0x04C1 && cp <= 0x04CE)) {
+        if ((cp & 1U) == 1) return cp + 1;
+        return cp;
+    }
+    if (cp >= 0x0391 && cp <= 0x03A9 && cp != 0x03A2) return cp + 32;
+    if (cp == 0x03A3) return 0x03C3;
+    if (cp >= 0x0400 && cp <= 0x040F) return cp + 0x50;
+    if (cp >= 0x0410 && cp <= 0x042F) return cp + 0x20;
+    if (cp >= 0x0531 && cp <= 0x0556) return cp + 0x30;
+    if (cp >= 0x1E00 && cp <= 0x1E95) { if ((cp & 1U) == 0) return cp + 1; return cp; }
+    if (cp >= 0x1EA0 && cp <= 0x1EFF) { if ((cp & 1U) == 0) return cp + 1; return cp; }
+    if (cp == 0x1E9E) return 0x00DF;
+    if (cp == 0x212A) return 'k';
+    if (cp == 0x212B) return 0x00E5;
+    if (cp >= 0xFF21 && cp <= 0xFF3A) return cp + 32;
+    return cp;
+}
+
+__attribute__((noinline))
+static uint32_t cvm_uni_upper_cp(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') return cp - 32;
+    if (cp >= 0x00E0 && cp <= 0x00FE && cp != 0x00F7) return cp - 32;
+    if (cp == 0x00FF) return 0x0178;
+    if (cp == 0x00DF) return 0x1E9E;
+    if ((cp >= 0x0100 && cp <= 0x0137) || (cp >= 0x014A && cp <= 0x0177) ||
+        (cp >= 0x0460 && cp <= 0x0481) || (cp >= 0x048A && cp <= 0x04BF) ||
+        (cp >= 0x04D0 && cp <= 0x052F)) {
+        if ((cp & 1U) == 1) return cp - 1;
+        return cp;
+    }
+    if ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017E) ||
+        (cp >= 0x04C1 && cp <= 0x04CE)) {
+        if ((cp & 1U) == 0) return cp - 1;
+        return cp;
+    }
+    if (cp >= 0x03B1 && cp <= 0x03C1) return cp - 32;
+    if (cp == 0x03C2 || cp == 0x03C3) return 0x03A3;
+    if (cp >= 0x03C4 && cp <= 0x03C9) return cp - 32;
+    if (cp >= 0x0430 && cp <= 0x044F) return cp - 0x20;
+    if (cp >= 0x0450 && cp <= 0x045F) return cp - 0x50;
+    if (cp >= 0x0561 && cp <= 0x0586) return cp - 0x30;
+    if (cp >= 0x1E01 && cp <= 0x1E95) { if ((cp & 1U) == 1) return cp - 1; return cp; }
+    if (cp >= 0x1EA1 && cp <= 0x1EFF) { if ((cp & 1U) == 1) return cp - 1; return cp; }
+    if (cp == 0x1E9E) return cp;
+    if (cp >= 0xFF41 && cp <= 0xFF5A) return cp - 32;
+    return cp;
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_alpha(uint32_t cp) {
+    if (cp < 128U) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    if (cp == '_') return false;
+    return cvm_uni_is_xid_start(cp);
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_digit(uint32_t cp) {
+    return uni_is_nd(cp);
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_numeric(uint32_t cp) {
+    if (uni_is_nd(cp)) return true;
+    return (cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9 ||
+            (cp >= 0x00BC && cp <= 0x00BE) ||
+            (cp >= 0x09F4 && cp <= 0x09F9) ||
+            (cp >= 0x0C78 && cp <= 0x0C7E) ||
+            (cp >= 0x0D70 && cp <= 0x0D75) ||
+            (cp >= 0x1369 && cp <= 0x1371) ||
+            (cp >= 0x17F0 && cp <= 0x17F9) ||
+            (cp >= 0x2070 && cp <= 0x2079) ||
+            (cp >= 0x2080 && cp <= 0x2089) ||
+            (cp >= 0x2150 && cp <= 0x218B) ||
+            (cp >= 0x2460 && cp <= 0x249B) ||
+            cp == 0x24EA || cp == 0x3007 ||
+            (cp >= 0x3021 && cp <= 0x3029) ||
+            (cp >= 0x3038 && cp <= 0x303A) ||
+            (cp >= 0x3220 && cp <= 0x3229) ||
+            (cp >= 0x3230 && cp <= 0x3239) ||
+            (cp >= 0x3280 && cp <= 0x3289) ||
+            (cp >= 0x32B1 && cp <= 0x32BF));
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_space(uint32_t cp) {
+    if (cp < 128U) return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v';
+    if (cp >= 0x1C && cp <= 0x1F) return true;
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680) return true;
+    if (cp >= 0x2000 && cp <= 0x200A) return true;
+    return cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_upper(uint32_t cp) {
+    if (cp < 128U) return cp >= 'A' && cp <= 'Z';
+    return cvm_uni_upper_cp(cp) == cp && cvm_uni_lower_cp(cp) != cp;
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_lower(uint32_t cp) {
+    if (cp < 128U) return cp >= 'a' && cp <= 'z';
+    return cvm_uni_lower_cp(cp) == cp && cvm_uni_upper_cp(cp) != cp;
+}
+
+__attribute__((noinline))
+static bool cvm_uni_cp_is_titlecase(uint32_t cp) {
+    (void)cp;
+    return false;
+}
+
+__attribute__((noinline))
+static void str_buf_append_cp(StrBuf *sb, uint32_t cp) {
+    char b[4];
+    if (cp < 0x80U) {
+        b[0] = (char)cp;
+        sb_append(sb, b, 1);
+    } else if (cp < 0x800U) {
+        b[0] = (char)(0xC0U | (cp >> 6));
+        b[1] = (char)(0x80U | (cp & 0x3FU));
+        sb_append(sb, b, 2);
+    } else if (cp < 0x10000U) {
+        b[0] = (char)(0xE0U | (cp >> 12));
+        b[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        b[2] = (char)(0x80U | (cp & 0x3FU));
+        sb_append(sb, b, 3);
+    } else {
+        b[0] = (char)(0xF0U | (cp >> 18));
+        b[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+        b[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        b[3] = (char)(0x80U | (cp & 0x3FU));
+        sb_append(sb, b, 4);
+    }
+}
+
 static CvmValue str_m_lower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
-    char *buf = (char *)malloc((size_t)ls + 1);
-    if (!buf) abort();
-    bool ascii = str_val_is_ascii(args[0]);
-    for (uint32_t i = 0; i < ls; i++) buf[i] = (char)tolower((unsigned char)ps[i]);
-    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
-    free(buf);
-    return res;
+    if (str_val_is_ascii(args[0])) {
+        char *buf = (char *)malloc((size_t)ls + 1);
+        if (!buf) abort();
+        for (uint32_t i = 0; i < ls; i++) buf[i] = (char)tolower((unsigned char)ps[i]);
+        CvmValue res = cvm_string_new_ascii(vm, buf, ls);
+        free(buf);
+        return res;
+    }
+    StrBuf sb; sb_init(&sb, ls + 4U);
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) { sb_append_char(&sb, ps[pos - 1]); continue; }
+        str_buf_append_cp(&sb, cvm_uni_lower_cp(cp));
+    }
+    return sb_finish(vm, &sb);
 }
 
 static CvmValue str_m_upper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
-    char *buf = (char *)malloc((size_t)ls + 1);
-    if (!buf) abort();
-    bool ascii = str_val_is_ascii(args[0]);
-    for (uint32_t i = 0; i < ls; i++) buf[i] = (char)toupper((unsigned char)ps[i]);
-    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
-    free(buf);
-    return res;
+    if (str_val_is_ascii(args[0])) {
+        char *buf = (char *)malloc((size_t)ls + 1);
+        if (!buf) abort();
+        for (uint32_t i = 0; i < ls; i++) buf[i] = (char)toupper((unsigned char)ps[i]);
+        CvmValue res = cvm_string_new_ascii(vm, buf, ls);
+        free(buf);
+        return res;
+    }
+    StrBuf sb; sb_init(&sb, ls + 8U);
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) { sb_append_char(&sb, ps[pos - 1]); continue; }
+        if (cp == 0x00DF) { sb_append_char(&sb, 'S'); sb_append_char(&sb, 'S'); }
+        else str_buf_append_cp(&sb, cvm_uni_upper_cp(cp));
+    }
+    return sb_finish(vm, &sb);
 }
 
 static CvmValue str_m_swapcase(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
-    char *buf = (char *)malloc((size_t)ls + 1);
-    if (!buf) abort();
-    bool ascii = str_val_is_ascii(args[0]);
-    for (uint32_t i = 0; i < ls; i++) {
-        unsigned char c = (unsigned char)ps[i];
-        buf[i] = islower(c) ? (char)toupper(c) : isupper(c) ? (char)tolower(c) : (char)c;
+    StrBuf sb; sb_init(&sb, ls + 8U);
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) { sb_append_char(&sb, ps[pos - 1]); continue; }
+        if (cvm_uni_cp_is_lower(cp)) str_buf_append_cp(&sb, cvm_uni_upper_cp(cp));
+        else if (cvm_uni_cp_is_upper(cp)) str_buf_append_cp(&sb, cvm_uni_lower_cp(cp));
+        else str_buf_append_cp(&sb, cp);
     }
-    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
-    free(buf);
-    return res;
+    return sb_finish(vm, &sb);
 }
 
 static CvmValue str_m_casefold(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
-    char *buf = (char *)malloc((size_t)ls + 1);
-    if (!buf) abort();
-    bool ascii = str_val_is_ascii(args[0]);
-    for (uint32_t i = 0; i < ls; i++) buf[i] = (char)tolower((unsigned char)ps[i]);
-    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
-    free(buf);
-    return res;
+    StrBuf sb; sb_init(&sb, ls + 8U);
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) { sb_append_char(&sb, ps[pos - 1]); continue; }
+        if (cp == 0x00DF || cp == 0x1E9E) { sb_append_char(&sb, 's'); sb_append_char(&sb, 's'); }
+        else str_buf_append_cp(&sb, cvm_uni_lower_cp(cp));
+    }
+    return sb_finish(vm, &sb);
 }
 
 static CvmValue str_m_title(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
-    char *buf = (char *)malloc((size_t)ls + 1);
-    if (!buf) abort();
-    bool ascii = str_val_is_ascii(args[0]);
+    StrBuf sb; sb_init(&sb, ls + 8U);
+    uint32_t pos = 0;
     bool prev_cased = false;
-    for (uint32_t i = 0; i < ls; i++) {
-        unsigned char c = (unsigned char)ps[i];
-        if (isalpha(c)) {
-            buf[i] = (char)(prev_cased ? tolower(c) : toupper(c));
-            prev_cased = true;
-        } else {
-            buf[i] = (char)c;
-            prev_cased = false;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) { sb_append_char(&sb, ps[pos - 1]); continue; }
+        if (prev_cased) str_buf_append_cp(&sb, cvm_uni_lower_cp(cp));
+        else {
+            if (cp == 0x00DF) { sb_append_char(&sb, 'S'); sb_append_char(&sb, 'S'); }
+            else str_buf_append_cp(&sb, cvm_uni_upper_cp(cp));
         }
+        prev_cased = cvm_uni_cp_is_alpha(cp);
     }
-    CvmValue res = ascii ? cvm_string_new_ascii(vm, buf, ls) : cvm_string_new(vm, buf, ls);
-    free(buf);
-    return res;
+    return sb_finish(vm, &sb);
 }
 
 static CvmValue str_m_istitle(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
@@ -2611,13 +2848,19 @@ static CvmValue str_m_istitle(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool seen_cased = false;
     bool prev_cased = false;
-    for (uint32_t i = 0; i < ls; i++) {
-        unsigned char c = (unsigned char)ps[i];
-        if (isalpha(c)) {
-            if (!prev_cased && !isupper(c)) return CVM_FALSE;
-            if (prev_cased && !islower(c)) return CVM_FALSE;
-            seen_cased = true;
-            prev_cased = true;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) return CVM_FALSE;
+        if (cvm_uni_cp_is_upper(cp)) {
+            if (prev_cased) return CVM_FALSE;
+            seen_cased = true; prev_cased = true;
+        } else if (cvm_uni_cp_is_lower(cp)) {
+            if (!prev_cased) return CVM_FALSE;
+            seen_cased = true; prev_cased = true;
+        } else if (cvm_uni_cp_is_titlecase(cp)) {
+            if (prev_cased) return CVM_FALSE;
+            seen_cased = true; prev_cased = true;
         } else {
             prev_cased = false;
         }
@@ -2631,7 +2874,7 @@ static CvmValue str_m_isprintable(CvmVM *vm, const CvmValue *args, uint32_t argc
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     for (uint32_t i = 0; i < ls; i++) {
         unsigned char c = (unsigned char)ps[i];
-        if (c >= 0x80) continue; /* UTF-8 lead/continuation bytes: treated printable */
+        if (c >= 0x80) continue;
         if (c < 0x20 || c == 0x7f) return CVM_FALSE;
     }
     return CVM_TRUE;
@@ -2642,7 +2885,37 @@ static CvmValue str_m_isdigit(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
-    for (uint32_t i = 0; i < ls; i++) if (!isdigit((unsigned char)ps[i])) return CVM_FALSE;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp) || !cvm_uni_cp_is_digit(cp)) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+
+static CvmValue str_m_isdecimal(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    if (ls == 0) return CVM_FALSE;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp) || !uni_is_nd(cp)) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+
+static CvmValue str_m_isnumeric(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    char ts[8]; const char *ps = NULL; uint32_t ls = 0;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    if (ls == 0) return CVM_FALSE;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp) || !cvm_uni_cp_is_numeric(cp)) return CVM_FALSE;
+    }
     return CVM_TRUE;
 }
 
@@ -2651,7 +2924,11 @@ static CvmValue str_m_isalpha(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
-    for (uint32_t i = 0; i < ls; i++) if (!isalpha((unsigned char)ps[i])) return CVM_FALSE;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp) || !cvm_uni_cp_is_alpha(cp)) return CVM_FALSE;
+    }
     return CVM_TRUE;
 }
 
@@ -2660,7 +2937,12 @@ static CvmValue str_m_isalnum(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
-    for (uint32_t i = 0; i < ls; i++) if (!isalnum((unsigned char)ps[i])) return CVM_FALSE;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp) ||
+            !(cvm_uni_cp_is_alpha(cp) || cvm_uni_cp_is_numeric(cp))) return CVM_FALSE;
+    }
     return CVM_TRUE;
 }
 
@@ -2669,7 +2951,11 @@ static CvmValue str_m_isspace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return CVM_FALSE;
-    for (uint32_t i = 0; i < ls; i++) if (!is_py_space((unsigned char)ps[i])) return CVM_FALSE;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp) || !cvm_uni_cp_is_space(cp)) return CVM_FALSE;
+    }
     return CVM_TRUE;
 }
 
@@ -3363,10 +3649,12 @@ static CvmValue str_m_islower(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool has_cased = false;
-    for (uint32_t i = 0; i < ls; i++) {
-        unsigned char c = (unsigned char)ps[i];
-        if (isupper(c)) return CVM_FALSE;
-        if (islower(c)) has_cased = true;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) return CVM_FALSE;
+        if (cvm_uni_cp_is_upper(cp) || cvm_uni_cp_is_titlecase(cp)) return CVM_FALSE;
+        if (cvm_uni_cp_is_lower(cp)) has_cased = true;
     }
     return cvm_from_bool(has_cased);
 }
@@ -3376,10 +3664,12 @@ static CvmValue str_m_isupper(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     bool has_cased = false;
-    for (uint32_t i = 0; i < ls; i++) {
-        unsigned char c = (unsigned char)ps[i];
-        if (islower(c)) return CVM_FALSE;
-        if (isupper(c)) has_cased = true;
+    uint32_t pos = 0;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) return CVM_FALSE;
+        if (cvm_uni_cp_is_lower(cp)) return CVM_FALSE;
+        if (cvm_uni_cp_is_upper(cp) || cvm_uni_cp_is_titlecase(cp)) has_cased = true;
     }
     return cvm_from_bool(has_cased);
 }
@@ -3414,9 +3704,20 @@ static CvmValue str_m_capitalize(CvmVM *vm, const CvmValue *args, uint32_t argc,
     if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
     if (ls == 0) return cvm_string_new(vm, "", 0);
     StrBuf sb;
-    sb_init(&sb, ls);
-    sb_append_char(&sb, (char)toupper((unsigned char)ps[0]));
-    for (uint32_t i = 1; i < ls; i++) sb_append_char(&sb, (char)tolower((unsigned char)ps[i]));
+    sb_init(&sb, ls + 4U);
+    uint32_t pos = 0;
+    bool first = true;
+    while (pos < ls) {
+        uint32_t cp = 0;
+        if (!utf8_decode_cp(ps, ls, &pos, &cp)) { sb_append_char(&sb, ps[pos - 1]); first = false; continue; }
+        if (first) {
+            if (cp == 0x00DF) { sb_append_char(&sb, 'S'); sb_append_char(&sb, 'S'); }
+            else str_buf_append_cp(&sb, cvm_uni_upper_cp(cp));
+            first = false;
+        } else {
+            str_buf_append_cp(&sb, cvm_uni_lower_cp(cp));
+        }
+    }
     return sb_finish(vm, &sb);
 }
 
@@ -3557,8 +3858,8 @@ void cvm_str_register_methods(CvmVM *vm) {
     reg_str_method(vm, "istitle", str_m_istitle);
     reg_str_method(vm, "isprintable", str_m_isprintable);
     reg_str_method(vm, "isdigit", str_m_isdigit);
-    reg_str_method(vm, "isdecimal", str_m_isdigit);
-    reg_str_method(vm, "isnumeric", str_m_isdigit);
+    reg_str_method(vm, "isdecimal", str_m_isdecimal);
+    reg_str_method(vm, "isnumeric", str_m_isnumeric);
     reg_str_method(vm, "isascii", str_m_isascii);
     reg_str_method(vm, "islower", str_m_islower);
     reg_str_method(vm, "isupper", str_m_isupper);

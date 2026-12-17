@@ -22,9 +22,10 @@ func extensionSuffixes() []string {
 		return []string{".cpython-315-" + triple + ".pyd", ".pyd", ".abi3.pyd"}
 	}
 	if goos == "darwin" {
-		return []string{".cpython-315-" + triple + ".so", ".cpython-315-darwin.so", ".abi3.so", ".so"}
+		return []string{".cpython-315-" + triple + ".so", ".cpython-315-darwin.so", ".abi3.so", ".abi3t.so", ".so"}
 	}
-	return []string{".cpython-315-" + triple + ".so", ".abi3.so", ".so"}
+	return []string{".cpython-315-" + triple + ".so", ".abi3-" + triple + ".so", ".abi3.so",
+		".abi3t-" + triple + ".so", ".abi3t.so", ".so"}
 }
 
 // Shim loading — singleton.

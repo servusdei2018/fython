@@ -362,6 +362,111 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
     /* Unknown handlers are only looked up when an error actually occurs
      * (CPython raises LookupError lazily), so treat UNKNOWN like STRICT
      * for control flow and convert at the error site. */
+    bool is_utf8_sig = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-8-sig") || cvm_ascii_caseeq(enc, "utf_8_sig")));
+    bool is_utf16 = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-16") || cvm_ascii_caseeq(enc, "utf_16") ||
+         cvm_ascii_caseeq(enc, "utf16")));
+    bool is_utf16_le = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-16-le") || cvm_ascii_caseeq(enc, "utf_16_le") ||
+         cvm_ascii_caseeq(enc, "utf16le")));
+    bool is_utf16_be = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-16-be") || cvm_ascii_caseeq(enc, "utf_16_be") ||
+         cvm_ascii_caseeq(enc, "utf16be")));
+    bool is_utf32 = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-32") || cvm_ascii_caseeq(enc, "utf_32") ||
+         cvm_ascii_caseeq(enc, "utf32")));
+    bool is_utf32_le = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-32-le") || cvm_ascii_caseeq(enc, "utf_32_le") ||
+         cvm_ascii_caseeq(enc, "utf32le")));
+    bool is_utf32_be = (enc != NULL &&
+        (cvm_ascii_caseeq(enc, "utf-32-be") || cvm_ascii_caseeq(enc, "utf_32_be") ||
+         cvm_ascii_caseeq(enc, "utf32be")));
+    if (is_utf8_sig) {
+        const uint8_t *p = data;
+        uint32_t n = len;
+        if (n >= 3 && p[0] == 0xEFU && p[1] == 0xBBU && p[2] == 0xBFU) { p += 3; n -= 3; }
+        return cvm_bytes_decode_val_errs(vm, p, n, "utf-8", errs);
+    }
+    if (is_utf16 || is_utf16_le || is_utf16_be) {
+        const uint8_t *p = data;
+        uint32_t n = len;
+        bool big = false;
+        if (is_utf16) {
+            if (n >= 2 && p[0] == 0xFFU && p[1] == 0xFEU) { p += 2; n -= 2; }
+            else if (n >= 2 && p[0] == 0xFEU && p[1] == 0xFFU) { big = true; p += 2; n -= 2; }
+        } else {
+            big = is_utf16_be;
+        }
+        char *buf = (char *)malloc((size_t)n * 3U + 8U);
+        if (!buf) abort();
+        uint32_t out_len = 0;
+        uint32_t i = 0;
+        while (i + 1 < n) {
+            uint32_t u = big ? ((uint32_t)p[i] << 8) | p[i + 1] : ((uint32_t)p[i + 1] << 8) | p[i];
+            i += 2;
+            uint32_t cp = u;
+            if (u >= 0xD800U && u <= 0xDBFFU && i + 1 < n) {
+                uint32_t u2 = big ? ((uint32_t)p[i] << 8) | p[i + 1] : ((uint32_t)p[i + 1] << 8) | p[i];
+                if (u2 >= 0xDC00U && u2 <= 0xDFFFU) {
+                    cp = 0x10000U + ((u - 0xD800U) << 10) + (u2 - 0xDC00U);
+                    i += 2;
+                }
+            }
+            out_len += cvm_utf8_encode_cp(buf + out_len, cp);
+        }
+        if (i < n) {
+            if (ekind == CVM_CODEC_STRICT || ekind == CVM_CODEC_UNKNOWN) {
+                free(buf);
+                if (ekind == CVM_CODEC_UNKNOWN) cvm_set_exception(vm, "LookupError", "unknown error handler name");
+                else cvm_set_exception(vm, "UnicodeDecodeError", "'utf-16' codec can't decode byte");
+                return CVM_UNBOUND;
+            }
+        }
+        CvmValue r = cvm_string_new(vm, buf, out_len);
+        free(buf);
+        return r;
+    }
+    if (is_utf32 || is_utf32_le || is_utf32_be) {
+        const uint8_t *p = data;
+        uint32_t n = len;
+        bool big = false;
+        if (is_utf32) {
+            if (n >= 4 && p[0] == 0xFFU && p[1] == 0xFEU && p[2] == 0x00U && p[3] == 0x00U) { p += 4; n -= 4; }
+            else if (n >= 4 && p[0] == 0x00U && p[1] == 0x00U && p[2] == 0xFEU && p[3] == 0xFFU) { big = true; p += 4; n -= 4; }
+        } else {
+            big = is_utf32_be;
+        }
+        char *buf = (char *)malloc((size_t)n * 2U + 8U);
+        if (!buf) abort();
+        uint32_t out_len = 0;
+        uint32_t i = 0;
+        while (i + 3 < n) {
+            uint32_t cp;
+            if (big) cp = ((uint32_t)p[i] << 24) | ((uint32_t)p[i + 1] << 16) | ((uint32_t)p[i + 2] << 8) | p[i + 3];
+            else cp = ((uint32_t)p[i + 3] << 24) | ((uint32_t)p[i + 2] << 16) | ((uint32_t)p[i + 1] << 8) | p[i];
+            i += 4;
+            if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+                if (ekind == CVM_CODEC_STRICT || ekind == CVM_CODEC_UNKNOWN) {
+                    free(buf);
+                    if (ekind == CVM_CODEC_UNKNOWN) cvm_set_exception(vm, "LookupError", "unknown error handler name");
+                    else cvm_set_exception(vm, "UnicodeDecodeError", "'utf-32' codec can't decode byte");
+                    return CVM_UNBOUND;
+                }
+                cp = 0xFFFDU;
+            }
+            out_len += cvm_utf8_encode_cp(buf + out_len, cp);
+        }
+        if (i < n && (ekind == CVM_CODEC_STRICT || ekind == CVM_CODEC_UNKNOWN)) {
+            free(buf);
+            if (ekind == CVM_CODEC_UNKNOWN) cvm_set_exception(vm, "LookupError", "unknown error handler name");
+            else cvm_set_exception(vm, "UnicodeDecodeError", "'utf-32' codec can't decode byte");
+            return CVM_UNBOUND;
+        }
+        CvmValue r = cvm_string_new(vm, buf, out_len);
+        free(buf);
+        return r;
+    }
     bool is_utf8 = (enc == NULL || enc[0] == '\0' ||
         cvm_ascii_caseeq(enc, "utf-8") || cvm_ascii_caseeq(enc, "utf8") ||
         cvm_ascii_caseeq(enc, "utf_8"));
@@ -369,6 +474,43 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
     bool is_latin1 = (!is_utf8 && !is_ascii &&
         (cvm_ascii_caseeq(enc, "latin-1") || cvm_ascii_caseeq(enc, "latin1") ||
          cvm_ascii_caseeq(enc, "iso-8859-1") || cvm_ascii_caseeq(enc, "iso8859-1")));
+    bool is_raw_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
+        (cvm_ascii_caseeq(enc, "raw_unicode_escape") || cvm_ascii_caseeq(enc, "raw-unicode-escape")));
+    if (is_raw_uesc) {
+        char *buf = (char *)malloc((size_t)len * 4U + 1U);
+        if (!buf) abort();
+        uint32_t out_len = 0;
+        uint32_t i = 0;
+        while (i < len) {
+            uint8_t c = data[i];
+            if (c == (uint8_t)'\\' && i + 1 < len && (data[i + 1] == 'u' || data[i + 1] == 'U')) {
+                uint32_t ndig = (data[i + 1] == 'u') ? 4U : 8U;
+                bool ok = (i + 2U + ndig <= len);
+                uint32_t val = 0;
+                if (ok) {
+                    for (uint32_t k = 0; k < ndig; k++) {
+                        uint8_t h = data[i + 2U + k];
+                        uint32_t d = (h >= '0' && h <= '9') ? (uint32_t)(h - '0')
+                            : (h >= 'a' && h <= 'f') ? (uint32_t)(h - 'a' + 10)
+                            : (h >= 'A' && h <= 'F') ? (uint32_t)(h - 'A' + 10) : 0xFFFFFFFFU;
+                        if (d == 0xFFFFFFFFU) { ok = false; break; }
+                        val = (val << 4) | d;
+                    }
+                }
+                if (ok && val <= 0x10FFFFU) {
+                    out_len += cvm_utf8_encode_cp(buf + out_len, val);
+                    i += 2U + ndig;
+                    continue;
+                }
+            }
+            out_len += cvm_utf8_encode_cp(buf + out_len, (uint32_t)c);
+            i++;
+        }
+        buf[out_len] = '\0';
+        CvmValue res = cvm_string_new(vm, buf, out_len);
+        free(buf);
+        return res;
+    }
     bool is_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
         (cvm_ascii_caseeq(enc, "unicode_escape") || cvm_ascii_caseeq(enc, "unicode-escape")));
     if (is_uesc) {
@@ -692,6 +834,117 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     bool is_latin1 = (!is_utf8 && !is_ascii &&
         (cvm_ascii_caseeq(enc, "latin-1") || cvm_ascii_caseeq(enc, "latin1") ||
          cvm_ascii_caseeq(enc, "iso-8859-1") || cvm_ascii_caseeq(enc, "iso8859-1")));
+    bool is_utf8_sig = (cvm_ascii_caseeq(enc, "utf-8-sig") || cvm_ascii_caseeq(enc, "utf_8_sig"));
+    bool is_utf16 = (cvm_ascii_caseeq(enc, "utf-16") || cvm_ascii_caseeq(enc, "utf_16") ||
+        cvm_ascii_caseeq(enc, "utf16"));
+    bool is_utf16_le = (cvm_ascii_caseeq(enc, "utf-16-le") || cvm_ascii_caseeq(enc, "utf_16_le") ||
+        cvm_ascii_caseeq(enc, "utf16le"));
+    bool is_utf16_be = (cvm_ascii_caseeq(enc, "utf-16-be") || cvm_ascii_caseeq(enc, "utf_16_be") ||
+        cvm_ascii_caseeq(enc, "utf16be"));
+    bool is_utf32 = (cvm_ascii_caseeq(enc, "utf-32") || cvm_ascii_caseeq(enc, "utf_32") ||
+        cvm_ascii_caseeq(enc, "utf32"));
+    bool is_utf32_le = (cvm_ascii_caseeq(enc, "utf-32-le") || cvm_ascii_caseeq(enc, "utf_32_le") ||
+        cvm_ascii_caseeq(enc, "utf32le"));
+    bool is_utf32_be = (cvm_ascii_caseeq(enc, "utf-32-be") || cvm_ascii_caseeq(enc, "utf_32_be") ||
+        cvm_ascii_caseeq(enc, "utf32be"));
+    if (is_utf8_sig) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)sl + 3U);
+        if (!buf) abort();
+        buf[0] = 0xEFU; buf[1] = 0xBBU; buf[2] = 0xBFU;
+        if (sl > 0) memcpy(buf + 3, data, sl);
+        CvmValue r = cvm_from_obj(cvm_bytes_new(vm, buf, sl + 3U));
+        free(buf);
+        return r;
+    }
+    if (is_utf16 || is_utf16_le || is_utf16_be) {
+        bool big = is_utf16_be;
+        uint32_t cap = sl * 4U + 4U;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (!buf) abort();
+        uint32_t out_len = 0;
+        if (is_utf16) { buf[out_len++] = 0xFFU; buf[out_len++] = 0xFEU; }
+        uint32_t pos = 0;
+        while (pos < sl) {
+            uint32_t cp = 0;
+            if (!cvm_utf8_decode_unit(data, sl, pos, &cp, &(bool){false}, true)) { cp = data[pos]; pos++; }
+            else {
+                uint32_t need = 1;
+                uint8_t b0 = data[pos];
+                if ((b0 & 0xE0U) == 0xC0U) need = 2;
+                else if ((b0 & 0xF0U) == 0xE0U) need = 3;
+                else if ((b0 & 0xF8U) == 0xF0U) need = 4;
+                pos += need;
+            }
+            if (cp >= 0x10000U) {
+                uint32_t v = cp - 0x10000U;
+                uint32_t hi = 0xD800U + (v >> 10);
+                uint32_t lo = 0xDC00U + (v & 0x3FFU);
+                if (big) { buf[out_len++] = hi >> 8; buf[out_len++] = hi; buf[out_len++] = lo >> 8; buf[out_len++] = lo; }
+                else { buf[out_len++] = hi; buf[out_len++] = hi >> 8; buf[out_len++] = lo; buf[out_len++] = lo >> 8; }
+            } else {
+                if (big) { buf[out_len++] = cp >> 8; buf[out_len++] = cp; }
+                else { buf[out_len++] = cp; buf[out_len++] = cp >> 8; }
+            }
+        }
+        CvmValue r = cvm_from_obj(cvm_bytes_new(vm, buf, out_len));
+        free(buf);
+        return r;
+    }
+    if (is_utf32 || is_utf32_le || is_utf32_be) {
+        bool big = is_utf32_be;
+        uint32_t cap = sl * 8U + 4U;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (!buf) abort();
+        uint32_t out_len = 0;
+        if (is_utf32) { buf[out_len++] = 0xFFU; buf[out_len++] = 0xFEU; buf[out_len++] = 0; buf[out_len++] = 0; }
+        uint32_t pos = 0;
+        while (pos < sl) {
+            uint32_t cp = 0;
+            bool valid = false;
+            uint32_t unit = cvm_utf8_decode_unit(data, sl, pos, &cp, &valid, true);
+            if (!valid) { cp = data[pos]; unit = 1; }
+            pos += unit;
+            if (big) { buf[out_len++] = cp >> 24; buf[out_len++] = cp >> 16; buf[out_len++] = cp >> 8; buf[out_len++] = cp; }
+            else { buf[out_len++] = cp; buf[out_len++] = cp >> 8; buf[out_len++] = cp >> 16; buf[out_len++] = cp >> 24; }
+        }
+        CvmValue r = cvm_from_obj(cvm_bytes_new(vm, buf, out_len));
+        free(buf);
+        return r;
+    }
+    bool is_raw_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
+        (cvm_ascii_caseeq(enc, "raw_unicode_escape") || cvm_ascii_caseeq(enc, "raw-unicode-escape")));
+    if (is_raw_uesc) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)sl * 4U + 16U);
+        if (!buf) abort();
+        uint32_t out_len = 0;
+        uint32_t i = 0;
+        while (i < sl) {
+            uint32_t cp = 0;
+            bool valid = false;
+            uint32_t unit = cvm_utf8_decode_unit(data, sl, i, &cp, &valid, true);
+            if (!valid) cp = data[i];
+            i += unit;
+            if (cp < 0x100U) {
+                buf[out_len++] = (uint8_t)cp;
+            } else if (cp <= 0xFFFFU) {
+                static const char hex[] = "0123456789abcdef";
+                buf[out_len++] = (uint8_t)'\\';
+                buf[out_len++] = (uint8_t)'u';
+                buf[out_len++] = (uint8_t)hex[(cp >> 12) & 0xF];
+                buf[out_len++] = (uint8_t)hex[(cp >> 8) & 0xF];
+                buf[out_len++] = (uint8_t)hex[(cp >> 4) & 0xF];
+                buf[out_len++] = (uint8_t)hex[cp & 0xF];
+            } else {
+                static const char hex[] = "0123456789abcdef";
+                buf[out_len++] = (uint8_t)'\\';
+                buf[out_len++] = (uint8_t)'U';
+                for (int sh = 28; sh >= 0; sh -= 4) buf[out_len++] = (uint8_t)hex[(cp >> sh) & 0xF];
+            }
+        }
+        CvmValue r = cvm_from_obj(cvm_bytes_new(vm, buf, out_len));
+        free(buf);
+        return r;
+    }
     bool is_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
         (cvm_ascii_caseeq(enc, "unicode_escape") || cvm_ascii_caseeq(enc, "unicode-escape")));
     if (is_uesc) {
@@ -1402,6 +1655,52 @@ static CvmValue bytes_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     return cvm_from_obj(res);
 }
 
+__attribute__((noinline))
+static CvmValue bytes_m_isdigit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    const uint8_t *p = NULL; uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) return CVM_FALSE;
+    if (len == 0) return CVM_FALSE;
+    for (uint32_t i = 0; i < len; i++) if (p[i] < '0' || p[i] > '9') return CVM_FALSE;
+    return CVM_TRUE;
+}
+__attribute__((noinline))
+static CvmValue bytes_m_isalpha(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    const uint8_t *p = NULL; uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) return CVM_FALSE;
+    if (len == 0) return CVM_FALSE;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+__attribute__((noinline))
+static CvmValue bytes_m_isalnum(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    const uint8_t *p = NULL; uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) return CVM_FALSE;
+    if (len == 0) return CVM_FALSE;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+__attribute__((noinline))
+static CvmValue bytes_m_isspace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    const uint8_t *p = NULL; uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) return CVM_FALSE;
+    if (len == 0) return CVM_FALSE;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+
 static CvmValue bytes_m_lower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     const uint8_t *p = NULL;
@@ -1584,6 +1883,45 @@ static CvmValue mv_m_tolist(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         cvm_decref(vm, v);
     }
     return cvm_from_obj(lst);
+}
+
+static CvmValue mv_m_enter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_MEMORYVIEW) {
+        cvm_set_exception(vm, "TypeError", "requires a memoryview");
+        return CVM_UNBOUND;
+    }
+    CvmMemoryView *mv = (CvmMemoryView *)cvm_as_obj(args[0]);
+    if (mv->released) {
+        cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
+        return CVM_UNBOUND;
+    }
+    cvm_incref(args[0]);
+    return args[0];
+}
+
+static CvmValue mv_m_exit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)vm; (void)kw;
+    if (argc >= 1 && cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_MEMORYVIEW) {
+        CvmMemoryView *mv = (CvmMemoryView *)cvm_as_obj(args[0]);
+        if (!mv->released) {
+            mv->released = 1;
+            mv->ptr = NULL;
+            mv->len = 0;
+            if (cvm_is_obj(mv->owner) && cvm_as_obj(mv->owner)->kind == CVM_OBJ_INSTANCE) {
+                CvmValue bv = ((CvmInstance *)cvm_as_obj(mv->owner))->base_val;
+                if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_BYTESIO) {
+                    CvmBytesIO *bio = (CvmBytesIO *)cvm_as_obj(bv);
+                    if (bio->exports > 0) bio->exports--;
+                }
+            }
+            if (mv->owner != CVM_UNBOUND && mv->owner != CVM_NONE) {
+                cvm_decref(vm, mv->owner);
+                mv->owner = CVM_NONE;
+            }
+        }
+    }
+    return CVM_FALSE;
 }
 
 static CvmValue mv_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2486,6 +2824,10 @@ void cvm_bytes_register_methods(CvmVM *vm) {
         reg_bytes_meth(vm, btypes[i], "take_bytes", bytes_m_take_bytes);
         reg_bytes_meth(vm, btypes[i], "lower", bytes_m_lower);
         reg_bytes_meth(vm, btypes[i], "upper", bytes_m_upper);
+        reg_bytes_meth(vm, btypes[i], "isdigit", bytes_m_isdigit);
+        reg_bytes_meth(vm, btypes[i], "isalpha", bytes_m_isalpha);
+        reg_bytes_meth(vm, btypes[i], "isalnum", bytes_m_isalnum);
+        reg_bytes_meth(vm, btypes[i], "isspace", bytes_m_isspace);
         reg_bytes_meth(vm, btypes[i], "__eq__", bytes_m_eq);
         reg_bytes_meth(vm, btypes[i], "__ne__", bytes_m_ne);
         reg_bytes_meth(vm, btypes[i], "__lt__", bytes_m_lt);
@@ -2535,4 +2877,6 @@ void cvm_bytes_register_methods(CvmVM *vm) {
     reg_bytes_meth(vm, vm->type_memoryview, "tobytes", mv_m_tobytes);
     reg_bytes_meth(vm, vm->type_memoryview, "tolist", mv_m_tolist);
     reg_bytes_meth(vm, vm->type_memoryview, "release", mv_m_release);
+    reg_bytes_meth(vm, vm->type_memoryview, "__enter__", mv_m_enter);
+    reg_bytes_meth(vm, vm->type_memoryview, "__exit__", mv_m_exit);
 }

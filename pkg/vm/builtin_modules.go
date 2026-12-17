@@ -25,7 +25,9 @@ var builtinModuleLoaders map[string]builtinModuleLoader
 
 func init() {
 	builtinModuleLoaders = map[string]builtinModuleLoader{
-		"json": func(vm *VM) val.Value { return vm.engine.createJSONModule() },
+		"json":    func(vm *VM) val.Value { return vm.engine.createJSONModule() },
+		"filecmp": func(vm *VM) val.Value { return vm.engine.createFilecmpModule() },
+		"netrc":   func(vm *VM) val.Value { return vm.engine.createNetrcModule() },
 		"math": func(vm *VM) val.Value {
 			mathModVal := vm.engine.createMathModule()
 			mathIntModVal := vm.engine.createMathIntegerModule(mathModVal.AsModule())

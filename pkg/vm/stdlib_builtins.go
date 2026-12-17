@@ -6,11 +6,80 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
+
+var setReduceOnce sync.Once
+
+// installSetReduce adds CPython-compatible __reduce__ to the Go-native set
+// type (frozenset already has one in pkg/val). Without it copy.deepcopy(set)
+// took object.__reduce_ex__ and reconstructed an empty set.
+func installSetReduce() {
+	setReduceOnce.Do(func() {
+		val.SetType.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 || !args[0].IsSet() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__reduce__' of 'set' object needs an argument"))
+				return val.NoneVal()
+			}
+			items := args[0].AsSet().Items()
+			list := val.NewListVal(items...)
+			return val.NewTupleVal(val.TypeVal(args[0].Type()), val.NewTupleVal(list), val.NoneVal())
+		}))
+		val.SetType.InvalidateVersion()
+	})
+}
+
+var bytesPredOnce sync.Once
+
+func installBytesPredicates() {
+	bytesPredOnce.Do(func() {
+		for _, tp := range []*val.PyType{val.BytesType, val.ByteArrayType} {
+			for _, name := range []string{"isdigit", "isalpha", "isalnum", "isspace"} {
+				pred := name
+				tp.Dict.Set(val.InternString(pred), val.NewBuiltinFuncVal(pred, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+					if len(args) < 1 {
+						ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '"+pred+"' needs an argument"))
+						return val.NoneVal()
+					}
+					var data []byte
+					switch {
+					case args[0].IsBytes():
+						data = args[0].AsBytes().Data
+					case args[0].IsByteArray():
+						data = args[0].AsByteArray().Data
+					default:
+						return val.BoolVal(false)
+					}
+					if len(data) == 0 {
+						return val.BoolVal(false)
+					}
+					for _, c := range data {
+						ok := false
+						switch pred {
+						case "isdigit":
+							ok = c >= '0' && c <= '9'
+						case "isalpha":
+							ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+						case "isalnum":
+							ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+						case "isspace":
+							ok = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+						}
+						if !ok {
+							return val.BoolVal(false)
+						}
+					}
+					return val.BoolVal(true)
+				}))
+			}
+			tp.InvalidateVersion()
+		}
+	})
+}
 
 // populateAllBuiltins registers all 71 standard Python 3.14 builtins and exceptions into dict.
 func isPowIntLike(v val.Value) bool {
@@ -18,6 +87,8 @@ func isPowIntLike(v val.Value) bool {
 }
 
 func (vm *VM) populateAllBuiltins(d *val.PyDict) {
+	installSetReduce()
+	installBytesPredicates()
 	// Constants
 	d.Set(val.InternString("True"), val.BoolVal(true))
 	d.Set(val.InternString("False"), val.BoolVal(false))

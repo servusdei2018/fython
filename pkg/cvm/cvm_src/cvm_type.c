@@ -561,6 +561,10 @@ void cvm_type_dealloc(CvmVM *vm, CvmType *t) {
     }
     cvm_decref(vm, t->name);
     t->name = CVM_NONE;
+    if (t->qualname != CVM_UNBOUND) {
+        cvm_decref(vm, t->qualname);
+        t->qualname = CVM_UNBOUND;
+    }
 
     if (t->slot_names != NULL) {
         for (uint16_t i = 0; i < t->num_fixed_slots; i++) {
@@ -621,6 +625,24 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
                 cvm_incref(lst->items[i]);
                 names[i] = lst->items[i];
             }
+        }
+    } else if (cvm_is_obj(slots_val) && cvm_as_obj(slots_val)->kind == CVM_OBJ_DICT) {
+        /* PEP 681/3.15 allows a mapping of slot names to docstrings. */
+        CvmDict *d = (CvmDict *)cvm_as_obj(slots_val);
+        uint32_t n = cvm_dict_nentries(d);
+        count = n;
+        if (count > 0) {
+            names = (CvmValue *)malloc((size_t)count * sizeof(CvmValue));
+            if (!names) abort();
+            uint32_t out = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+                if (cvm_dict_entry_at_idx(d, i, &k, &v)) {
+                    cvm_incref(k);
+                    names[out++] = k;
+                }
+            }
+            count = out;
         }
     } else {
         cvm_set_exception(vm, "TypeError", "__slots__ must be a string or sequence of strings");
@@ -694,6 +716,8 @@ CvmType *cvm_type_new(CvmVM *vm, CvmValue name, CvmTuple *bases, CvmDict *dict,
 
     t->name = name;
     cvm_incref(name);
+    t->qualname = name;
+    cvm_incref(name);
 
     t->metaclass = (metaclass != NULL) ? metaclass : vm->type_type;
     if (t->metaclass != NULL) {
@@ -719,6 +743,16 @@ CvmType *cvm_type_new(CvmVM *vm, CvmValue name, CvmTuple *bases, CvmDict *dict,
     if (dict != NULL) {
         t->dict = dict;
         cvm_incref(cvm_from_obj(dict));
+        /* CPython keeps __qualname__ in the type object, not in __dict__. */
+        CvmValue kqn = make_cstr(vm, "__qualname__");
+        CvmValue qv = CVM_UNBOUND;
+        if (cvm_dict_get(t->dict, kqn, &qv) && qv != CVM_UNBOUND) {
+            cvm_incref(qv);
+            cvm_decref(vm, t->qualname);
+            t->qualname = qv;
+            cvm_dict_del(vm, t->dict, kqn);
+        }
+        cvm_decref(vm, kqn);
         /* CPython: plain function __new__ in class namespace is implicitly
          * wrapped in a staticmethod during class creation. */
         CvmValue knew = make_cstr(vm, "__new__");
@@ -3251,6 +3285,17 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
     return CVM_UNBOUND;
 }
 
+__attribute__((noinline))
+static bool cvm_type_qualname_attr(CvmValue obj, CvmValue name, CvmValue *out) {
+    if (!cvm_is_obj(obj) || cvm_as_obj(obj)->kind != CVM_OBJ_TYPE) return false;
+    if (!val_eq_cstr(name, "__qualname__")) return false;
+    CvmType *t = (CvmType *)cvm_as_obj(obj);
+    CvmValue q = (t->qualname != CVM_UNBOUND && t->qualname != CVM_NONE) ? t->qualname : t->name;
+    cvm_incref(q);
+    *out = q;
+    return true;
+}
+
 CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
     if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_WEAKREF) {
         CvmWeakRef *wr = (CvmWeakRef *)cvm_as_obj(obj);
@@ -3262,6 +3307,8 @@ CvmValue cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name) {
             return cvm_getattr(vm, wr->referent, name);
         }
     }
+    CvmValue qv = CVM_UNBOUND;
+    if (cvm_type_qualname_attr(obj, name, &qv)) return qv;
     return cvm_getattr_impl(vm, obj, name, false);
 }
 
@@ -3278,6 +3325,8 @@ CvmValue cvm_getattr_raw(CvmVM *vm, CvmValue obj, CvmValue name) {
             return cvm_getattr_raw(vm, wr->referent, name);
         }
     }
+    CvmValue qv = CVM_UNBOUND;
+    if (cvm_type_qualname_attr(obj, name, &qv)) return qv;
     return cvm_getattr_impl(vm, obj, name, true);
 }
 
@@ -3308,6 +3357,18 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
         if ((t->tp_flags & CVM_TPFLAG_HEAPTYPE) == 0) {
             cvm_set_exception(vm, "TypeError", "cannot set attributes of built-in/extension type");
             return false;
+        }
+        if (val_eq_cstr(name, "__qualname__")) {
+            if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_STRING) {
+                if (!cvm_is_sstr(val) && !(cvm_is_obj(val) && cvm_as_obj(val)->kind == CVM_OBJ_STRING)) {
+                    cvm_set_exception(vm, "TypeError", "__qualname__ must be set to a string object");
+                    return false;
+                }
+            }
+            cvm_incref(val);
+            if (t->qualname != CVM_UNBOUND) cvm_decref(vm, t->qualname);
+            t->qualname = val;
+            return true;
         }
         cvm_dict_set(vm, t->dict, name, val);
         cvm_type_modified(vm, t);
@@ -4571,7 +4632,12 @@ static bool isinstance_check(CvmVM *vm, CvmType *obj_type, CvmValue cls_arg) {
                 CvmValue sub_fn = lookup_mro_cstr(vm, target->metaclass, "__subclasscheck__");
                 if (sub_fn != CVM_UNBOUND) {
                     CvmValue argv[2] = { cls_arg, cvm_from_obj(obj_type) };
-                    CvmValue r = cvm_call_value(vm, sub_fn, argv, 2, NULL);
+                    CvmValue callable = sub_fn;
+                    if (cvm_is_obj(sub_fn) && cvm_as_obj(sub_fn)->kind == CVM_OBJ_CLASSMETHOD) {
+                        callable = ((CvmClassMethod *)cvm_as_obj(sub_fn))->callable;
+                        argv[0] = cvm_from_obj(target->metaclass);
+                    }
+                    CvmValue r = cvm_call_value(vm, callable, argv, 2, NULL);
                     if (r == CVM_UNBOUND && vm->exc_pending) return false;
                     bool ok = cvm_val_truthy(r);
                     cvm_decref(vm, r);
@@ -4648,7 +4714,12 @@ static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, Cvm
                 CvmValue inst_fn = lookup_mro_cstr(vm, target->metaclass, "__instancecheck__");
                 if (inst_fn != CVM_UNBOUND) {
                     CvmValue argv[2] = { cls_arg, obj };
-                    CvmValue r = cvm_call_value(vm, inst_fn, argv, 2, NULL);
+                    CvmValue callable = inst_fn;
+                    if (cvm_is_obj(inst_fn) && cvm_as_obj(inst_fn)->kind == CVM_OBJ_CLASSMETHOD) {
+                        callable = ((CvmClassMethod *)cvm_as_obj(inst_fn))->callable;
+                        argv[0] = cvm_from_obj(target->metaclass);
+                    }
+                    CvmValue r = cvm_call_value(vm, callable, argv, 2, NULL);
                     if (r == CVM_UNBOUND && vm->exc_pending) return false;
                     bool ok = cvm_val_truthy(r);
                     cvm_decref(vm, r);
@@ -7412,6 +7483,15 @@ static CvmValue object_m_reduce_ex(CvmVM *vm, const CvmValue *args, uint32_t arg
         CvmValue bn = ((CvmFunc *)cvm_as_obj(args[0]))->name;
         cvm_incref(bn);
         return bn;
+    }
+    if (cvm_as_obj(args[0])->kind == CVM_OBJ_SET || cvm_as_obj(args[0])->kind == CVM_OBJ_FROZENSET) {
+        CvmType *tp0 = cvm_val_type(vm, args[0]);
+        CvmValue k_red0 = make_cstr(vm, "__reduce__");
+        CvmValue fred0 = tp0 ? cvm_type_lookup_mro(tp0, k_red0) : CVM_UNBOUND;
+        cvm_decref(vm, k_red0);
+        if (fred0 != CVM_UNBOUND && fred0 != CVM_NONE) {
+            return cvm_call_value(vm, fred0, args, 1, NULL);
+        }
     }
     if (cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
         cvm_set_exception(vm, "TypeError", "cannot pickle object");

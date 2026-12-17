@@ -1176,8 +1176,11 @@ func installPosix(osMod *val.PyModule) {
 func fstatFD(ctx *val.ExecContext, fd int) val.Value {
 	f, ok := lookupFD(fd)
 	if !ok {
-		ctx.Raise(newOSError(syscall.EBADF, "", false))
-		return val.NoneVal()
+		si, err := rawStatInfoFD(fd)
+		if err != nil {
+			return raiseOSError(ctx, err, "")
+		}
+		return statResultVal(si)
 	}
 	info, err := f.Stat()
 	if err != nil {

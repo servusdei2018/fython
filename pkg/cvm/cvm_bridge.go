@@ -563,6 +563,14 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 			ptr = unsafe.Pointer(&bs[0])
 		}
 		return C.cvm_bytes_from_buf(v.cvm, ptr, C.uint32_t(len(bs)))
+	case val.KindByteArray:
+		bs := pv.AsByteArray().Data
+		var ptr *C.uint8_t
+		if len(bs) > 0 {
+			ptr = (*C.uint8_t)(unsafe.Pointer(&bs[0]))
+		}
+		ba := C.cvm_bytearray_new(v.cvm, ptr, C.uint32_t(len(bs)))
+		return C.cvm_from_obj(unsafe.Pointer(ba))
 	case val.KindNotImplemented:
 		return C.cvm_val_not_impl()
 	case val.KindEllipsis:
@@ -1001,6 +1009,11 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				}
 			}
 		}
+		if bool(C.cvm_instance_is_iobase(v.cvm, cv)) {
+			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+				return mr
+			}
+		}
 		if C.cvm_instance_mirror_needed(cv) != 0 {
 			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
 				return mr
@@ -1254,7 +1267,16 @@ func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (va
 			if C.cvm_dict_entry_at(srcDict, C.uint32_t(i), &ck, &cval) != 0 {
 				if kn := C.cvm_val_kind_go(ck); kn == C.CVM_OBJ_STRING || kn == 101 {
 					ks := cvmValToGo(ck).(string)
-					gv := v.cvmValToGoVal(cval, syncs)
+					// Never drain generator/iterator attributes while
+					// snapshotting a mirror; CVM-side state must remain
+					// untouched by an incidental Go bridge conversion.
+					attrKind := int(C.cvm_val_kind_go(cval))
+					var gv val.Value
+					if attrKind == C.CVM_OBJ_GEN || attrKind == C.CVM_OBJ_ITER {
+						gv = val.NoneVal()
+					} else {
+						gv = v.cvmValToGoVal(cval, syncs)
+					}
 					nv := val.InternString(ks)
 					if idx, ok := pi.Shape.Lookup(nv); ok && idx < len(pi.Slots) {
 						pi.Slots[idx] = gv
@@ -1510,10 +1532,18 @@ func (v *VM) wrapCvmCallableForGo(cv C.CvmValue) val.Value {
 		}
 		var cArgs []C.CvmValue
 		var cArgsPtr *C.CvmValue
+		type cvmByteArrayArg struct {
+			goBA *val.PyByteArray
+			cvm  C.CvmValue
+		}
+		var baArgs []cvmByteArrayArg
 		if npos > 0 {
 			cArgs = make([]C.CvmValue, npos)
 			for i := range npos {
 				cArgs[i] = v.goValToCvm(args[i], "", "")
+				if args[i].Kind() == val.KindByteArray {
+					baArgs = append(baArgs, cvmByteArrayArg{goBA: args[i].AsByteArray(), cvm: cArgs[i]})
+				}
 			}
 			cArgsPtr = &cArgs[0]
 		}
@@ -1529,6 +1559,14 @@ func (v *VM) wrapCvmCallableForGo(cv C.CvmValue) val.Value {
 
 		res := C.cvm_call_value_from_go(v.cvm, h.val, cArgsPtr, C.uint32_t(npos), kwDict)
 
+		for _, ba := range baArgs {
+			var ptr *C.uint8_t
+			var n C.uint32_t
+			if bool(C.cvm_bytes_view(ba.cvm, &ptr, &n)) && n > 0 && ptr != nil {
+				src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
+				copy(ba.goBA.Data, src)
+			}
+		}
 		for _, ca := range cArgs {
 			C.cvm_decref(v.cvm, ca)
 		}
@@ -1539,7 +1577,11 @@ func (v *VM) wrapCvmCallableForGo(cv C.CvmValue) val.Value {
 		if C.cvm_vm_has_exc(v.cvm) != 0 {
 			excType := C.GoString(&v.cvm.exc_type[0])
 			excMsg := C.GoString(&v.cvm.exc_msg[0])
+			isOSError := bool(C.cvm_exc_is_oserror(v.cvm))
 			C.cvm_clear_exception(v.cvm)
+			if isOSError {
+				excType = "OSError"
+			}
 			raiseGoExcByName(ctx, excType, excMsg)
 			return val.NoneVal()
 		}

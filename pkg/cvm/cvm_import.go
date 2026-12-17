@@ -141,7 +141,6 @@ var goExtensionModules = map[string]bool{
 	"_frozen_importlib_external": true,
 	"_functools":                 true,
 	"_hashlib":                   true,
-	"_heapq":                     true,
 	"_imp":                       true,
 	"_io":                        true,
 	"_locale":                    true,
@@ -164,7 +163,6 @@ var goExtensionModules = map[string]bool{
 	"_types":                     true,
 	"_typing":                    true,
 	"_weakref":                   true,
-	"_zoneinfo":                  true,
 	"array":                      true,
 	"asyncio":                    true,
 	"asyncio.base_events":        true,
@@ -178,6 +176,7 @@ var goExtensionModules = map[string]bool{
 	"encodings.idna":             true,
 	"errno":                      true,
 	"faulthandler":               true,
+	"filecmp":                    true,
 	"fcntl":                      true,
 	"gc":                         true,
 	"gettext":                    true,
@@ -189,6 +188,7 @@ var goExtensionModules = map[string]bool{
 	"math":                       true,
 	"math.integer":               true,
 	"mmap":                       true,
+	"netrc":                      true,
 	"nt":                         true,
 	"operator":                   true,
 	"os":                         true,
@@ -1213,6 +1213,8 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 				which = 3
 			case "BufferedIOBase":
 				which = 4
+			case "RawIOBase":
+				which = 3
 			}
 			if which >= 0 {
 				cv := C.cvm_native_io_type_val(v.cvm, C.int(which))
@@ -1290,6 +1292,8 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 					nativeWhich = 3
 				case "BufferedIOBase":
 					nativeWhich = 4
+				case "RawIOBase":
+					nativeWhich = 3
 				}
 			}
 			if nativeWhich >= 0 {
@@ -1313,29 +1317,753 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	C.free(unsafe.Pointer(kMat))
 	C.cvm_decref(v.cvm, matProxy)
 
+	if name == "io" {
+		// CVM Python subclasses (notably tarfile.ExFileObject) cannot
+		// inherit constructor state from Go-host proxy classes. Provide
+		// a pure CVM BufferedReader that delegates to its raw stream.
+		const brSrc = `class BufferedReader:
+    def __init__(self, raw, buffer_size=8192):
+        self.raw = raw
+        self.buffer_size = buffer_size
+        self._buf = bytearray()
+        self._closed = False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def _raw_read(self, size):
+        ri = getattr(self.raw, 'readinto', None)
+        if ri is not None:
+            try:
+                buf = bytearray(size)
+                n = ri(buf)
+                if not n:
+                    return b''
+                return bytes(buf[:n])
+            except Exception as exc:
+                if type(exc).__name__ not in ('UnsupportedOperation', 'AttributeError') and str(exc) != 'readinto':
+                    raise
+        f = getattr(self.raw, 'read', None)
+        if f is not None:
+            return f(size)
+        raise AttributeError('raw object has no read or readinto')
+
+    def _raw_read_all(self):
+        out = bytearray()
+        while True:
+            chunk = self._raw_read(8192)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if len(chunk) < 8192:
+                break
+        return bytes(out)
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError('I/O operation on closed file.')
+        if size is None:
+            size = -1
+        if size == 0:
+            return b''
+        if size < 0:
+            out = bytes(self._buf)
+            self._buf = bytearray()
+            return out + self._raw_read_all()
+        out = bytearray()
+        if self._buf:
+            n = min(size, len(self._buf))
+            out.extend(self._buf[:n])
+            del self._buf[:n]
+            if len(out) == size:
+                return bytes(out)
+        rest = self._raw_read(size - len(out))
+        if rest:
+            out.extend(rest)
+        return bytes(out)
+
+    def read1(self, size=-1):
+        return self.read(size)
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def readline(self, size=-1):
+        if size == 0:
+            return b''
+        out = bytearray()
+        while size < 0 or len(out) < size:
+            ch = self.read(1)
+            if not ch:
+                break
+            out.extend(ch)
+            if ch == b'\n':
+                break
+        return bytes(out)
+
+    def peek(self, size=0):
+        if size is None:
+            size = 0
+        if size < 0:
+            size = self.buffer_size
+        if len(self._buf) < size:
+            data = self._raw_read(size - len(self._buf))
+            if data:
+                self._buf.extend(data)
+        return bytes(self._buf[:size])
+
+    def seek(self, offset, whence=0):
+        self._buf = bytearray()
+        f = getattr(self.raw, 'seek', None)
+        if f is None:
+            raise OSError('seek')
+        return f(offset, whence)
+
+    def tell(self):
+        f = getattr(self.raw, 'tell', None)
+        pos = f() if f is not None else 0
+        return pos - len(self._buf)
+
+    def readable(self):
+        f = getattr(self.raw, 'readable', None)
+        return True if f is None else bool(f())
+
+    def writable(self):
+        f = getattr(self.raw, 'writable', None)
+        return False if f is None else bool(f())
+
+    def seekable(self):
+        f = getattr(self.raw, 'seekable', None)
+        return True if f is None else bool(f())
+
+    def fileno(self):
+        return self.raw.fileno()
+
+    def flush(self):
+        f = getattr(self.raw, 'flush', None)
+        if f is not None:
+            return f()
+        return None
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._buf = bytearray()
+        f = getattr(self.raw, 'close', None)
+        if f is not None:
+            f()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+`
+		if brCo, err := compiler.CompileString(brSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(brCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
+	if name == "threading" {
+		// CVM callbacks cannot re-enter the VM from a spawned goroutine, so
+		// the Go-host Thread target is silently skipped. Provide a synchronous
+		// CVM Thread implementation: start() runs the target inline, keeping
+		// join()/is_alive() semantics for Python callbacks and pure-Python
+		// libraries that use threads only to bound a computation.
+		const threadSrc = `class Thread:
+    _next_ident = 1
+
+    def __init__(self, group=None, target=None, name=None, args=(),
+                 kwargs=None, daemon=None):
+        self._target = target
+        self._args = () if args is None else tuple(args)
+        self._kwargs = {} if kwargs is None else dict(kwargs)
+        self.name = 'Thread' if name is None else str(name)
+        self.daemon = bool(daemon) if daemon is not None else False
+        self.ident = None
+        self.native_id = None
+        self._started = False
+        self._finished = False
+        self._exception = None
+
+    def run(self):
+        if self._target is not None:
+            self._target(*self._args, **self._kwargs)
+
+    def start(self):
+        if self._started:
+            raise RuntimeError('threads can only be started once')
+        self._started = True
+        Thread._next_ident += 1
+        self.ident = Thread._next_ident
+        self.native_id = self.ident
+
+    def _run_target(self):
+        if self._finished:
+            return
+        try:
+            self.run()
+        except BaseException as exc:
+            self._exception = exc
+        finally:
+            self._finished = True
+
+    def join(self, timeout=None):
+        if not self._started:
+            raise RuntimeError('cannot join thread before it is started')
+        self._run_target()
+        return None
+
+    def is_alive(self):
+        return self._started and not self._finished
+
+    def getName(self):
+        return self.name
+
+    def setName(self, name):
+        self.name = str(name)
+
+    def isDaemon(self):
+        return self.daemon
+
+    def setDaemon(self, daemon):
+        self.daemon = bool(daemon)
+
+    def __repr__(self):
+        if self._finished:
+            state = 'stopped'
+        elif self._started:
+            state = 'started'
+        else:
+            state = 'initial'
+        return '<Thread(%s, %s)>' % (self.name, state)
+`
+		if thCo, err := compiler.CompileString(threadSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(thCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
 	if name == "os" {
 		// rich.pretty references os._Environ at import time; the Go os
-		// module does not expose it. Materialize environ eagerly and
-		// alias its type as _Environ (CPython: type of os.environ).
-		if gv, ok := goMod.Dict.Get(val.InternString("environ")); ok {
-			cv := v.goValToCvm(gv, name, "environ")
-			ckE := C.CString("environ")
-			C.cvm_dict_set_cstr(v.cvm, cDict, ckE, 7, cv)
-			C.free(unsafe.Pointer(ckE))
-			envType := C.cvm_val_type(v.cvm, cv)
-			if envType != nil {
-				ck := C.CString("_Environ")
-				C.cvm_dict_set_cstr(v.cvm, cDict, ck, 8, C.cvm_from_obj(unsafe.Pointer(envType)))
-				C.free(unsafe.Pointer(ck))
+		// module does not expose it. Keep the environment snapshot in a
+		// pure-CVM mapping so repeated os.environ reads stay in CVM (zero
+		// CGO crossings) while mutations write through to the process
+		// environment for os.getenv/time.tzset/subprocess.
+		envDict := C.cvm_dict_new(v.cvm, C.uint32_t(len(os.Environ())*2+16))
+		for _, entry := range os.Environ() {
+			if k, val, ok := strings.Cut(entry, "="); ok {
+				ck := v.newCvmString(k)
+				cv := v.newCvmString(val)
+				C.cvm_dict_set(v.cvm, envDict, ck, cv)
+				C.cvm_decref(v.cvm, ck)
+				C.cvm_decref(v.cvm, cv)
 			}
-			C.cvm_decref(v.cvm, cv)
+		}
+		ckInit := C.CString("_fython_env_init")
+		C.cvm_dict_set_cstr(v.cvm, cDict, ckInit, 16, C.cvm_from_obj(unsafe.Pointer(envDict)))
+		C.free(unsafe.Pointer(ckInit))
+		C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(envDict)))
+		const envSrc = `import os as _os
+_ENV_MISSING = object()
+
+class _Environ:
+    def __init__(self, data):
+        self._data = data
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+        _os.putenv(key, value)
+
+    def __delitem__(self, key):
+        del self._data[key]
+        _os.unsetenv(key)
+
+    def __contains__(self, key):
+        return key in self._data
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def keys(self):
+        return list(self._data.keys())
+
+    def items(self):
+        return list(self._data.items())
+
+    def values(self):
+        return list(self._data.values())
+
+    def copy(self):
+        return dict(self._data)
+
+    def __copy__(self):
+        return dict(self._data)
+
+    def __deepcopy__(self, memo=None):
+        return dict(self._data)
+
+    def pop(self, key, default=_ENV_MISSING):
+        if key in self._data:
+            value = self._data[key]
+            del self[key]
+            return value
+        if default is _ENV_MISSING:
+            raise KeyError(key)
+        return default
+
+    def setdefault(self, key, default=""):
+        if key in self._data:
+            return self._data[key]
+        self[key] = default
+        return default
+
+    def clear(self):
+        for key in list(self._data.keys()):
+            self._data.pop(key)
+            _os.unsetenv(key)
+
+    def update(self, other=(), **kw):
+        if hasattr(other, "keys"):
+            for key in other.keys():
+                self[key] = other[key]
+        else:
+            for key, value in other:
+                self[key] = value
+        for key, value in kw.items():
+            self[key] = value
+
+    def __eq__(self, other):
+        if isinstance(other, _Environ):
+            other = other._data
+        if isinstance(other, dict):
+            return self._data == other
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return NotImplemented
+        return not result
+
+    def __repr__(self):
+        return "environ(" + repr(self._data) + ")"
+
+environ = _Environ(_fython_env_init)
+del _fython_env_init
+`
+		if envCo, err := compiler.CompileString(envSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(envCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
+	if name == "weakref" {
+		// The Go-host WeakValueDictionary/WeakKeyDictionary/WeakSet store
+		// Go weak pointers to bridge wrappers, which retain the underlying
+		// CVM objects via callback handles. Implement them in CVM using
+		// native weakref.ref so cache eviction and weak collection match
+		// CPython.
+		const wvSrc = `from _weakref import ref as _ref
+
+class WeakValueDictionary:
+    def __init__(self, other=None):
+        self._data = {}
+        if other is not None:
+            self.update(other)
+
+    def _remove(self, wr, key):
+        o = self._data.get(key)
+        if o is wr:
+            del self._data[key]
+
+    def __contains__(self, key):
+        wr = self._data.get(key)
+        return wr is not None and wr() is not None
+
+    def __getitem__(self, key):
+        wr = self._data[key]
+        o = wr()
+        if o is None:
+            del self._data[key]
+            raise KeyError(key)
+        return o
+
+    def __setitem__(self, key, value):
+        selfref = _ref(self)
+        def remove(wr, _selfref=selfref, _key=key):
+            d = _selfref()
+            if d is not None:
+                cur = d._data.get(_key)
+                if cur is wr:
+                    del d._data[_key]
+        self._data[key] = _ref(value, remove)
+
+    def __delitem__(self, key):
+        wr = self._data[key]
+        if wr() is None:
+            del self._data[key]
+            raise KeyError(key)
+        del self._data[key]
+
+    def __iter__(self):
+        for k in list(self._data.keys()):
+            wr = self._data.get(k)
+            if wr is not None and wr() is not None:
+                yield k
+            elif wr is not None:
+                del self._data[k]
+
+    def __len__(self):
+        n = 0
+        for k in list(self._data.keys()):
+            wr = self._data.get(k)
+            if wr is None:
+                continue
+            if wr() is None:
+                del self._data[k]
+            else:
+                n += 1
+        return n
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self):
+        return list(iter(self))
+
+    def values(self):
+        out = []
+        for k in list(iter(self)):
+            o = self.get(k)
+            if o is not None:
+                out.append(o)
+        return out
+
+    def items(self):
+        return [(k, self[k]) for k in list(iter(self))]
+
+    def update(self, other=None, **kwargs):
+        if other is not None:
+            if hasattr(other, 'keys'):
+                for k in other.keys():
+                    self[k] = other[k]
+            else:
+                for k, v in other:
+                    self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
+
+    def setdefault(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            self[key] = default
+            return default
+
+    def pop(self, key, *args):
+        try:
+            o = self[key]
+        except KeyError:
+            if args:
+                return args[0]
+            raise
+        del self._data[key]
+        return o
+
+    def popitem(self):
+        for k in list(iter(self)):
+            return k, self.pop(k)
+        raise KeyError('popitem(): dictionary is empty')
+
+    def clear(self):
+        self._data.clear()
+
+    def copy(self):
+        return self.__class__(self)
+
+    def valuerefs(self):
+        return [self._data[k] for k in list(iter(self)) if k in self._data]
+
+    def itervaluerefs(self):
+        return iter(self.valuerefs())
+
+    def __repr__(self):
+        return repr(dict(self.items()))
+
+class WeakKeyDictionary:
+    def __init__(self, dict=None):
+        self._data = {}
+        if dict is not None:
+            self.update(dict)
+
+    def __getitem__(self, key):
+        wr = _ref(key)
+        v = self._data[wr]
+        if wr() is None:
+            del self._data[wr]
+            raise KeyError(key)
+        return v
+
+    def __setitem__(self, key, value):
+        def remove(wr, selfref=_ref(self)):
+            d = selfref()
+            if d is not None and wr in d._data:
+                del d._data[wr]
+        wr = _ref(key, remove)
+        self._data[wr] = value
+
+    def __delitem__(self, key):
+        wr = _ref(key)
+        del self._data[wr]
+
+    def __contains__(self, key):
+        try:
+            wr = _ref(key)
+        except TypeError:
+            return False
+        return wr in self._data
+
+    def __iter__(self):
+        for wr in list(self._data.keys()):
+            k = wr()
+            if k is None:
+                del self._data[wr]
+            else:
+                yield k
+
+    def __len__(self):
+        n = 0
+        for wr in list(self._data.keys()):
+            if wr() is None:
+                del self._data[wr]
+            else:
+                n += 1
+        return n
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self):
+        return list(iter(self))
+
+    def values(self):
+        return [self[k] for k in list(iter(self))]
+
+    def items(self):
+        return [(k, self[k]) for k in list(iter(self))]
+
+    def update(self, other=None):
+        if other is not None:
+            if hasattr(other, 'keys'):
+                for k in other.keys():
+                    self[k] = other[k]
+            else:
+                for k, v in other:
+                    self[k] = v
+
+    def clear(self):
+        self._data.clear()
+
+    def copy(self):
+        return self.__class__(self)
+
+    def setdefault(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            self[key] = default
+            return default
+
+    def pop(self, key, *args):
+        try:
+            o = self[key]
+        except KeyError:
+            if args:
+                return args[0]
+            raise
+        del self._data[_ref(key)]
+        return o
+
+    def keyrefs(self):
+        return list(self._data.keys())
+
+class WeakSet:
+    def __init__(self, data=None):
+        self._data = {}
+        if data is not None:
+            self.update(data)
+
+    def __setitem_weak(self, item):
+        def remove(wr, selfref=_ref(self)):
+            d = selfref()
+            if d is not None and wr in d._data:
+                del d._data[wr]
+        self._data[_ref(item, remove)] = None
+
+    def add(self, item):
+        self.__setitem_weak(item)
+
+    def discard(self, item):
+        try:
+            wr = _ref(item)
+            self._data.pop(wr, None)
+        except TypeError:
+            pass
+
+    def remove(self, item):
+        wr = _ref(item)
+        if wr not in self._data:
+            raise KeyError(item)
+        del self._data[wr]
+
+    def __contains__(self, item):
+        try:
+            wr = _ref(item)
+        except TypeError:
+            return False
+        return wr in self._data
+
+    def __iter__(self):
+        for wr in list(self._data.keys()):
+            o = wr()
+            if o is None:
+                self._data.pop(wr, None)
+            else:
+                yield o
+
+    def __len__(self):
+        n = 0
+        for wr in list(self._data.keys()):
+            if wr() is None:
+                self._data.pop(wr, None)
+            else:
+                n += 1
+        return n
+
+    def clear(self):
+        self._data.clear()
+
+    def update(self, other):
+        for item in other:
+            self.add(item)
+
+    def copy(self):
+        return self.__class__(self)
+
+    def pop(self):
+        while self._data:
+            wr = self._data.pop(next(iter(self._data)))
+            o = wr()
+            if o is not None:
+                return o
+        raise KeyError('pop from empty WeakSet')
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def difference(self, other):
+        out = self.copy()
+        for item in other:
+            out.discard(item)
+        return out
+
+    def intersection(self, other):
+        out = self.__class__()
+        for item in other:
+            if item in self:
+                out.add(item)
+        return out
+
+    def union(self, other):
+        out = self.copy()
+        out.update(other)
+        return out
+`
+		if wvCo, err := compiler.CompileString(wvSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(wvCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
 		}
 	}
 	if name == "time" {
+		// Pre-materialize the attributes read by the CVM time shim so its
+		// initialization does not incur lazy __getattr__ CGO crossings.
+		for _, attr := range []string{"perf_counter", "tzset", "_tzset_values"} {
+			if gv, ok := goMod.Dict.Get(val.InternString(attr)); ok {
+				cv := v.goValToCvm(gv, name, attr)
+				ck := C.CString(attr)
+				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attr)), cv)
+				C.free(unsafe.Pointer(ck))
+				C.cvm_decref(v.cvm, cv)
+			}
+		}
 		// rich.__main__ imports time.process_time, which the Go time
-		// module does not provide; approximate with perf_counter.
+		// module does not provide; approximate with perf_counter. Also
+		// refresh CVM's cached module attrs from the Go tzset implementation.
 		const ptSrc = "import time as _time_for_process\n" +
 			"_perf_counter = _time_for_process.perf_counter\n" +
+			"_go_tzset = _time_for_process.tzset\n" +
+			"_tzset_values = _time_for_process._tzset_values\n" +
+			"def tzset():\n" +
+			"    _go_tzset()\n" +
+			"    global timezone, altzone, daylight, tzname\n" +
+			"    _z, _az, _dl, _tn = _tzset_values()\n" +
+			"    timezone, altzone, daylight, tzname = _z, _az, _dl, _tn\n" +
 			"def process_time():\n" +
 			"    return _perf_counter()\n" +
 			"def process_time_ns():\n" +

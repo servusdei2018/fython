@@ -201,7 +201,35 @@ CvmType *cvm_exc_type_lookup(CvmVM *vm, const char *name) {
     if (strcmp(name, "BaseExceptionGroup") == 0)  return vm->type_base_excgroup;
     if (strcmp(name, "ExceptionGroup") == 0)      return vm->type_excgroup;
     if (strcmp(name, "ValueError") == 0)          return vm->type_value_error;
+    if (vm->builtins != NULL) {
+        CvmValue nm = cvm_string_new(vm, name, (uint32_t)strlen(name));
+        CvmValue tv = CVM_UNBOUND;
+        bool found = cvm_dict_get_str(vm->builtins, nm, &tv);
+        cvm_decref(vm, nm);
+        if (found && cvm_is_obj(tv) && cvm_as_obj(tv)->kind == CVM_OBJ_TYPE) {
+            CvmType *t = (CvmType *)cvm_as_obj(tv);
+            if (cvm_type_is_subclass(t, vm->type_base_exception)) return t;
+        }
+    }
     return NULL;
+}
+
+__attribute__((noinline))
+bool cvm_exc_is_oserror(CvmVM *vm) {
+    if (vm == NULL || !vm->exc_pending) return false;
+    CvmType *target = vm->type_os_error;
+    if (target == NULL) return false;
+    CvmValue ev = vm->exc_val;
+    if (ev != CVM_UNBOUND && ev != CVM_NONE && cvm_is_obj(ev)) {
+        CvmType *et = NULL;
+        if (cvm_as_obj(ev)->kind == CVM_OBJ_EXC) {
+            et = ((CvmException *)cvm_as_obj(ev))->exc_type;
+        } else {
+            et = cvm_val_type(vm, ev);
+        }
+        if (et != NULL) return cvm_type_is_subclass(et, target);
+    }
+    return strcmp(vm->exc_type, "OSError") == 0;
 }
 
 CvmType *cvm_exc_type_by_name(CvmVM *vm, const char *name) {

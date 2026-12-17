@@ -14,7 +14,6 @@ import (
 
 var (
 	fdMap   = make(map[int]*os.File)
-	fdNext  = 10
 	fdMutex sync.Mutex
 )
 
@@ -35,18 +34,18 @@ func pyFileForFD(fd int) (*os.File, bool) {
 	return f, ok
 }
 
+// allocSyntheticFD registers f under its real OS descriptor. Using the real
+// descriptor as the fdMap key keeps Python-level descriptors in one namespace:
+// a synthetic key can never collide with a descriptor the kernel later hands
+// to an unrelated open() call while the wrapped file is still alive.
+//
 //go:noinline
 func allocSyntheticFD(f *os.File) int {
+	fd := int(f.Fd())
 	fdMutex.Lock()
-	defer fdMutex.Unlock()
-	for {
-		cand := fdNext
-		fdNext++
-		if _, exists := fdMap[cand]; !exists {
-			fdMap[cand] = f
-			return cand
-		}
-	}
+	fdMap[fd] = f
+	fdMutex.Unlock()
+	return fd
 }
 
 //go:noinline
@@ -55,6 +54,269 @@ func realFDForPyFD(fd int) int {
 		return int(f.Fd())
 	}
 	return fd
+}
+
+var (
+	environOnce sync.Once
+	environType *val.PyType
+)
+
+func environEntries() [][2]string {
+	raw := os.Environ()
+	out := make([][2]string, 0, len(raw))
+	for _, item := range raw {
+		if k, v, ok := strings.Cut(item, "="); ok {
+			out = append(out, [2]string{k, v})
+		}
+	}
+	return out
+}
+
+func environKeys() []val.Value {
+	raw := os.Environ()
+	keys := make([]val.Value, 0, len(raw))
+	for _, item := range raw {
+		if k, _, ok := strings.Cut(item, "="); ok {
+			keys = append(keys, val.NewStringVal(k))
+		}
+	}
+	return keys
+}
+
+func initEnvironType() *val.PyType {
+	environOnce.Do(func() {
+		t := val.MustNewType("_Environ", []*val.PyType{val.ObjectType}, nil)
+		t.Slots.MpSubscript = func(ctx *val.ExecContext, o, key val.Value) val.Value {
+			k := key.AsString()
+			if v, ok := os.LookupEnv(k); ok {
+				return val.NewStringVal(v)
+			}
+			ctx.Raise(val.NewException(val.KeyErrorType, k))
+			return val.NoneVal()
+		}
+		t.Slots.MpAssSubscript = func(ctx *val.ExecContext, o, key, value val.Value) val.Value {
+			if !key.IsAnyString() || !value.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "str expected"))
+				return val.NoneVal()
+			}
+			_ = os.Setenv(key.AsString(), value.AsString())
+			return val.NoneVal()
+		}
+		t.Dict.Set(val.InternString("__delitem__"), val.NewBuiltinFuncVal("__delitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 || !args[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "str expected"))
+				return val.NoneVal()
+			}
+			k := args[1].AsString()
+			if _, ok := os.LookupEnv(k); !ok {
+				ctx.Raise(val.NewException(val.KeyErrorType, k))
+				return val.NoneVal()
+			}
+			_ = os.Unsetenv(k)
+			return val.NoneVal()
+		}))
+		envLen := func(ctx *val.ExecContext, o val.Value) int64 {
+			return int64(len(os.Environ()))
+		}
+		t.Slots.MpLen = envLen
+		t.Slots.SqLen = envLen
+		t.Slots.SqContains = func(ctx *val.ExecContext, o, key val.Value) val.Value {
+			if !key.IsAnyString() {
+				return val.BoolVal(false)
+			}
+			_, ok := os.LookupEnv(key.AsString())
+			return val.BoolVal(ok)
+		}
+		t.Slots.TpIter = func(ctx *val.ExecContext, o val.Value) val.Value {
+			lst := val.NewListVal(environKeys()...)
+			if iter := lst.Type().Slots.TpIter; iter != nil {
+				return iter(ctx, lst)
+			}
+			return val.NewListVal(environKeys()...)
+		}
+		t.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 || !args[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "str expected"))
+				return val.NoneVal()
+			}
+			k := args[1].AsString()
+			if v, ok := os.LookupEnv(k); ok {
+				return val.NewStringVal(v)
+			}
+			ctx.Raise(val.NewException(val.KeyErrorType, k))
+			return val.NoneVal()
+		}))
+		t.Dict.Set(val.InternString("get"), val.NewBuiltinFuncVal("get", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 || !args[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "get() argument must be str"))
+				return val.NoneVal()
+			}
+			if v, ok := os.LookupEnv(args[1].AsString()); ok {
+				return val.NewStringVal(v)
+			}
+			if len(args) >= 3 {
+				return args[2]
+			}
+			return val.NoneVal()
+		}))
+		t.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return val.NewListVal(environKeys()...)
+		}))
+		t.Dict.Set(val.InternString("items"), val.NewBuiltinFuncVal("items", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			entries := environEntries()
+			items := make([]val.Value, 0, len(entries))
+			for _, e := range entries {
+				items = append(items, val.NewTuple2(val.NewStringVal(e[0]), val.NewStringVal(e[1])))
+			}
+			return val.NewListVal(items...)
+		}))
+		t.Dict.Set(val.InternString("values"), val.NewBuiltinFuncVal("values", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			entries := environEntries()
+			items := make([]val.Value, 0, len(entries))
+			for _, e := range entries {
+				items = append(items, val.NewStringVal(e[1]))
+			}
+			return val.NewListVal(items...)
+		}))
+		t.Dict.Set(val.InternString("copy"), val.NewBuiltinFuncVal("copy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			d := val.NewDictVal(32).AsDict()
+			for _, e := range environEntries() {
+				d.Set(val.NewStringVal(e[0]), val.NewStringVal(e[1]))
+			}
+			return val.DictVal(d)
+		}))
+		t.Dict.Set(val.InternString("pop"), val.NewBuiltinFuncVal("pop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 || !args[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "pop() argument must be str"))
+				return val.NoneVal()
+			}
+			k := args[1].AsString()
+			if v, ok := os.LookupEnv(k); ok {
+				_ = os.Unsetenv(k)
+				return val.NewStringVal(v)
+			}
+			if len(args) >= 3 {
+				return args[2]
+			}
+			ctx.Raise(val.NewException(val.KeyErrorType, k))
+			return val.NoneVal()
+		}))
+		t.Dict.Set(val.InternString("setdefault"), val.NewBuiltinFuncVal("setdefault", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 || !args[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "setdefault() argument must be str"))
+				return val.NoneVal()
+			}
+			k := args[1].AsString()
+			if v, ok := os.LookupEnv(k); ok {
+				return val.NewStringVal(v)
+			}
+			dv := ""
+			if len(args) >= 3 {
+				dv = args[2].AsString()
+			}
+			_ = os.Setenv(k, dv)
+			return val.NewStringVal(dv)
+		}))
+		t.Dict.Set(val.InternString("update"), val.NewBuiltinFuncVal("update", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			for _, a := range args[1:] {
+				if a.IsDict() {
+					for _, it := range a.AsDict().Items() {
+						if it.Key.IsAnyString() && it.Value.IsAnyString() {
+							_ = os.Setenv(it.Key.AsString(), it.Value.AsString())
+						}
+					}
+				} else if a.IsInstance() && a.Type() == environType {
+					for _, e := range environEntries() {
+						_ = os.Setenv(e[0], e[1])
+					}
+				}
+			}
+			return val.NoneVal()
+		}))
+		t.Dict.Set(val.InternString("__copy__"), val.NewBuiltinFuncVal("__copy__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			d := val.NewDictVal(32).AsDict()
+			for _, e := range environEntries() {
+				d.Set(val.NewStringVal(e[0]), val.NewStringVal(e[1]))
+			}
+			return val.DictVal(d)
+		}))
+		t.Dict.Set(val.InternString("__deepcopy__"), val.NewBuiltinFuncVal("__deepcopy__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			d := val.NewDictVal(32).AsDict()
+			for _, e := range environEntries() {
+				d.Set(val.NewStringVal(e[0]), val.NewStringVal(e[1]))
+			}
+			return val.DictVal(d)
+		}))
+		t.Dict.Set(val.InternString("__eq__"), val.NewBuiltinFuncVal("__eq__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			other := args[1]
+			entries := environEntries()
+			if other.IsDict() {
+				it := other.AsDict().Items()
+				if len(it) != len(entries) {
+					return val.BoolVal(false)
+				}
+				for _, e := range entries {
+					found := false
+					for _, oit := range it {
+						if oit.Key.IsAnyString() && oit.Key.AsString() == e[0] && oit.Value.IsAnyString() && oit.Value.AsString() == e[1] {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return val.BoolVal(false)
+					}
+				}
+				return val.BoolVal(true)
+			}
+			if other.IsInstance() && other.Type() == environType {
+				return val.BoolVal(true)
+			}
+			return val.NotImplementedVal()
+		}))
+		t.Dict.Set(val.InternString("__ne__"), val.NewBuiltinFuncVal("__ne__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NotImplementedVal()
+			}
+			other := args[1]
+			if other.IsDict() || (other.IsInstance() && other.Type() == environType) {
+				eq := t.Dict
+				_ = eq
+				entries := environEntries()
+				if other.IsDict() {
+					it := other.AsDict().Items()
+					if len(it) != len(entries) {
+						return val.BoolVal(true)
+					}
+					for _, e := range entries {
+						found := false
+						for _, oit := range it {
+							if oit.Key.IsAnyString() && oit.Key.AsString() == e[0] && oit.Value.IsAnyString() && oit.Value.AsString() == e[1] {
+								found = true
+								break
+							}
+						}
+						if !found {
+							return val.BoolVal(true)
+						}
+					}
+					return val.BoolVal(false)
+				}
+				return val.BoolVal(false)
+			}
+			return val.NotImplementedVal()
+		}))
+		environType = t
+		t.InvalidateVersion()
+	})
+	return environType
+}
+
+func newEnvironVal() val.Value {
+	return val.NewInstanceOfType(initEnvironType())
 }
 
 func (e *Engine) createOSModule() val.Value {
@@ -67,16 +329,9 @@ func (e *Engine) createOSModule() val.Value {
 	osMod.Dict.Set(val.InternString("pathsep"), val.NewStringVal(string(filepath.ListSeparator)))
 	osMod.Dict.Set(val.InternString("name"), val.NewStringVal("posix"))
 
-	// Environment
-	envDictVal := val.NewDictVal(32)
-	envDict := envDictVal.AsDict()
-	for _, env := range os.Environ() {
-		parts := strings.SplitN(env, "=", 2)
-		if len(parts) == 2 {
-			envDict.Set(val.NewStringVal(parts[0]), val.NewStringVal(parts[1]))
-		}
-	}
-	osMod.Dict.Set(val.InternString("environ"), envDictVal)
+	// Environment: a write-through mapping backed by the process environment
+	// so mutations are visible to os.getenv, time.tzset and subprocesses.
+	osMod.Dict.Set(val.InternString("environ"), newEnvironVal())
 
 	// getenv(key, default=None)
 	osMod.Dict.Set(val.InternString("getenv"), val.NewBuiltinFuncVal("getenv", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -103,7 +358,6 @@ func (e *Engine) createOSModule() val.Value {
 		key := args[0].AsString()
 		v := args[1].AsString()
 		_ = os.Setenv(key, v)
-		envDict.Set(args[0], args[1])
 		return val.NoneVal()
 	}))
 

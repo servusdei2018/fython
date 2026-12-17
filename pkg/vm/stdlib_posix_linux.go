@@ -22,6 +22,19 @@ func dup2Impl(oldfd, newfd int) error {
 }
 
 // sysStatInfo fills the fields only the kernel knows.
+func rawStatInfoFD(fd int) (statInfo, error) {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return statInfo{}, err
+	}
+	return statInfo{
+		Mode: int64(st.Mode), Ino: int64(st.Ino), Dev: int64(st.Dev),
+		Nlink: int64(st.Nlink), Uid: int64(st.Uid), Gid: int64(st.Gid),
+		Size: st.Size, AtimeNs: st.Atim.Sec*1e9 + st.Atim.Nsec,
+		MtimeNs: st.Mtim.Sec*1e9 + st.Mtim.Nsec, CtimeNs: st.Ctim.Sec*1e9 + st.Ctim.Nsec,
+	}, nil
+}
+
 func sysStatInfo(info fs.FileInfo, si *statInfo) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

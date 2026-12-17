@@ -113,6 +113,18 @@ static CvmValue op_add(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     if (!op_expect_argc(vm, "add", argc, 2)) return CVM_UNBOUND;
     return cvm_vm_binop(vm, CVM_OP_BINARY_ADD, args[0], args[1]);
 }
+__attribute__((noinline))
+static CvmValue op_iadd(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!op_expect_argc(vm, "iadd", argc, 2)) return CVM_UNBOUND;
+    if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_LIST) {
+        CvmList *lst = (CvmList *)cvm_as_obj(args[0]);
+        if (!cvm_list_extend_iter(vm, lst, args[1])) return CVM_UNBOUND;
+        cvm_incref(args[0]);
+        return args[0];
+    }
+    return cvm_vm_binop(vm, CVM_OP_BINARY_ADD, args[0], args[1]);
+}
 static CvmValue op_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (!op_expect_argc(vm, "sub", argc, 2)) return CVM_UNBOUND;
@@ -597,6 +609,7 @@ CvmValue cvm_operator_module_new(CvmVM *vm, const char *mod_name) {
     op_reg_fn(vm, d, "ge", op_ge);
     op_reg_fn(vm, d, "gt", op_gt);
     op_reg_fn(vm, d, "add", op_add);
+    op_reg_fn(vm, d, "iadd", op_iadd);
     op_reg_fn(vm, d, "sub", op_sub);
     op_reg_fn(vm, d, "mul", op_mul);
     op_reg_fn(vm, d, "truediv", op_truediv);
@@ -633,6 +646,7 @@ CvmValue cvm_operator_module_new(CvmVM *vm, const char *mod_name) {
     op_reg_alias(vm, d, "__ge__", "ge");
     op_reg_alias(vm, d, "__gt__", "gt");
     op_reg_alias(vm, d, "__add__", "add");
+    op_reg_alias(vm, d, "__iadd__", "iadd");
     op_reg_alias(vm, d, "__sub__", "sub");
     op_reg_alias(vm, d, "__mul__", "mul");
     op_reg_alias(vm, d, "__truediv__", "truediv");

@@ -1796,6 +1796,12 @@ func initDateType() {
 		}, val.NoneVal(), val.NoneVal(), true)
 	}))
 
+	dateType.Dict.Set(val.InternString("ctime"), val.NewBuiltinFuncVal("ctime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		d := (*pyDate)(val.AsPointer(args[0]))
+		t := time.Date(d.year, time.Month(d.month), d.day, 0, 0, 0, 0, time.UTC)
+		return val.NewStringVal(t.Format("Mon Jan _2 15:04:05 2006"))
+	}))
+
 	dateType.Dict.Set(val.InternString("strftime"), val.NewBuiltinFuncVal("strftime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 2 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "strftime() requires a format string"))
@@ -1904,6 +1910,25 @@ func initTimeType() {
 			var h, m, s, us, fold int
 			tz := val.NoneVal()
 			pa := posArgs(args, kwnames)
+			if len(pa) > 0 && pa[0].IsBytes() && len(pa[0].AsBytes().Data) == 6 {
+				b := pa[0].AsBytes().Data
+				h, m, s = int(b[0]), int(b[1]), int(b[2])
+				us = int(b[3])<<16 | int(b[4])<<8 | int(b[5])
+				if len(pa) > 1 {
+					tz = pa[1]
+				}
+				if len(pa) > 2 {
+					n, ok := dtIntArg(ctx, pa[2], "fold")
+					if !ok {
+						return val.NoneVal()
+					}
+					fold = int(n)
+				}
+				if !checkTimeArgs(ctx, h, m, s, us, fold) || !checkTzinfo(ctx, tz) {
+					return val.NoneVal()
+				}
+				return newTimeVal(h, m, s, us, tz, fold)
+			}
 			get := func(idx int, name string) (int, bool) {
 				if idx < len(pa) {
 					n, ok := dtIntArg(ctx, pa[idx], name)
@@ -2148,6 +2173,16 @@ func initTimeType() {
 			return val.NoneVal()
 		}
 		return newTimeVal(h, m, s, us, tz, fold)
+	}))
+
+	timeType.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		tm := (*pyTime)(val.AsPointer(args[0]))
+		b := val.NewBytesVal([]byte{byte(tm.hour), byte(tm.minute), byte(tm.second),
+			byte(tm.microsecond >> 16), byte(tm.microsecond >> 8), byte(tm.microsecond)})
+		if tm.tzinfo.IsNone() {
+			return val.NewTupleVal(val.TypeVal(timeType), val.NewTupleVal(b))
+		}
+		return val.NewTupleVal(val.TypeVal(timeType), val.NewTupleVal(b, tm.tzinfo))
 	}))
 
 	timeType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2518,6 +2553,12 @@ func initDateTimeType() {
 			}
 		}
 		return val.NewStringVal(res)
+	}))
+
+	datetimeType.Dict.Set(val.InternString("ctime"), val.NewBuiltinFuncVal("ctime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		d := (*pyDateTime)(val.AsPointer(args[0]))
+		t := time.Date(d.year, time.Month(d.month), d.day, d.hour, d.minute, d.second, 0, time.UTC)
+		return val.NewStringVal(t.Format("Mon Jan _2 15:04:05 2006"))
 	}))
 
 	datetimeType.Dict.Set(val.InternString("strftime"), val.NewBuiltinFuncVal("strftime", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

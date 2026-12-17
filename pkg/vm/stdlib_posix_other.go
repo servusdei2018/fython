@@ -5,6 +5,7 @@ package vm
 import (
 	"io/fs"
 	"runtime"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,6 +19,10 @@ func dup2Impl(oldfd, newfd int) error {
 // sysStatInfo has no kernel-specific data off Linux; the portable fields
 // filled by fileInfoToStat are used as is.
 func sysStatInfo(info fs.FileInfo, si *statInfo) {}
+
+func rawStatInfoFD(fd int) (statInfo, error) {
+	return statInfo{}, syscall.EBADF
+}
 
 // ttySize reports that no terminal size is available.
 func ttySize() (cols, lines int, ok bool) { return 0, 0, false }
