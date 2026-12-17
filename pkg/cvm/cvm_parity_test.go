@@ -2759,3 +2759,210 @@ for row in zip_longest([1], [], fillvalue="x"):
     print(row[0], row[1])
 `)
 }
+
+// TestNewStaticmethodWrappingParity verifies implicit staticmethod wrapping
+// for plain function __new__ entries during class creation (and non-wrapping
+// of post-creation setattr) plus http.client / ssl / types.MappingProxyType.
+func TestNewStaticmethodWrappingParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import http, http.client, ssl, types
+
+class C:
+    def __new__(cls, v):
+        inst = super().__new__(cls)
+        inst.v = v
+        return inst
+
+print(isinstance(C.__dict__["__new__"], staticmethod))
+print(hasattr(C.__dict__["__new__"], "__func__"))
+print(hasattr(C.__dict__["__new__"], "__wrapped__"))
+print(C(7).v)
+
+def raw_new(cls, v):
+    return v
+
+class D:
+    pass
+
+D.__new__ = raw_new
+print(isinstance(D.__dict__["__new__"], staticmethod))
+print(http.HTTPStatus.__members__["OK"].phrase)
+print(hasattr(ssl._SSLMethod, "PROTOCOL_TLS"))
+mp = types.MappingProxyType({"k": http.HTTPStatus.OK})
+print(type(mp["k"]).__name__, mp["k"].phrase)
+`)
+}
+
+// TestFuncDelattrParity verifies function attribute deletion semantics
+// matching CPython 3.15.2 for user attrs and builtin slots.
+func TestFuncDelattrParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def f(a=1, *, b=2):
+    """doc"""
+    return a + b
+
+f.custom = 99
+print(f.custom)
+del f.custom
+print(hasattr(f, "custom"))
+
+for attr in ["__code__", "__globals__", "__closure__", "__name__", "__qualname__", "__dict__", "missing"]:
+    try:
+        delattr(f, attr)
+        print(attr, "ok")
+    except Exception as e:
+        print(attr, type(e).__name__)
+
+del f.__defaults__
+del f.__kwdefaults__
+del f.__doc__
+del f.__module__
+print(f.__defaults__, f.__kwdefaults__, f.__doc__, f.__module__)
+`)
+}
+
+// TestThreadingLocalBarrierOsAccessParity verifies native threading.local
+// mutable attribute identity, threading.Barrier, and os.access.
+func TestThreadingLocalBarrierOsAccessParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import os, tempfile, threading
+
+loc = threading.local()
+loc.stack = [1]
+loc.stack.append(2)
+print(loc.stack)
+del loc.stack
+print(hasattr(loc, "stack"))
+
+b = threading.Barrier(1)
+print(b.parties, b.n_waiting, b.broken, b.wait())
+b.abort()
+print(b.broken)
+try:
+    b.wait()
+except threading.BrokenBarrierError:
+    print("broken-ok")
+b.reset()
+print(b.broken, b.wait())
+
+fd, path = tempfile.mkstemp()
+try:
+    os.close(fd)
+    print(os.access(path, os.F_OK), os.access(path, os.R_OK), os.access(path + ".nope", os.F_OK))
+finally:
+    os.remove(path)
+`)
+}
+
+// TestFrameClearAndGenericAliasParity verifies frame.clear(), frame trace
+// attributes, and GenericAlias attribute forwarding to __origin__.
+func TestFrameClearAndGenericAliasParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import traceback, types
+
+try:
+    1 / 0
+except ZeroDivisionError as e:
+    tb = e.__traceback__
+    fr = tb.tb_frame
+    print(isinstance(fr.f_trace_lines, bool), isinstance(fr.f_trace_opcodes, bool))
+    traceback.clear_frames(tb)
+    print("clear-ok")
+
+class Box:
+    @classmethod
+    def make(cls, x):
+        return (cls.__name__, x)
+
+ga = types.GenericAlias(Box, (int,))
+print(ga.__origin__ is Box, len(ga.__args__), ga.__args__[0] is int, len(ga.__parameters__))
+res = ga.make(5)
+print(res[0], res[1])
+try:
+    _ = ga.nonexistent_attr
+except AttributeError:
+    print("ga-attr-err-ok")
+`)
+}
+
+// TestFloatUnderscoreParsingParity verifies PEP 515 underscore float parsing.
+func TestFloatUnderscoreParsingParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+print(int(float("1_000_000")), float("1_000.5_0"), int(float("1_2e+1_0")), float(b"2_5.5"))
+bad_count = 0
+for bad in ["_1.0", "1.0_", "1__0", "1_.0", "1._0", "1e_2", "1_e2", "in_f", "n_an", "0x1p2"]:
+    try:
+        float(bad)
+    except ValueError:
+        bad_count += 1
+print(bad_count)
+`)
+}
+
+// TestSlotsExceptionAndRegexOptionalBranchParity verifies __slots__ on
+// BaseException subclasses, non-type __instancecheck__, and optional-group
+// regex alternation backtracking.
+func TestSlotsExceptionAndRegexOptionalBranchParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re, typing
+
+class Exit(RuntimeError):
+    __slots__ = ("exit_code",)
+    def __init__(self, code=0):
+        self.exit_code = code
+
+e = Exit(7)
+e.extra = "ok"
+print(e.exit_code, e.extra)
+print(isinstance({"a": 1}, typing.Mapping))
+m = re.fullmatch(r'(?::0*?(|0|[1-9][0-9]{0,4}))?$', ':8080')
+print(m.group(0), m.group(1))
+`)
+}
+
+// TestItertoolsAndStrFastPathParity covers native itertools.chain,
+// chain.from_iterable, groupby (including stale grouper invalidation and key=),
+// product (including repeat=), and str startswith/endswith/join edge cases.
+func TestItertoolsAndStrFastPathParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import itertools
+
+print(list(itertools.chain([1, 2], (3,), [4, 5])))
+print(list(itertools.chain.from_iterable([[1, 2], [], [3]])))
+
+groups = [(k, list(g)) for k, g in itertools.groupby("AAABBBCCDAABBB")]
+assert groups == [('A', ['A', 'A', 'A']), ('B', ['B', 'B', 'B']), ('C', ['C', 'C']), ('D', ['D']), ('A', ['A', 'A']), ('B', ['B', 'B', 'B'])]
+by_len = [(k, list(g)) for k, g in itertools.groupby(["a", "b", "cd", "ef", "g"], key=len)]
+assert by_len == [(1, ['a', 'b']), (2, ['cd', 'ef']), (1, ['g'])]
+print(len(groups), len(by_len))
+
+# Stale grouper must be exhausted once outer groupby advances.
+gb = itertools.groupby("AABB")
+k1, g1 = next(gb)
+k2, g2 = next(gb)
+print(k1, list(g1), k2, list(g2))
+
+p1 = list(itertools.product("AB", [1, 2]))
+p2 = list(itertools.product([0, 1], repeat=2))
+p3 = list(itertools.product([], [1, 2]))
+p4 = list(itertools.product())
+assert p1 == [('A', 1), ('A', 2), ('B', 1), ('B', 2)]
+assert p2 == [(0, 0), (0, 1), (1, 0), (1, 1)]
+assert p3 == []
+assert p4 == [()]
+print(len(p1), len(p2), len(p3), len(p4))
+
+print("abcdef".startswith("abc"), "abcdef".startswith(("x", "ab")))
+print("abcdef".startswith("cd", 2, 5), "abcdef".endswith("ef"), "abcdef".endswith(("z", "de"), 0, 5))
+for bad in [123, ("a", 123)]:
+    try:
+        "abc".startswith(bad)
+    except TypeError:
+        print("sw-typeerr-ok")
+    try:
+        "abc".endswith(bad)
+    except TypeError:
+        print("ew-typeerr-ok")
+print("".join(["hello", " ", "world"]), "-".join(("a", "b", "c")))
+`)
+}

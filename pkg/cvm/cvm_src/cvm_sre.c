@@ -637,6 +637,30 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
                                int32_t sp, uint32_t mn, uint32_t mx, int lazy,
                                const uint32_t *stop, int32_t *out_sp) {
     const uint32_t *rest = until_ptr + 1;
+    if (mx == 1) {
+        if (mn == 1) {
+            return sre_exec(c, body, stop, sp, out_sp);
+        }
+        if (lazy) {
+            SreSnap snap = sre_snap_save(c, sp);
+            if (sre_exec(c, rest, stop, sp, out_sp)) {
+                sre_snap_free(&snap);
+                return 1;
+            }
+            sre_snap_restore(c, &snap);
+            sre_snap_free(&snap);
+            return sre_exec(c, body, stop, sp, out_sp);
+        } else {
+            SreSnap snap = sre_snap_save(c, sp);
+            if (sre_exec(c, body, stop, sp, out_sp)) {
+                sre_snap_free(&snap);
+                return 1;
+            }
+            sre_snap_restore(c, &snap);
+            sre_snap_free(&snap);
+            return sre_exec(c, rest, stop, sp, out_sp);
+        }
+    }
     /* Snapshot vector: index = rep count. */
     size_t cap = 16, n = 0;
     SreSnap *snaps = (SreSnap *)malloc(cap * sizeof(SreSnap));
@@ -1008,10 +1032,9 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
         }
         case SRE_MAX_UNTIL:
         case SRE_MIN_UNTIL:
-            /* Reached only as terminator of a segment whose handler already
-             * consumed it; treat as success-return to segment caller. */
-            *out_sp = sp;
-            return 1;
+            /* Continuation from single-iteration optional/required group:
+             * proceed directly into the instructions following the repeat. */
+            break;
         default:
             return 0;
         }

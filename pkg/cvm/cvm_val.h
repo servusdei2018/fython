@@ -857,6 +857,10 @@ typedef enum : uint8_t {
     CVM_ITER_DICT_VIEW_REV = 15,
     CVM_ITER_DEQUE      = 16,
     CVM_ITER_SENTINEL   = 17,
+    CVM_ITER_CHAIN      = 18,
+    CVM_ITER_GROUPBY    = 19,
+    CVM_ITER_GROUPER    = 20,
+    CVM_ITER_PRODUCT    = 21,
 } CvmIterKind;
 
 struct CvmIter {
@@ -1070,7 +1074,7 @@ typedef struct CvmModule {
 enum {
     CVM_SLAB_NUM_CLASSES = 13,
     CVM_GC_NUM_GENS      = 3,
-    CVM_MAX_FRAMES       = 512,
+    CVM_MAX_FRAMES       = 1024,
     CVM_STACK_CAP        = 32768,
 };
 
@@ -1446,6 +1450,9 @@ struct CvmVM {
     uint32_t           weak_pending_len;
     uint32_t           weak_pending_cap;
     bool               weakref_draining;
+
+    /* Native threading.local type (appended last: hot field offsets unchanged). */
+    CvmType           *type_thread_local;
 };
 
 /* Value tag helpers */

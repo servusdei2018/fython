@@ -1549,12 +1549,53 @@ static CvmValue str_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
                 char *data = NULL;
                 CvmValue res = cvm_string_alloc_uninit(vm, (uint32_t)total, &data);
                 size_t pos = 0;
-                for (uint32_t i = 0; i < nitems; i++) {
-                    char ti[8]; const char *pi = NULL; uint32_t li = 0;
-                    if (i > 0 && lsep > 0) { memcpy(data + pos, psep, lsep); pos += lsep; }
-                    cvm_str_view(items[i], ti, &pi, &li);
-                    if (li > 0) memcpy(data + pos, pi, li);
-                    pos += li;
+                if (lsep == 0) {
+                    for (uint32_t i = 0; i < nitems; i++) {
+                        CvmValue itv = items[i];
+                        if (cvm_is_sstr(itv)) {
+                            uint32_t li = cvm_sstr_len(itv);
+                            if (li > 0) {
+                                char ti[8];
+                                cvm_sstr_bytes(itv, ti);
+                                memcpy(data + pos, ti, li);
+                                pos += li;
+                            }
+                        } else if (cvm_is_obj(itv) && cvm_as_obj(itv)->kind == CVM_OBJ_STRING) {
+                            const CvmString *ps_i = (const CvmString *)cvm_as_obj(itv);
+                            if (ps_i->len > 0) {
+                                memcpy(data + pos, ps_i->data, ps_i->len);
+                                pos += ps_i->len;
+                            }
+                        } else {
+                            char ti[8]; const char *pi = NULL; uint32_t li = 0;
+                            cvm_str_view(itv, ti, &pi, &li);
+                            if (li > 0) { memcpy(data + pos, pi, li); pos += li; }
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < nitems; i++) {
+                        if (i > 0) { memcpy(data + pos, psep, lsep); pos += lsep; }
+                        CvmValue itv = items[i];
+                        if (cvm_is_sstr(itv)) {
+                            uint32_t li = cvm_sstr_len(itv);
+                            if (li > 0) {
+                                char ti[8];
+                                cvm_sstr_bytes(itv, ti);
+                                memcpy(data + pos, ti, li);
+                                pos += li;
+                            }
+                        } else if (cvm_is_obj(itv) && cvm_as_obj(itv)->kind == CVM_OBJ_STRING) {
+                            const CvmString *ps_i = (const CvmString *)cvm_as_obj(itv);
+                            if (ps_i->len > 0) {
+                                memcpy(data + pos, ps_i->data, ps_i->len);
+                                pos += ps_i->len;
+                            }
+                        } else {
+                            char ti[8]; const char *pi = NULL; uint32_t li = 0;
+                            cvm_str_view(itv, ti, &pi, &li);
+                            if (li > 0) { memcpy(data + pos, pi, li); pos += li; }
+                        }
+                    }
                 }
                 cvm_string_finalize(res);
                 return res;
@@ -1902,6 +1943,15 @@ static void clamp_str_bounds(uint32_t len, const CvmValue *args, uint32_t argc, 
 
 static void clamp_str_bounds_char(const char *ps, uint32_t ls, const CvmValue *args,
                                   uint32_t argc, uint32_t *out_start_b, uint32_t *out_end_b) {
+    if (argc <= 2 || (args[2] == CVM_NONE && (argc < 4 || args[3] == CVM_NONE))) {
+        *out_start_b = 0;
+        *out_end_b = ls;
+        return;
+    }
+    if (str_val_is_ascii(args[0])) {
+        clamp_str_bounds(ls, args, argc, out_start_b, out_end_b);
+        return;
+    }
     uint32_t clen = 0;
     for (uint32_t i = 0; i < ls; i++) {
         if (((unsigned char)ps[i] & 0xC0U) != 0x80U) clen++;
@@ -1930,50 +1980,76 @@ static void clamp_str_bounds(uint32_t len, const CvmValue *args, uint32_t argc, 
     *out_end = (uint32_t)e;
 }
 
-static bool match_prefix_single(const char *ps, uint32_t start, uint32_t end, CvmValue pref) {
+static int match_prefix_single(CvmVM *vm, const char *ps, uint32_t start, uint32_t end, CvmValue pref) {
     char tp[8]; const char *pp = NULL; uint32_t lp = 0;
-    if (!cvm_str_view(pref, tp, &pp, &lp)) return false;
-    if (end < start || lp > end - start) return false;
-    return lp == 0 || memcmp(ps + start, pp, lp) == 0;
+    if (!cvm_str_view(pref, tp, &pp, &lp)) {
+        cvm_set_exception(vm, "TypeError", "startswith first arg must be str or a tuple of str");
+        return -1;
+    }
+    if (end < start || lp > end - start) return 0;
+    return (lp == 0 || memcmp(ps + start, pp, lp) == 0) ? 1 : 0;
 }
 
-static bool match_suffix_single(const char *ps, uint32_t start, uint32_t end, CvmValue suff) {
+static int match_suffix_single(CvmVM *vm, const char *ps, uint32_t start, uint32_t end, CvmValue suff) {
     char tp[8]; const char *pp = NULL; uint32_t lp = 0;
-    if (!cvm_str_view(suff, tp, &pp, &lp)) return false;
-    if (end < start || lp > end - start) return false;
-    return lp == 0 || memcmp(ps + end - lp, pp, lp) == 0;
+    if (!cvm_str_view(suff, tp, &pp, &lp)) {
+        cvm_set_exception(vm, "TypeError", "endswith first arg must be str or a tuple of str");
+        return -1;
+    }
+    if (end < start || lp > end - start) return 0;
+    return (lp == 0 || memcmp(ps + end - lp, pp, lp) == 0) ? 1 : 0;
 }
 
 static CvmValue str_m_startswith(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
-    if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2) return CVM_UNBOUND;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "startswith() takes at least 1 argument");
+        return CVM_UNBOUND;
+    }
     uint32_t start = 0, end = ls;
-    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
+    if (argc > 2) {
+        clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
+    }
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
         for (uint32_t i = 0; i < t->len; i++) {
-            if (match_prefix_single(ps, start, end, t->items[i])) return CVM_TRUE;
+            int m = match_prefix_single(vm, ps, start, end, t->items[i]);
+            if (m < 0) return CVM_UNBOUND;
+            if (m > 0) return CVM_TRUE;
         }
         return CVM_FALSE;
     }
-    return cvm_from_bool(match_prefix_single(ps, start, end, args[1]));
+    int m = match_prefix_single(vm, ps, start, end, args[1]);
+    if (m < 0) return CVM_UNBOUND;
+    return cvm_from_bool(m > 0);
 }
 
 static CvmValue str_m_endswith(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)kwargs;
     char ts[8]; const char *ps = NULL; uint32_t ls = 0;
-    if (!expect_str_self(vm, args, argc, ts, &ps, &ls) || argc < 2) return CVM_UNBOUND;
+    if (!expect_str_self(vm, args, argc, ts, &ps, &ls)) return CVM_UNBOUND;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "endswith() takes at least 1 argument");
+        return CVM_UNBOUND;
+    }
     uint32_t start = 0, end = ls;
-    clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
+    if (argc > 2) {
+        clamp_str_bounds_char(ps, ls, args, argc, &start, &end);
+    }
     if (cvm_is_obj(args[1]) && cvm_as_obj(args[1])->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *t = (const CvmTuple *)cvm_as_obj(args[1]);
         for (uint32_t i = 0; i < t->len; i++) {
-            if (match_suffix_single(ps, start, end, t->items[i])) return CVM_TRUE;
+            int m = match_suffix_single(vm, ps, start, end, t->items[i]);
+            if (m < 0) return CVM_UNBOUND;
+            if (m > 0) return CVM_TRUE;
         }
         return CVM_FALSE;
     }
-    return cvm_from_bool(match_suffix_single(ps, start, end, args[1]));
+    int m = match_suffix_single(vm, ps, start, end, args[1]);
+    if (m < 0) return CVM_UNBOUND;
+    return cvm_from_bool(m > 0);
 }
 
 static CvmValue str_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {

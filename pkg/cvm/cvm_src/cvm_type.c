@@ -638,6 +638,11 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
             CvmValue mv = t->mro->items[m];
             if (!cvm_is_obj(mv) || cvm_as_obj(mv)->kind != CVM_OBJ_TYPE) continue;
             const CvmType *base = (const CvmType *)cvm_as_obj(mv);
+            if (base != vm->type_object &&
+                (((base->tp_flags & CVM_TPFLAG_HEAPTYPE) != 0 && (base->tp_flags & CVM_TPFLAG_HAS_SLOTS) == 0) ||
+                 (base->tp_flags & CVM_TPFLAG_IS_EXC) != 0)) {
+                has_dict_slot = true;
+            }
             if ((base->tp_flags & CVM_TPFLAG_HAS_SLOTS) != 0 && base->num_fixed_slots > 0) {
                 inherited = (uint16_t)(inherited + base->num_fixed_slots);
             }
@@ -714,6 +719,17 @@ CvmType *cvm_type_new(CvmVM *vm, CvmValue name, CvmTuple *bases, CvmDict *dict,
     if (dict != NULL) {
         t->dict = dict;
         cvm_incref(cvm_from_obj(dict));
+        /* CPython: plain function __new__ in class namespace is implicitly
+         * wrapped in a staticmethod during class creation. */
+        CvmValue knew = make_cstr(vm, "__new__");
+        CvmValue nf = CVM_UNBOUND;
+        if (cvm_dict_get(t->dict, knew, &nf) && cvm_is_obj(nf) &&
+            cvm_as_obj(nf)->kind == CVM_OBJ_FUNC) {
+            CvmStaticMethod *sm = cvm_staticmethod_new(vm, nf);
+            cvm_dict_set(vm, t->dict, knew, cvm_from_obj(sm));
+            cvm_decref(vm, cvm_from_obj(sm));
+        }
+        cvm_decref(vm, knew);
         /* PEP 649: expose compiler-emitted __annotate_func__ as __annotate__ in cls.__dict__ */
         CvmValue kaf = make_cstr(vm, "__annotate_func__");
         CvmValue af = CVM_UNBOUND;
@@ -2217,6 +2233,25 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                 cvm_incref(cvm_from_obj(vm->builtins));
                 return cvm_from_obj(vm->builtins);
             }
+            if (val_eq_cstr(name, "f_trace_lines")) {
+                return CVM_TRUE;
+            }
+            if (val_eq_cstr(name, "f_trace_opcodes")) {
+                return CVM_FALSE;
+            }
+            if (val_eq_cstr(name, "f_generator")) {
+                return CVM_NONE;
+            }
+            if (vm->type_frame != NULL) {
+                CvmValue found = cvm_type_lookup_mro(vm->type_frame, name);
+                if (found != CVM_UNBOUND) {
+                    CvmValue out = CVM_UNBOUND;
+                    if (descr_get(vm, found, obj, vm->type_frame, &out)) return out;
+                    if (vm->exc_pending) return CVM_UNBOUND;
+                    cvm_incref(found);
+                    return found;
+                }
+            }
             cvm_set_exception(vm, "AttributeError", "'frame' object has no attribute");
             return CVM_UNBOUND;
         }
@@ -2224,6 +2259,20 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
         if (h->kind == CVM_OBJ_MODULE) {
             CvmModule *m = (CvmModule *)h;
             if (val_eq_cstr(name, "__dict__")) {
+                CvmValue k_mat = make_cstr(vm, "_fython_lazy_materialize");
+                CvmValue mat_fn = CVM_UNBOUND;
+                if (cvm_dict_get_str(m->dict, k_mat, &mat_fn) && mat_fn != CVM_UNBOUND) {
+                    cvm_incref(mat_fn);
+                    cvm_dict_del(vm, m->dict, k_mat);
+                    CvmValue r = cvm_call_value(vm, mat_fn, NULL, 0, NULL);
+                    cvm_decref(vm, mat_fn);
+                    if (r == CVM_UNBOUND && vm->exc_pending) {
+                        cvm_decref(vm, k_mat);
+                        return CVM_UNBOUND;
+                    }
+                    if (r != CVM_UNBOUND) cvm_decref(vm, r);
+                }
+                cvm_decref(vm, k_mat);
                 cvm_incref(cvm_from_obj(m->dict));
                 return cvm_from_obj(m->dict);
             }
@@ -2805,6 +2854,15 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                     }
                     return res;
                 }
+            }
+
+            if (val_eq_cstr(name, "__static_attributes__") && t->dict != NULL) {
+                CvmValue sa = CVM_UNBOUND;
+                if (cvm_dict_get(t->dict, name, &sa) && sa != CVM_UNBOUND) {
+                    cvm_incref(sa);
+                    return sa;
+                }
+                return cvm_from_obj(cvm_tuple_new(vm, 0));
             }
 
             /* Metaclass data descriptor check */
@@ -3518,6 +3576,63 @@ bool cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name) {
         CvmLRUCache *c = (CvmLRUCache *)h;
         if (c->attrs == NULL || !cvm_dict_del(vm, c->attrs, name)) {
             cvm_set_exception(vm, "AttributeError", "_lru_cache_wrapper object has no such attribute");
+            return false;
+        }
+        return true;
+    }
+
+    if (h->kind == CVM_OBJ_FUNC) {
+        CvmFunc *fn = (CvmFunc *)h;
+        if (val_eq_cstr(name, "__code__")) {
+            cvm_set_exception(vm, "TypeError", "__code__ must be set to a code object");
+            return false;
+        }
+        if (val_eq_cstr(name, "__globals__") || val_eq_cstr(name, "__closure__")) {
+            cvm_set_exception(vm, "AttributeError", "readonly attribute");
+            return false;
+        }
+        if (val_eq_cstr(name, "__name__")) {
+            cvm_set_exception(vm, "TypeError", "__name__ must be set to a string object");
+            return false;
+        }
+        if (val_eq_cstr(name, "__qualname__")) {
+            cvm_set_exception(vm, "TypeError", "__qualname__ must be set to a string object");
+            return false;
+        }
+        if (val_eq_cstr(name, "__dict__")) {
+            cvm_set_exception(vm, "TypeError", "cannot delete __dict__");
+            return false;
+        }
+        if (val_eq_cstr(name, "__defaults__")) {
+            if (fn->defaults != NULL) {
+                cvm_decref(vm, cvm_from_obj(fn->defaults));
+                fn->defaults = NULL;
+            }
+            return true;
+        }
+        if (val_eq_cstr(name, "__kwdefaults__")) {
+            if (fn->kwdefaults != NULL) {
+                cvm_decref(vm, cvm_from_obj(fn->kwdefaults));
+                fn->kwdefaults = NULL;
+            }
+            return true;
+        }
+        if (val_eq_cstr(name, "__doc__") || val_eq_cstr(name, "__module__")) {
+            if (fn->attrs == NULL) fn->attrs = cvm_dict_new(vm, 4);
+            cvm_dict_set(vm, fn->attrs, name, CVM_NONE);
+            return true;
+        }
+        if (val_eq_cstr(name, "__annotations__")) {
+            if (fn->attrs != NULL) {
+                cvm_dict_del(vm, fn->attrs, name);
+                CvmValue kann = make_cstr(vm, "__annotate__");
+                cvm_dict_del(vm, fn->attrs, kann);
+                cvm_decref(vm, kann);
+            }
+            return true;
+        }
+        if (fn->attrs == NULL || !cvm_dict_del(vm, fn->attrs, name)) {
+            cvm_set_exception(vm, "AttributeError", "'function' object has no attribute");
             return false;
         }
         return true;
@@ -4505,6 +4620,18 @@ static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, Cvm
                 }
             }
             return false;
+        }
+        if (h->kind == CVM_OBJ_INSTANCE) {
+            CvmType *ct = ((CvmInstance *)h)->type;
+            CvmValue inst_fn = lookup_mro_cstr(vm, ct, "__instancecheck__");
+            if (inst_fn != CVM_UNBOUND) {
+                CvmValue argv[2] = { cls_arg, obj };
+                CvmValue r = cvm_call_value(vm, inst_fn, argv, 2, NULL);
+                if (r == CVM_UNBOUND && vm->exc_pending) return false;
+                bool ok = cvm_val_truthy(r);
+                cvm_decref(vm, r);
+                return ok;
+            }
         }
     }
     cvm_set_exception(vm, "TypeError", "isinstance() arg 2 must be a type or tuple of types");
@@ -5843,7 +5970,57 @@ static CvmValue make_generic_alias(CvmVM *vm, CvmValue origin, CvmValue item) {
     cvm_instance_set_slot(vm, inst, k_args, args_t, NULL, NULL);
     cvm_decref(vm, k_args);
     cvm_decref(vm, args_t);
+    CvmValue k_params = make_cstr(vm, "__parameters__");
+    CvmTuple *empty_params = cvm_tuple_new(vm, 0);
+    cvm_instance_set_slot(vm, inst, k_params, cvm_from_obj(empty_params), NULL, NULL);
+    cvm_decref(vm, k_params);
+    cvm_decref(vm, cvm_from_obj(empty_params));
     return cvm_from_obj(inst);
+}
+
+static CvmValue generic_alias_getattr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "__getattr__() takes 1 argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue name = args[1];
+    /* CPython ga_getattro: never proxy GenericAlias internal attributes to __origin__. */
+    if (val_eq_cstr(name, "__origin__") || val_eq_cstr(name, "__args__") ||
+        val_eq_cstr(name, "__parameters__") || val_eq_cstr(name, "__mro_entries__") ||
+        val_eq_cstr(name, "__reduce_ex__") || val_eq_cstr(name, "__reduce__") ||
+        val_eq_cstr(name, "__copy__") || val_eq_cstr(name, "__deepcopy__") ||
+        val_eq_cstr(name, "__class__") || val_eq_cstr(name, "__dict__") ||
+        val_eq_cstr(name, "__typing_unpacked_tuple_args__")) {
+        cvm_set_exception(vm, "AttributeError", "'types.GenericAlias' object has no attribute");
+        return CVM_UNBOUND;
+    }
+    if (!cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
+        cvm_set_exception(vm, "AttributeError", "'types.GenericAlias' object has no attribute");
+        return CVM_UNBOUND;
+    }
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
+    CvmValue k_orig = make_cstr(vm, "__origin__");
+    CvmValue orig = CVM_UNBOUND;
+    bool found = cvm_instance_get_slot(inst, k_orig, &orig, NULL);
+    cvm_decref(vm, k_orig);
+    if (!found || orig == CVM_UNBOUND) {
+        cvm_set_exception(vm, "AttributeError", "'types.GenericAlias' object has no attribute");
+        return CVM_UNBOUND;
+    }
+    return cvm_getattr(vm, orig, name);
+}
+
+static CvmValue frame_m_clear(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc >= 1 && cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_FRAME) {
+        CvmFrameObj *fr = (CvmFrameObj *)cvm_as_obj(args[0]);
+        if (fr->locals != CVM_UNBOUND && cvm_is_obj(fr->locals) &&
+            cvm_as_obj(fr->locals)->kind == CVM_OBJ_DICT) {
+            cvm_dict_clear(vm, (CvmDict *)cvm_as_obj(fr->locals));
+        }
+    }
+    return CVM_NONE;
 }
 
 static CvmValue generic_alias_call(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -7431,6 +7608,7 @@ void cvm_types_init(CvmVM *vm) {
     vm->type_union        = make_builtin_type(vm, "UnionType", vm->type_object, 0);
     vm->type_generic_alias = make_builtin_type(vm, "GenericAlias", vm->type_object, 0);
     vm->type_generic_alias->tp_call = generic_alias_tp_call;
+    vm->type_thread_local = make_builtin_type(vm, "local", vm->type_object, CVM_TPFLAG_BASETYPE);
     vm->type_template = make_builtin_type(vm, "Template", vm->type_object, 0);
     vm->type_template->tp_call = template_tp_call;
     vm->type_interpolation = make_builtin_type(vm, "Interpolation", vm->type_object, 0);
@@ -7877,6 +8055,9 @@ void cvm_types_init(CvmVM *vm) {
     reg_obj_meth(vm, vm->type_generic_alias, "__or__", generic_alias_or);
     reg_obj_meth(vm, vm->type_generic_alias, "__ror__", generic_alias_ror);
     reg_obj_meth(vm, vm->type_generic_alias, "__mro_entries__", generic_alias_mro_entries);
+    reg_obj_meth(vm, vm->type_generic_alias, "__getattr__", generic_alias_getattr);
+    vm->type_generic_alias->tp_flags &= ~CVM_TPFLAG_DEFAULT_GETATTR;
+    reg_obj_meth(vm, vm->type_frame, "clear", frame_m_clear);
     reg_obj_meth(vm, vm->type_template, "__repr__", template_m_repr);
     reg_obj_meth(vm, vm->type_template, "__iter__", template_m_iter);
     reg_obj_meth(vm, vm->type_interpolation, "__repr__", interpolation_m_repr);
@@ -7944,6 +8125,7 @@ void cvm_types_destroy(CvmVM *vm) {
     RELEASE_TYPE_SLOT(vm, type_classmethod);
     RELEASE_TYPE_SLOT(vm, type_union);
     RELEASE_TYPE_SLOT(vm, type_generic_alias);
+    RELEASE_TYPE_SLOT(vm, type_thread_local);
     RELEASE_TYPE_SLOT(vm, type_template);
     RELEASE_TYPE_SLOT(vm, type_interpolation);
     RELEASE_TYPE_SLOT(vm, type_base_excgroup);
@@ -8088,7 +8270,7 @@ void cvm_immortalize_vm_singletons(CvmVM *vm) {
         vm->type_tzinfo, vm->type_timezone, vm->type_timedelta,
         vm->type_date, vm->type_time, vm->type_datetime,
         vm->type_property, vm->type_staticmethod, vm->type_classmethod,
-        vm->type_union, vm->type_generic_alias, vm->type_bound_method, vm->type_builtin_function, vm->type_method_descriptor, vm->type_cell,
+        vm->type_union, vm->type_generic_alias, vm->type_thread_local, vm->type_bound_method, vm->type_builtin_function, vm->type_method_descriptor, vm->type_cell,
         vm->type_mappingproxy, vm->type_dynamic_class_attr, vm->type_simple_namespace,
         vm->type_template, vm->type_interpolation,
         vm->type_base_exception, vm->type_exception, vm->type_base_excgroup, vm->type_excgroup,

@@ -1067,6 +1067,75 @@ func mathIscloseValue() val.Value {
 	})
 }
 
+type nativeModuleAttrKey struct {
+	mod  string
+	attr string
+}
+
+type nativeModuleAttrBuilder func(v *VM, modName, attrName string, goMod *val.PyModule) (C.CvmValue, bool, bool)
+
+var nativeModuleAttrRegistry = map[nativeModuleAttrKey]nativeModuleAttrBuilder{
+	{"io", "TextIOWrapper"}: func(v *VM, modName, attrName string, goMod *val.PyModule) (C.CvmValue, bool, bool) {
+		if sub := v.textIOWrapperSubclass(goMod); sub != nil {
+			return v.goValToCvm(val.TypeVal(sub), modName, attrName), true, true
+		}
+		return 0, false, false
+	},
+	{"gc", "get_objects"}: func(v *VM, _, attrName string, _ *val.PyModule) (C.CvmValue, bool, bool) {
+		an := v.newCvmString(attrName)
+		cv := C.cvm_gc_get_objects_builtin(v.cvm, an)
+		C.cvm_decref(v.cvm, an)
+		return cv, true, true
+	},
+	{"gc", "collect"}: func(v *VM, _, attrName string, _ *val.PyModule) (C.CvmValue, bool, bool) {
+		an := v.newCvmString(attrName)
+		cv := C.cvm_gc_collect_builtin(v.cvm, an)
+		C.cvm_decref(v.cvm, an)
+		return cv, true, true
+	},
+	{"_weakref", "ref"}:   buildWeakrefNativeAttr(0),
+	{"weakref", "ref"}:    buildWeakrefNativeAttr(0),
+	{"_weakref", "proxy"}: buildWeakrefNativeAttr(1),
+	{"weakref", "proxy"}:  buildWeakrefNativeAttr(1),
+	{"threading", "local"}: func(v *VM, _, _ string, _ *val.PyModule) (C.CvmValue, bool, bool) {
+		if v.cvm.type_thread_local != nil {
+			return C.cvm_from_obj(unsafe.Pointer(v.cvm.type_thread_local)), false, true
+		}
+		return 0, false, false
+	},
+	{"_thread", "_local"}: func(v *VM, _, _ string, _ *val.PyModule) (C.CvmValue, bool, bool) {
+		if v.cvm.type_thread_local != nil {
+			return C.cvm_from_obj(unsafe.Pointer(v.cvm.type_thread_local)), false, true
+		}
+		return 0, false, false
+	},
+	{"math", "isclose"}: func(v *VM, modName, attrName string, _ *val.PyModule) (C.CvmValue, bool, bool) {
+		return v.goValToCvm(mathIscloseValue(), modName, attrName), true, true
+	},
+}
+
+func buildWeakrefNativeAttr(proxyFlag C.int) nativeModuleAttrBuilder {
+	return func(v *VM, modName, attrName string, goMod *val.PyModule) (C.CvmValue, bool, bool) {
+		gv, ok := goMod.Dict.Get(val.InternString(attrName))
+		if !ok {
+			return 0, false, false
+		}
+		orig := v.goValToCvm(gv, modName, attrName)
+		an := v.newCvmString(attrName)
+		cv := C.cvm_weakref_builtin(v.cvm, proxyFlag, orig, an)
+		C.cvm_decref(v.cvm, orig)
+		C.cvm_decref(v.cvm, an)
+		return cv, true, true
+	}
+}
+
+func (v *VM) resolveNativeModuleAttr(modName, attrName string, goMod *val.PyModule) (C.CvmValue, bool, bool) {
+	if fn, ok := nativeModuleAttrRegistry[nativeModuleAttrKey{mod: modName, attr: attrName}]; ok {
+		return fn(v, modName, attrName, goMod)
+	}
+	return 0, false, false
+}
+
 func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	v.ensureSysGoExtras()
 	goVM, _ := v.ensureGoHost()
@@ -1156,62 +1225,16 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 				}
 			}
 		}
-		if name == "io" && attrName == "TextIOWrapper" {
-			if sub := v.textIOWrapperSubclass(goMod); sub != nil {
-				cv := v.goValToCvm(val.TypeVal(sub), name, attrName)
-				ck := C.CString(attrName)
-				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
-				C.free(unsafe.Pointer(ck))
+		cacheDictAttr := func(cv C.CvmValue, releaseOwned bool) {
+			ck := C.CString(attrName)
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+			C.free(unsafe.Pointer(ck))
+			if releaseOwned {
 				C.cvm_decref(v.cvm, cv)
-				return val.NoneVal()
 			}
 		}
-		if name == "gc" && attrName == "get_objects" {
-			an := v.newCvmString(attrName)
-			cv := C.cvm_gc_get_objects_builtin(v.cvm, an)
-			C.cvm_decref(v.cvm, an)
-			ck := C.CString(attrName)
-			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
-			C.free(unsafe.Pointer(ck))
-			C.cvm_decref(v.cvm, cv)
-			return val.NoneVal()
-		}
-		if name == "gc" && attrName == "collect" {
-			// The Go-hosted gc module only runs Go's GC; expose a C-native
-			// collect that drives the CVM cycle collector synchronously.
-			an := v.newCvmString(attrName)
-			cv := C.cvm_gc_collect_builtin(v.cvm, an)
-			C.cvm_decref(v.cvm, an)
-			ck := C.CString(attrName)
-			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
-			C.free(unsafe.Pointer(ck))
-			C.cvm_decref(v.cvm, cv)
-			return val.NoneVal()
-		}
-		if (name == "_weakref" || name == "weakref") && (attrName == "ref" || attrName == "proxy") {
-			if gv, ok := goMod.Dict.Get(val.InternString(attrName)); ok {
-				orig := v.goValToCvm(gv, name, attrName)
-				an := v.newCvmString(attrName)
-				proxyFlag := C.int(0)
-				if attrName == "proxy" {
-					proxyFlag = 1
-				}
-				cv := C.cvm_weakref_builtin(v.cvm, proxyFlag, orig, an)
-				C.cvm_decref(v.cvm, orig)
-				C.cvm_decref(v.cvm, an)
-				ck := C.CString(attrName)
-				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
-				C.free(unsafe.Pointer(ck))
-				C.cvm_decref(v.cvm, cv)
-				return val.NoneVal()
-			}
-		}
-		if name == "math" && attrName == "isclose" {
-			cv := v.goValToCvm(mathIscloseValue(), name, attrName)
-			ck := C.CString(attrName)
-			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
-			C.free(unsafe.Pointer(ck))
-			C.cvm_decref(v.cvm, cv)
+		if cv, releaseOwned, handled := v.resolveNativeModuleAttr(name, attrName, goMod); handled {
+			cacheDictAttr(cv, releaseOwned)
 			return val.NoneVal()
 		}
 		gv, ok := goMod.Dict.Get(val.InternString(attrName))
@@ -1220,11 +1243,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			return val.NoneVal()
 		}
 		// Cache into cDict with exact (name, attrName) tags; cvm_getattr returns the cached entry.
-		cv := v.goValToCvm(gv, name, attrName)
-		ck := C.CString(attrName)
-		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
-		C.free(unsafe.Pointer(ck))
-		C.cvm_decref(v.cvm, cv)
+		cacheDictAttr(v.goValToCvm(gv, name, attrName), true)
 		return val.NoneVal()
 	})
 	gaProxy := v.goValToCvm(getattrFn, name, "__getattr__")
@@ -1406,6 +1425,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 		setType("MemberDescriptorType", v.cvm.type_property)
 		setType("CellType", v.cvm.type_cell)
 		setType("SimpleNamespace", v.cvm.type_simple_namespace)
+		setType("MappingProxyType", v.cvm.type_mappingproxy)
 		setType("CodeType", v.cvm.type_code)
 	}
 	return C.cvm_module_as_val(cMod), nil

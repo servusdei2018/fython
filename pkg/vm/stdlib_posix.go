@@ -517,6 +517,47 @@ func installPosix(osMod *val.PyModule) {
 	osMod.Dict.Set(val.InternString("R_OK"), val.Int64Val(4))
 	osMod.Dict.Set(val.InternString("W_OK"), val.Int64Val(2))
 	osMod.Dict.Set(val.InternString("X_OK"), val.Int64Val(1))
+	set("access", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		var pathVal, modeVal val.Value
+		havePath, haveMode := false, false
+		if len(pa) >= 1 {
+			pathVal = pa[0]
+			havePath = true
+		} else if v, ok := kwArg(args, kwnames, "path"); ok {
+			pathVal = v
+			havePath = true
+		}
+		if len(pa) >= 2 {
+			modeVal = pa[1]
+			haveMode = true
+		} else if v, ok := kwArg(args, kwnames, "mode"); ok {
+			modeVal = v
+			haveMode = true
+		}
+		if !havePath || !haveMode {
+			ctx.Raise(val.NewException(val.TypeErrorType, "access() missing required arguments 'path' and 'mode'"))
+			return val.NoneVal()
+		}
+		p := pathArg(ctx, pathVal)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		var mode int64
+		switch modeVal.Kind() {
+		case val.KindInt64:
+			mode = modeVal.AsInt64()
+		case val.KindBool:
+			if modeVal.AsBool() {
+				mode = 1
+			}
+		default:
+			ctx.Raise(val.NewException(val.TypeErrorType, "access() mode must be an integer"))
+			return val.NoneVal()
+		}
+		err := syscall.Access(p, uint32(mode))
+		return val.BoolVal(err == nil)
+	})
 	osMod.Dict.Set(val.InternString("SEEK_SET"), val.Int64Val(0))
 	osMod.Dict.Set(val.InternString("SEEK_CUR"), val.Int64Val(1))
 	osMod.Dict.Set(val.InternString("SEEK_END"), val.Int64Val(2))

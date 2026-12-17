@@ -2527,7 +2527,7 @@ static CvmCodeObject *jit_make_caller(CvmVM *vm, CvmValue fnv, int ncalls, int f
     CvmValue fv = cvm_float_new(vm, 10.0);
     cvm_code_set_const(vm, co, 2, fv);
     cvm_decref(vm, fv);
-    cvm_code_set_const(vm, co, 3, cvm_from_smi(600));
+    cvm_code_set_const(vm, co, 3, cvm_from_smi(CVM_MAX_FRAMES + 100));
     cvm_decref(vm, name);
     return co;
 }

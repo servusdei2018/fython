@@ -206,6 +206,192 @@ void cvm_iter_register_methods(CvmVM *vm) {
     }
 }
 
+static __attribute__((noinline)) CvmValue cvm_iter_next_itertools(CvmVM *vm, CvmIter *it, uint8_t kind, bool *exhausted) {
+    switch ((CvmIterKind)kind) {
+    case CVM_ITER_CHAIN: {
+        for (;;) {
+            if (it->extra == CVM_NONE) {
+                bool ex = false;
+                CvmValue next_iterable = cvm_iter_next(vm, it->target, &ex);
+                if (ex) { *exhausted = true; return CVM_UNBOUND; }
+                if (next_iterable == CVM_UNBOUND) return CVM_UNBOUND;
+                CvmValue inner = cvm_get_iter(vm, next_iterable);
+                cvm_decref(vm, next_iterable);
+                if (inner == CVM_UNBOUND) return CVM_UNBOUND;
+                it->extra = inner;
+            }
+            bool ex = false;
+            CvmValue item = cvm_iter_next(vm, it->extra, &ex);
+            if (!ex) return item;
+            cvm_decref(vm, it->extra);
+            it->extra = CVM_NONE;
+        }
+    }
+    case CVM_ITER_GROUPBY: {
+        CvmList *st = (CvmList *)cvm_as_obj(it->target);
+        for (;;) {
+            if (it->index == 2) {
+                *exhausted = true;
+                return CVM_UNBOUND;
+            }
+            if (it->index == 1) {
+                if (it->stop > 0) {
+                    bool eq = cvm_val_equal_vm(vm, st->items[3], st->items[4]);
+                    if (vm->exc_pending) return CVM_UNBOUND;
+                    if (eq) {
+                        cvm_decref(vm, st->items[2]); st->items[2] = CVM_NONE;
+                        cvm_decref(vm, st->items[3]); st->items[3] = CVM_NONE;
+                        it->index = 0;
+                        continue;
+                    }
+                }
+                break;
+            }
+            bool ex = false;
+            CvmValue val = cvm_iter_next(vm, st->items[0], &ex);
+            if (ex) {
+                it->index = 2;
+                *exhausted = true;
+                return CVM_UNBOUND;
+            }
+            if (val == CVM_UNBOUND) return CVM_UNBOUND;
+            CvmValue key;
+            if (st->items[1] == CVM_NONE) {
+                cvm_incref(val);
+                key = val;
+            } else {
+                key = cvm_call_value(vm, st->items[1], &val, 1, NULL);
+                if (key == CVM_UNBOUND && vm->exc_pending) {
+                    cvm_decref(vm, val);
+                    return CVM_UNBOUND;
+                }
+            }
+            if (it->stop > 0) {
+                bool eq = cvm_val_equal_vm(vm, key, st->items[4]);
+                if (vm->exc_pending) {
+                    cvm_decref(vm, val);
+                    cvm_decref(vm, key);
+                    return CVM_UNBOUND;
+                }
+                if (eq) {
+                    cvm_decref(vm, val);
+                    cvm_decref(vm, key);
+                    continue;
+                }
+            }
+            cvm_decref(vm, st->items[2]); st->items[2] = val;
+            cvm_decref(vm, st->items[3]); st->items[3] = key;
+            it->index = 1;
+            break;
+        }
+        CvmValue new_key = st->items[3];
+        cvm_incref(new_key);
+        cvm_decref(vm, st->items[4]);
+        st->items[4] = new_key;
+        it->stop++;
+        CvmIter *grouper = iter_alloc(vm, CVM_ITER_GROUPER, 0, cvm_from_obj(it), new_key, 0, it->stop, 0);
+        CvmTuple *pair = cvm_tuple_new(vm, 2);
+        cvm_incref(new_key);
+        pair->items[0] = new_key;
+        pair->items[1] = cvm_from_obj(grouper);
+        return cvm_from_obj(pair);
+    }
+    case CVM_ITER_GROUPER: {
+        CvmIter *parent = (CvmIter *)cvm_as_obj(it->target);
+        if (parent->stop != it->stop || parent->index == 2) {
+            *exhausted = true;
+            return CVM_UNBOUND;
+        }
+        CvmList *st = (CvmList *)cvm_as_obj(parent->target);
+        if (parent->index == 1) {
+            bool eq = cvm_val_equal_vm(vm, st->items[3], it->extra);
+            if (vm->exc_pending) return CVM_UNBOUND;
+            if (!eq) {
+                *exhausted = true;
+                return CVM_UNBOUND;
+            }
+            CvmValue val = st->items[2];
+            st->items[2] = CVM_NONE;
+            cvm_decref(vm, st->items[3]);
+            st->items[3] = CVM_NONE;
+            parent->index = 0;
+            return val;
+        }
+        bool ex = false;
+        CvmValue val = cvm_iter_next(vm, st->items[0], &ex);
+        if (ex) {
+            parent->index = 2;
+            *exhausted = true;
+            return CVM_UNBOUND;
+        }
+        if (val == CVM_UNBOUND) return CVM_UNBOUND;
+        CvmValue key;
+        if (st->items[1] == CVM_NONE) {
+            cvm_incref(val);
+            key = val;
+        } else {
+            key = cvm_call_value(vm, st->items[1], &val, 1, NULL);
+            if (key == CVM_UNBOUND && vm->exc_pending) {
+                cvm_decref(vm, val);
+                return CVM_UNBOUND;
+            }
+        }
+        bool eq = cvm_val_equal_vm(vm, key, it->extra);
+        if (vm->exc_pending) {
+            cvm_decref(vm, val);
+            cvm_decref(vm, key);
+            return CVM_UNBOUND;
+        }
+        if (eq) {
+            cvm_decref(vm, key);
+            return val;
+        }
+        cvm_decref(vm, st->items[2]); st->items[2] = val;
+        cvm_decref(vm, st->items[3]); st->items[3] = key;
+        parent->index = 1;
+        *exhausted = true;
+        return CVM_UNBOUND;
+    }
+    case CVM_ITER_PRODUCT: {
+        if (it->index < 0) {
+            *exhausted = true;
+            return CVM_UNBOUND;
+        }
+        const CvmTuple *pools = (const CvmTuple *)cvm_as_obj(it->target);
+        uint32_t np = pools->len;
+        if (np == 0) {
+            it->index = -1;
+            return cvm_from_obj(cvm_tuple_new(vm, 0));
+        }
+        CvmList *idxs = (CvmList *)cvm_as_obj(it->extra);
+        CvmTuple *out = cvm_tuple_new(vm, np);
+        for (uint32_t i = 0; i < np; i++) {
+            const CvmTuple *pool = (const CvmTuple *)cvm_as_obj(pools->items[i]);
+            int64_t pos = cvm_as_smi(idxs->items[i]);
+            CvmValue v = pool->items[pos];
+            cvm_incref(v);
+            out->items[i] = v;
+        }
+        bool done = true;
+        for (int64_t i = (int64_t)np - 1; i >= 0; i--) {
+            const CvmTuple *pool = (const CvmTuple *)cvm_as_obj(pools->items[i]);
+            int64_t next_pos = cvm_as_smi(idxs->items[i]) + 1;
+            if (next_pos < (int64_t)pool->len) {
+                idxs->items[i] = cvm_from_smi(next_pos);
+                done = false;
+                break;
+            }
+            idxs->items[i] = cvm_from_smi(0);
+        }
+        if (done) it->index = -1;
+        return cvm_from_obj(out);
+    }
+    default:
+        *exhausted = true;
+        return CVM_UNBOUND;
+    }
+}
+
 CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
     *exhausted = false;
     if (!cvm_is_obj(iter)) {
@@ -579,6 +765,11 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
             cvm_decref(vm, item);
         }
     }
+    case CVM_ITER_CHAIN:
+    case CVM_ITER_GROUPBY:
+    case CVM_ITER_GROUPER:
+    case CVM_ITER_PRODUCT:
+        return cvm_iter_next_itertools(vm, it, kind, exhausted);
     }
     *exhausted = true;
     return CVM_UNBOUND;
@@ -2008,12 +2199,205 @@ static void module_set_str(CvmVM *vm, CvmValue module, const char *name, CvmValu
     cvm_decref(vm, k);
 }
 
-void cvm_itertools_install(CvmVM *vm, CvmValue module) {
-    CvmValue name = cvm_string_new(vm, "islice", 6);
-    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, bi_islice, name);
-    module_set_str(vm, module, "islice", cvm_from_obj(bf));
+static CvmValue bi_chain(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    if (kwargs != NULL && kwargs->count > 0) {
+        cvm_set_exception(vm, "TypeError", "chain() takes no keyword arguments");
+        return CVM_UNBOUND;
+    }
+    CvmTuple *tup = cvm_tuple_new(vm, argc);
+    for (uint32_t i = 0; i < argc; i++) {
+        cvm_incref(args[i]);
+        tup->items[i] = args[i];
+    }
+    CvmValue outer = cvm_get_iter(vm, cvm_from_obj(tup));
+    cvm_decref(vm, cvm_from_obj(tup));
+    if (outer == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmIter *it = iter_alloc(vm, CVM_ITER_CHAIN, 0, outer, CVM_NONE, 0, 0, 0);
+    cvm_decref(vm, outer);
+    return cvm_from_obj(it);
+}
+
+static CvmValue bi_chain_tp_call(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)cls;
+    return bi_chain(vm, args, argc, kwargs);
+}
+
+static CvmValue bi_chain_from_iterable(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    if (kwargs != NULL && kwargs->count > 0) {
+        cvm_set_exception(vm, "TypeError", "from_iterable() takes no keyword arguments");
+        return CVM_UNBOUND;
+    }
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "from_iterable() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue outer = cvm_get_iter(vm, args[0]);
+    if (outer == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmIter *it = iter_alloc(vm, CVM_ITER_CHAIN, 0, outer, CVM_NONE, 0, 0, 0);
+    cvm_decref(vm, outer);
+    return cvm_from_obj(it);
+}
+
+static CvmValue bi_groupby(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    CvmValue iterable = CVM_UNBOUND;
+    CvmValue keyfunc = CVM_NONE;
+    if (argc >= 1) iterable = args[0];
+    if (argc >= 2) keyfunc = args[1];
+    if (argc > 2) {
+        cvm_set_exception(vm, "TypeError", "groupby() takes at most 2 arguments");
+        return CVM_UNBOUND;
+    }
+    if (kwargs != NULL && kwargs->count > 0) {
+        uint32_t n = cvm_dict_nentries(kwargs);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(kwargs, i, &k, &v)) continue;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
+            if (cvm_str_view(k, tmp, &p, &l) && l == 3 && memcmp(p, "key", 3) == 0) {
+                if (argc >= 2) {
+                    cvm_set_exception(vm, "TypeError", "groupby() got multiple values for argument 'key'");
+                    return CVM_UNBOUND;
+                }
+                keyfunc = v;
+            } else if (cvm_str_view(k, tmp, &p, &l) && l == 8 && memcmp(p, "iterable", 8) == 0) {
+                if (argc >= 1) {
+                    cvm_set_exception(vm, "TypeError", "groupby() got multiple values for argument 'iterable'");
+                    return CVM_UNBOUND;
+                }
+                iterable = v;
+            } else {
+                cvm_set_exception(vm, "TypeError", "groupby() got an unexpected keyword argument");
+                return CVM_UNBOUND;
+            }
+        }
+    }
+    if (iterable == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "groupby() missing required argument 'iterable'");
+        return CVM_UNBOUND;
+    }
+    CvmValue src_it = cvm_get_iter(vm, iterable);
+    if (src_it == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmList *st = cvm_list_new(vm, 5);
+    cvm_list_append(vm, st, src_it);
+    cvm_decref(vm, src_it);
+    cvm_list_append(vm, st, keyfunc);
+    cvm_list_append(vm, st, CVM_NONE);
+    cvm_list_append(vm, st, CVM_NONE);
+    cvm_list_append(vm, st, CVM_NONE);
+    CvmIter *it = iter_alloc(vm, CVM_ITER_GROUPBY, 0, cvm_from_obj(st), CVM_NONE, 0, 0, 0);
+    cvm_decref(vm, cvm_from_obj(st));
+    return cvm_from_obj(it);
+}
+
+static CvmValue bi_product(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    int64_t repeat = 1;
+    if (kwargs != NULL && kwargs->count > 0) {
+        uint32_t n = cvm_dict_nentries(kwargs);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(kwargs, i, &k, &v)) continue;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
+            if (cvm_str_view(k, tmp, &p, &l) && l == 6 && memcmp(p, "repeat", 6) == 0) {
+                if (!cvm_val_as_i64(v, &repeat)) {
+                    cvm_set_exception(vm, "TypeError", "product() repeat argument must be an integer");
+                    return CVM_UNBOUND;
+                }
+                if (repeat < 0) {
+                    cvm_set_exception(vm, "ValueError", "repeat argument cannot be negative");
+                    return CVM_UNBOUND;
+                }
+            } else {
+                cvm_set_exception(vm, "TypeError", "product() got an unexpected keyword argument");
+                return CVM_UNBOUND;
+            }
+        }
+    }
+    uint32_t total_pools = (uint32_t)((uint64_t)argc * (uint64_t)repeat);
+    CvmTuple *base_pools = cvm_tuple_new(vm, argc);
+    bool empty = false;
+    for (uint32_t i = 0; i < argc; i++) {
+        CvmValue seq = CVM_UNBOUND;
+        if (cvm_is_obj(args[i]) && cvm_as_obj(args[i])->kind == CVM_OBJ_TUPLE) {
+            cvm_incref(args[i]);
+            seq = args[i];
+        } else {
+            CvmValue sub_it = cvm_get_iter(vm, args[i]);
+            if (sub_it == CVM_UNBOUND) {
+                cvm_decref(vm, cvm_from_obj(base_pools));
+                return CVM_UNBOUND;
+            }
+            CvmList *tmp_lst = cvm_list_new(vm, 8);
+            for (;;) {
+                bool ex = false;
+                CvmValue v = cvm_iter_next(vm, sub_it, &ex);
+                if (ex) break;
+                if (v == CVM_UNBOUND) {
+                    cvm_decref(vm, sub_it);
+                    cvm_decref(vm, cvm_from_obj(tmp_lst));
+                    cvm_decref(vm, cvm_from_obj(base_pools));
+                    return CVM_UNBOUND;
+                }
+                cvm_list_append(vm, tmp_lst, v);
+                cvm_decref(vm, v);
+            }
+            cvm_decref(vm, sub_it);
+            CvmTuple *t = cvm_tuple_new(vm, tmp_lst->len);
+            for (uint32_t j = 0; j < tmp_lst->len; j++) {
+                cvm_incref(tmp_lst->items[j]);
+                t->items[j] = tmp_lst->items[j];
+            }
+            cvm_decref(vm, cvm_from_obj(tmp_lst));
+            seq = cvm_from_obj(t);
+        }
+        if (((const CvmTuple *)cvm_as_obj(seq))->len == 0) empty = true;
+        base_pools->items[i] = seq; /* steals ref */
+    }
+    CvmTuple *pools = cvm_tuple_new(vm, total_pools);
+    uint32_t idx = 0;
+    for (int64_t r = 0; r < repeat; r++) {
+        for (uint32_t i = 0; i < argc; i++) {
+            cvm_incref(base_pools->items[i]);
+            pools->items[idx++] = base_pools->items[i];
+        }
+    }
+    cvm_decref(vm, cvm_from_obj(base_pools));
+    CvmList *idxs = cvm_list_new(vm, total_pools > 0 ? total_pools : 1);
+    for (uint32_t i = 0; i < total_pools; i++) {
+        cvm_list_append(vm, idxs, cvm_from_smi(0));
+    }
+    CvmIter *it = iter_alloc(vm, CVM_ITER_PRODUCT, 0, cvm_from_obj(pools), cvm_from_obj(idxs),
+                             (empty && total_pools > 0) ? -1 : 0, 0, 0);
+    cvm_decref(vm, cvm_from_obj(pools));
+    cvm_decref(vm, cvm_from_obj(idxs));
+    return cvm_from_obj(it);
+}
+
+static void module_reg_builtin(CvmVM *vm, CvmValue module, const char *name, CvmNativeFn fn) {
+    CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, fn, nv);
+    module_set_str(vm, module, name, cvm_from_obj(bf));
     cvm_decref(vm, cvm_from_obj(bf));
-    cvm_decref(vm, name);
+    cvm_decref(vm, nv);
+}
+
+void cvm_itertools_install(CvmVM *vm, CvmValue module) {
+    module_reg_builtin(vm, module, "islice", bi_islice);
+    module_reg_builtin(vm, module, "groupby", bi_groupby);
+    module_reg_builtin(vm, module, "product", bi_product);
+
+    CvmValue cname = cvm_string_new(vm, "chain", 5);
+    CvmType *chain_tp = cvm_type_new(vm, cname, NULL, NULL, vm->type_type, 0);
+    chain_tp->tp_call = bi_chain_tp_call;
+    CvmValue fi_name = cvm_string_new(vm, "from_iterable", 13);
+    CvmBuiltinFn *fi_bf = cvm_builtin_fn_new(vm, bi_chain_from_iterable, fi_name);
+    CvmStaticMethod *fi_sm = cvm_staticmethod_new(vm, cvm_from_obj(fi_bf));
+    cvm_dict_set(vm, chain_tp->dict, fi_name, cvm_from_obj(fi_sm));
+    cvm_decref(vm, cvm_from_obj(fi_sm));
+    cvm_decref(vm, cvm_from_obj(fi_bf));
+    cvm_decref(vm, fi_name);
+    module_set_str(vm, module, "chain", cvm_from_obj(chain_tp));
+    cvm_decref(vm, cvm_from_obj(chain_tp));
+    cvm_decref(vm, cname);
 }
 
 /* --- Native _thread.RLock --- */
@@ -2277,6 +2661,60 @@ static CvmValue ctor_int(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t
     return CVM_UNBOUND;
 }
 
+static bool cvm_parse_float_str(const char *p, uint32_t l, double *out) {
+    uint32_t s = 0, e = l;
+    while (s < e && (p[s] == ' ' || p[s] == '\t' || p[s] == '\n' ||
+                     p[s] == '\r' || p[s] == '\v' || p[s] == '\f')) {
+        s++;
+    }
+    while (e > s && (p[e - 1] == ' ' || p[e - 1] == '\t' || p[e - 1] == '\n' ||
+                     p[e - 1] == '\r' || p[e - 1] == '\v' || p[e - 1] == '\f')) {
+        e--;
+    }
+    if (s == e) return false;
+    uint32_t n = e - s;
+    const char *src = p + s;
+
+    /* Reject C hex floats (0x... / +0x... / -0x...) which Python float() forbids. */
+    uint32_t k0 = (src[0] == '+' || src[0] == '-') ? 1U : 0U;
+    if (k0 + 1U < n && src[k0] == '0' && (src[k0 + 1U] == 'x' || src[k0 + 1U] == 'X')) {
+        return false;
+    }
+
+    /* Validate PEP 515 underscores: '_' is only valid strictly between two ASCII digits. */
+    char sbuf[256];
+    char *buf = (n < sizeof(sbuf)) ? sbuf : (char *)malloc((size_t)n + 1U);
+    if (!buf) abort();
+    uint32_t w = 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < n; i++) {
+        char ch = src[i];
+        if (ch == '_') {
+            if (i == 0 || i + 1U >= n) { ok = false; break; }
+            char prev = src[i - 1U];
+            char next = src[i + 1U];
+            if (prev < '0' || prev > '9' || next < '0' || next > '9') {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        buf[w++] = ch;
+    }
+    buf[w] = '\0';
+    double d = 0.0;
+    if (ok && w > 0) {
+        char *end = NULL;
+        d = strtod(buf, &end);
+        ok = (end == buf + w);
+    } else {
+        ok = false;
+    }
+    if (buf != sbuf) free(buf);
+    if (ok) *out = d;
+    return ok;
+}
+
 static CvmValue ctor_float(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)cls; (void)kw;
     if (argc == 0) return cvm_float_new(vm, 0.0);
@@ -2287,18 +2725,39 @@ static CvmValue ctor_float(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32
     }
     char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (cvm_str_view(args[0], tmp, &p, &l)) {
-        char *buf = (char *)malloc((size_t)l + 1);
-        if (!buf) abort();
-        memcpy(buf, p, l);
-        buf[l] = '\0';
-        char *end = NULL;
-        double d = strtod(buf, &end);
-        while (end && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) end++;
-        bool ok = (end != buf && *end == '\0');
-        free(buf);
-        if (ok) return cvm_float_new(vm, d);
+        double d = 0.0;
+        if (cvm_parse_float_str(p, l, &d)) return cvm_float_new(vm, d);
         cvm_set_exception(vm, "ValueError", "could not convert string to float");
         return CVM_UNBOUND;
+    }
+    {
+        const uint8_t *bp = NULL;
+        uint32_t bl = 0;
+        if (cvm_bytes_view(args[0], &bp, &bl)) {
+            double d = 0.0;
+            if (cvm_parse_float_str((const char *)bp, bl, &d)) return cvm_float_new(vm, d);
+            cvm_set_exception(vm, "ValueError", "could not convert string to float");
+            return CVM_UNBOUND;
+        }
+    }
+    if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
+        CvmValue kf = cvm_string_new_ascii(vm, "__float__", 9);
+        CvmValue fn = cvm_type_lookup_mro(inst->type, kf);
+        cvm_decref(vm, kf);
+        if (fn != CVM_UNBOUND) {
+            return cvm_call_value(vm, fn, &args[0], 1, NULL);
+        }
+        CvmValue kx = cvm_string_new_ascii(vm, "__index__", 9);
+        fn = cvm_type_lookup_mro(inst->type, kx);
+        cvm_decref(vm, kx);
+        if (fn != CVM_UNBOUND) {
+            CvmValue iv = cvm_call_value(vm, fn, &args[0], 1, NULL);
+            if (iv == CVM_UNBOUND) return CVM_UNBOUND;
+            double d = cvm_int_to_double(iv);
+            cvm_decref(vm, iv);
+            return cvm_float_new(vm, d);
+        }
     }
     cvm_set_exception(vm, "TypeError", "float() argument must be a string or a number");
     return CVM_UNBOUND;

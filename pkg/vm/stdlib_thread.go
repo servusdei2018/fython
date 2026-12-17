@@ -1312,6 +1312,243 @@ func (e *Engine) createThreadingModule() val.Value {
 	mod.Dict.Set(val.InternString("Event"), val.TypeVal(eventType))
 	mod.Dict.Set(val.InternString("Semaphore"), val.TypeVal(semType))
 	mod.Dict.Set(val.InternString("BoundedSemaphore"), val.TypeVal(bsemType))
+
+	brokenBarrierErrType := val.MustNewType("BrokenBarrierError", []*val.PyType{val.RuntimeErrorType}, nil)
+	mod.Dict.Set(val.InternString("BrokenBarrierError"), val.TypeVal(brokenBarrierErrType))
+
+	type barrierState struct {
+		mu      sync.Mutex
+		cond    *sync.Cond
+		parties int64
+		action  val.Value
+		timeout float64
+		hasTout bool
+		count   int64
+		gen     int64
+		broken  bool
+	}
+	var barrierStateMap sync.Map // map[*val.PyInstance]*barrierState
+	barrierDict := val.NewDictVal(8).AsDict()
+	barrierType := val.MustNewType("Barrier", []*val.PyType{val.ObjectType}, barrierDict)
+	barrierType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		var partiesVal val.Value
+		haveParties := false
+		if len(pa) >= 1 {
+			partiesVal = pa[0]
+			haveParties = true
+		} else if v, ok := kwArg(args, kwnames, "parties"); ok {
+			partiesVal = v
+			haveParties = true
+		}
+		if !haveParties {
+			ctx.Raise(val.NewException(val.TypeErrorType, "Barrier() missing required argument: 'parties'"))
+			return val.NoneVal()
+		}
+		if partiesVal.Kind() != val.KindInt64 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "Barrier() parties must be an integer"))
+			return val.NoneVal()
+		}
+		parties := partiesVal.AsInt64()
+		action := val.NoneVal()
+		if len(pa) >= 2 {
+			action = pa[1]
+		} else if v, ok := kwArg(args, kwnames, "action"); ok {
+			action = v
+		}
+		var timeout float64
+		hasTout := false
+		var toutVal val.Value
+		if len(pa) >= 3 {
+			toutVal = pa[2]
+		} else if v, ok := kwArg(args, kwnames, "timeout"); ok {
+			toutVal = v
+		}
+		if toutVal != (val.Value{}) && toutVal.Kind() != val.KindNone {
+			switch toutVal.Kind() {
+			case val.KindFloat64:
+				timeout = toutVal.AsFloat64()
+				hasTout = true
+			case val.KindInt64:
+				timeout = float64(toutVal.AsInt64())
+				hasTout = true
+			}
+		}
+		cls := barrierType
+		if callable.Kind() == val.KindType {
+			cls = callable.AsType()
+		}
+		inst := val.NewInstanceOfType(cls)
+		st := &barrierState{parties: parties, action: action, timeout: timeout, hasTout: hasTout}
+		st.cond = sync.NewCond(&st.mu)
+		barrierStateMap.Store(inst.AsInstance(), st)
+		return inst
+	}
+	getBarrier := func(ctx *val.ExecContext, self val.Value) *barrierState {
+		if !self.IsInstance() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "expected Barrier object"))
+			return nil
+		}
+		v, ok := barrierStateMap.Load(self.AsInstance())
+		if !ok {
+			ctx.Raise(val.NewException(val.TypeErrorType, "uninitialized Barrier object"))
+			return nil
+		}
+		return v.(*barrierState)
+	}
+	barrierDict.Set(val.InternString("wait"), val.NewBuiltinFuncVal("wait", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "wait() missing self"))
+			return val.NoneVal()
+		}
+		st := getBarrier(ctx, args[0])
+		if st == nil {
+			return val.NoneVal()
+		}
+		pa := posArgs(args[1:], kwnames)
+		timeout := st.timeout
+		hasTout := st.hasTout
+		var tv val.Value
+		if len(pa) >= 1 {
+			tv = pa[0]
+		} else if v, ok := kwArg(args, kwnames, "timeout"); ok {
+			tv = v
+		}
+		if tv != (val.Value{}) && tv.Kind() != val.KindNone {
+			switch tv.Kind() {
+			case val.KindFloat64:
+				timeout = tv.AsFloat64()
+				hasTout = true
+			case val.KindInt64:
+				timeout = float64(tv.AsInt64())
+				hasTout = true
+			}
+		}
+		st.mu.Lock()
+		if st.broken {
+			st.mu.Unlock()
+			ctx.Raise(val.NewException(brokenBarrierErrType, "Barrier is broken"))
+			return val.NoneVal()
+		}
+		index := st.count
+		st.count++
+		gen := st.gen
+		if st.count >= st.parties {
+			st.count = 0
+			st.gen++
+			action := st.action
+			st.cond.Broadcast()
+			st.mu.Unlock()
+			if action.Kind() != val.KindNone {
+				ctx.Call(action, nil, nil)
+				if ctx.HasException() {
+					st.mu.Lock()
+					st.broken = true
+					st.cond.Broadcast()
+					st.mu.Unlock()
+					return val.NoneVal()
+				}
+			}
+			return val.Int64Val(index)
+		}
+		if hasTout {
+			done := make(chan struct{})
+			go func() {
+				timer := time.NewTimer(time.Duration(timeout * float64(time.Second)))
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					st.mu.Lock()
+					if st.gen == gen && !st.broken {
+						st.broken = true
+						st.cond.Broadcast()
+					}
+					st.mu.Unlock()
+				case <-done:
+				}
+			}()
+			for st.gen == gen && !st.broken {
+				st.cond.Wait()
+			}
+			close(done)
+		} else {
+			for st.gen == gen && !st.broken {
+				st.cond.Wait()
+			}
+		}
+		broken := st.broken
+		st.mu.Unlock()
+		if broken {
+			ctx.Raise(val.NewException(brokenBarrierErrType, "Barrier is broken"))
+			return val.NoneVal()
+		}
+		return val.Int64Val(index)
+	}))
+	barrierDict.Set(val.InternString("reset"), val.NewBuiltinFuncVal("reset", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NoneVal()
+		}
+		st := getBarrier(ctx, args[0])
+		if st == nil {
+			return val.NoneVal()
+		}
+		st.mu.Lock()
+		st.count = 0
+		st.gen++
+		st.broken = false
+		st.cond.Broadcast()
+		st.mu.Unlock()
+		return val.NoneVal()
+	}))
+	barrierDict.Set(val.InternString("abort"), val.NewBuiltinFuncVal("abort", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.NoneVal()
+		}
+		st := getBarrier(ctx, args[0])
+		if st == nil {
+			return val.NoneVal()
+		}
+		st.mu.Lock()
+		st.broken = true
+		st.cond.Broadcast()
+		st.mu.Unlock()
+		return val.NoneVal()
+	}))
+	barrierDict.Set(val.InternString("parties"), val.NewPropertyVal(
+		val.NewBuiltinFuncVal("parties", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			st := getBarrier(ctx, args[0])
+			if st == nil {
+				return val.NoneVal()
+			}
+			return val.Int64Val(st.parties)
+		}), val.NoneVal(), val.NoneVal(),
+	))
+	barrierDict.Set(val.InternString("n_waiting"), val.NewPropertyVal(
+		val.NewBuiltinFuncVal("n_waiting", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			st := getBarrier(ctx, args[0])
+			if st == nil {
+				return val.NoneVal()
+			}
+			st.mu.Lock()
+			c := st.count
+			st.mu.Unlock()
+			return val.Int64Val(c)
+		}), val.NoneVal(), val.NoneVal(),
+	))
+	barrierDict.Set(val.InternString("broken"), val.NewPropertyVal(
+		val.NewBuiltinFuncVal("broken", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			st := getBarrier(ctx, args[0])
+			if st == nil {
+				return val.NoneVal()
+			}
+			st.mu.Lock()
+			b := st.broken
+			st.mu.Unlock()
+			return val.BoolVal(b)
+		}), val.NoneVal(), val.NoneVal(),
+	))
+	barrierType.InvalidateVersion()
+	mod.Dict.Set(val.InternString("Barrier"), val.TypeVal(barrierType))
 	mod.Dict.Set(val.InternString("_register_atexit"), val.NewBuiltinFuncVal("_register_atexit", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NoneVal()
 	}))

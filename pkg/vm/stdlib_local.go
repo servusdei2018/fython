@@ -53,7 +53,11 @@ func initLocalType() *val.PyType {
 	dict := val.NewDictVal(4).AsDict()
 	localType := val.MustNewType("local", []*val.PyType{val.ObjectType}, dict)
 	localType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		inst := val.NewInstanceOfType(localType)
+		cls := localType
+		if callable.Kind() == val.KindType {
+			cls = callable.AsType()
+		}
+		inst := val.NewInstanceOfType(cls)
 		localStateOf(inst.AsInstance())
 		return inst
 	}
@@ -69,6 +73,9 @@ func initLocalType() *val.PyType {
 			return val.NoneVal()
 		}
 		attrs := localStateOf(self.AsInstance()).threadAttrs(getCurrentThreadIdent(ctx))
+		if name.AsString() == "__dict__" {
+			return val.DictVal(attrs)
+		}
 		if v, ok := attrs.Get(val.InternValue(name)); ok {
 			return v
 		}
@@ -89,6 +96,23 @@ func initLocalType() *val.PyType {
 		}
 		attrs := localStateOf(self.AsInstance()).threadAttrs(getCurrentThreadIdent(ctx))
 		attrs.Set(val.InternValue(name), value)
+		return val.NoneVal()
+	}))
+	dict.Set(val.InternString("__delattr__"), val.NewBuiltinFuncVal("__delattr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "__delattr__() missing attribute name"))
+			return val.NoneVal()
+		}
+		self := args[0]
+		name := args[1]
+		if !self.IsInstance() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "__delattr__() called on a non-local object"))
+			return val.NoneVal()
+		}
+		attrs := localStateOf(self.AsInstance()).threadAttrs(getCurrentThreadIdent(ctx))
+		if !attrs.Delete(val.InternValue(name)) {
+			ctx.Raise(val.NewException(val.AttributeErrorType, "'"+self.Type().Name+"' object has no attribute '"+name.AsString()+"'"))
+		}
 		return val.NoneVal()
 	}))
 	localType.InvalidateVersion()
