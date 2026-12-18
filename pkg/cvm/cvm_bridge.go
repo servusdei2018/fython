@@ -435,7 +435,17 @@ func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
 		v.handleMu.Unlock()
 	}
 	hid := v.allocGoValHandle(pv, modName, symName)
-	cv := C.cvm_go_proxy_new(v.cvm, C.uint64_t(hid), C.CVM_PROXY_FLAG_VAL)
+	flags := C.uint32_t(C.CVM_PROXY_FLAG_VAL)
+	if pv.Kind() == val.KindBuiltinFunc {
+		flags |= C.uint32_t(C.CVM_PROXY_FLAG_BUILTIN_FN)
+	}
+	if pv.IsType() {
+		flags |= C.uint32_t(C.CVM_PROXY_FLAG_TYPE)
+		if vm.GenericType != nil && pv.AsType() == vm.GenericType {
+			flags |= C.uint32_t(C.CVM_PROXY_FLAG_TYPING_GENERIC)
+		}
+	}
+	cv := C.cvm_go_proxy_new(v.cvm, C.uint64_t(hid), flags)
 	if cacheable {
 		C.cvm_incref(cv)
 		v.handleMu.Lock()
@@ -681,6 +691,33 @@ func (v *VM) tryFspathConvert(cv C.CvmValue) (val.Value, bool) {
 // cvmCodeObjectToGoVal reconstructs a Go *vm.CodeObject from a CVM-native
 // code object (cold path only; e.g. marshal.dumps of a compiled code object).
 // Nested code constants recurse through cvmValToGoVal.
+// cvmValToGoValFspath converts PathLike instances, including inside
+// list/tuple argument vectors, to their os.fspath() string value.
+func (v *VM) cvmValToGoValFspath(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
+	kind := int(C.cvm_val_kind_go(cv))
+	switch kind {
+	case int(C.CVM_OBJ_INSTANCE):
+		if fsv, ok := v.tryFspathConvert(cv); ok {
+			return fsv
+		}
+	case int(C.CVM_OBJ_LIST):
+		n := uint32(C.cvm_list_len(cv))
+		items := make([]val.Value, n)
+		for i := range n {
+			items[i] = v.cvmValToGoValFspath(C.cvm_list_item(cv, C.uint32_t(i)), syncs)
+		}
+		return val.NewListVal(items...)
+	case int(C.CVM_OBJ_TUPLE):
+		n := uint32(C.cvm_tuple_len(cv))
+		items := make([]val.Value, n)
+		for i := range n {
+			items[i] = v.cvmValToGoValFspath(C.cvm_tuple_item(cv, C.uint32_t(i)), syncs)
+		}
+		return val.NewListVal(items...)
+	}
+	return v.cvmValToGoVal(cv, syncs)
+}
+
 func (v *VM) cvmCodeObjectToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	co := C.cvm_code_of(cv)
 	if co == nil {
@@ -1715,7 +1752,53 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 		setStructuredCVMException(cvm, ownerVM, argsVal, excType, excMsg)
 		return
 	}
+	if ownerVM != nil && hasArgs && exc.Type() != nil &&
+		val.IsSubclass(exc.Type(), val.OSErrorType) {
+		setStructuredCVMOSErrorException(cvm, ownerVM, exc, excType, excMsg, argsVal)
+		return
+	}
 	setCvmException(cvm, excType, excMsg)
+}
+
+func setStructuredCVMOSErrorException(cvm *C.CvmVM, ownerVM *VM, exc val.Value, excType, excMsg string, argsVal val.Value) {
+	ct := C.CString(excType)
+	tp := C.cvm_exc_type_lookup(cvm, ct)
+	if tp == nil {
+		C.free(unsafe.Pointer(ct))
+		ct = C.CString("OSError")
+		tp = C.cvm_exc_type_lookup(cvm, ct)
+	}
+	if tp == nil {
+		C.free(unsafe.Pointer(ct))
+		setCvmException(cvm, "OSError", excMsg)
+		return
+	}
+	excObj := C.cvm_exception_new(cvm, tp, nil)
+	excVal := C.cvm_from_obj(unsafe.Pointer(excObj))
+	setAttr := func(name string, cv C.CvmValue) {
+		kn := ownerVM.newCvmString(name)
+		C.cvm_setattr(cvm, excVal, kn, cv)
+		C.cvm_decref(cvm, kn)
+	}
+	argsCv := ownerVM.goValToCvm(argsVal, "", "")
+	setAttr("args", argsCv)
+	C.cvm_decref(cvm, argsCv)
+	inst := exc.AsInstanceChecked()
+	for _, name := range []string{"errno", "strerror", "filename"} {
+		gv := val.NoneVal()
+		if inst != nil {
+			if av, ok := inst.GetAttr(val.InternString(name)); ok {
+				gv = av
+			}
+		}
+		cv := ownerVM.goValToCvm(gv, "", "")
+		setAttr(name, cv)
+		C.cvm_decref(cvm, cv)
+	}
+	cm := C.CString(excMsg)
+	C.cvm_set_exception_val(cvm, excVal, ct, cm)
+	C.free(unsafe.Pointer(ct))
+	C.free(unsafe.Pointer(cm))
 }
 
 func setStructuredCVMException(cvm *C.CvmVM, ownerVM *VM, argsVal val.Value, excType, excMsg string) {
@@ -2068,9 +2151,14 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		goArgs := make([]val.Value, npos+len(kwVals))
 		isOsMod := modName == "os" || modName == "posix" || modName == "nt" || modName == "posixpath" || strings.HasPrefix(modName, "os.") ||
 			((modName == "builtins" || modName == "io") && symName == "open")
+		nestedFspath := modName == "_posixsubprocess" && symName == "fork_exec"
 		_ = isOsMod
 		for i := range npos {
 			rawArg := C.cvm_arg_at(args, C.uint32_t(i))
+			if nestedFspath {
+				goArgs[i] = v.cvmValToGoValFspath(rawArg, &syncs)
+				continue
+			}
 			if isOsMod && int(C.cvm_val_kind_go(rawArg)) == int(C.CVM_OBJ_INSTANCE) {
 				if fsv, ok := v.tryFspathConvert(rawArg); ok {
 					goArgs[i] = fsv

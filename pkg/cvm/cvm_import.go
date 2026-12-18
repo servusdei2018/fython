@@ -221,7 +221,7 @@ var (
 
 func stdlibFycPath(vfsPath string, optimize int) string {
 	cvmStdlibFycOnce.Do(func() {
-		cvmStdlibFycDir = filepath.Join(os.TempDir(), fmt.Sprintf("fython-stdlib-fyc-v%d", vm.FycVersion))
+		cvmStdlibFycDir = filepath.Join(os.TempDir(), fmt.Sprintf("fython-cvm-stdlib-fyc-v%d", vm.FycVersion))
 	})
 	rel := strings.TrimSuffix(filepath.FromSlash(vfsPath), ".py")
 	if optimize > 0 {
@@ -570,6 +570,101 @@ func (v *VM) ensureSysGoExtras() {
 	})
 }
 
+// syncGoTypingModule exposes the CVM typing module's generic/typevar helper
+// functions to the Go host so Generic.__class_getitem__ and
+// Generic.__init_subclass__ route through the Python typing implementation.
+func (v *VM) syncGoTypingModule(loaded C.CvmValue) {
+	pm := C.cvm_val_as_module(loaded)
+	if pm == nil {
+		return
+	}
+	cd := C.cvm_mod_dict(pm)
+	if cd == nil {
+		return
+	}
+	gvm, _ := v.ensureGoHost()
+	if gvm == nil {
+		return
+	}
+	mods := gvm.Modules()
+	if mods == nil {
+		return
+	}
+	typingName := val.InternString("typing")
+	existing, ok := mods.Get(typingName)
+	if !ok || !existing.IsModule() {
+		return
+	}
+	goDict := existing.AsModule().Dict
+	for _, name := range []string{
+		"_typevar_subst",
+		"_paramspec_subst",
+		"_paramspec_prepare_subst",
+		"_typevartuple_prepare_subst",
+		"_generic_class_getitem",
+		"_generic_init_subclass",
+	} {
+		ck := C.CString(name)
+		var found C.int
+		cv := C.cvm_dict_get_cstr(v.cvm, cd, ck, C.uint32_t(len(name)), &found)
+		C.free(unsafe.Pointer(ck))
+		if found == 0 {
+			C.cvm_decref(v.cvm, cv)
+			continue
+		}
+		gv := v.cvmValToGoVal(cv, nil)
+		C.cvm_decref(v.cvm, cv)
+		goDict.Set(val.InternString(name), gv)
+	}
+}
+
+// installPdbModuleHook replaces the minimal Go pdb stub class with a
+// CVM-native Python class so stream attributes and monkeypatch identity
+// round-trip through CVM values.
+func (v *VM) installPdbModuleHook(loaded C.CvmValue) {
+	pm := C.cvm_val_as_module(loaded)
+	if pm == nil {
+		return
+	}
+	cd := C.cvm_mod_dict(pm)
+	if cd == nil {
+		return
+	}
+	co, err := compiler.CompileString(cvmPdbSrc)
+	if err != nil {
+		return
+	}
+	cCode, err := v.lowerCodeObject(co)
+	if err != nil {
+		return
+	}
+	res := C.cvm_exec_with_globals(v.cvm, cCode, cd, nil)
+	if res != C.cvm_val_unbound() {
+		C.cvm_decref(v.cvm, res)
+	}
+	if C.cvm_vm_has_exc(v.cvm) != 0 {
+		C.cvm_clear_exception(v.cvm)
+	}
+}
+
+const cvmPdbSrc = `class Pdb:
+    def __init__(self, completekey="tab", stdin=None, stdout=None, **kwargs):
+        import sys
+        if stdin is None:
+            stdin = sys.__stdin__
+        if stdout is None:
+            stdout = sys.__stdout__
+        self.completekey = completekey
+        self.stdin = stdin
+        self.stdout = stdout
+
+def set_trace(*args, **kwargs):
+    return None
+
+def post_mortem(*args, **kwargs):
+    return None
+`
+
 func (v *VM) computeInitialSysPath() []string {
 	var paths []string
 	seen := make(map[string]bool)
@@ -783,7 +878,7 @@ func (v *VM) lookupCachedModule(name string) (C.CvmValue, bool) {
 
 func diskFallbackFycPath(filePath string, optimize int) string {
 	cvmStdlibFycOnce.Do(func() {
-		cvmStdlibFycDir = filepath.Join(os.TempDir(), fmt.Sprintf("fython-stdlib-fyc-v%d", vm.FycVersion))
+		cvmStdlibFycDir = filepath.Join(os.TempDir(), fmt.Sprintf("fython-cvm-stdlib-fyc-v%d", vm.FycVersion))
 	})
 	sum := sha256.Sum256([]byte(filePath))
 	key := hex.EncodeToString(sum[:12])
@@ -1239,7 +1334,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			return val.NoneVal()
 		}
 		// CVM-side intercepts for Go-host gaps (see helpers below).
-		if name == "io" {
+		if name == "io" || name == "_io" {
 			which := -1
 			switch attrName {
 			case "StringIO":
@@ -1341,7 +1436,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			}
 			var cv C.CvmValue
 			nativeWhich := -1
-			if name == "io" {
+			if name == "io" || name == "_io" {
 				switch attrName {
 				case "StringIO":
 					nativeWhich = 0
@@ -2089,6 +2184,91 @@ class WeakSet:
         out = self.copy()
         out.update(other)
         return out
+
+class finalize:
+    _registry = {}
+    _shutdown = False
+    _index = 0
+    _registered_with_atexit = False
+
+    class _Info:
+        pass
+
+    def __init__(self, obj, func, /, *args, **kwargs):
+        if not finalize._registered_with_atexit:
+            import atexit
+            atexit.register(finalize._exitfunc)
+            finalize._registered_with_atexit = True
+        info = self._Info()
+        info.weakref = _ref(obj, self)
+        info.func = func
+        info.args = args
+        info.kwargs = kwargs or None
+        info.atexit = True
+        info.index = finalize._index
+        finalize._index += 1
+        self._registry[self] = info
+
+    def __call__(self, _=None):
+        info = self._registry.pop(self, None)
+        if info and not self._shutdown:
+            return info.func(*info.args, **(info.kwargs or {}))
+
+    def detach(self):
+        info = self._registry.get(self)
+        obj = info and info.weakref()
+        if obj is not None and self._registry.pop(self, None):
+            return (obj, info.func, info.args, info.kwargs or {})
+
+    def peek(self):
+        info = self._registry.get(self)
+        obj = info and info.weakref()
+        if obj is not None:
+            return (obj, info.func, info.args, info.kwargs or {})
+
+    @property
+    def alive(self):
+        return self in self._registry
+
+    @property
+    def atexit(self):
+        info = self._registry.get(self)
+        return bool(info) and info.atexit
+
+    @atexit.setter
+    def atexit(self, value):
+        info = self._registry.get(self)
+        if info:
+            info.atexit = bool(value)
+
+    def __repr__(self):
+        info = self._registry.get(self)
+        obj = info and info.weakref()
+        if obj is None:
+            return '<%s object at %#x; dead>' % (type(self).__name__, id(self))
+        return '<%s object at %#x; for %r at %#x>' % (type(self).__name__, id(self), type(obj).__name__, id(obj))
+
+    @classmethod
+    def _select_for_exit(cls):
+        items = [(f, i) for (f, i) in cls._registry.items() if i.atexit]
+        items.sort(key=lambda item: item[1].index)
+        return [f for (f, i) in items]
+
+    @classmethod
+    def _exitfunc(cls):
+        try:
+            if cls._registry:
+                while True:
+                    pending = cls._select_for_exit()
+                    if not pending:
+                        break
+                    f = pending.pop()
+                    try:
+                        f()
+                    except Exception:
+                        pass
+        finally:
+            finalize._shutdown = True
 `
 		if wvCo, err := compiler.CompileString(wvSrc); err == nil {
 			if cCode, err := v.lowerCodeObject(wvCo); err == nil {
@@ -2795,6 +2975,22 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			}
 			C.cvm_thread_install(v.cvm, modV)
 			loaded = modV
+		} else if currName == "io" {
+			modV, err := v.materializeGoExtensionModule(currName)
+			if err != nil {
+				excType, excMsg := splitGoErr(err)
+				setCvmException(v.cvm, excType, excMsg)
+				return -1
+			}
+			loaded = modV
+			if _, ok := v.lookupCachedModule("_io"); !ok {
+				if ioModV, ierr := v.materializeGoExtensionModule("_io"); ierr == nil {
+					cnIO := C.CString("_io")
+					C.cvm_dict_set_cstr(v.cvm, v.cvm.modules, cnIO, 3, ioModV)
+					C.free(unsafe.Pointer(cnIO))
+					C.cvm_decref(v.cvm, ioModV)
+				}
+			}
 		} else if goExtensionModules[currName] {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
@@ -2920,6 +3116,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			cn := C.CString(currName)
 			C.cvm_dict_set_cstr(v.cvm, v.cvm.modules, cn, C.uint32_t(len(currName)), loaded)
 			C.free(unsafe.Pointer(cn))
+		}
+		if currName == "typing" {
+			v.syncGoTypingModule(loaded)
+		}
+		if currName == "pdb" {
+			v.installPdbModuleHook(loaded)
 		}
 		if currName == "markupsafe" {
 			if pm := C.cvm_val_as_module(loaded); pm != nil {

@@ -55,19 +55,35 @@ CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue na
     if (rc != 0) {
         return CVM_UNBOUND;
     }
+    bool cache_it = false;
     if (cvm_is_obj(out)) {
         uint8_t k = cvm_as_obj(out)->kind;
         if (k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_FUNC || k == CVM_OBJ_BOUND_METHOD ||
             k == CVM_OBJ_METHOD_DESCR) {
-            CvmValue old_name = p->cached_name;
-            CvmValue old_res = p->cached_result;
-            cvm_incref(name);
-            cvm_incref(out);
-            p->cached_name = name;
-            p->cached_result = out;
-            if (old_name != CVM_UNBOUND) cvm_decref(vm, old_name);
-            if (old_res != CVM_UNBOUND) cvm_decref(vm, old_res);
+            cache_it = true;
         }
+    }
+    if (!cache_it && (p->proxy_flags & CVM_PROXY_FLAG_TYPE) != 0) {
+        char ntmp[8];
+        const char *np = NULL;
+        uint32_t nl = 0;
+        if (cvm_str_view(name, ntmp, &np, &nl)) {
+            cache_it = (nl == 8 && memcmp(np, "__name__", 8) == 0) ||
+                       (nl == 10 && memcmp(np, "__module__", 10) == 0) ||
+                       (nl == 12 && memcmp(np, "__qualname__", 12) == 0) ||
+                       (nl == 7 && memcmp(np, "__doc__", 7) == 0) ||
+                       (nl == 14 && memcmp(np, "__parameters__", 14) == 0);
+        }
+    }
+    if (cache_it) {
+        CvmValue old_name = p->cached_name;
+        CvmValue old_res = p->cached_result;
+        cvm_incref(name);
+        cvm_incref(out);
+        p->cached_name = name;
+        p->cached_result = out;
+        if (old_name != CVM_UNBOUND) cvm_decref(vm, old_name);
+        if (old_res != CVM_UNBOUND) cvm_decref(vm, old_res);
     }
     return out;
 }
@@ -193,6 +209,16 @@ CVM_COLD_HELPER bool cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p) {
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp_p(CvmVM *vm, CvmValue pval, CvmValue other,
                                              uint8_t cmp_op, bool proxy_is_a) {
     CvmGoProxy *p = (CvmGoProxy *)cvm_as_obj(pval);
+    if ((p->proxy_flags & CVM_PROXY_FLAG_TYPE) != 0) {
+        if (cmp_op <= CVM_CMP_GTE) {
+            bool eq = (pval == other) ||
+                      (cvm_is_obj(other) && cvm_as_obj(other)->kind == CVM_OBJ_GO_PROXY &&
+                       ((CvmGoProxy *)cvm_as_obj(other))->handle_id == p->handle_id);
+            if (cmp_op == CVM_CMP_EQ) return cvm_from_bool(eq);
+            if (cmp_op == CVM_CMP_NEQ) return cvm_from_bool(!eq);
+            return CVM_NOT_IMPL;
+        }
+    }
     uint8_t sub = (uint8_t)(cmp_op | (proxy_is_a ? 0U : 0x80U));
     CvmValue out = CVM_UNBOUND;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_RICHCMP, sub, other, CVM_NONE, NULL, 0, NULL, &out);
@@ -205,6 +231,15 @@ CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
                                            uint8_t cmp_op, bool a_is_proxy) {
     CvmGoProxy *p = a_is_proxy ? (CvmGoProxy *)cvm_as_obj(a) : (CvmGoProxy *)cvm_as_obj(b);
     CvmValue other = a_is_proxy ? b : a;
+    if ((p->proxy_flags & CVM_PROXY_FLAG_TYPE) != 0 && cmp_op <= CVM_CMP_GTE) {
+        CvmValue self = a_is_proxy ? a : b;
+        bool eq = (self == other) ||
+                  (cvm_is_obj(other) && cvm_as_obj(other)->kind == CVM_OBJ_GO_PROXY &&
+                   ((CvmGoProxy *)cvm_as_obj(other))->handle_id == p->handle_id);
+        if (cmp_op == CVM_CMP_EQ) return cvm_from_bool(eq);
+        if (cmp_op == CVM_CMP_NEQ) return cvm_from_bool(!eq);
+        return CVM_NOT_IMPL;
+    }
     uint8_t sub = (uint8_t)(cmp_op | (a_is_proxy ? 0U : 0x80U));
     CvmValue out = CVM_UNBOUND;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_RICHCMP, sub, other, CVM_NONE, NULL, 0, NULL, &out);

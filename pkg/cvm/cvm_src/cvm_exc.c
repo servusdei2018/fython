@@ -114,12 +114,28 @@ CvmFrameObj *cvm_frame_obj_new(CvmVM *vm, CvmValue code, CvmValue globals_v,
 
 CvmValue cvm_exc_tb_locals_snapshot(CvmVM *vm, const CvmCodeObject *co,
                                     const CvmValue *locals, uint16_t nlocals) {
-    /* No snapshot: allocating a dict during unwind can trigger GC while
-     * the VM stack cursors still describe the raising frame, corrupting
-     * live state (observed: enum import broke). Callers fall back to the
-     * frame globals dict for f_locals until a GC-safe capture exists. */
-    (void)vm; (void)co; (void)locals; (void)nlocals;
-    return CVM_UNBOUND;
+    if (vm == NULL || co == NULL || locals == NULL || co->varnames == NULL ||
+        co->varnames_len == 0) {
+        return CVM_UNBOUND;
+    }
+    uint32_t nmap = co->varnames_len < (uint32_t)nlocals ? co->varnames_len : (uint32_t)nlocals;
+    if (nmap == 0) return CVM_UNBOUND;
+    /* Allocating the snapshot dict must not trigger a GC pass while the
+     * unwinding stack cursors still describe the raising frame. Disable
+     * automatic collection for the bounded snapshot allocation only. */
+    bool gc_was_enabled = vm->gc.enabled;
+    vm->gc.enabled = false;
+    CvmDict *snap = cvm_dict_new(vm, nmap > 0 ? nmap : 1);
+    for (uint32_t i = 0; i < nmap; i++) {
+        CvmValue v = locals[i];
+        if (v == CVM_UNBOUND) continue;
+        char tt[8]; const char *tp2 = NULL; uint32_t tl2 = 0;
+        if (cvm_str_view(co->varnames[i], tt, &tp2, &tl2) &&
+            tl2 >= 6 && memcmp(tp2, ".temp_", 6) == 0) continue;
+        cvm_dict_set(vm, snap, co->varnames[i], v);
+    }
+    vm->gc.enabled = gc_was_enabled;
+    return cvm_from_obj(snap);
 }
 
 uint32_t cvm_code_ip_to_lineno(const CvmCodeObject *co, uint32_t pc) {

@@ -177,18 +177,16 @@ double cvm_int_to_double(CvmValue v) {
 uint32_t cvm_bigint_hash(const CvmBigInt *bi) {
     int64_t iv = 0;
     if (cvm_bigint_to_i64(bi, &iv)) {
-        uint64_t x = (uint64_t)iv;
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        return (uint32_t)x;
+        return cvm_py_hash_i64_u32(iv);
     }
-    uint32_t h = bi->hdr.aux ? 0x9e3779b9U : 0x811c9dc5U;
-    for (uint32_t i = 0; i < bi->len; i++) {
-        h ^= bi->limbs[i];
-        h *= 16777619U;
+    const uint64_t mod = (1ULL << 61) - 1ULL;
+    uint64_t h = 0;
+    for (uint32_t i = bi->len; i > 0; i--) {
+        h = (uint64_t)((((unsigned __int128)h << 32) + bi->limbs[i - 1]) % mod);
     }
-    return h;
+    int64_t sh = (bi->hdr.aux != 0 && h != 0) ? -(int64_t)h : (int64_t)h;
+    if (sh == -1) sh = -2;
+    return (uint32_t)(uint64_t)sh;
 }
 
 /* --- Magnitude helpers --- */

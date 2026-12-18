@@ -317,6 +317,258 @@ static uint32_t cvm_utf8_encode_cp(char *out, uint32_t cp) {
     return 4;
 }
 
+static uint32_t cvm_utf8_decode_unit(const uint8_t *data, uint32_t len, uint32_t i,
+                                     uint32_t *cp, bool *valid, bool allow_surr);
+
+__attribute__((noinline))
+static uint32_t cvm_puny_adapt(uint32_t delta, uint32_t numpoints, bool first) {
+    delta = first ? delta / 700U : delta / 2U;
+    delta += delta / numpoints;
+    uint32_t k = 0;
+    while (delta > ((36U - 1U) * 26U) / 2U) {
+        delta /= 35U;
+        k += 36U;
+    }
+    return k + (36U - 1U + 1U) * delta / (delta + 38U);
+}
+
+__attribute__((noinline))
+static char cvm_puny_digit(uint32_t d) {
+    return (char)(d < 26U ? ('a' + d) : ('0' + d - 26U));
+}
+
+__attribute__((noinline))
+static int cvm_puny_digit_value(uint8_t c) {
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a');
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= '0' && c <= '9') return (int)(c - '0') + 26;
+    return -1;
+}
+
+__attribute__((noinline))
+static uint32_t cvm_puny_encode_runes(const uint32_t *cp, uint32_t n, uint8_t **out) {
+    uint32_t cap = n * 12U + 32U;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) abort();
+    uint32_t len = 0;
+    uint32_t basic = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (cp[i] < 0x80U) {
+            if (len + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+            buf[len++] = (uint8_t)cp[i];
+            basic++;
+        }
+    }
+    uint32_t h = basic;
+    if (basic > 0) {
+        if (len + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+        buf[len++] = (uint8_t)'-';
+    }
+    uint32_t nn = 128U, delta = 0, bias = 72U;
+    while (h < n) {
+        uint32_t m = 0xFFFFFFFFU;
+        for (uint32_t i = 0; i < n; i++) {
+            if (cp[i] >= nn && cp[i] < m) m = cp[i];
+        }
+        delta += (m - nn) * (h + 1U);
+        nn = m;
+        for (uint32_t i = 0; i < n; i++) {
+            if (cp[i] < nn) {
+                delta++;
+            } else if (cp[i] == nn) {
+                uint32_t q = delta;
+                for (uint32_t k = 36U;; k += 36U) {
+                    int32_t t = (int32_t)k - (int32_t)bias;
+                    if (t < 1) t = 1;
+                    else if (t > 26) t = 26;
+                    if (q < (uint32_t)t) break;
+                    if (len + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+                    buf[len++] = (uint8_t)cvm_puny_digit((uint32_t)t + (q - (uint32_t)t) % (36U - (uint32_t)t));
+                    q = (q - (uint32_t)t) / (36U - (uint32_t)t);
+                }
+                if (len + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+                buf[len++] = (uint8_t)cvm_puny_digit(q);
+                bias = cvm_puny_adapt(delta, h + 1U, h == basic);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++;
+        nn++;
+    }
+    *out = buf;
+    return len;
+}
+
+__attribute__((noinline))
+static bool cvm_puny_decode_bytes(const uint8_t *in, uint32_t len, uint8_t **out, uint32_t *out_len) {
+    uint32_t *cp = (uint32_t *)malloc(((size_t)len + 1U) * sizeof(uint32_t));
+    if (!cp) abort();
+    uint32_t n = 0;
+    uint32_t pos = 0;
+    bool has_delim = false;
+    uint32_t delim = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        if (in[i] == (uint8_t)'-') { has_delim = true; delim = i; }
+    }
+    if (has_delim) {
+        for (uint32_t i = 0; i < delim; i++) {
+            if (in[i] >= 0x80U) { free(cp); return false; }
+            cp[n++] = (uint32_t)in[i];
+        }
+        pos = delim + 1U;
+    } else if (len == 0) {
+        *out = (uint8_t *)malloc(1U);
+        if (!*out) abort();
+        *out_len = 0;
+        free(cp);
+        return true;
+    }
+    uint32_t nn = 128U, i = 0, bias = 72U;
+    while (pos < len) {
+        uint32_t oldi = i, w = 1U;
+        for (uint32_t k = 36U;; k += 36U) {
+            if (pos >= len) { free(cp); return false; }
+            int digit = cvm_puny_digit_value(in[pos++]);
+            if (digit < 0) { free(cp); return false; }
+            int32_t t = (int32_t)k - (int32_t)bias;
+            if (t < 1) t = 1;
+            else if (t > 26) t = 26;
+            i += (uint32_t)digit * w;
+            if ((uint32_t)digit < (uint32_t)t) break;
+            w *= 36U - (uint32_t)t;
+            if (w == 0 || w > 0x7FFFFFFFU) { free(cp); return false; }
+        }
+        uint32_t delta = i - oldi;
+        uint32_t count = n + 1U;
+        nn += i / count;
+        i %= count;
+        if (nn > 0x10FFFFU) { free(cp); return false; }
+        for (uint32_t j = n; j > i; j--) cp[j] = cp[j - 1U];
+        cp[i] = nn;
+        n++;
+        bias = cvm_puny_adapt(delta, n, oldi == 0U);
+        i++;
+    }
+    *out = (uint8_t *)malloc((size_t)n * 4U + 4U);
+    if (!*out) abort();
+    uint32_t olen = 0;
+    for (uint32_t j = 0; j < n; j++) olen += cvm_utf8_encode_cp((char *)(*out) + olen, cp[j]);
+    *out_len = olen;
+    free(cp);
+    return true;
+}
+
+__attribute__((noinline))
+static uint32_t cvm_utf8_to_runes(const uint8_t *data, uint32_t len, uint32_t *out) {
+    uint32_t n = 0, pos = 0;
+    while (pos < len) {
+        uint32_t cp = 0;
+        bool valid = false;
+        uint32_t unit = cvm_utf8_decode_unit(data, len, pos, &cp, &valid, true);
+        if (!valid) { cp = data[pos]; unit = 1U; }
+        out[n++] = cp;
+        pos += unit;
+    }
+    return n;
+}
+
+__attribute__((noinline))
+static CvmValue cvm_encode_punycode_cold(CvmVM *vm, const uint8_t *data, uint32_t sl) {
+    uint32_t *runes = (uint32_t *)malloc(((size_t)sl + 1U) * sizeof(uint32_t));
+    if (!runes) abort();
+    uint32_t n = cvm_utf8_to_runes(data, sl, runes);
+    uint8_t *out = NULL;
+    uint32_t out_len = cvm_puny_encode_runes(runes, n, &out);
+    free(runes);
+    CvmValue r = cvm_from_obj(cvm_bytes_new(vm, out, out_len));
+    free(out);
+    return r;
+}
+
+__attribute__((noinline))
+static bool cvm_idna_label_ascii(CvmVM *vm, const uint8_t *data, uint32_t len, uint8_t **out, uint32_t *out_len) {
+    if (len == 0 || len > 63U) return false;
+    bool ascii = true;
+    for (uint32_t i = 0; i < len; i++) if (data[i] >= 0x80U) { ascii = false; break; }
+    if (ascii) {
+        uint8_t *buf = (uint8_t *)malloc(len);
+        if (!buf) abort();
+        for (uint32_t i = 0; i < len; i++) {
+            uint8_t c = data[i];
+            buf[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32U) : c;
+        }
+        *out = buf; *out_len = len;
+        return true;
+    }
+    uint32_t *runes = (uint32_t *)malloc(((size_t)len + 2U) * sizeof(uint32_t));
+    if (!runes) abort();
+    uint32_t n = 0;
+    uint32_t pos = 0;
+    while (pos < len) {
+        uint32_t cp = 0;
+        bool valid = false;
+        uint32_t unit = cvm_utf8_decode_unit(data, len, pos, &cp, &valid, true);
+        if (!valid) { free(runes); return false; }
+        pos += unit;
+        if (cp >= 'A' && cp <= 'Z') cp += 32U;
+        if (cp == 0x00DFU) { runes[n++] = 's'; runes[n++] = 's'; }
+        else if (cp == 0x03C2U) runes[n++] = 0x03C3U;
+        else runes[n++] = cp;
+    }
+    uint8_t *encoded = NULL;
+    uint32_t elen = cvm_puny_encode_runes(runes, n, &encoded);
+    free(runes);
+    if (elen + 4U > 63U) { free(encoded); return false; }
+    uint8_t *buf = (uint8_t *)malloc(elen + 4U);
+    if (!buf) abort();
+    memcpy(buf, "xn--", 4);
+    memcpy(buf + 4, encoded, elen);
+    free(encoded);
+    *out = buf; *out_len = elen + 4U;
+    (void)vm;
+    return true;
+}
+
+__attribute__((noinline))
+static CvmValue cvm_encode_idna_cold(CvmVM *vm, const uint8_t *data, uint32_t sl) {
+    if (sl == 0) return cvm_from_obj(cvm_bytes_new(vm, NULL, 0));
+    uint8_t *buf = (uint8_t *)malloc((size_t)sl * 8U + 32U);
+    if (!buf) abort();
+    uint32_t out_len = 0;
+    uint32_t pos = 0;
+    while (pos < sl) {
+        uint32_t dot = pos;
+        while (dot < sl && data[dot] != (uint8_t)'.') dot++;
+        if (dot == pos) {
+            free(buf);
+            cvm_set_exception(vm, "UnicodeEncodeError", "'idna' codec can't encode: label empty");
+            return CVM_UNBOUND;
+        }
+        uint8_t *lbl = NULL;
+        uint32_t llen = 0;
+        if (!cvm_idna_label_ascii(vm, data + pos, dot - pos, &lbl, &llen)) {
+            free(buf);
+            cvm_set_exception(vm, "UnicodeEncodeError", "'idna' codec can't encode: label empty or too long");
+            return CVM_UNBOUND;
+        }
+        buf = (uint8_t *)realloc(buf, (size_t)out_len + llen + 2U);
+        if (!buf) abort();
+        memcpy(buf + out_len, lbl, llen);
+        out_len += llen;
+        free(lbl);
+        pos = dot;
+        if (pos < sl && data[pos] == (uint8_t)'.') {
+            buf[out_len++] = (uint8_t)'.';
+            pos++;
+            if (pos == sl) break;
+        }
+    }
+    CvmValue r = cvm_from_obj(cvm_bytes_new(vm, buf, out_len));
+    free(buf);
+    return r;
+}
+
 /* Decode one UTF-8 unit at data[i]. Returns unit byte length (>=1) and sets
  * *cp to the codepoint when valid, *valid=false otherwise. On invalid the
  * unit covers the maximal subpart (lead byte plus any valid continuation
@@ -357,8 +609,82 @@ static uint32_t cvm_utf8_decode_unit(const uint8_t *data, uint32_t len, uint32_t
     return need;
 }
 
+__attribute__((noinline))
+static CvmValue cvm_decode_punycode_cold(CvmVM *vm, const uint8_t *data, uint32_t len, const char *errs) {
+    uint8_t *out = NULL;
+    uint32_t out_len = 0;
+    if (!cvm_puny_decode_bytes(data, len, &out, &out_len)) {
+        int ekind = cvm_codec_err_kind(errs);
+        if (ekind == CVM_CODEC_IGNORE) return cvm_string_new(vm, "", 0);
+        if (ekind == CVM_CODEC_REPLACE) return cvm_string_new(vm, "\xEF\xBF\xBD", 3);
+        cvm_set_exception(vm, "UnicodeDecodeError", "'punycode' codec can't decode bytes: invalid punycode input");
+        return CVM_UNBOUND;
+    }
+    CvmValue res = cvm_string_new(vm, (const char *)out, out_len);
+    free(out);
+    return res;
+}
+
+__attribute__((noinline))
+static CvmValue cvm_decode_idna_cold(CvmVM *vm, const uint8_t *data, uint32_t len, const char *errs) {
+    if (len == 0) return cvm_string_new(vm, "", 0);
+    char *buf = (char *)malloc((size_t)len * 4U + 8U);
+    if (!buf) abort();
+    uint32_t out_len = 0;
+    uint32_t pos = 0;
+    while (pos < len) {
+        uint32_t dot = pos;
+        while (dot < len && data[dot] != (uint8_t)'.') dot++;
+        bool ace = (dot - pos >= 4U && data[pos] == 'x' && data[pos + 1U] == 'n' &&
+                    data[pos + 2U] == '-' && data[pos + 3U] == '-');
+        if (ace) {
+            uint8_t *dec = NULL;
+            uint32_t dlen = 0;
+            if (!cvm_puny_decode_bytes(data + pos + 4U, dot - pos - 4U, &dec, &dlen)) {
+                free(buf);
+                int ekind = cvm_codec_err_kind(errs);
+                if (ekind == CVM_CODEC_IGNORE) return cvm_string_new(vm, "", 0);
+                if (ekind == CVM_CODEC_REPLACE) return cvm_string_new(vm, "\xEF\xBF\xBD", 3);
+                cvm_set_exception(vm, "UnicodeDecodeError", "'idna' codec can't decode bytes: invalid label");
+                return CVM_UNBOUND;
+            }
+            buf = (char *)realloc(buf, (size_t)out_len + dlen + 2U);
+            if (!buf) abort();
+            memcpy(buf + out_len, dec, dlen);
+            out_len += dlen;
+            free(dec);
+        } else {
+            for (uint32_t k = pos; k < dot; k++) {
+                if (data[k] >= 0x80U) {
+                    free(buf);
+                    cvm_set_exception(vm, "UnicodeDecodeError", "'idna' codec can't decode bytes");
+                    return CVM_UNBOUND;
+                }
+            }
+            buf = (char *)realloc(buf, (size_t)out_len + (dot - pos) + 2U);
+            if (!buf) abort();
+            for (uint32_t k = pos; k < dot; k++) {
+                uint8_t c = data[k];
+                buf[out_len++] = (char)((c >= 'A' && c <= 'Z') ? (c + 32U) : c);
+            }
+        }
+        pos = dot;
+        if (pos < len) {
+            buf[out_len++] = '.';
+            pos++;
+        }
+    }
+    CvmValue res = cvm_string_new(vm, buf, out_len);
+    free(buf);
+    return res;
+}
+
 CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len, const char *enc, const char *errs) {
     int ekind = cvm_codec_err_kind(errs);
+    if (enc != NULL && cvm_ascii_caseeq(enc, "punycode"))
+        return cvm_decode_punycode_cold(vm, data, len, errs);
+    if (enc != NULL && cvm_ascii_caseeq(enc, "idna"))
+        return cvm_decode_idna_cold(vm, data, len, errs);
     /* Unknown handlers are only looked up when an error actually occurs
      * (CPython raises LookupError lazily), so treat UNKNOWN like STRICT
      * for control flow and convert at the error site. */
@@ -969,6 +1295,10 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         free(buf);
         return r;
     }
+    if (cvm_ascii_caseeq(enc, "punycode"))
+        return cvm_encode_punycode_cold(vm, data, sl);
+    if (cvm_ascii_caseeq(enc, "idna"))
+        return cvm_encode_idna_cold(vm, data, sl);
     if (!is_ascii && !is_latin1) {
         /* Pure-ASCII input encodes verbatim under every error handler
          * (the stored form is already UTF-8; lone surrogates only ever
@@ -1656,6 +1986,112 @@ static CvmValue bytes_m_join(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 }
 
 __attribute__((noinline))
+__attribute__((noinline))
+static bool cvm_bytes_is_ba(CvmValue self) {
+    if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_BYTEARRAY) return true;
+    if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((const CvmInstance *)cvm_as_obj(self))->base_val;
+       
+
+ if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_BYTEARRAY) return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_isascii(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc < 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "isascii() requires a bytes-like object");
+        return CVM_UNBOUND;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        if (p[i] >= 0x80U) return CVM_FALSE;
+    }
+    return CVM_TRUE;
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *selfp = NULL, *oldp = NULL, *newp = NULL;
+    uint32_t selflen = 0, oldlen = 0, newlen = 0;
+    if (argc < 3 || !cvm_bytes_view(args[0], &selfp, &selflen) ||
+        !cvm_bytes_view(args[1], &oldp, &oldlen) ||
+        !cvm_bytes_view(args[2], &newp, &newlen)) {
+        cvm_set_exception(vm, "TypeError", "replace() requires bytes-like arguments");
+        return CVM_UNBOUND;
+    }
+    int64_t limit = -1;
+    if (argc >= 4 && args[3] != CVM_NONE) {
+        if (!cvm_val_as_i64(args[3], &limit)) {
+            cvm_set_exception(vm, "TypeError", "replace() argument 3 must be int");
+            return CVM_UNBOUND;
+        }
+    }
+    bool as_ba = cvm_bytes_is_ba(args[0]);
+    uint32_t cap = selflen + 16U;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) abort();
+    uint32_t out = 0;
+    uint32_t p = 0;
+    int64_t count = 0;
+    if (oldlen == 0) {
+        int64_t maxrep = (int64_t)selflen + 1;
+        int64_t reps = (limit < 0 || limit > maxrep) ? maxrep : limit;
+        for (uint32_t i = 0; i <= selflen; i++) {
+            if (count < reps) {
+                while (out + newlen >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+                if (newlen) memcpy(buf + out, newp, newlen);
+                out += newlen;
+                count++;
+            }
+            if (i < selflen) {
+                if (out + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+                buf[out++] = selfp[i];
+            }
+        }
+    } else {
+        while (p <= selflen) {
+            if (limit >= 0 && count >= limit) break;
+            uint32_t found = selflen;
+            if (oldlen <= selflen - p) {
+                for (uint32_t i = p; i + oldlen <= selflen; i++) {
+                    if (selfp[i] == oldp[0] && (oldlen == 1U || memcmp(selfp + i, oldp, oldlen) == 0)) {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+            uint32_t seg = found - p;
+            while (out + seg + newlen + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+            if (seg) memcpy(buf + out, selfp + p, seg);
+            out += seg;
+            if (found < selflen) {
+                if (newlen) memcpy(buf + out, newp, newlen);
+                out += newlen;
+                p = found + oldlen;
+                count++;
+            } else {
+                p = selflen;
+                break;
+            }
+        }
+        if (p < selflen) {
+            uint32_t rem = selflen - p;
+            while (out + rem + 1U >= cap) { cap *= 2U; buf = (uint8_t *)realloc(buf, cap); if (!buf) abort(); }
+            memcpy(buf + out, selfp + p, rem);
+            out += rem;
+        }
+    }
+    CvmValue res = as_ba ? cvm_from_obj(cvm_bytearray_new(vm, buf, out))
+                         : cvm_from_obj(cvm_bytes_new(vm, buf, out));
+    free(buf);
+    return res;
+}
+
 static CvmValue bytes_m_isdigit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)vm; (void)kw;
     const uint8_t *p = NULL; uint32_t len = 0;
@@ -2828,6 +3264,8 @@ void cvm_bytes_register_methods(CvmVM *vm) {
         reg_bytes_meth(vm, btypes[i], "isalpha", bytes_m_isalpha);
         reg_bytes_meth(vm, btypes[i], "isalnum", bytes_m_isalnum);
         reg_bytes_meth(vm, btypes[i], "isspace", bytes_m_isspace);
+        reg_bytes_meth(vm, btypes[i], "isascii", bytes_m_isascii);
+        reg_bytes_meth(vm, btypes[i], "replace", bytes_m_replace);
         reg_bytes_meth(vm, btypes[i], "__eq__", bytes_m_eq);
         reg_bytes_meth(vm, btypes[i], "__ne__", bytes_m_ne);
         reg_bytes_meth(vm, btypes[i], "__lt__", bytes_m_lt);

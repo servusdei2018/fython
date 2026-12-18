@@ -289,6 +289,7 @@ static inline int cvm_instance_mirror_needed(CvmValue v) {
     }
     const CvmType *t = inst->type;
     if (t == NULL || t->mro == NULL) return 0;
+    if ((t->tp_flags & CVM_TPFLAG_DEFAULT_GETATTR) == 0) return 1;
     uint32_t n = t->mro->len;
     for (uint32_t i = 0; i < n; i++) {
         CvmValue b = t->mro->items[i];

@@ -2575,7 +2575,7 @@ func (vm *VM) opCallBuiltinFast(st *loopState, inst uint32, ip, sp int) (int, in
 					stack[retSP] = val.IntToStringVal(arg.AsInt64())
 					return ip + 1, retSP + 1, ctlNext
 				}
-				if arg.IsAnyString() {
+				if arg.IsAnyString() && arg.Type() == val.StrType {
 					stack[retSP] = arg
 					return ip + 1, retSP + 1, ctlNext
 				}
@@ -3414,7 +3414,7 @@ unwrapCall:
 			stack[retSP] = val.IntToStringVal(arg.AsInt64())
 			return ip + 1, retSP + 1, ctlReload
 		}
-		if arg.IsAnyString() {
+		if arg.IsAnyString() && arg.Type() == val.StrType {
 			stack[retSP] = arg
 			return ip + 1, retSP + 1, ctlReload
 		}

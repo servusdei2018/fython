@@ -19,6 +19,7 @@ CvmValue cvm_go_proxy_new(CvmVM *vm, uint64_t handle_id, uint32_t proxy_flags) {
     p->cached_result = CVM_UNBOUND;
     p->cached_hash = 0;
     p->hash_valid = 0;
+    p->cached_shadow = CVM_UNBOUND;
     return cvm_from_obj(p);
 }
 

@@ -371,6 +371,15 @@ static __attribute__((noinline)) CvmValue cvm_iter_next_itertools(CvmVM *vm, Cvm
         *exhausted = true;
         return CVM_UNBOUND;
     }
+    case CVM_ITER_REPEAT: {
+        if (it->stop >= 0 && it->index >= it->stop) {
+            *exhausted = true;
+            return CVM_UNBOUND;
+        }
+        it->index++;
+        cvm_incref(it->target);
+        return it->target;
+    }
     case CVM_ITER_PRODUCT: {
         if (it->index < 0) {
             *exhausted = true;
@@ -791,6 +800,7 @@ CvmValue cvm_iter_next(CvmVM *vm, CvmValue iter, bool *exhausted) {
     case CVM_ITER_GROUPBY:
     case CVM_ITER_GROUPER:
     case CVM_ITER_PRODUCT:
+    case CVM_ITER_REPEAT:
         return cvm_iter_next_itertools(vm, it, kind, exhausted);
     }
     *exhausted = true;
@@ -2446,6 +2456,56 @@ static CvmValue bi_product(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     return cvm_from_obj(it);
 }
 
+__attribute__((noinline))
+static CvmValue bi_repeat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    CvmValue obj = CVM_UNBOUND;
+    CvmValue times_v = CVM_UNBOUND;
+    if (argc >= 1) obj = args[0];
+    if (argc >= 2) times_v = args[1];
+    if (argc > 2) {
+        cvm_set_exception(vm, "TypeError", "repeat() takes at most 2 arguments");
+        return CVM_UNBOUND;
+    }
+    if (kwargs != NULL && kwargs->count > 0) {
+        uint32_t n = cvm_dict_nentries(kwargs);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(kwargs, i, &k, &v)) continue;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
+            if (cvm_str_view(k, tmp, &p, &l) && l == 6 && memcmp(p, "object", 6) == 0) {
+                if (argc >= 1) {
+                    cvm_set_exception(vm, "TypeError", "repeat() got multiple values for argument 'object'");
+                    return CVM_UNBOUND;
+                }
+                obj = v;
+            } else if (cvm_str_view(k, tmp, &p, &l) && l == 5 && memcmp(p, "times", 5) == 0) {
+                if (argc >= 2) {
+                    cvm_set_exception(vm, "TypeError", "repeat() got multiple values for argument 'times'");
+                    return CVM_UNBOUND;
+                }
+                times_v = v;
+            } else {
+                cvm_set_exception(vm, "TypeError", "repeat() got an unexpected keyword argument");
+                return CVM_UNBOUND;
+            }
+        }
+    }
+    if (obj == CVM_UNBOUND) {
+        cvm_set_exception(vm, "TypeError", "repeat() missing required argument 'object'");
+        return CVM_UNBOUND;
+    }
+    int64_t times = -1;
+    if (times_v != CVM_UNBOUND) {
+        if (!cvm_val_as_i64(times_v, &times)) {
+            cvm_set_exception(vm, "TypeError", "repeat() times argument must be an integer");
+            return CVM_UNBOUND;
+        }
+        if (times < 0) times = 0;
+    }
+    CvmIter *it = iter_alloc(vm, CVM_ITER_REPEAT, 0, obj, CVM_NONE, 0, times, 0);
+    return cvm_from_obj(it);
+}
+
 static void module_reg_builtin(CvmVM *vm, CvmValue module, const char *name, CvmNativeFn fn) {
     CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
     CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, fn, nv);
@@ -2458,6 +2518,7 @@ void cvm_itertools_install(CvmVM *vm, CvmValue module) {
     module_reg_builtin(vm, module, "islice", bi_islice);
     module_reg_builtin(vm, module, "groupby", bi_groupby);
     module_reg_builtin(vm, module, "product", bi_product);
+    module_reg_builtin(vm, module, "repeat", bi_repeat);
 
     CvmValue cname = cvm_string_new(vm, "chain", 5);
     CvmType *chain_tp = cvm_type_new(vm, cname, NULL, NULL, vm->type_type, 0);
@@ -3329,6 +3390,10 @@ static CvmValue make_frame_obj(CvmVM *vm, uint32_t idx) {
          * ip is register-resident in dispatch and unavailable here:
          * report lasti=-1 (unknown position) for it. */
         const uint32_t *own_ip = (idx + 1 < vm->fp) ? vm->frames[idx + 1].ip : NULL;
+        if (own_ip == NULL && idx + 1 == vm->fp && vm->sync_return_ip != NULL &&
+            vm->sync_return_fp == vm->fp) {
+            own_ip = vm->sync_return_ip;
+        }
         if (own_ip != NULL && own_ip > f->code->code) {
             uint32_t pc = (uint32_t)(own_ip - f->code->code - 1);
             lineno = (int64_t)cvm_code_ip_to_lineno(f->code, pc);
@@ -3917,16 +3982,97 @@ static CvmValue int_m_to_bytes(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     return cvm_from_obj(out);
 }
 
+__attribute__((noinline))
+static bool sys_lookup_stream(CvmVM *vm, const char *name, uint32_t nlen, CvmValue *out) {
+    *out = CVM_UNBOUND;
+    if (vm->modules == NULL) return false;
+    CvmValue ksys = cvm_string_new(vm, "sys", 3);
+    CvmValue sysmod = CVM_UNBOUND;
+    bool found = cvm_dict_get(vm->modules, ksys, &sysmod);
+    cvm_decref(vm, ksys);
+    if (!found || !cvm_is_obj(sysmod) || cvm_as_obj(sysmod)->kind != CVM_OBJ_MODULE) return false;
+    CvmValue key = cvm_string_new(vm, name, nlen);
+    CvmValue val = CVM_UNBOUND;
+    bool has = cvm_dict_get(((CvmModule *)cvm_as_obj(sysmod))->dict, key, &val);
+    cvm_decref(vm, key);
+    if (!has) return false;
+    *out = val;
+    return true;
+}
+
+__attribute__((noinline))
 static CvmValue bi_input(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
+    CvmValue prompt_sv = CVM_UNBOUND;
     if (argc >= 1) {
-        CvmValue s = cvm_val_to_str(vm, args[0]);
-        if (s != CVM_UNBOUND) {
+        prompt_sv = cvm_val_to_str(vm, args[0]);
+        if (prompt_sv == CVM_UNBOUND) return CVM_UNBOUND;
+    }
+    CvmValue out_stream = CVM_UNBOUND;
+    bool has_out = sys_lookup_stream(vm, "stdout", 6, &out_stream);
+    bool wrote_prompt = false;
+    if (argc >= 1) {
+        if (has_out && out_stream != CVM_NONE) {
+            CvmValue kwrite = cvm_string_new(vm, "write", 5);
+            CvmValue wfn = cvm_getattr(vm, out_stream, kwrite);
+            cvm_decref(vm, kwrite);
+            if (wfn == CVM_UNBOUND) { cvm_decref(vm, prompt_sv); return CVM_UNBOUND; }
+            CvmValue r = cvm_call_value(vm, wfn, &prompt_sv, 1, NULL);
+            cvm_decref(vm, wfn);
+            if (r == CVM_UNBOUND) { cvm_decref(vm, prompt_sv); return CVM_UNBOUND; }
+            cvm_decref(vm, r);
+            CvmValue kflush = cvm_string_new(vm, "flush", 5);
+            CvmValue ffn = cvm_getattr(vm, out_stream, kflush);
+            cvm_decref(vm, kflush);
+            if (ffn != CVM_UNBOUND) {
+                CvmValue fr = cvm_call_value(vm, ffn, NULL, 0, NULL);
+                cvm_decref(vm, ffn);
+                if (fr == CVM_UNBOUND) { cvm_decref(vm, prompt_sv); return CVM_UNBOUND; }
+                cvm_decref(vm, fr);
+            } else if (vm->exc_pending) {
+                cvm_decref(vm, prompt_sv);
+                return CVM_UNBOUND;
+            }
+            wrote_prompt = true;
+        } else {
             char tmp[8]; const char *p = NULL; uint32_t l = 0;
-            if (cvm_str_view(s, tmp, &p, &l)) fwrite(p, 1, l, stdout);
+            if (cvm_str_view(prompt_sv, tmp, &p, &l)) fwrite(p, 1, l, stdout);
             fflush(stdout);
-            cvm_decref(vm, s);
+            wrote_prompt = true;
         }
+        cvm_decref(vm, prompt_sv);
+    }
+    (void)wrote_prompt;
+    CvmValue in_stream = CVM_UNBOUND;
+    bool has_in = sys_lookup_stream(vm, "stdin", 5, &in_stream);
+    if (has_in && in_stream != CVM_NONE) {
+        CvmValue kread = cvm_string_new(vm, "readline", 8);
+        CvmValue rfn = cvm_getattr(vm, in_stream, kread);
+        cvm_decref(vm, kread);
+        if (rfn == CVM_UNBOUND) return CVM_UNBOUND;
+        CvmValue line = cvm_call_value(vm, rfn, NULL, 0, NULL);
+        cvm_decref(vm, rfn);
+        if (line == CVM_UNBOUND) return CVM_UNBOUND;
+        if (!cvm_is_sstr(line) && (!cvm_is_obj(line) || cvm_as_obj(line)->kind != CVM_OBJ_STRING)) {
+            cvm_decref(vm, line);
+            cvm_set_exception(vm, "TypeError", "input() expects str from sys.stdin");
+            return CVM_UNBOUND;
+        }
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
+        if (!cvm_str_view(line, tmp, &p, &l)) {
+            cvm_decref(vm, line);
+            cvm_set_exception(vm, "EOFError", "EOF when reading a line");
+            return CVM_UNBOUND;
+        }
+        if (l == 0) {
+            cvm_decref(vm, line);
+            cvm_set_exception(vm, "EOFError", "EOF when reading a line");
+            return CVM_UNBOUND;
+        }
+        while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r')) l--;
+        CvmValue res = cvm_string_new(vm, p, l);
+        cvm_decref(vm, line);
+        return res;
     }
     char buf[4096];
     if (fgets(buf, sizeof(buf), stdin) == NULL) {

@@ -1383,6 +1383,193 @@ static CvmValue bio_m_next(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
 
 /* --- registration --- */
 
+/* PyInstance __dict__ snapshot used by StringIO/BytesIO pickling states. */
+__attribute__((noinline))
+static CvmValue io_instance_attrs(CvmVM *vm, CvmValue self) {
+    if (!cvm_is_obj(self) || cvm_as_obj(self)->kind != CVM_OBJ_INSTANCE) {
+        cvm_incref(CVM_NONE);
+        return CVM_NONE;
+    }
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(self);
+    CvmDict *copy = NULL;
+    if ((inst->type->tp_flags & CVM_TPFLAG_HAS_SLOTS) == 0) {
+        if (inst->dict != NULL) {
+            if (cvm_dict_nentries(inst->dict) > 0) copy = cvm_dict_copy(vm, inst->dict);
+        } else if (inst->shape != NULL && inst->shape->num_slots > 0) {
+            CvmDict *d = cvm_dict_new(vm, inst->shape->num_slots + 2U);
+            uint32_t n = 0;
+            for (const CvmShape *s = inst->shape; s != NULL && s->slot_idx != 0xFFFFU; s = s->parent) {
+                if (s->slot_idx < inst->slot_cap && inst->slots[s->slot_idx] != CVM_UNBOUND) {
+                    cvm_dict_set(vm, d, s->attr_name, inst->slots[s->slot_idx]);
+                    n++;
+                }
+            }
+            if (n > 0) copy = d; else cvm_decref(vm, cvm_from_obj(d));
+        }
+    } else if (inst->dict != NULL && cvm_dict_nentries(inst->dict) > 0) {
+        copy = cvm_dict_copy(vm, inst->dict);
+    }
+    if (copy == NULL) {
+        cvm_incref(CVM_NONE);
+        return CVM_NONE;
+    }
+    return cvm_from_obj(copy);
+}
+
+__attribute__((noinline))
+static bool io_apply_instance_attrs(CvmVM *vm, CvmValue self, CvmValue attrs) {
+    if (!cvm_is_obj(attrs) || cvm_as_obj(attrs)->kind != CVM_OBJ_DICT) return true;
+    CvmDict *d = (CvmDict *)cvm_as_obj(attrs);
+    uint32_t n = cvm_dict_nentries(d);
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+        if (!cvm_dict_entry_at_idx(d, i, &k, &v)) continue;
+        if (!cvm_setattr(vm, self, k, v)) return false;
+    }
+    return true;
+}
+
+__attribute__((noinline))
+static CvmValue bio_m_getstate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    CvmBytesIO *bio = expect_bytesio_self(vm, args, argc);
+    if (bio == NULL) return CVM_UNBOUND;
+    if (!bio_check_open(vm, bio)) return CVM_UNBOUND;
+    CvmValue items[3];
+    items[0] = cvm_from_obj(cvm_bytes_new(vm, bio->buf, bio->len));
+    items[1] = cvm_int_from_i64(vm, bio->pos);
+    items[2] = io_instance_attrs(vm, args[0]);
+    return cvm_from_obj(cvm_tuple_new_items(vm, items, 3));
+}
+
+__attribute__((noinline))
+static CvmValue bio_m_setstate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    CvmBytesIO *bio = expect_bytesio_self(vm, args, argc);
+    if (bio == NULL) return CVM_UNBOUND;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "__setstate__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue state = args[1];
+    if (!cvm_is_obj(state) || cvm_as_obj(state)->kind != CVM_OBJ_TUPLE ||
+        ((const CvmTuple *)cvm_as_obj(state))->len != 3) {
+        cvm_set_exception(vm, "TypeError", "invalid BytesIO state");
+        return CVM_UNBOUND;
+    }
+    CvmValue val = ((const CvmTuple *)cvm_as_obj(state))->items[0];
+    CvmValue posv = ((const CvmTuple *)cvm_as_obj(state))->items[1];
+    CvmValue attrs = ((const CvmTuple *)cvm_as_obj(state))->items[2];
+    const uint8_t *data = NULL;
+    uint32_t len = 0;
+    if (!cvm_bytes_view(val, &data, &len)) {
+        cvm_set_exception(vm, "TypeError", "BytesIO state value must be bytes");
+        return CVM_UNBOUND;
+    }
+    int64_t pos = 0;
+    if (!cvm_val_as_i64(posv, &pos)) {
+        cvm_set_exception(vm, "TypeError", "BytesIO state position must be int");
+        return CVM_UNBOUND;
+    }
+    if (pos < 0) {
+        cvm_set_exception(vm, "ValueError", "negative seek value");
+        return CVM_UNBOUND;
+    }
+    if (!bio_check_resize(vm, bio, len)) return CVM_UNBOUND;
+    bio->len = 0;
+    bio->pos = 0;
+    bio->closed = 0;
+    if (len > 0) {
+        bio_reserve(bio, len);
+        memcpy(bio->buf, data, len);
+        bio->len = len;
+    }
+    bio->pos = pos;
+    if (!io_apply_instance_attrs(vm, args[0], attrs)) return CVM_UNBOUND;
+    return CVM_NONE;
+}
+
+__attribute__((noinline))
+static CvmValue sio_m_getstate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    CvmStringIO *sio = expect_stringio_self(vm, args, argc);
+    if (sio == NULL) return CVM_UNBOUND;
+    if (!sio_check_open(vm, sio)) return CVM_UNBOUND;
+    CvmValue items[4];
+    items[0] = cvm_string_new(vm, (const char *)sio->buf, sio->len);
+    switch (sio->newline_mode) {
+        case 0: items[1] = cvm_string_new(vm, "\n", 1); break;
+        case 1: items[1] = cvm_string_new(vm, "", 0); break;
+        case 2: items[1] = CVM_NONE; break;
+        case 3: items[1] = cvm_string_new(vm, "\r", 1); break;
+        default: items[1] = cvm_string_new(vm, "\r\n", 2); break;
+    }
+    items[2] = cvm_int_from_i64(vm, sio_char_pos(sio));
+    items[3] = io_instance_attrs(vm, args[0]);
+    return cvm_from_obj(cvm_tuple_new_items(vm, items, 4));
+}
+
+__attribute__((noinline))
+static CvmValue sio_m_setstate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    CvmStringIO *sio = expect_stringio_self(vm, args, argc);
+    if (sio == NULL) return CVM_UNBOUND;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "__setstate__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue state = args[1];
+    if (!cvm_is_obj(state) || cvm_as_obj(state)->kind != CVM_OBJ_TUPLE ||
+        ((const CvmTuple *)cvm_as_obj(state))->len != 4) {
+        cvm_set_exception(vm, "TypeError", "invalid StringIO state");
+        return CVM_UNBOUND;
+    }
+    CvmValue val = ((const CvmTuple *)cvm_as_obj(state))->items[0];
+    CvmValue nl = ((const CvmTuple *)cvm_as_obj(state))->items[1];
+    CvmValue posv = ((const CvmTuple *)cvm_as_obj(state))->items[2];
+    CvmValue attrs = ((const CvmTuple *)cvm_as_obj(state))->items[3];
+    uint32_t len = 0;
+    uint8_t *copy = sio_copy_str_bytes(val, &len);
+    if (copy == NULL) {
+        cvm_set_exception(vm, "TypeError", "StringIO state value must be str");
+        return CVM_UNBOUND;
+    }
+    uint8_t mode = 0;
+    if (!sio_parse_newline(vm, nl, &mode)) {
+        free(copy);
+        return CVM_UNBOUND;
+    }
+    int64_t pos = 0;
+    if (!cvm_val_as_i64(posv, &pos)) {
+        cvm_set_exception(vm, "TypeError", "StringIO state position must be int");
+        free(copy);
+        return CVM_UNBOUND;
+    }
+    if (pos < 0) {
+        cvm_set_exception(vm, "ValueError", "negative seek value");
+        free(copy);
+        return CVM_UNBOUND;
+    }
+    sio->len = 0;
+    sio->pos = 0;
+    sio->closed = 0;
+    sio->newline_mode = mode;
+    if (len > 0) {
+        sio_reserve(sio, len);
+        memcpy(sio->buf, copy, len);
+        sio->len = len;
+    }
+    free(copy);
+    uint32_t total_chars = sio_rune_count(sio->buf, sio->len);
+    if (pos <= (int64_t)total_chars) {
+        sio->pos = (int64_t)sio_char_to_byte(sio->buf, sio->len, (uint32_t)pos);
+    } else {
+        sio->pos = (int64_t)sio->len + (pos - (int64_t)total_chars);
+    }
+    if (!io_apply_instance_attrs(vm, args[0], attrs)) return CVM_UNBOUND;
+    return CVM_NONE;
+}
+
 static void reg_io_method(CvmVM *vm, CvmType *tp, const char *name, CvmNativeFn fn) {
     CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
     CvmMethodDescr *md = cvm_method_descr_new(vm, fn, k, tp);
@@ -1592,6 +1779,8 @@ void cvm_io_register_methods(CvmVM *vm) {
     }
     CvmType *st = vm->type_stringio;
     reg_io_method(vm, st, "__init__", sio_m_init);
+    reg_io_method(vm, st, "__getstate__", sio_m_getstate);
+    reg_io_method(vm, st, "__setstate__", sio_m_setstate);
     reg_io_method(vm, st, "write", sio_m_write);
     reg_io_method(vm, st, "writelines", sio_m_writelines);
     reg_io_method(vm, st, "read", sio_m_read);
@@ -1624,6 +1813,8 @@ void cvm_io_register_methods(CvmVM *vm) {
 
     CvmType *bt = vm->type_bytesio;
     reg_io_method(vm, bt, "__init__", bio_m_init);
+    reg_io_method(vm, bt, "__getstate__", bio_m_getstate);
+    reg_io_method(vm, bt, "__setstate__", bio_m_setstate);
     reg_io_method(vm, bt, "write", bio_m_write);
     reg_io_method(vm, bt, "writelines", bio_m_writelines);
     reg_io_method(vm, bt, "read", bio_m_read);

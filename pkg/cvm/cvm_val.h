@@ -497,6 +497,7 @@ typedef struct CvmGoProxy {
     int64_t      cached_hash;
     uint8_t      hash_valid;
     uint8_t      hash_pad[7];
+    CvmValue     cached_shadow;
 } CvmGoProxy;
 
 /* Native _sre pattern (CPython SRE bytecode program). */
@@ -861,6 +862,7 @@ typedef enum : uint8_t {
     CVM_ITER_GROUPBY    = 19,
     CVM_ITER_GROUPER    = 20,
     CVM_ITER_PRODUCT    = 21,
+    CVM_ITER_REPEAT     = 22,
 } CvmIterKind;
 
 struct CvmIter {
@@ -1186,6 +1188,9 @@ typedef int (*CvmGoCompileFn)(uint64_t vm_id, CvmValue source, CvmValue filename
 enum : uint32_t {
     CVM_PROXY_FLAG_LEGACY_FN = 0U,
     CVM_PROXY_FLAG_VAL       = 1U << 0,
+    CVM_PROXY_FLAG_BUILTIN_FN = 1U << 1,
+    CVM_PROXY_FLAG_TYPE      = 1U << 2,
+    CVM_PROXY_FLAG_TYPING_GENERIC = 1U << 3,
 };
 
 /* One saved active_exc slot. owner_fp is the 1-based vm->fp of the frame
@@ -1470,6 +1475,18 @@ static inline bool cvm_is_sstr(CvmValue v) { return (v & CVM_TAG_MASK) == CVM_TA
 
 static inline bool cvm_smi_fits(int64_t n) {
     return n >= CVM_SMI_MIN && n <= CVM_SMI_MAX;
+}
+
+/* CPython long_hash for a signed 64-bit integer, truncated to the 32-bit
+ * table-hash width used by CVM containers. */
+static inline uint32_t cvm_py_hash_i64_u32(int64_t n) {
+    const uint64_t mod = (1ULL << 61) - 1ULL;
+    bool neg = n < 0;
+    uint64_t mag = neg ? ((uint64_t)(-(n + 1)) + 1ULL) : (uint64_t)n;
+    uint64_t h = mag % mod;
+    int64_t sh = (neg && h != 0) ? -(int64_t)h : (int64_t)h;
+    if (sh == -1) sh = -2;
+    return (uint32_t)(uint64_t)sh;
 }
 
 static inline CvmValue cvm_from_smi(int64_t n) {
@@ -2029,6 +2046,8 @@ CVM_COLD_HELPER CvmValue cvm_proxy_repr(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_str(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER bool     cvm_proxy_contains(CvmVM *vm, CvmGoProxy *p, CvmValue item, bool *err);
 CVM_COLD_HELPER int      cvm_proxy_isinstance(CvmVM *vm, CvmValue obj, CvmValue cls);
+CVM_COLD_HELPER CvmValue cvm_type_of_go_proxy(CvmVM *vm, CvmValue obj);
+CVM_COLD_HELPER CvmValue cvm_typing_generic_getitem(CvmVM *vm, CvmValue cls, CvmValue key);
 CVM_COLD_HELPER int      cvm_proxy_issubclass(CvmVM *vm, CvmValue cls, CvmValue target);
 CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base);
 CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p);

@@ -377,9 +377,28 @@ func InstallStrTypeReprGuard() {
 		}
 		val.StrType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			vm := vmForExecContext(ctx)
-			if vm != nil && len(kwnames) == 0 && len(args) == 1 {
+			if len(kwnames) == 0 && len(args) == 1 {
 				arg := args[0]
-				if reprGuardUsesNative(arg) {
+				if arg.Type() != nil && arg.Type() != val.StrType {
+					if fn, owner, ok := arg.Type().LookupMRO(val.InternString("__str__")); ok &&
+						owner != val.StrType && owner != val.ObjectType {
+						var res val.Value
+						if fn.IsFunction() || fn.IsBuiltinFunc() {
+							res = ctx.Invoke1(fn, arg)
+						} else {
+							bound := val.BindDunder(ctx, fn, arg)
+							if ctx.HasException() {
+								return val.NoneVal()
+							}
+							res = ctx.Invoke0(bound)
+						}
+						if res.IsAnyString() {
+							return res
+						}
+						return val.NewStringVal(res.String())
+					}
+				}
+				if vm != nil && reprGuardUsesNative(arg) {
 					if vm.reprActiveContains(arg) {
 						return val.NewStringVal(reprGuardMarker(arg))
 					}

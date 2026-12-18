@@ -135,6 +135,51 @@ static CvmValue op_mul(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     if (!op_expect_argc(vm, "mul", argc, 2)) return CVM_UNBOUND;
     return cvm_vm_binop(vm, CVM_OP_BINARY_MUL, args[0], args[1]);
 }
+__attribute__((noinline))
+static CvmValue op_matmul(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!op_expect_argc(vm, "matmul", argc, 2)) return CVM_UNBOUND;
+    return cvm_vm_binop(vm, CVM_OP_BINARY_MATMUL, args[0], args[1]);
+}
+
+__attribute__((noinline))
+static CvmValue op_inplace_common(CvmVM *vm, const CvmValue *args, uint32_t argc,
+                                  const char *iname, const char *dunder,
+                                  uint8_t opcode) {
+    if (!op_expect_argc(vm, iname, argc, 2)) return CVM_UNBOUND;
+    CvmValue k = cvm_string_new_ascii(vm, dunder, (uint32_t)strlen(dunder));
+    CvmValue fn = cvm_getattr(vm, args[0], k);
+    cvm_decref(vm, k);
+    if (fn != CVM_UNBOUND) {
+        CvmValue r = cvm_call_value(vm, fn, &args[1], 1, NULL);
+        cvm_decref(vm, fn);
+        if (r == CVM_UNBOUND && vm->exc_pending) return CVM_UNBOUND;
+        if (r != CVM_NOT_IMPL) return r;
+    } else if (vm->exc_pending) {
+        cvm_clear_exception(vm);
+    }
+    return cvm_vm_binop(vm, opcode, args[0], args[1]);
+}
+
+#define OP_INPLACE_FN(name, dunder, opcode) \
+    __attribute__((noinline)) \
+    static CvmValue op_##name(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { \
+        (void)kw; \
+        return op_inplace_common(vm, args, argc, #name, dunder, opcode); \
+    }
+
+OP_INPLACE_FN(isub, "__isub__", CVM_OP_BINARY_SUB)
+OP_INPLACE_FN(imul, "__imul__", CVM_OP_BINARY_MUL)
+OP_INPLACE_FN(imatmul, "__imatmul__", CVM_OP_BINARY_MATMUL)
+OP_INPLACE_FN(itruediv, "__itruediv__", CVM_OP_BINARY_TRUE_DIV)
+OP_INPLACE_FN(ifloordiv, "__ifloordiv__", CVM_OP_BINARY_FLOOR_DIV)
+OP_INPLACE_FN(imod, "__imod__", CVM_OP_BINARY_MOD)
+OP_INPLACE_FN(ipow, "__ipow__", CVM_OP_BINARY_POW)
+OP_INPLACE_FN(ilshift, "__ilshift__", CVM_OP_BINARY_LSHIFT)
+OP_INPLACE_FN(irshift, "__irshift__", CVM_OP_BINARY_RSHIFT)
+OP_INPLACE_FN(iand, "__iand__", CVM_OP_BINARY_AND)
+OP_INPLACE_FN(ixor, "__ixor__", CVM_OP_BINARY_XOR)
+OP_INPLACE_FN(ior, "__ior__", CVM_OP_BINARY_OR)
 static CvmValue op_truediv(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (!op_expect_argc(vm, "truediv", argc, 2)) return CVM_UNBOUND;
@@ -611,16 +656,29 @@ CvmValue cvm_operator_module_new(CvmVM *vm, const char *mod_name) {
     op_reg_fn(vm, d, "add", op_add);
     op_reg_fn(vm, d, "iadd", op_iadd);
     op_reg_fn(vm, d, "sub", op_sub);
+    op_reg_fn(vm, d, "isub", op_isub);
     op_reg_fn(vm, d, "mul", op_mul);
+    op_reg_fn(vm, d, "imul", op_imul);
+    op_reg_fn(vm, d, "matmul", op_matmul);
+    op_reg_fn(vm, d, "imatmul", op_imatmul);
     op_reg_fn(vm, d, "truediv", op_truediv);
+    op_reg_fn(vm, d, "itruediv", op_itruediv);
     op_reg_fn(vm, d, "floordiv", op_floordiv);
+    op_reg_fn(vm, d, "ifloordiv", op_ifloordiv);
     op_reg_fn(vm, d, "mod", op_mod);
+    op_reg_fn(vm, d, "imod", op_imod);
     op_reg_fn(vm, d, "pow", op_pow);
+    op_reg_fn(vm, d, "ipow", op_ipow);
     op_reg_fn(vm, d, "and_", op_and);
+    op_reg_fn(vm, d, "iand", op_iand);
     op_reg_fn(vm, d, "or_", op_or);
+    op_reg_fn(vm, d, "ior", op_ior);
     op_reg_fn(vm, d, "xor", op_xor);
+    op_reg_fn(vm, d, "ixor", op_ixor);
     op_reg_fn(vm, d, "lshift", op_lshift);
+    op_reg_fn(vm, d, "ilshift", op_ilshift);
     op_reg_fn(vm, d, "rshift", op_rshift);
+    op_reg_fn(vm, d, "irshift", op_irshift);
     op_reg_fn(vm, d, "neg", op_neg);
     op_reg_fn(vm, d, "pos", op_pos);
     op_reg_fn(vm, d, "inv", op_invert);
@@ -636,6 +694,7 @@ CvmValue cvm_operator_module_new(CvmVM *vm, const char *mod_name) {
     op_reg_fn(vm, d, "delitem", op_delitem);
     op_reg_fn(vm, d, "index", op_index);
     op_reg_fn(vm, d, "concat", op_add);
+    op_reg_fn(vm, d, "iconcat", op_iadd);
     op_reg_fn(vm, d, "length_hint", op_length_hint);
 
     /* Dunder aliases matching CPython operator / _operator */
@@ -648,16 +707,30 @@ CvmValue cvm_operator_module_new(CvmVM *vm, const char *mod_name) {
     op_reg_alias(vm, d, "__add__", "add");
     op_reg_alias(vm, d, "__iadd__", "iadd");
     op_reg_alias(vm, d, "__sub__", "sub");
+    op_reg_alias(vm, d, "__sub__", "sub");
+    op_reg_alias(vm, d, "__isub__", "isub");
     op_reg_alias(vm, d, "__mul__", "mul");
+    op_reg_alias(vm, d, "__imul__", "imul");
+    op_reg_alias(vm, d, "__matmul__", "matmul");
+    op_reg_alias(vm, d, "__imatmul__", "imatmul");
     op_reg_alias(vm, d, "__truediv__", "truediv");
+    op_reg_alias(vm, d, "__itruediv__", "itruediv");
     op_reg_alias(vm, d, "__floordiv__", "floordiv");
+    op_reg_alias(vm, d, "__ifloordiv__", "ifloordiv");
     op_reg_alias(vm, d, "__mod__", "mod");
+    op_reg_alias(vm, d, "__imod__", "imod");
     op_reg_alias(vm, d, "__pow__", "pow");
+    op_reg_alias(vm, d, "__ipow__", "ipow");
     op_reg_alias(vm, d, "__and__", "and_");
+    op_reg_alias(vm, d, "__iand__", "iand");
     op_reg_alias(vm, d, "__or__", "or_");
+    op_reg_alias(vm, d, "__ior__", "ior");
     op_reg_alias(vm, d, "__xor__", "xor");
+    op_reg_alias(vm, d, "__ixor__", "ixor");
     op_reg_alias(vm, d, "__lshift__", "lshift");
+    op_reg_alias(vm, d, "__ilshift__", "ilshift");
     op_reg_alias(vm, d, "__rshift__", "rshift");
+    op_reg_alias(vm, d, "__irshift__", "irshift");
     op_reg_alias(vm, d, "__neg__", "neg");
     op_reg_alias(vm, d, "__pos__", "pos");
     op_reg_alias(vm, d, "__inv__", "invert");
@@ -670,6 +743,7 @@ CvmValue cvm_operator_module_new(CvmVM *vm, const char *mod_name) {
     op_reg_alias(vm, d, "__delitem__", "delitem");
     op_reg_alias(vm, d, "__index__", "index");
     op_reg_alias(vm, d, "__concat__", "concat");
+    op_reg_alias(vm, d, "__iconcat__", "iconcat");
 
     /* Native C callable factories */
     CvmType *ag = op_make_callable_type(vm, "attrgetter", attrgetter_ctor, attrgetter_call);

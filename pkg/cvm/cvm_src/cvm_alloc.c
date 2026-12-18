@@ -565,8 +565,10 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         CvmGoProxy *gp = (CvmGoProxy *)h;
         CvmValue cn = gp->cached_name; gp->cached_name = CVM_UNBOUND;
         CvmValue cr = gp->cached_result; gp->cached_result = CVM_UNBOUND;
+        CvmValue cs = gp->cached_shadow; gp->cached_shadow = CVM_UNBOUND;
         if (cn != CVM_UNBOUND) cvm_decref(vm, cn);
         if (cr != CVM_UNBOUND) cvm_decref(vm, cr);
+        if (cs != CVM_UNBOUND) cvm_decref(vm, cs);
         cvm_push_dead_go_handle(vm, gp->handle_id);
         break;
     }
@@ -1259,11 +1261,7 @@ void cvm_list_append(CvmVM *vm, CvmList *lst, CvmValue v) {
 
 uint32_t cvm_val_hash(CvmValue v) {
     if (cvm_is_smi(v)) {
-        uint64_t x = (uint64_t)cvm_as_smi(v);
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        return (uint32_t)x;
+        return cvm_py_hash_i64_u32(cvm_as_smi(v));
     }
     if (v == CVM_FALSE) {
         return cvm_val_hash(cvm_from_smi(0));
@@ -1298,11 +1296,7 @@ uint32_t cvm_val_hash(CvmValue v) {
         return ((const CvmWeakRef *)h)->hash;
     }
     if (h->kind == CVM_OBJ_INT64) {
-        uint64_t x = (uint64_t)((const CvmInt64 *)h)->val;
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        return (uint32_t)x;
+        return cvm_py_hash_i64_u32(((const CvmInt64 *)h)->val);
     }
     if (h->kind == CVM_OBJ_BIGINT) {
         return cvm_bigint_hash((const CvmBigInt *)h);

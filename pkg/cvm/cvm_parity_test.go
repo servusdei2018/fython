@@ -3692,3 +3692,211 @@ for i in range(96):
 print("".join(out), len(out))
 `)
 }
+
+func TestTier2BuiltinSubclassStrReprParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class TupleR(tuple):
+    def __repr__(self): return "TupleR-repr"
+class ListR(list):
+    def __repr__(self): return "ListR-repr"
+class DictR(dict):
+    def __repr__(self): return "DictR-repr"
+class SetR(set):
+    def __repr__(self): return "SetR-repr"
+class FSetR(frozenset):
+    def __repr__(self): return "FSetR-repr"
+class IntR(int):
+    def __repr__(self): return "IntR-repr"
+class FloatR(float):
+    def __repr__(self): return "FloatR-repr"
+class StrR(str):
+    def __repr__(self): return "StrR-repr"
+class BytesR(bytes):
+    def __repr__(self): return "BytesR-repr"
+class TupleS(tuple):
+    def __str__(self): return "TupleS-str"
+    def __repr__(self): return "TupleS-repr"
+class IntS(int):
+    def __str__(self): return "IntS-str"
+    def __repr__(self): return "IntS-repr"
+class StrS(str):
+    def __str__(self): return "StrS-str"
+    def __repr__(self): return "StrS-repr"
+class BytesS(bytes):
+    def __str__(self): return "BytesS-str"
+    def __repr__(self): return "BytesS-repr"
+class TokenType(tuple):
+    def __repr__(self): return "Token.Keyword"
+
+vals = [
+    TupleR((1,)), ListR([1]), DictR({"a": 1}), SetR([1]), FSetR([1]),
+    IntR(3), FloatR(1.5), StrR("x"), BytesR(b"x"),
+    TupleS((1,)), IntS(3), StrS("x"), BytesS(b"x"), TokenType(("Keyword",)),
+]
+for v in vals:
+    print(type(v).__name__, str(v), repr(v))
+print(str(tuple((1,))), str([1]), str({"a": 1}), str(3), str(1.5), str("x"), str(b"x"))
+`)
+}
+
+func TestTier2TailTextBytesAndOSErrorParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sys, io, pickle
+for s in ["münchen", "straße", "日本語", "abc"]:
+    p = s.encode("punycode")
+    print(str(p), p.decode("punycode"))
+print("bücher.de".encode("idna").decode("ascii"), b"xn--bcher-kva.de".decode("idna"))
+print(b"abc".isascii(), b"a\x80".isascii(), str(b"a".replace(b"a", b"xy")))
+try:
+    open("/definitely-missing-tail-xyz", "r")
+except OSError as e:
+    print(type(e).__name__, isinstance(e, OSError), e.errno, e.filename, isinstance(e.strerror, str))
+for v in [io.BytesIO(b"abc"), io.StringIO("abc")]:
+    v.seek(2)
+    r = pickle.loads(pickle.dumps(v))
+    print(type(r).__name__, str(r.getvalue()), r.tell())
+si = io.StringIO("value\n")
+oldin = sys.stdin
+oldout = sys.stdout
+cap = io.StringIO()
+sys.stdin = si
+sys.stdout = cap
+r = input("prompt: ")
+sys.stdin = oldin
+sys.stdout = oldout
+print(repr(r), repr(cap.getvalue()))
+`)
+}
+
+func TestTier2TailTypingAndImportParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import typing, importlib, importlib.util, os
+T = typing.TypeVar("T")
+U = typing.TypeVar("U")
+class Base(typing.Generic[T]):
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        cls.hook = True
+class Sub(Base[int]):
+    pass
+print(str([p.__name__ for p in Sub.__parameters__]), Sub.hook, Sub.__mro__[1].__name__)
+class A(typing.Generic[T]):
+    pass
+class B(typing.Generic[U]):
+    pass
+class C(A[T], B[U], typing.Generic[T, U]):
+    pass
+print(str([c.__name__ for c in C.__mro__[:4]]), str([p.__name__ for p in C.__parameters__]))
+class P:
+    def __fspath__(self):
+        return "/tmp"
+print(isinstance(P(), os.PathLike), os.fspath(P()))
+try:
+    importlib.import_module("json.does_not_exist")
+except Exception as e:
+    print(type(e).__name__, str(e))
+`)
+}
+
+func TestTier2TailIterHashFormatDatetimeParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import datetime, itertools
+it = iter([1, 2, 3])
+print(str(list(zip(*itertools.repeat(it, 2)))))
+print(str(list(itertools.repeat("x", 3))))
+print(str([hash(v) for v in [1, -1, 0, 2**70, -2**70]]))
+print(str(list({1, 2})), str(list({1, 2, 3, 4, 5})))
+print(str("{:{width}.{prec}f}".format(1234.5678, width=12, prec=2)))
+print(str(datetime.datetime.strptime("2015-09-29 09:11:22", "%Y-%m-%d %H:%M:%S")))
+for s, f in [("15", "%d"), ("2015-13-01", "%Y-%m-%d")]:
+    try:
+        datetime.datetime.strptime(s, f)
+    except Exception as e:
+        print(type(e).__name__, str(e))
+`)
+}
+
+func TestTier2TailWeakrefDescriptorAndImporterParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gc, sys, importlib, importlib.util, weakref, ssl
+from unittest import mock
+print(hasattr(ssl.SSLContext, "load_verify_locations"), "load_verify_locations" in dir(ssl.SSLContext))
+mc = mock.create_autospec(ssl.SSLContext)
+print(hasattr(mc, "load_verify_locations"), mc.verify_mode != ssl.CERT_NONE, mc == mc, mc != mc)
+class D:
+    def __get__(self, obj, owner=None):
+        return lambda *a: (type(obj).__name__, len(a))
+class A:
+    __eq__ = D()
+print(str(A() == 1))
+class B:
+    pass
+b = B()
+fired = []
+f = weakref.finalize(b, lambda x: fired.append(x), 7)
+print(f.alive)
+del b
+gc.collect()
+print(str(fired), f.alive)
+class L:
+    def create_module(self, spec):
+        return None
+    def exec_module(self, m):
+        raise ImportError("blocked-tail")
+class Finder:
+    def find_spec(self, name, path=None, target=None):
+        if name == "tail_blocked_mod":
+            return importlib.util.spec_from_loader(name, L())
+        return None
+fdr = Finder()
+sys.meta_path.insert(0, fdr)
+try:
+    import tail_blocked_mod
+    print("bad")
+except ImportError as e:
+    print(type(e).__name__, str(e))
+finally:
+    sys.meta_path.remove(fdr)
+`)
+}
+
+func TestTier2TailForkExecBorrowedStdoutFDParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gc, os, subprocess, tempfile
+p = tempfile.mktemp()
+f = open(p, "w")
+subprocess.run(["/bin/sh", "-c", "exit 0"], stdout=f, check=True)
+gc.collect()
+f.write("ok\n")
+f.close()
+with open(p) as r:
+    print(r.read().strip())
+os.unlink(p)
+`)
+}
+
+func TestTier2TailMetaclassSuperAndOperatorParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import operator
+class Meta(type):
+    def __init__(cls, name, bases, kwds):
+        super(Meta, cls).__init__(name, bases, kwds)
+        cls.marked = True
+class Base(metaclass=Meta):
+    pass
+print(Base.marked, Base.__mro__[1].__name__)
+class Op:
+    def __init__(self, v):
+        self.v = v
+    def __matmul__(self, other):
+        return ("mm", self.v, other)
+    def __isub__(self, other):
+        return ("isub", self.v, other)
+    def __ior__(self, other):
+        return ("ior", self.v, other)
+print(str(operator.matmul(Op(1), 2)))
+print(str(operator.isub(Op(3), 4)))
+print(str(operator.ior(Op(5), 6)))
+print(operator.iadd(1, 2))
+`)
+}

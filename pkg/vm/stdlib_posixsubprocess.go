@@ -62,6 +62,27 @@ func forkExecCloseFds(args []val.Value) bool {
 }
 
 //go:noinline
+func wrapBorrowedForkFD(pyFD int, name string, temps *[]*os.File) (*os.File, error) {
+	if f, ok := pyFileForFD(pyFD); ok && f != nil {
+		return f, nil
+	}
+	if pyFD < 0 {
+		return nil, syscall.EBADF
+	}
+	// Dup into a temporary descriptor owned by this call. The parent's
+	// original number may be backed by a CVM-owned file outside fdMap, and a
+	// borrowed os.NewFile wrapper would close that number from its finalizer
+	// after fork, potentially clobbering a later reused descriptor.
+	nfd, err := syscall.Dup(pyFD)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(nfd), name)
+	*temps = append(*temps, f)
+	return f, nil
+}
+
+//go:noinline
 func resolveChildStdFile(pyFD int, stdFile *os.File, stdName string, temps *[]*os.File) (*os.File, error) {
 	if pyFD < 0 {
 		if pyFD == -3 {
@@ -77,7 +98,7 @@ func resolveChildStdFile(pyFD int, stdFile *os.File, stdName string, temps *[]*o
 	if f, ok := pyFileForFD(pyFD); ok && f != nil {
 		return f, nil
 	}
-	return wrapUnownedFD(pyFD, stdName)
+	return wrapBorrowedForkFD(pyFD, stdName, temps)
 }
 
 //go:noinline
@@ -95,7 +116,7 @@ func resolveChildKeepFile(pyFD int, temps *[]*os.File) (*os.File, error) {
 	if f, ok := pyFileForFD(pyFD); ok && f != nil {
 		return f, nil
 	}
-	return wrapUnownedFD(pyFD, "passfd")
+	return wrapBorrowedForkFD(pyFD, "passfd", temps)
 }
 
 func (e *Engine) createPosixSubprocessModule() val.Value {

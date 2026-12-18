@@ -286,8 +286,7 @@ CVM_COLD_HELPER static CvmValue cvm_instance_richcmp(CvmVM *vm, CvmValue a, CvmV
             cvm_decref(vm, k);
         }
         if (fn != CVM_UNBOUND) {
-            CvmValue args[2] = { a, b };
-            CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
+            CvmValue r = cvm_call_type_dunder(vm, a, fn, &b, 1);
             if (r != CVM_NOT_IMPL) return r;
             cvm_decref(vm, r);
         }
@@ -301,8 +300,7 @@ CVM_COLD_HELPER static CvmValue cvm_instance_richcmp(CvmVM *vm, CvmValue a, CvmV
             cvm_decref(vm, k);
         }
         if (fn != CVM_UNBOUND) {
-            CvmValue args[2] = { b, a };
-            CvmValue r = cvm_call_value(vm, fn, args, 2, NULL);
+            CvmValue r = cvm_call_type_dunder(vm, b, fn, &a, 1);
             if (r != CVM_NOT_IMPL) return r;
             cvm_decref(vm, r);
         }
@@ -1978,7 +1976,16 @@ CVM_COLD_HELPER static CvmValue cvm_subscr_slow(CvmVM *vm, CvmValue cont, CvmVal
             }
             cvm_decref(vm, k_cg);
         } else if (h->kind == CVM_OBJ_GO_PROXY) {
-            CvmValue r = cvm_proxy_getitem(vm, (CvmGoProxy *)h, key);
+            CvmGoProxy *gp = (CvmGoProxy *)h;
+            if ((gp->proxy_flags & CVM_PROXY_FLAG_TYPING_GENERIC) != 0) {
+                CvmValue r = cvm_typing_generic_getitem(vm, cont, key);
+                if (r != CVM_UNBOUND || vm->exc_pending) {
+                    cvm_decref(vm, cont);
+                    cvm_decref(vm, key);
+                    return r;
+                }
+            }
+            CvmValue r = cvm_proxy_getitem(vm, gp, key);
             cvm_decref(vm, cont);
             cvm_decref(vm, key);
             return r;
@@ -2808,7 +2815,7 @@ static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, u
     CvmCallFrame *f = &vm->frames[fp];
     f->ip = pending_ip;
     f->code = target;
-    f->locals = NULL;
+    f->locals = vm->active_locals;
     f->consts = NULL;
     f->globals = (fn->globals != NULL) ? fn->globals : vm->globals;
     f->locals_dict = locals_dict;
@@ -2874,7 +2881,7 @@ CvmValue cvm_call_func_sync_ns(CvmVM *vm, CvmFunc *fn, CvmDict *locals_dict, Cvm
     CvmCallFrame *f = &vm->frames[fp];
     f->ip = cvm_take_sync_ip(vm, fp);
     f->code = target;
-    f->locals = NULL;
+    f->locals = vm->active_locals;
     f->consts = NULL;
     f->globals = (fn->globals != NULL) ? fn->globals : vm->globals;
     f->locals_dict = locals_dict;
@@ -7287,9 +7294,15 @@ CVM_OP_CC static CvmValue cvm_op_call_cold(CvmVM *vm, const uint32_t *ip, CvmVal
             if (argc == 1 && tp == vm->type_type) {
                 /* type(x): direct cvm_val_type without type_call machinery. */
                 CvmValue arg = arg_base[0];
-                CvmType *rt = cvm_val_type(vm, arg);
-                CvmValue res = cvm_from_obj(rt);
-                cvm_incref(res);
+                CvmValue res = CVM_UNBOUND;
+                if (CVM_UNLIKELY(cvm_is_obj(arg) && cvm_as_obj(arg)->kind == CVM_OBJ_GO_PROXY)) {
+                    res = cvm_type_of_go_proxy(vm, arg);
+                }
+                if (res == CVM_UNBOUND) {
+                    CvmType *rt = cvm_val_type(vm, arg);
+                    res = cvm_from_obj(rt);
+                    cvm_incref(res);
+                }
                 *ret_slot = res;
                 cvm_decref(vm, arg);
                 if (callee_on_stack) cvm_decref(vm, callee);
@@ -10874,6 +10887,7 @@ CvmValue cvm_vm_binop(CvmVM *vm, uint8_t opcode, CvmValue a, CvmValue b) {
     case CVM_OP_BINARY_ADD:       return cvm_add_slow(vm, a, b);
     case CVM_OP_BINARY_SUB:       return cvm_sub_slow(vm, a, b);
     case CVM_OP_BINARY_MUL:       return cvm_mul_slow(vm, a, b);
+    case CVM_OP_BINARY_MATMUL:    return cvm_matmul_slow(vm, a, b);
     case CVM_OP_BINARY_TRUE_DIV:  return cvm_truediv_slow(vm, a, b);
     case CVM_OP_BINARY_FLOOR_DIV: return cvm_floordiv_slow(vm, a, b);
     case CVM_OP_BINARY_MOD:       return cvm_mod_slow(vm, a, b);

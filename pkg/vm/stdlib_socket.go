@@ -195,6 +195,7 @@ func (e *Engine) createSocketModule() val.Value {
 
 	// Exceptions
 	socketGaiErrorType := val.MustNewType("gaierror", []*val.PyType{val.OSErrorType}, nil)
+	socketGaiErrorType.Dict.Set(val.InternString("__module__"), val.InternString("socket"))
 	mod.Dict.Set(val.InternString("error"), val.TypeVal(val.OSErrorType))
 	mod.Dict.Set(val.InternString("herror"), val.TypeVal(val.OSErrorType))
 	mod.Dict.Set(val.InternString("gaierror"), val.TypeVal(socketGaiErrorType))

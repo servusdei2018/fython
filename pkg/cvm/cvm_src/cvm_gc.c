@@ -338,6 +338,7 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         CvmGoProxy *p = (CvmGoProxy *)h;
         if (p->cached_name != CVM_UNBOUND) visit(p->cached_name, ctx);
         if (p->cached_result != CVM_UNBOUND) visit(p->cached_result, ctx);
+        if (p->cached_shadow != CVM_UNBOUND) visit(p->cached_shadow, ctx);
         break;
     }
     case CVM_OBJ_SRE_PATTERN: {
@@ -669,8 +670,10 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmGoProxy *p = (CvmGoProxy *)h;
         CvmValue cn = p->cached_name; p->cached_name = CVM_UNBOUND;
         CvmValue cr = p->cached_result; p->cached_result = CVM_UNBOUND;
+        CvmValue cs = p->cached_shadow; p->cached_shadow = CVM_UNBOUND;
         if (cn != CVM_UNBOUND) cvm_decref(vm, cn);
         if (cr != CVM_UNBOUND) cvm_decref(vm, cr);
+        if (cs != CVM_UNBOUND) cvm_decref(vm, cs);
         break;
     }
     case CVM_OBJ_SRE_PATTERN: {

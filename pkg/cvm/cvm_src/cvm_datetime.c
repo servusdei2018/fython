@@ -191,6 +191,10 @@ static bool dt_kw_get(CvmVM *vm, CvmDict *kw, const char *name, CvmValue *out) {
 static bool dt_val_to_int(CvmVM *vm, CvmValue v, int *out, const char *name) {
     int64_t n = 0;
     if (!cvm_val_as_i64(v, &n)) {
+        if (cvm_is_int_like(v)) {
+            cvm_set_exception(vm, "OverflowError", "Python int too large to convert to C int");
+            return false;
+        }
         char buf[96];
         snprintf(buf, sizeof(buf), "'%s' must be an integer", name);
         cvm_set_exception(vm, "TypeError", buf);
@@ -2042,6 +2046,345 @@ static CvmValue dt_dt_fromisoformat(CvmVM *vm, const CvmValue *args, uint32_t ar
     return r;
 }
 
+static const char *const dt_st_mon_full[12] = {
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december"
+};
+static const char *const dt_st_mon_abbr[12] = {
+    "jan", "feb", "mar", "apr", "may", "jun",
+    "jul", "aug", "sep", "oct", "nov", "dec"
+};
+static const char *const dt_st_wday_full[7] = {
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+};
+static const char *const dt_st_wday_abbr[7] = {
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun"
+};
+
+__attribute__((noinline))
+static bool dt_st_match_ci(const char *s, uint32_t slen, uint32_t *pos, const char *word) {
+    size_t wl = strlen(word);
+    if ((uint32_t)(*pos) + (uint32_t)wl > slen) return false;
+    for (size_t i = 0; i < wl; i++) {
+        unsigned char a = (unsigned char)s[*pos + i];
+        unsigned char b = (unsigned char)word[i];
+        if (tolower(a) != tolower(b)) return false;
+    }
+    *pos += (uint32_t)wl;
+    return true;
+}
+
+__attribute__((noinline))
+static bool dt_st_parse_num(const char *s, uint32_t slen, uint32_t *pos,
+                            int min_digits, int max_digits, int64_t *out) {
+    uint32_t p = *pos;
+    int64_t val = 0;
+    int n = 0;
+    while (n < max_digits && p + (uint32_t)n < slen && s[p + (uint32_t)n] >= '0' && s[p + (uint32_t)n] <= '9') {
+        int d = s[p + (uint32_t)n] - '0';
+        if (val < 1000000000000LL) val = val * 10 + d;
+        n++;
+    }
+    if (n < min_digits) return false;
+    *pos = p + (uint32_t)n;
+    *out = val;
+    return true;
+}
+
+__attribute__((noinline))
+static bool dt_st_parse_name(const char *s, uint32_t slen, uint32_t *pos,
+                             const char *const *names, int count, int *out) {
+    for (int i = 0; i < count; i++) {
+        uint32_t save = *pos;
+        if (dt_st_match_ci(s, slen, pos, names[i])) {
+            *out = i;
+            return true;
+        }
+        *pos = save;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+static void dt_st_fail(CvmVM *vm, const char *s, uint32_t slen, const char *fmt, uint32_t flen) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "time data '%.*s' does not match format '%.*s'",
+             (int)(slen < 80 ? slen : 80), s, (int)(flen < 80 ? flen : 80), fmt);
+    cvm_set_exception(vm, "ValueError", buf);
+}
+
+__attribute__((noinline))
+static CvmValue dt_dt_strptime(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "strptime() takes exactly 2 arguments");
+        return CVM_UNBOUND;
+    }
+    char stmp[8], ftmp[8];
+    const char *s = NULL, *fmt = NULL;
+    uint32_t slen = 0, flen = 0;
+    if (!cvm_str_view(args[1], stmp, &s, &slen)) {
+        cvm_set_exception(vm, "TypeError", "strptime() argument 1 must be str");
+        return CVM_UNBOUND;
+    }
+    CvmValue fv = CVM_UNBOUND;
+    if (argc >= 3) fv = args[2];
+    if (kw != NULL) {
+        CvmValue kv = CVM_UNBOUND;
+        if (dt_kw_get(vm, kw, "format", &kv)) fv = kv;
+    }
+    if (fv == CVM_UNBOUND) {
+        static const char def_fmt[] = "%a %b %d %H:%M:%S %Y";
+        fmt = def_fmt;
+        flen = (uint32_t)(sizeof(def_fmt) - 1);
+    } else if (!cvm_str_view(fv, ftmp, &fmt, &flen)) {
+        cvm_set_exception(vm, "TypeError", "strptime() argument 2 must be str");
+        return CVM_UNBOUND;
+    }
+    int year = 1900, month = 1, day = 1, hour = 0, minute = 0, second = 0, usec = 0;
+    int hour12 = -1, ampm = -1, yday = -1;
+    bool has_year = false, has_day = false;
+    int64_t tzoff_sec = 0;
+    bool has_tzoff = false;
+    uint32_t sp = 0, fp = 0;
+    while (fp < flen) {
+        if (fmt[fp] == '%') {
+            fp++;
+            if (fp >= flen) {
+                dt_st_fail(vm, s, slen, fmt, flen);
+                return CVM_UNBOUND;
+            }
+            char d = fmt[fp++];
+            int64_t n = 0;
+            switch (d) {
+            case '%':
+                if (sp >= slen || s[sp] != '%') {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                sp++;
+                break;
+            case 'Y':
+                if (!dt_st_parse_num(s, slen, &sp, 4, 4, &n) || n < 1 || n > 9999) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                year = (int)n;
+                has_year = true;
+                break;
+            case 'y': {
+                if (!dt_st_parse_num(s, slen, &sp, 2, 2, &n)) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                year = (n <= 68) ? (int)(2000 + n) : (int)(1900 + n);
+                has_year = true;
+                break;
+            }
+            case 'm':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 2, &n) || n < 1 || n > 12) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                month = (int)n;
+                break;
+            case 'd':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 2, &n) || n < 1 || n > 31) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                day = (int)n;
+                has_day = true;
+                break;
+            case 'H':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 2, &n) || n < 0 || n > 23) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                hour = (int)n;
+                break;
+            case 'I':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 2, &n) || n < 1 || n > 12) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                hour12 = (int)n;
+                break;
+            case 'M':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 2, &n) || n < 0 || n > 59) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                minute = (int)n;
+                break;
+            case 'S':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 2, &n) || n < 0 || n > 61) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                second = (int)n;
+                break;
+            case 'f': {
+                uint32_t start = sp;
+                if (!dt_st_parse_num(s, slen, &sp, 1, 6, &n)) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                int digits = (int)(sp - start);
+                usec = (int)n;
+                for (int i = digits; i < 6; i++) usec *= 10;
+                break;
+            }
+            case 'j':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 3, &n) || n < 1 || n > 366) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                yday = (int)n;
+                break;
+            case 'b':
+            case 'B': {
+                int mon = -1;
+                if (!dt_st_parse_name(s, slen, &sp, dt_st_mon_full, 12, &mon)) {
+                    if (!dt_st_parse_name(s, slen, &sp, dt_st_mon_abbr, 12, &mon)) {
+                        dt_st_fail(vm, s, slen, fmt, flen);
+                        return CVM_UNBOUND;
+                    }
+                }
+                month = mon + 1;
+                break;
+            }
+            case 'a':
+            case 'A': {
+                int wd = -1;
+                if (!dt_st_parse_name(s, slen, &sp, dt_st_wday_full, 7, &wd)) {
+                    if (!dt_st_parse_name(s, slen, &sp, dt_st_wday_abbr, 7, &wd)) {
+                        dt_st_fail(vm, s, slen, fmt, flen);
+                        return CVM_UNBOUND;
+                    }
+                }
+                break;
+            }
+            case 'p': {
+                uint32_t save = sp;
+                if (dt_st_match_ci(s, slen, &sp, "am")) ampm = 0;
+                else if (dt_st_match_ci(s, slen, &sp, "pm")) ampm = 1;
+                else {
+                    sp = save;
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                break;
+            }
+            case 'z': {
+                if (sp < slen && (s[sp] == 'Z' || s[sp] == 'z')) {
+                    sp++; has_tzoff = true; tzoff_sec = 0; break;
+                }
+                if (sp >= slen || (s[sp] != '+' && s[sp] != '-')) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                int sign = (s[sp++] == '-') ? -1 : 1;
+                int64_t hh = 0, mm = 0, ss = 0;
+                if (!dt_st_parse_num(s, slen, &sp, 2, 2, &hh)) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                if (sp < slen && s[sp] == ':') sp++;
+                if (!dt_st_parse_num(s, slen, &sp, 2, 2, &mm)) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                if (sp < slen && s[sp] == ':') {
+                    sp++;
+                    if (!dt_st_parse_num(s, slen, &sp, 2, 2, &ss)) {
+                        dt_st_fail(vm, s, slen, fmt, flen);
+                        return CVM_UNBOUND;
+                    }
+                }
+                has_tzoff = true;
+                tzoff_sec = sign * (hh * 3600 + mm * 60 + ss);
+                break;
+            }
+            case 'Z': {
+                uint32_t start = sp;
+                while (sp < slen && ((s[sp] >= 'A' && s[sp] <= 'Z') || (s[sp] >= 'a' && s[sp] <= 'z'))) sp++;
+                if (sp == start) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                uint32_t nl = sp - start;
+                if ((nl == 3 && (tolower(s[start]) == 'u' && tolower(s[start+1]) == 't' && tolower(s[start+2]) == 'c')) ||
+                    (nl == 3 && (tolower(s[start]) == 'g' && tolower(s[start+1]) == 'm' && tolower(s[start+2]) == 't'))) {
+                    has_tzoff = true; tzoff_sec = 0;
+                }
+                break;
+            }
+            case 'w':
+            case 'u':
+                if (!dt_st_parse_num(s, slen, &sp, 1, 1, &n)) {
+                    dt_st_fail(vm, s, slen, fmt, flen);
+                    return CVM_UNBOUND;
+                }
+                break;
+            default:
+                dt_st_fail(vm, s, slen, fmt, flen);
+                return CVM_UNBOUND;
+            }
+        } else if (isspace((unsigned char)fmt[fp])) {
+            while (fp < flen && isspace((unsigned char)fmt[fp])) fp++;
+            uint32_t wsp = sp;
+            while (sp < slen && isspace((unsigned char)s[sp])) sp++;
+            if (sp == wsp) {
+                dt_st_fail(vm, s, slen, fmt, flen);
+                return CVM_UNBOUND;
+            }
+        } else {
+            if (sp >= slen || s[sp] != fmt[fp]) {
+                dt_st_fail(vm, s, slen, fmt, flen);
+                return CVM_UNBOUND;
+            }
+            sp++;
+            fp++;
+        }
+    }
+    if (sp != slen) {
+        dt_st_fail(vm, s, slen, fmt, flen);
+        return CVM_UNBOUND;
+    }
+    if (has_day && !has_year) {
+        cvm_set_exception(vm, "ValueError",
+            "Day of month directive '%d' may not be used without a year directive. Parsing dates involving a day of month without a year is ambiguous and fails to parse leap day. Add a year to the input and format. See https://github.com/python/cpython/issues/70647.");
+        return CVM_UNBOUND;
+    }
+    if (hour12 >= 0) {
+        int h = hour12 % 12;
+        if (ampm == 1) h += 12;
+        hour = h;
+    }
+    if (yday > 0) {
+        int64_t ord = dt_ymd_to_ord(year, 1, 1) + yday - 1;
+        if (ord < dt_ymd_to_ord(year, 1, 1) || ord > dt_ymd_to_ord(year, 12, 31)) {
+            cvm_set_exception(vm, "ValueError", "day of year out of range");
+            return CVM_UNBOUND;
+        }
+        dt_ord_to_ymd(ord, &year, &month, &day);
+    }
+    CvmValue tz = CVM_NONE;
+    if (has_tzoff) {
+        CvmValue secs = cvm_from_smi(tzoff_sec);
+        CvmValue td = dt_timedelta_make(vm, vm->type_timedelta, 0, tzoff_sec, 0);
+        (void)secs;
+        if (td == CVM_UNBOUND) return CVM_UNBOUND;
+        tz = dt_timezone_make(vm, vm->type_timezone, td, CVM_NONE);
+        cvm_decref(vm, td);
+        if (tz == CVM_UNBOUND) return CVM_UNBOUND;
+    }
+    CvmValue res = dt_datetime_make(vm, (CvmType *)cvm_as_obj(args[0]), year, month, day,
+                                    hour, minute, second, usec, tz, 0);
+    if (tz != CVM_NONE) cvm_decref(vm, tz);
+    return res;
+}
+
 static CvmValue dt_dt_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     int y, m, d, h, mi, s, us, f; CvmValue tz;
     dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f);
@@ -2897,6 +3240,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_classmethod(vm, dt_tp, "combine", dt_dt_combine);
     dt_reg_classmethod(vm, dt_tp, "fromordinal", dt_dt_fromordinal);
     dt_reg_classmethod(vm, dt_tp, "fromisoformat", dt_dt_fromisoformat);
+    dt_reg_classmethod(vm, dt_tp, "strptime", dt_dt_strptime);
     dt_reg_method(vm, dt_tp, "timetuple", dt_dt_timetuple);
     dt_reg_method(vm, dt_tp, "utctimetuple", dt_dt_utctimetuple);
     dt_reg_method(vm, dt_tp, "ctime", dt_dt_ctime);

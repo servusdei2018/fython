@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"unicode/utf8"
 	"unsafe"
 
@@ -1359,6 +1360,10 @@ func initIOTypes() {
 			return val.Int64Val(int64(bio.pos))
 		}))
 
+		BytesIOType.Dict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+			return val.NoneVal()
+		}))
 		BytesIOType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			bio := (*pyBytesIO)(val.AsPointer(args[0]))
 			bio.mu.Lock()
@@ -2075,6 +2080,10 @@ func initIOTypes() {
 			return StringIOType.Slots.TpIter(ctx, args[0])
 		}))
 
+		StringIOType.Dict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
+			return val.NoneVal()
+		}))
 		StringIOType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			sio := (*pyStringIO)(val.AsPointer(args[0]))
 			sio.mu.Lock()
@@ -2828,8 +2837,7 @@ func openFileBuiltinValCtxEx(ctx *val.ExecContext, fileVal val.Value, mode strin
 			}
 			if fi, statErr := f.Stat(); statErr == nil && fi.IsDir() {
 				_ = f.Close()
-				ctx.Raise(val.NewException(val.IsADirectoryErrorType, fmt.Sprintf("[Errno 21] Is a directory: %q", pathStr)))
-				return val.NoneVal()
+				return raiseOSError(ctx, syscall.EISDIR, pathStr)
 			}
 		}
 	}
@@ -4002,6 +4010,16 @@ func (e *Engine) createIOModule() val.Value {
 		} else {
 			self.SetAttr(nameNewline, val.NoneVal())
 		}
+		writeThrough := false
+		if v, ok := kwArg(args, kwnames, "write_through"); ok && v.IsTruthy() {
+			writeThrough = true
+		}
+		lineBuffering := false
+		if v, ok := kwArg(args, kwnames, "line_buffering"); ok && v.IsTruthy() {
+			lineBuffering = true
+		}
+		self.SetAttr(val.InternString("write_through"), val.BoolVal(writeThrough))
+		self.SetAttr(val.InternString("line_buffering"), val.BoolVal(lineBuffering))
 		return val.NoneVal()
 	}))
 	textIOWrapperType.Dict.Set(val.InternString("encoding"), val.NewStringVal("utf-8"))
@@ -4182,8 +4200,21 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		bytesVal := val.NewBytesVal(payload)
 		if ok && !bufVal.IsNone() {
-			if meth, ok := getAttrOrNone(ctx, bufVal, nameWrite); ok {
+			if meth, ok := getAttrOrNone(ctx, bufVal, nameWrite); ok && meth.HeaderPtr() != nil && !meth.IsNone() {
 				ctx.Invoke1(meth, bytesVal)
+				writeThrough := false
+				if wv, wok := getAttrOrNone(ctx, selfVal, val.InternString("write_through")); wok && wv.IsTruthy() {
+					writeThrough = true
+				}
+				lineBuffering := false
+				if lv, lok := getAttrOrNone(ctx, selfVal, val.InternString("line_buffering")); lok && lv.IsTruthy() {
+					lineBuffering = true
+				}
+				if writeThrough || (lineBuffering && strings.ContainsRune(strData, '\n')) {
+					if fm, fok := getAttrOrNone(ctx, bufVal, nameFlush); fok && fm.HeaderPtr() != nil && !fm.IsNone() {
+						ctx.Invoke0(fm)
+					}
+				}
 			}
 		}
 		return val.Int64Val(nrunes)
@@ -4211,7 +4242,7 @@ func (e *Engine) createIOModule() val.Value {
 	textIOWrapperType.Dict.Set(val.InternString("fileno"), val.NewBuiltinFuncVal("fileno", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) > 0 {
 			if bufVal, ok := getAttrOrNone(ctx, args[0], nameBuffer); ok && !bufVal.IsNone() {
-				if meth, ok := getAttrOrNone(ctx, bufVal, nameFileno); ok {
+				if meth, ok := getAttrOrNone(ctx, bufVal, nameFileno); ok && meth.HeaderPtr() != nil && !meth.IsNone() {
 					return ctx.Invoke0(meth)
 				}
 			}
