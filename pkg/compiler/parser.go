@@ -2499,6 +2499,26 @@ func (p *Parser) parseWalrus() (ExprID, error) {
 
 // Expression Parsing (Pratt Precedence)
 
+// parseStarNamedExpr implements CPython's star_expression / star_named_expression
+// forms: a leading '*' consumes a bitwise_or expression, while plain entries use
+// named_expression (walrus).  Keeping this separate from unary parsing stops
+// '*[None] * n' from binding as '(*[None]) * n'.
+func (p *Parser) parseStarNamedExpr() (ExprID, error) {
+	if p.cur.Type == TOKEN_STAR {
+		starTok := p.advance()
+		sub, err := p.parseBitOr()
+		if err != nil {
+			return ExprNone, err
+		}
+		return p.arena.AllocExpr(ASTExpr{
+			Kind:  ExprKindStarred,
+			Start: starTok.Start,
+			Left:  sub,
+		}), nil
+	}
+	return p.parseWalrus()
+}
+
 func (p *Parser) parseExpr() (ExprID, error) {
 	if p.cur.Type == TOKEN_YIELD {
 		return p.parseYield()
@@ -2506,7 +2526,7 @@ func (p *Parser) parseExpr() (ExprID, error) {
 	if p.cur.Type == TOKEN_LAMBDA {
 		return p.parseLambda()
 	}
-	first, err := p.parseWalrus()
+	first, err := p.parseStarNamedExpr()
 	if err != nil {
 		return ExprNone, err
 	}
@@ -2520,7 +2540,7 @@ func (p *Parser) parseExpr() (ExprID, error) {
 				(p.parsingForTarget && p.cur.Type == TOKEN_IN) {
 				break
 			}
-			item, err := p.parseWalrus()
+			item, err := p.parseStarNamedExpr()
 			if err != nil {
 				return ExprNone, err
 			}
@@ -3378,17 +3398,6 @@ func (p *Parser) parseAtom() (ExprID, error) {
 			End:   tok.End,
 		}), nil
 
-	case TOKEN_STAR:
-		p.advance()
-		sub, err := p.parsePrimary()
-		if err != nil {
-			return ExprNone, err
-		}
-		return p.arena.AllocExpr(ASTExpr{
-			Kind: ExprKindStarred,
-			Left: sub,
-		}), nil
-
 	case TOKEN_LPAREN:
 		p.advance()
 		if p.match(TOKEN_RPAREN) {
@@ -3400,7 +3409,7 @@ func (p *Parser) parseAtom() (ExprID, error) {
 				Extra: sliceIdx,
 			}), nil
 		}
-		first, err := p.parseWalrus()
+		first, err := p.parseStarNamedExpr()
 		if err != nil {
 			return ExprNone, err
 		}
@@ -3423,7 +3432,7 @@ func (p *Parser) parseAtom() (ExprID, error) {
 			var items []ExprID
 			items = append(items, first)
 			for p.cur.Type != TOKEN_RPAREN && p.cur.Type != TOKEN_EOF {
-				item, err := p.parseWalrus()
+				item, err := p.parseStarNamedExpr()
 				if err != nil {
 					return ExprNone, err
 				}
@@ -3459,7 +3468,7 @@ func (p *Parser) parseAtom() (ExprID, error) {
 				Extra: sliceIdx,
 			}), nil
 		}
-		first, err := p.parseWalrus()
+		first, err := p.parseStarNamedExpr()
 		if err != nil {
 			return ExprNone, err
 		}
@@ -3483,7 +3492,7 @@ func (p *Parser) parseAtom() (ExprID, error) {
 		var items []ExprID
 		items = append(items, first)
 		for p.match(TOKEN_COMMA) && p.cur.Type != TOKEN_RBRACKET && p.cur.Type != TOKEN_EOF {
-			item, err := p.parseWalrus()
+			item, err := p.parseStarNamedExpr()
 			if err != nil {
 				return ExprNone, err
 			}
@@ -3561,7 +3570,7 @@ func (p *Parser) parseAtom() (ExprID, error) {
 			return p.finishDictLiteral(pairs), nil
 		}
 
-		firstKey, err := p.parseTernary()
+		firstKey, err := p.parseStarNamedExpr()
 		if err != nil {
 			return ExprNone, err
 		}
@@ -3647,7 +3656,7 @@ func (p *Parser) parseAtom() (ExprID, error) {
 		var items []ExprID
 		items = append(items, firstKey)
 		for p.match(TOKEN_COMMA) && p.cur.Type != TOKEN_RBRACE && p.cur.Type != TOKEN_EOF {
-			item, err := p.parseTernary()
+			item, err := p.parseStarNamedExpr()
 			if err != nil {
 				return ExprNone, err
 			}

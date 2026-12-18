@@ -260,13 +260,14 @@ static bool cvm_ascii_caseeq(const char *a, const char *b) {
     return *a == *b;
 }
 
-enum CvmCodecErr { CVM_CODEC_STRICT = 0, CVM_CODEC_IGNORE, CVM_CODEC_REPLACE, CVM_CODEC_SURROGATEESCAPE, CVM_CODEC_BACKSLASHREPLACE, CVM_CODEC_XMLCHARREFREPLACE, CVM_CODEC_UNKNOWN = -1 };
+enum CvmCodecErr { CVM_CODEC_STRICT = 0, CVM_CODEC_IGNORE, CVM_CODEC_REPLACE, CVM_CODEC_SURROGATEESCAPE, CVM_CODEC_SURROGATEPASS, CVM_CODEC_BACKSLASHREPLACE, CVM_CODEC_XMLCHARREFREPLACE, CVM_CODEC_UNKNOWN = -1 };
 
 static int cvm_codec_err_kind(const char *errs) {
     if (errs == NULL || errs[0] == '\0' || cvm_ascii_caseeq(errs, "strict")) return CVM_CODEC_STRICT;
     if (cvm_ascii_caseeq(errs, "ignore")) return CVM_CODEC_IGNORE;
     if (cvm_ascii_caseeq(errs, "replace")) return CVM_CODEC_REPLACE;
     if (cvm_ascii_caseeq(errs, "surrogateescape")) return CVM_CODEC_SURROGATEESCAPE;
+    if (cvm_ascii_caseeq(errs, "surrogatepass")) return CVM_CODEC_SURROGATEPASS;
     if (cvm_ascii_caseeq(errs, "backslashreplace")) return CVM_CODEC_BACKSLASHREPLACE;
     if (cvm_ascii_caseeq(errs, "xmlcharrefreplace")) return CVM_CODEC_XMLCHARREFREPLACE;
     return CVM_CODEC_UNKNOWN;
@@ -1011,14 +1012,15 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
         while (i < len) {
             uint32_t cp = 0;
             bool valid = false;
-            uint32_t unit = cvm_utf8_decode_unit(data, len, i, &cp, &valid, false);
+            uint32_t unit = cvm_utf8_decode_unit(data, len, i, &cp, &valid, ekind == CVM_CODEC_SURROGATEPASS);
             if (valid) {
                 memcpy(buf + out_len, data + i, unit);
                 out_len += unit;
                 i += unit;
                 continue;
             }
-            if (ekind == CVM_CODEC_STRICT || ekind == CVM_CODEC_UNKNOWN || ekind == CVM_CODEC_XMLCHARREFREPLACE) {
+            if (ekind == CVM_CODEC_STRICT || ekind == CVM_CODEC_UNKNOWN ||
+                ekind == CVM_CODEC_XMLCHARREFREPLACE || ekind == CVM_CODEC_SURROGATEPASS) {
                 free(buf);
                 if (ekind == CVM_CODEC_UNKNOWN) {
                     cvm_set_exception(vm, "LookupError", "unknown error handler name");
@@ -1320,7 +1322,10 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
             bool valid = false;
             uint32_t unit = cvm_utf8_decode_unit(data, sl, i, &cp, &valid, true);
             bool is_surr = valid && cp >= 0xD800U && cp <= 0xDFFFU;
-            if (is_surr && ekind == CVM_CODEC_SURROGATEESCAPE && cp >= 0xDC80U && cp <= 0xDCFFU) {
+            if (is_surr && ekind == CVM_CODEC_SURROGATEPASS) {
+                memcpy(buf + out_len, data + i, unit);
+                out_len += unit;
+            } else if (is_surr && ekind == CVM_CODEC_SURROGATEESCAPE && cp >= 0xDC80U && cp <= 0xDCFFU) {
                 buf[out_len++] = (uint8_t)(cp - 0xDC00U);
             } else if (is_surr && ekind == CVM_CODEC_STRICT) {
                 free(buf);
@@ -1334,7 +1339,7 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
             } else if (is_surr && ekind == CVM_CODEC_IGNORE) {
                 /* drop the surrogate */
             } else if (is_surr && ekind == CVM_CODEC_REPLACE) {
-                out_len += cvm_utf8_encode_cp((char *)buf + out_len, 0xFFFDU);
+                buf[out_len++] = (uint8_t)'?';
             } else if (is_surr && ekind == CVM_CODEC_BACKSLASHREPLACE) {
                 out_len += cvm_escape_cp((char *)buf + out_len, cp);
             } else if (is_surr && ekind == CVM_CODEC_XMLCHARREFREPLACE) {

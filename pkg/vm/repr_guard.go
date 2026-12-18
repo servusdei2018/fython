@@ -142,6 +142,9 @@ func (vm *VM) reprActivePop() {
 }
 
 func (vm *VM) pyReprCtx(ctx *val.ExecContext, v val.Value) string {
+	if v.IsAnyString() && v.Type() == val.StrType {
+		return wtf8StrRepr(v.AsString())
+	}
 	if vm != nil && reprGuardUsesNative(v) {
 		if vm.reprActiveContains(v) {
 			return reprGuardMarker(v)

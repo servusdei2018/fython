@@ -3900,3 +3900,158 @@ print(str(operator.ior(Op(5), 6)))
 print(operator.iadd(1, 2))
 `)
 }
+
+func TestFStringRawEscapeAndStarredPrecedenceNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+x = 7
+_s_la = "A"
+raw_regex = rf'[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*(?={_s_la}*[({{"\'])'
+raw_quote = rf'foo\'bar{x}'
+nonraw_quote = f'foo\'bar{x}'
+escaped_raw = rf'\{{1+1}}'
+escaped_nonraw = f'{{1+1}}'
+multi = rf'''line {x}
+next \{x * 2}'''
+nested = f"nested {'x' + 'y'}"
+print(repr(raw_regex))
+print(repr(raw_quote), repr(nonraw_quote), repr(escaped_raw), repr(escaped_nonraw))
+print(repr(multi), repr(nested))
+a = [1, 2]
+n = 3
+print(repr([*a, *[None] * n]))
+print(repr([*[1, 2] + [3]]))
+print(repr((*a, *[None] * n)))
+print(sorted({*a, *[None] * n}, key=repr))
+def f(*args):
+    return args
+print(repr(f(*[1, 2] * 2)))
+head, *mid, tail = [1, 2, 3, 4]
+print(head, repr(mid), tail)
+`)
+}
+
+func TestTracebackDebugShapesAndFrameMetadataNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import linecache, re, sys, traceback
+
+src1 = "def tmpl_render(fail):\n    return fail()\n"
+linecache.cache["shape_template.html"] = (len(src1), None, src1.splitlines(True), "shape_template.html")
+ns1 = {}
+exec(compile(src1, "shape_template.html", "exec"), ns1)
+caller_src = "def call(ns1):\n    ns1['tmpl_render'](fail=lambda: 1 / 0)\n"
+linecache.cache["shape_caller.py"] = (len(caller_src), None, caller_src.splitlines(True), "shape_caller.py")
+ns2 = {}
+exec(compile(caller_src, "shape_caller.py", "exec"), ns2)
+try:
+    ns2["call"](ns1)
+except Exception as e:
+    out1 = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+p1 = r'File ".*?shape_template\.html", line 2, in tmpl_render\n    return fail\(\)(\n    \^{8})?\n  File ".*?", line \d+, in <lambda>\n    ns1\[\'tmpl_render\'\]\(fail=lambda: 1 / 0\)(\n +~~\^~~)?\nZeroDivisionError: division by zero'
+print("runtime_shape", bool(re.search(p1, out1, re.S)))
+print("runtime_single_caret", bool(re.search(r"\n[ ]+\^\n", out1)))
+
+src2 = "def test():\n    raise ValueError('wtf', 42)\n"
+linecache.cache["shape_raise.py"] = (len(src2), None, src2.splitlines(True), "shape_raise.py")
+ns3 = {}
+exec(compile(src2, "shape_raise.py", "exec"), ns3)
+try:
+    ns3["test"]()
+except Exception as e:
+    out2 = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+p2 = r'File ".*?shape_raise\.py", line 2, in test\n    raise ValueError\(\'wtf\', 42\)(\n    \^{33})?\nValueError: \(\'wtf\', 42\)'
+print("raise_shape", bool(re.search(p2, out2, re.S)))
+print("raise_single_caret", bool(re.search(r"\n[ ]+\^\n", out2)))
+
+def outer():
+    x = 11
+    y = "hi"
+    f = sys._getframe()
+    return f.f_lineno, f.f_locals["x"], f.f_locals["y"], "x" in f.f_locals, "y" in f.f_locals
+line, xval, yval, has_x, has_y = outer()
+print("frame_meta", line > 0, xval, yval, has_x, has_y)
+try:
+    xval / 0
+except ZeroDivisionError as exc:
+    tb = exc.__traceback__
+    while tb is not None:
+        print("frame_line", tb.tb_frame.f_code.co_name, tb.tb_lineno > 0, tb.tb_frame.f_lineno > 0)
+        tb = tb.tb_next
+`)
+}
+
+func TestLoneSurrogateRuntimeCodecsNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+s = "\ud800"
+t = "a\udc80b"
+u = "\udc80"
+print(repr(s), len(s), ord(s), repr(chr(0xd800)), repr(chr(0xdfff)), len(chr(0xdfff)))
+print(repr(t), len(t), repr(u), len(u), ord(u))
+for errs in ("ignore", "replace", "backslashreplace", "surrogatepass", "surrogateescape", "xmlcharrefreplace"):
+    try:
+        print("enc-s", errs, repr(s.encode("utf-8", errs)))
+    except Exception as e:
+        print("enc-s", errs, type(e).__name__)
+    try:
+        print("enc-t", errs, repr(t.encode("utf-8", errs)))
+    except Exception as e:
+        print("enc-t", errs, type(e).__name__)
+for data in (b"\xed\xa0\x80", b"a\xed\xa0\x80b", b"\xed\xa0", b"\xa0\x80"):
+    for errs in ("strict", "ignore", "replace", "backslashreplace", "surrogatepass", "surrogateescape"):
+        try:
+            value = data.decode("utf-8", errs)
+            print("dec", data.hex(), errs, repr(value), len(value))
+        except Exception as e:
+            print("dec", data.hex(), errs, type(e).__name__)
+`)
+}
+
+func TestLoneSurrogateFycV14LoaderNoLeak(t *testing.T) {
+	pySrc := "RESULT = 'from-py'\n"
+	altSrc := `
+VALUE = "\ud800"
+MIX = "x\udfffb"
+RESULT_REPR = repr(VALUE)
+RESULT_LEN = len(VALUE)
+RESULT_ORD = ord(VALUE)
+RESULT_BYTES = VALUE.encode("utf-8", "surrogatepass")
+RESULT_MIX = repr(MIX)
+`
+	dir := t.TempDir()
+	pyPath := filepath.Join(dir, "surrogate_fyc.py")
+	if err := os.WriteFile(pyPath, []byte(pySrc), 0o644); err != nil {
+		t.Fatalf("write py: %v", err)
+	}
+	info, err := os.Stat(pyPath)
+	if err != nil {
+		t.Fatalf("stat py: %v", err)
+	}
+	cacheDir := filepath.Join(dir, "__pycache__")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatalf("mkdir cache: %v", err)
+	}
+	co, err := compiler.CompileString(altSrc)
+	if err != nil {
+		t.Fatalf("compile alt source: %v", err)
+	}
+	fycPath := filepath.Join(cacheDir, "surrogate_fyc.fyc")
+	srcHash := vm.ComputeSourceHash([]byte(pySrc))
+	if err := vm.SaveFyc(fycPath, co, uint64(info.Size()), info.ModTime().UnixNano(), srcHash); err != nil {
+		t.Fatalf("SaveFyc: %v", err)
+	}
+	driver := fmt.Sprintf("import sys\nsys.path.insert(0, %q)\nimport surrogate_fyc as m\nprint(m.RESULT_REPR, m.RESULT_LEN, m.RESULT_ORD, m.RESULT_BYTES.hex(), m.RESULT_MIX)\n", dir)
+	got, v := runCVMWithPrint(t, driver)
+	v.Close()
+	want := `'\ud800' 1 55296 eda080 'x\udfffb'`
+	if got != want {
+		t.Fatalf("fyc surrogate result mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", n)
+	}
+	if n := v.LiveGoHandles(); n != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+	}
+	if n := v.JitLiveArenas(); n != 0 {
+		t.Fatalf("JitLiveArenas after Close = %d, want 0", n)
+	}
+}

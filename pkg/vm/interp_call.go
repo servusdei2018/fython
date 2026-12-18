@@ -3286,7 +3286,7 @@ unwrapCall:
 		arg := stack[newBase]
 		switch arg.Kind() {
 		case val.KindString, val.KindInlineStr:
-			stack[retSP] = val.Int64Val(int64(arg.StringLen()))
+			stack[retSP] = val.Int64Val(int64(wtf8StringLen(arg.AsString())))
 			return ip + 1, retSP + 1, ctlReload
 		case val.KindList:
 			stack[retSP] = val.Int64Val(int64(len(arg.AsList().Items)))

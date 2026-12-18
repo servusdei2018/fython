@@ -757,6 +757,17 @@ func decodePyTextBytes(ctx *val.ExecContext, data []byte, enc, errs string) val.
 	if len(data) == 0 {
 		return val.NewStringVal("")
 	}
+	if kind := wtf8UTF8Kind(enc); kind != 0 {
+		s, err := decodeWTF8UTF8(data, kind, errs)
+		if err != nil {
+			if ctx == nil {
+				return val.NoneVal()
+			}
+			raiseCodecDecodeErr(ctx, err)
+			return val.NoneVal()
+		}
+		return val.NewStringVal(normalizeUniversalNewlinesText(s))
+	}
 	s, err := val.DecodeBytesWithErrors(data, enc, errs)
 	if err != nil {
 		if ctx == nil {
@@ -1070,6 +1081,17 @@ func encodePyTextBytes(ctx *val.ExecContext, s, enc, errs string) ([]byte, bool)
 	}
 	if errs == "" {
 		errs = "strict"
+	}
+	if kind := wtf8UTF8Kind(enc); kind != 0 {
+		b, err := encodeWTF8UTF8(s, kind, errs)
+		if err != nil {
+			if ctx == nil {
+				return nil, false
+			}
+			raiseCodecError(ctx, err, true)
+			return nil, false
+		}
+		return b, true
 	}
 	b, err := val.EncodeStringToBytes(s, enc, errs)
 	if err != nil {

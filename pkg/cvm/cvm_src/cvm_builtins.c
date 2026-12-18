@@ -1613,7 +1613,6 @@ static CvmValue bi_chr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
         cvm_set_exception(vm, "ValueError", "chr() arg not in range(0x110000)");
         return CVM_UNBOUND;
     }
-    if (code >= 0xD800 && code <= 0xDFFF) code = 0xFFFDU;
     char buf[4];
     uint32_t len = 0;
     if (code < 0x80) {

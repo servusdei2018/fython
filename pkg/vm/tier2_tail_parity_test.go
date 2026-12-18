@@ -148,3 +148,37 @@ print(str(operator.ior(Op(5), 6)))
 print(operator.iadd(1, 2))
 `)
 }
+
+func TestTier2FStringRawEscapeParity(t *testing.T) {
+	assertTier2Parity(t, `
+x = 7
+_s_la = "A"
+raw_regex = rf'[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*(?={_s_la}*[({{"\'])'
+raw_quote = rf'foo\'bar{x}'
+nonraw_quote = f'foo\'bar{x}'
+escaped_raw = rf'\{{1+1}}'
+escaped_nonraw = f'{{1+1}}'
+multi = rf'''line {x}
+next \{x * 2}'''
+nested = f"nested {'x' + 'y'}"
+print(repr(raw_regex))
+print(repr(raw_quote), repr(nonraw_quote), repr(escaped_raw), repr(escaped_nonraw))
+print(repr(multi), repr(nested))
+`)
+}
+
+func TestTier2StarredUnpackingPrecedenceParity(t *testing.T) {
+	assertTier2Parity(t, `
+a = [1, 2]
+n = 3
+print(repr([*a, *[None] * n]))
+print(repr([*[1, 2] + [3]]))
+print(repr((*a, *[None] * n)))
+print(sorted({*a, *[None] * n}, key=repr))
+def f(*args):
+    return args
+print(repr(f(*[1, 2] * 2)))
+head, *mid, tail = [1, 2, 3, 4]
+print(head, repr(mid), tail)
+`)
+}

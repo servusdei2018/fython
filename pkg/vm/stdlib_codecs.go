@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -125,12 +124,15 @@ func makeCodecEncodeFunc(codecName string) val.Value {
 		}
 		s := pa[0].AsString()
 		errs := codecErrorsArg(args, kwnames, 1)
-		b, err := val.EncodeStringToBytes(s, codecName, errs)
+		b, handled, err := encodeWTF8ForCodec(s, codecName, errs)
+		if !handled {
+			b, err = val.EncodeStringToBytes(s, codecName, errs)
+		}
 		if err != nil {
 			raiseCodecError(ctx, err, true)
 			return val.NoneVal()
 		}
-		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(utf8.RuneCountInString(s))))
+		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(wtf8RuneCount(s))))
 	})
 }
 
@@ -146,9 +148,12 @@ func makeCodecDecodeFunc(codecName string) val.Value {
 			return val.NoneVal()
 		}
 		errs := codecErrorsArg(args, kwnames, 1)
-		s, err := val.DecodeBytesWithErrors(b, codecName, errs)
+		s, handled, err := decodeWTF8ForCodec(b, codecName, errs)
+		if !handled {
+			s, err = val.DecodeBytesWithErrors(b, codecName, errs)
+		}
 		if err != nil {
-			raiseCodecError(ctx, err, false)
+			raiseCodecDecodeErr(ctx, err)
 			return val.NoneVal()
 		}
 		return val.NewTupleVal(val.NewStringVal(s), val.Int64Val(int64(len(b))))
@@ -177,7 +182,10 @@ func makeIncrementalEncoderType(codecName string) *val.PyType {
 				errs = ev.AsString()
 			}
 		}
-		b, err := val.EncodeStringToBytes(pa[1].AsString(), codecName, errs)
+		b, handled, err := encodeWTF8ForCodec(pa[1].AsString(), codecName, errs)
+		if !handled {
+			b, err = val.EncodeStringToBytes(pa[1].AsString(), codecName, errs)
+		}
 		if err != nil {
 			raiseCodecError(ctx, err, true)
 			return val.NoneVal()
@@ -239,9 +247,12 @@ func makeIncrementalDecoderType(codecName string) *val.PyType {
 		if pa[0].IsInstance() {
 			pa[0].AsInstance().SetAttr(val.InternString("_buffer"), val.NewBytesVal(nil))
 		}
-		s, err := val.DecodeBytesWithErrors(data, codecName, errs)
+		s, handled, err := decodeWTF8ForCodec(data, codecName, errs)
+		if !handled {
+			s, err = val.DecodeBytesWithErrors(data, codecName, errs)
+		}
 		if err != nil {
-			raiseCodecError(ctx, err, false)
+			raiseCodecDecodeErr(ctx, err)
 			return val.NoneVal()
 		}
 		return val.NewStringVal(s)
@@ -661,8 +672,13 @@ func (e *Engine) createCodecsModule() val.Value {
 			return val.NoneVal()
 		}
 		s := args[0].AsString()
-		b := []byte(s)
-		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(utf8.RuneCountInString(s))))
+		errs := codecErrorsArg(args, kwnames, 1)
+		b, err := encodeWTF8UTF8(s, 1, errs)
+		if err != nil {
+			raiseCodecError(ctx, err, true)
+			return val.NoneVal()
+		}
+		return val.NewTupleVal(val.NewBytesVal(b), val.Int64Val(int64(wtf8RuneCount(s))))
 	}))
 
 	mod.Dict.Set(val.InternString("utf_8_decode"), makeUTFDecodeFunc("utf_8"))

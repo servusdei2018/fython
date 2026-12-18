@@ -486,8 +486,20 @@ static void append_str_repr(StrBuf *sb, const char *p, uint32_t len) {
     }
     char q = (has_single && !has_double) ? '"' : '\'';
     sb_append_char(sb, q);
-    for (uint32_t i = 0; i < len; i++) {
+    for (uint32_t i = 0; i < len; ) {
         unsigned char c = (unsigned char)p[i];
+        if (c == 0xED && i + 2 < len &&
+            (unsigned char)p[i+1] >= 0xA0 && (unsigned char)p[i+1] <= 0xBF &&
+            ((unsigned char)p[i+2] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                          ((uint32_t)((unsigned char)p[i+1] & 0x3F) << 6) |
+                          (uint32_t)((unsigned char)p[i+2] & 0x3F);
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", cp);
+            sb_append(sb, esc, 6);
+            i += 3;
+            continue;
+        }
         if (c == '\\') { sb_append(sb, "\\\\", 2); }
         else if (c == '\n') { sb_append(sb, "\\n", 2); }
         else if (c == '\r') { sb_append(sb, "\\r", 2); }
@@ -500,6 +512,7 @@ static void append_str_repr(StrBuf *sb, const char *p, uint32_t len) {
         } else {
             sb_append_char(sb, (char)c);
         }
+        i++;
     }
     sb_append_char(sb, q);
 }

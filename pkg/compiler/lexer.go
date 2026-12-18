@@ -663,33 +663,54 @@ func (l *Lexer) readFStringMiddle(top *fstringState) Token {
 		}
 
 		if ch == '\\' {
-			if !top.raw {
+			if top.raw {
+				// In raw f-strings a backslash still escapes the delimiter
+				// and itself for scanning, but nothing else: braces after a
+				// backslash remain replacement-field delimiters.
+				if l.pos+1 < len(l.src) &&
+					(l.src[l.pos+1] == top.quote || l.src[l.pos+1] == '\\') {
+					l.pos += 2
+					l.col += 2
+					continue
+				}
 				l.pos++
 				l.col++
-				if l.pos < len(l.src) {
-					if l.src[l.pos] == '\n' {
-						l.line++
-						l.col = 1
-					} else {
-						l.col++
-					}
-					isN := l.src[l.pos] == 'N'
-					l.pos++
-					// \N{NAME}: the braces belong to the escape, not to a
-					// replacement field.
-					if isN && l.pos < len(l.src) && l.src[l.pos] == '{' {
-						j := l.pos + 1
-						for j < len(l.src) && l.src[j] != '}' && l.src[j] != '\n' && l.src[j] != top.quote {
-							j++
-						}
-						if j < len(l.src) && l.src[j] == '}' {
-							l.col += uint32(j + 1 - l.pos)
-							l.pos = j + 1
-						}
-					}
-				}
 				continue
 			}
+			// Braces are never escaped by a backslash in non-raw f-strings;
+			// leave the backslash in the literal and let the next iteration
+			// classify the brace as a replacement-field delimiter.
+			if l.pos+1 < len(l.src) &&
+				(l.src[l.pos+1] == '{' || l.src[l.pos+1] == '}') {
+				l.pos++
+				l.col++
+				continue
+			}
+			l.pos++
+			l.col++
+			if l.pos < len(l.src) {
+				if l.src[l.pos] == '\n' {
+					l.line++
+					l.col = 1
+				} else {
+					l.col++
+				}
+				isN := l.src[l.pos] == 'N'
+				l.pos++
+				// \N{NAME}: the braces belong to the escape, not to a
+				// replacement field.
+				if isN && l.pos < len(l.src) && l.src[l.pos] == '{' {
+					j := l.pos + 1
+					for j < len(l.src) && l.src[j] != '}' && l.src[j] != '\n' && l.src[j] != top.quote {
+						j++
+					}
+					if j < len(l.src) && l.src[j] == '}' {
+						l.col += uint32(j + 1 - l.pos)
+						l.pos = j + 1
+					}
+				}
+			}
+			continue
 		}
 
 		if ch == '\n' {

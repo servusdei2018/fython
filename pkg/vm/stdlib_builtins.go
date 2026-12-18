@@ -133,6 +133,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	installSystemExitCodeNormalize()
 	installUnicodeDecodeErrorStr()
 	installBytesPredicates()
+	installSurrogateCodecMethods()
 	// Constants
 	d.Set(val.InternString("True"), val.BoolVal(true))
 	d.Set(val.InternString("False"), val.BoolVal(false))
@@ -263,7 +264,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 			return val.Int64Val(int64(a.AsDict().Len()))
 		}
 		if a.IsAnyString() {
-			return val.Int64Val(int64(a.StringLen()))
+			return val.Int64Val(int64(wtf8StringLen(a.AsString())))
 		}
 		if a.IsBytes() {
 			return val.Int64Val(int64(len(a.AsBytes().Data)))
@@ -736,6 +737,25 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	d.Set(val.InternString("ascii"), val.NewBuiltinFuncVal("ascii", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "ascii() takes exactly one argument")
+		}
+		if args[0].IsAnyString() {
+			r := args[0].AsString()
+			var sb strings.Builder
+			for i := 0; i < len(r); {
+				run, sz := wtf8DecodeRuneAt(r, i)
+				i += sz
+				switch {
+				case run < 128 && unicode.IsPrint(run):
+					sb.WriteRune(run)
+				case run <= 0xFF:
+					fmt.Fprintf(&sb, "\\x%02x", run)
+				case run <= 0xFFFF:
+					fmt.Fprintf(&sb, "\\u%04x", run)
+				default:
+					fmt.Fprintf(&sb, "\\U%08x", run)
+				}
+			}
+			return val.NewStringVal(sb.String())
 		}
 		r := args[0].String()
 		var sb strings.Builder
@@ -1340,7 +1360,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		if len(args) < 1 {
 			return val.RaiseTypeError(ctx, "chr() takes exactly one argument")
 		}
-		return val.NewStringVal(string(rune(args[0].AsInt64())))
+		return val.NewStringVal(wtf8FromCodePoint(args[0].AsInt64()))
 	}))
 
 	d.Set(val.InternString("ord"), val.NewBuiltinFuncVal("ord", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1351,10 +1371,12 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		switch {
 		case a.IsAnyString():
 			s := a.AsString()
-			if len([]rune(s)) != 1 {
-				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(len([]rune(s)))+" found")
+			n := wtf8RuneCount(s)
+			if n != 1 {
+				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(n)+" found")
 			}
-			return val.Int64Val(int64([]rune(s)[0]))
+			r, _ := wtf8DecodeRuneAt(s, 0)
+			return val.Int64Val(int64(r))
 		case a.IsBytes():
 			b := a.AsBytes().Data
 			if len(b) != 1 {
@@ -1368,10 +1390,12 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 			return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(val.ByteArrayLen(a))+" found")
 		default:
 			s := a.AsString()
-			if len([]rune(s)) != 1 {
-				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(len(s))+" found")
+			n := wtf8RuneCount(s)
+			if n != 1 {
+				return val.RaiseTypeError(ctx, "ord() expected a character, but string of length "+strconv.Itoa(n)+" found")
 			}
-			return val.Int64Val(int64([]rune(s)[0]))
+			r, _ := wtf8DecodeRuneAt(s, 0)
+			return val.Int64Val(int64(r))
 		}
 	}))
 

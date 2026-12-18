@@ -1568,7 +1568,7 @@ func (vm *VM) initBuiltins() {
 			return val.Int64Val(int64(a.AsDict().Len()))
 		}
 		if a.IsAnyString() && a.Type() == val.StrType {
-			return val.Int64Val(int64(a.StringLen()))
+			return val.Int64Val(int64(wtf8StringLen(a.AsString())))
 		}
 		if a.IsBytes() {
 			return val.Int64Val(int64(len(a.AsBytes().Data)))
@@ -4279,7 +4279,7 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 				case val.IsInlineStrASCII(arg):
 					n = int(arg.RawNum() & 0xFF)
 				case arg.IsInlineStr() || (arg.IsString() && arg.AsStringObj().Header.Type == val.StrType):
-					n = arg.StringLen()
+					n = wtf8StringLen(arg.AsString())
 				default:
 					lenHit = false
 				}

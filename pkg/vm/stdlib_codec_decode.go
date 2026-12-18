@@ -78,7 +78,7 @@ func appendDecodeErrorEscape(sb *strings.Builder, data []byte, start, end int, e
 		}
 	case "surrogateescape":
 		for k := start; k < end; k++ {
-			sb.WriteRune(rune(0xDC00 + int(data[k])))
+			sb.Write(appendWTF8Rune(nil, int64(0xDC00+int(data[k]))))
 		}
 	case "xmlcharrefreplace":
 		for k := start; k < end; k++ {
@@ -174,7 +174,7 @@ func decodeUTF8Codec(data []byte, errs string, final bool) (string, int, error) 
 
 	var sb strings.Builder
 	fail := func(start, stop int, reason string) error {
-		if errNorm == "strict" {
+		if errNorm == "strict" || errNorm == "surrogatepass" {
 			return &val.UnicodeDecodeDetail{
 				Encoding: "utf-8",
 				Object:   append([]byte(nil), data...),
@@ -191,6 +191,12 @@ func decodeUTF8Codec(data []byte, errs string, final bool) (string, int, error) 
 		if b < 0x80 {
 			sb.WriteByte(b)
 			i++
+			continue
+		}
+		if errNorm == "surrogatepass" && b == 0xED && i+2 < len(d) &&
+			d[i+1] >= 0xA0 && d[i+1] <= 0xBF && d[i+2] >= 0x80 && d[i+2] <= 0xBF {
+			sb.WriteString(string(d[i : i+3]))
+			i += 3
 			continue
 		}
 		var need int

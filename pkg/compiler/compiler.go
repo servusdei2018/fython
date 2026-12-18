@@ -1163,7 +1163,7 @@ func (c *Compiler) compileStoreTarget(targetID ExprID) error {
 		return c.compileNameStore(name)
 
 	case ExprKindStarred:
-		return c.compileStoreTarget(expr.Left)
+		return errors.New("SyntaxError: starred assignment target must be in a list or tuple")
 
 	case ExprKindTuple, ExprKindList:
 		slice := c.arena.ExprSlices[expr.Extra]
@@ -1190,6 +1190,13 @@ func (c *Compiler) compileStoreTarget(targetID ExprID) error {
 		}
 
 		for _, elemID := range elemIDs {
+			elemExpr := c.arena.GetExpr(elemID)
+			if elemExpr != nil && elemExpr.Kind == ExprKindStarred {
+				if err := c.compileStoreTarget(elemExpr.Left); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := c.compileStoreTarget(elemID); err != nil {
 				return err
 			}
@@ -1211,6 +1218,9 @@ func (c *Compiler) compileStoreTarget(targetID ExprID) error {
 			return err
 		}
 		c.emitOp(vm.OP_STORE_SUBSCR, 0, 0)
+
+	default:
+		return errors.New("SyntaxError: cannot assign to expression")
 	}
 	return nil
 }

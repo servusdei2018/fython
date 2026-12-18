@@ -2380,23 +2380,39 @@ static CvmValue code_m_co_positions(CvmVM *vm, const CvmValue *args, uint32_t ar
         return CVM_UNBOUND;
     }
     CvmCodeObject *co = (CvmCodeObject *)cvm_as_obj(args[0]);
+    /* The line table stores only the start column of leaf instructions, not
+     * full expression spans.  Reporting (col, col + 1) therefore draws bogus
+     * one-character traceback carets.  Single-line code objects omit
+     * column positions so tracebacks keep the no-caret rendering; multi-line
+     * objects expose a line-wide span, preserving Rich's last_instruction
+     * metadata without inventing partial-expression highlights. */
+    bool multiline = false;
+    if (co->line_table != NULL) {
+        uint32_t first_line = 0;
+        for (uint32_t s = 0; s < co->line_len; s++) {
+            uint32_t sl = co->line_table[s].line;
+            if (sl == 0) continue;
+            if (first_line == 0) {
+                first_line = sl;
+            } else if (sl != first_line) {
+                multiline = true;
+                break;
+            }
+        }
+    }
     CvmTuple *outer = cvm_tuple_new(vm, co->code_len);
     for (uint32_t i = 0; i < co->code_len; i++) {
         int64_t ln = (int64_t)cvm_code_ip_to_lineno(co, i);
-        int64_t col = 0;
-        if (co->line_table != NULL) {
-            for (uint32_t s = 0; s < co->line_len; s++) {
-                if (i >= co->line_table[s].start_ip && i < co->line_table[s].end_ip) {
-                    col = (int64_t)co->line_table[s].col;
-                    break;
-                }
-            }
-        }
         CvmTuple *pos = cvm_tuple_new(vm, 4);
         pos->items[0] = cvm_from_smi(ln);
         pos->items[1] = cvm_from_smi(ln);
-        pos->items[2] = cvm_from_smi(col);
-        pos->items[3] = cvm_from_smi(col + 1);
+        if (multiline) {
+            pos->items[2] = cvm_from_smi(0);
+            pos->items[3] = cvm_from_smi((int64_t)UINT32_MAX);
+        } else {
+            pos->items[2] = CVM_NONE;
+            pos->items[3] = CVM_NONE;
+        }
         outer->items[i] = cvm_from_obj(pos);
     }
     CvmValue it = cvm_get_iter(vm, cvm_from_obj(outer));
