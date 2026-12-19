@@ -250,28 +250,126 @@ CvmValue cvm_bytes_slice(CvmVM *vm, const uint8_t *a, uint32_t alen,
     return cvm_from_obj(res);
 }
 
-static bool cvm_ascii_caseeq(const char *a, const char *b) {
-    while (*a && *b) {
-        int ca = (*a >= 'A' && *a <= 'Z') ? (*a + 32) : *a;
-        int cb = (*b >= 'A' && *b <= 'Z') ? (*b + 32) : *b;
-        if (ca != cb) return false;
-        a++; b++;
+typedef enum {
+    CVM_ENC_UNKNOWN = 0,
+    CVM_ENC_UTF8,
+    CVM_ENC_ASCII,
+    CVM_ENC_LATIN1,
+    CVM_ENC_UTF8_SIG,
+    CVM_ENC_UTF16,
+    CVM_ENC_UTF16_LE,
+    CVM_ENC_UTF16_BE,
+    CVM_ENC_UTF32,
+    CVM_ENC_UTF32_LE,
+    CVM_ENC_UTF32_BE,
+    CVM_ENC_RAW_UESC,
+    CVM_ENC_UESC,
+    CVM_ENC_PUNYCODE,
+    CVM_ENC_IDNA,
+} CvmCodecEncoding;
+
+static inline size_t cvm_ascii_lower_copy(const char *s, char *out, size_t cap) {
+    if (s == NULL) return (size_t)-1;
+    size_t n = 0;
+    while (s[n] != '\0') {
+        if (n + 1U >= cap) return (size_t)-1;
+        unsigned char c = (unsigned char)s[n];
+        out[n] = (char)((c >= 'A' && c <= 'Z') ? (c + 32U) : c);
+        n++;
     }
-    return *a == *b;
+    out[n] = '\0';
+    return n;
+}
+
+static CvmCodecEncoding cvm_codec_encoding_kind(const char *enc) {
+    if (enc == NULL || enc[0] == '\0') return CVM_ENC_UNKNOWN;
+    char lc[20];
+    size_t n = cvm_ascii_lower_copy(enc, lc, sizeof(lc));
+    if (n == (size_t)-1) return CVM_ENC_UNKNOWN;
+    switch (n) {
+    case 4:
+        if (memcmp(lc, "idna", 4) == 0) return CVM_ENC_IDNA;
+        if (memcmp(lc, "utf8", 4) == 0) return CVM_ENC_UTF8;
+        break;
+    case 5:
+        if (memcmp(lc, "utf-8", 5) == 0 || memcmp(lc, "utf_8", 5) == 0) return CVM_ENC_UTF8;
+        if (memcmp(lc, "ascii", 5) == 0) return CVM_ENC_ASCII;
+        if (memcmp(lc, "utf16", 5) == 0) return CVM_ENC_UTF16;
+        if (memcmp(lc, "utf32", 5) == 0) return CVM_ENC_UTF32;
+        break;
+    case 6:
+        if (memcmp(lc, "latin1", 6) == 0) return CVM_ENC_LATIN1;
+        if (memcmp(lc, "utf-16", 6) == 0 || memcmp(lc, "utf_16", 6) == 0) return CVM_ENC_UTF16;
+        if (memcmp(lc, "utf-32", 6) == 0 || memcmp(lc, "utf_32", 6) == 0) return CVM_ENC_UTF32;
+        break;
+    case 7:
+        if (memcmp(lc, "latin-1", 7) == 0) return CVM_ENC_LATIN1;
+        if (memcmp(lc, "utf16le", 7) == 0) return CVM_ENC_UTF16_LE;
+        if (memcmp(lc, "utf16be", 7) == 0) return CVM_ENC_UTF16_BE;
+        if (memcmp(lc, "utf32le", 7) == 0) return CVM_ENC_UTF32_LE;
+        if (memcmp(lc, "utf32be", 7) == 0) return CVM_ENC_UTF32_BE;
+        break;
+    case 8:
+        if (memcmp(lc, "us-ascii", 8) == 0) return CVM_ENC_ASCII;
+        if (memcmp(lc, "punycode", 8) == 0) return CVM_ENC_PUNYCODE;
+        break;
+    case 9:
+        if (memcmp(lc, "utf-8-sig", 9) == 0 || memcmp(lc, "utf_8_sig", 9) == 0) return CVM_ENC_UTF8_SIG;
+        if (memcmp(lc, "utf-16-le", 9) == 0 || memcmp(lc, "utf_16_le", 9) == 0) return CVM_ENC_UTF16_LE;
+        if (memcmp(lc, "utf-16-be", 9) == 0 || memcmp(lc, "utf_16_be", 9) == 0) return CVM_ENC_UTF16_BE;
+        if (memcmp(lc, "utf-32-le", 9) == 0 || memcmp(lc, "utf_32_le", 9) == 0) return CVM_ENC_UTF32_LE;
+        if (memcmp(lc, "utf-32-be", 9) == 0 || memcmp(lc, "utf_32_be", 9) == 0) return CVM_ENC_UTF32_BE;
+        if (memcmp(lc, "iso8859-1", 9) == 0) return CVM_ENC_LATIN1;
+        break;
+    case 10:
+        if (memcmp(lc, "iso-8859-1", 10) == 0) return CVM_ENC_LATIN1;
+        break;
+    case 14:
+        if (memcmp(lc, "unicode_escape", 14) == 0 || memcmp(lc, "unicode-escape", 14) == 0) return CVM_ENC_UESC;
+        break;
+    case 18:
+        if (memcmp(lc, "raw_unicode_escape", 18) == 0 || memcmp(lc, "raw-unicode-escape", 18) == 0) return CVM_ENC_RAW_UESC;
+        break;
+    default:
+        break;
+    }
+    return CVM_ENC_UNKNOWN;
 }
 
 enum CvmCodecErr { CVM_CODEC_STRICT = 0, CVM_CODEC_IGNORE, CVM_CODEC_REPLACE, CVM_CODEC_SURROGATEESCAPE, CVM_CODEC_SURROGATEPASS, CVM_CODEC_BACKSLASHREPLACE, CVM_CODEC_XMLCHARREFREPLACE, CVM_CODEC_UNKNOWN = -1 };
 
 static int cvm_codec_err_kind(const char *errs) {
-    if (errs == NULL || errs[0] == '\0' || cvm_ascii_caseeq(errs, "strict")) return CVM_CODEC_STRICT;
-    if (cvm_ascii_caseeq(errs, "ignore")) return CVM_CODEC_IGNORE;
-    if (cvm_ascii_caseeq(errs, "replace")) return CVM_CODEC_REPLACE;
-    if (cvm_ascii_caseeq(errs, "surrogateescape")) return CVM_CODEC_SURROGATEESCAPE;
-    if (cvm_ascii_caseeq(errs, "surrogatepass")) return CVM_CODEC_SURROGATEPASS;
-    if (cvm_ascii_caseeq(errs, "backslashreplace")) return CVM_CODEC_BACKSLASHREPLACE;
-    if (cvm_ascii_caseeq(errs, "xmlcharrefreplace")) return CVM_CODEC_XMLCHARREFREPLACE;
+    if (errs == NULL || errs[0] == '\0') return CVM_CODEC_STRICT;
+    char lc[18];
+    size_t n = cvm_ascii_lower_copy(errs, lc, sizeof(lc));
+    if (n == (size_t)-1) return CVM_CODEC_UNKNOWN;
+    switch (n) {
+    case 6:
+        if (memcmp(lc, "strict", 6) == 0) return CVM_CODEC_STRICT;
+        if (memcmp(lc, "ignore", 6) == 0) return CVM_CODEC_IGNORE;
+        break;
+    case 7:
+        if (memcmp(lc, "replace", 7) == 0) return CVM_CODEC_REPLACE;
+        break;
+    case 13:
+        if (memcmp(lc, "surrogatepass", 13) == 0) return CVM_CODEC_SURROGATEPASS;
+        break;
+    case 15:
+        if (memcmp(lc, "surrogateescape", 15) == 0) return CVM_CODEC_SURROGATEESCAPE;
+        break;
+    case 16:
+        if (memcmp(lc, "backslashreplace", 16) == 0) return CVM_CODEC_BACKSLASHREPLACE;
+        break;
+    case 17:
+        if (memcmp(lc, "xmlcharrefreplace", 17) == 0) return CVM_CODEC_XMLCHARREFREPLACE;
+        break;
+    default:
+        break;
+    }
     return CVM_CODEC_UNKNOWN;
 }
+
+static bool cvm_str_is_pure_ascii(const uint8_t *data, uint32_t len);
 
 /* Format cp as \xXX, \uXXXX or \UXXXXXXXX (lowercase hex), CPython style. */
 static uint32_t cvm_escape_cp(char *out, uint32_t cp) {
@@ -682,33 +780,21 @@ static CvmValue cvm_decode_idna_cold(CvmVM *vm, const uint8_t *data, uint32_t le
 
 CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len, const char *enc, const char *errs) {
     int ekind = cvm_codec_err_kind(errs);
-    if (enc != NULL && cvm_ascii_caseeq(enc, "punycode"))
+    CvmCodecEncoding enc_kind = cvm_codec_encoding_kind(enc);
+    if (enc_kind == CVM_ENC_PUNYCODE)
         return cvm_decode_punycode_cold(vm, data, len, errs);
-    if (enc != NULL && cvm_ascii_caseeq(enc, "idna"))
+    if (enc_kind == CVM_ENC_IDNA)
         return cvm_decode_idna_cold(vm, data, len, errs);
     /* Unknown handlers are only looked up when an error actually occurs
      * (CPython raises LookupError lazily), so treat UNKNOWN like STRICT
      * for control flow and convert at the error site. */
-    bool is_utf8_sig = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-8-sig") || cvm_ascii_caseeq(enc, "utf_8_sig")));
-    bool is_utf16 = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-16") || cvm_ascii_caseeq(enc, "utf_16") ||
-         cvm_ascii_caseeq(enc, "utf16")));
-    bool is_utf16_le = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-16-le") || cvm_ascii_caseeq(enc, "utf_16_le") ||
-         cvm_ascii_caseeq(enc, "utf16le")));
-    bool is_utf16_be = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-16-be") || cvm_ascii_caseeq(enc, "utf_16_be") ||
-         cvm_ascii_caseeq(enc, "utf16be")));
-    bool is_utf32 = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-32") || cvm_ascii_caseeq(enc, "utf_32") ||
-         cvm_ascii_caseeq(enc, "utf32")));
-    bool is_utf32_le = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-32-le") || cvm_ascii_caseeq(enc, "utf_32_le") ||
-         cvm_ascii_caseeq(enc, "utf32le")));
-    bool is_utf32_be = (enc != NULL &&
-        (cvm_ascii_caseeq(enc, "utf-32-be") || cvm_ascii_caseeq(enc, "utf_32_be") ||
-         cvm_ascii_caseeq(enc, "utf32be")));
+    bool is_utf8_sig = (enc_kind == CVM_ENC_UTF8_SIG);
+    bool is_utf16 = (enc_kind == CVM_ENC_UTF16);
+    bool is_utf16_le = (enc_kind == CVM_ENC_UTF16_LE);
+    bool is_utf16_be = (enc_kind == CVM_ENC_UTF16_BE);
+    bool is_utf32 = (enc_kind == CVM_ENC_UTF32);
+    bool is_utf32_le = (enc_kind == CVM_ENC_UTF32_LE);
+    bool is_utf32_be = (enc_kind == CVM_ENC_UTF32_BE);
     if (is_utf8_sig) {
         const uint8_t *p = data;
         uint32_t n = len;
@@ -794,15 +880,11 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
         free(buf);
         return r;
     }
-    bool is_utf8 = (enc == NULL || enc[0] == '\0' ||
-        cvm_ascii_caseeq(enc, "utf-8") || cvm_ascii_caseeq(enc, "utf8") ||
-        cvm_ascii_caseeq(enc, "utf_8"));
-    bool is_ascii = (!is_utf8 && (cvm_ascii_caseeq(enc, "ascii") || cvm_ascii_caseeq(enc, "us-ascii")));
-    bool is_latin1 = (!is_utf8 && !is_ascii &&
-        (cvm_ascii_caseeq(enc, "latin-1") || cvm_ascii_caseeq(enc, "latin1") ||
-         cvm_ascii_caseeq(enc, "iso-8859-1") || cvm_ascii_caseeq(enc, "iso8859-1")));
-    bool is_raw_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
-        (cvm_ascii_caseeq(enc, "raw_unicode_escape") || cvm_ascii_caseeq(enc, "raw-unicode-escape")));
+    bool is_utf8 = (enc_kind == CVM_ENC_UTF8 ||
+        (enc_kind == CVM_ENC_UNKNOWN && (enc == NULL || enc[0] == '\0')));
+    bool is_ascii = (!is_utf8 && enc_kind == CVM_ENC_ASCII);
+    bool is_latin1 = (!is_utf8 && !is_ascii && enc_kind == CVM_ENC_LATIN1);
+    bool is_raw_uesc = (!is_utf8 && !is_ascii && !is_latin1 && enc_kind == CVM_ENC_RAW_UESC);
     if (is_raw_uesc) {
         char *buf = (char *)malloc((size_t)len * 4U + 1U);
         if (!buf) abort();
@@ -838,8 +920,7 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
         free(buf);
         return res;
     }
-    bool is_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
-        (cvm_ascii_caseeq(enc, "unicode_escape") || cvm_ascii_caseeq(enc, "unicode-escape")));
+    bool is_uesc = (!is_utf8 && !is_ascii && !is_latin1 && enc_kind == CVM_ENC_UESC);
     if (is_uesc) {
         char *buf = (char *)malloc((size_t)len * 2U + 1U);
         if (!buf) abort();
@@ -950,6 +1031,9 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
         return s;
     }
     if (is_ascii) {
+        if (cvm_str_is_pure_ascii(data, len)) {
+            return cvm_string_new(vm, (const char *)data, len);
+        }
         char *buf = (char *)malloc((size_t)len * 4U + 1U);
         if (!buf) abort();
         uint32_t out_len = 0;
@@ -979,12 +1063,7 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
         return s;
     }
     if (is_latin1) {
-        /* Fast path: check if pure ASCII */
-        bool ascii = true;
-        for (uint32_t i = 0; i < len; i++) {
-            if (data[i] >= 0x80U) { ascii = false; break; }
-        }
-        if (ascii) {
+        if (cvm_str_is_pure_ascii(data, len)) {
             return cvm_string_new(vm, (const char *)data, len);
         }
         /* Convert ISO-8859-1 bytes to UTF-8. */
@@ -1005,6 +1084,22 @@ CvmValue cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len,
         return s;
     }
     if (is_utf8) {
+        if (cvm_str_is_pure_ascii(data, len)) {
+            return cvm_string_new(vm, (const char *)data, len);
+        }
+        bool allow_surr = (ekind == CVM_CODEC_SURROGATEPASS);
+        bool all_valid = true;
+        uint32_t scan = 0;
+        while (scan < len) {
+            uint32_t cp = 0;
+            bool valid = false;
+            uint32_t unit = cvm_utf8_decode_unit(data, len, scan, &cp, &valid, allow_surr);
+            if (!valid) { all_valid = false; break; }
+            scan += unit;
+        }
+        if (all_valid) {
+            return cvm_string_new(vm, (const char *)data, len);
+        }
         char *buf = (char *)malloc((size_t)len * 4U + 1U);
         if (!buf) abort();
         uint32_t out_len = 0;
@@ -1156,25 +1251,17 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     /* Unknown handlers raise LookupError lazily, only on an actual
      * encoding error (see decode path). */
     const uint8_t *data = (const uint8_t *)sp;
-    bool is_utf8 = (cvm_ascii_caseeq(enc, "utf-8") || cvm_ascii_caseeq(enc, "utf8") ||
-        cvm_ascii_caseeq(enc, "utf_8"));
-    bool is_ascii = (!is_utf8 && (cvm_ascii_caseeq(enc, "ascii") || cvm_ascii_caseeq(enc, "us-ascii")));
-    bool is_latin1 = (!is_utf8 && !is_ascii &&
-        (cvm_ascii_caseeq(enc, "latin-1") || cvm_ascii_caseeq(enc, "latin1") ||
-         cvm_ascii_caseeq(enc, "iso-8859-1") || cvm_ascii_caseeq(enc, "iso8859-1")));
-    bool is_utf8_sig = (cvm_ascii_caseeq(enc, "utf-8-sig") || cvm_ascii_caseeq(enc, "utf_8_sig"));
-    bool is_utf16 = (cvm_ascii_caseeq(enc, "utf-16") || cvm_ascii_caseeq(enc, "utf_16") ||
-        cvm_ascii_caseeq(enc, "utf16"));
-    bool is_utf16_le = (cvm_ascii_caseeq(enc, "utf-16-le") || cvm_ascii_caseeq(enc, "utf_16_le") ||
-        cvm_ascii_caseeq(enc, "utf16le"));
-    bool is_utf16_be = (cvm_ascii_caseeq(enc, "utf-16-be") || cvm_ascii_caseeq(enc, "utf_16_be") ||
-        cvm_ascii_caseeq(enc, "utf16be"));
-    bool is_utf32 = (cvm_ascii_caseeq(enc, "utf-32") || cvm_ascii_caseeq(enc, "utf_32") ||
-        cvm_ascii_caseeq(enc, "utf32"));
-    bool is_utf32_le = (cvm_ascii_caseeq(enc, "utf-32-le") || cvm_ascii_caseeq(enc, "utf_32_le") ||
-        cvm_ascii_caseeq(enc, "utf32le"));
-    bool is_utf32_be = (cvm_ascii_caseeq(enc, "utf-32-be") || cvm_ascii_caseeq(enc, "utf_32_be") ||
-        cvm_ascii_caseeq(enc, "utf32be"));
+    CvmCodecEncoding enc_kind = cvm_codec_encoding_kind(enc);
+    bool is_utf8 = (enc_kind == CVM_ENC_UTF8);
+    bool is_ascii = (enc_kind == CVM_ENC_ASCII);
+    bool is_latin1 = (enc_kind == CVM_ENC_LATIN1);
+    bool is_utf8_sig = (enc_kind == CVM_ENC_UTF8_SIG);
+    bool is_utf16 = (enc_kind == CVM_ENC_UTF16);
+    bool is_utf16_le = (enc_kind == CVM_ENC_UTF16_LE);
+    bool is_utf16_be = (enc_kind == CVM_ENC_UTF16_BE);
+    bool is_utf32 = (enc_kind == CVM_ENC_UTF32);
+    bool is_utf32_le = (enc_kind == CVM_ENC_UTF32_LE);
+    bool is_utf32_be = (enc_kind == CVM_ENC_UTF32_BE);
     if (is_utf8_sig) {
         uint8_t *buf = (uint8_t *)malloc((size_t)sl + 3U);
         if (!buf) abort();
@@ -1239,8 +1326,7 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         free(buf);
         return r;
     }
-    bool is_raw_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
-        (cvm_ascii_caseeq(enc, "raw_unicode_escape") || cvm_ascii_caseeq(enc, "raw-unicode-escape")));
+    bool is_raw_uesc = (!is_utf8 && !is_ascii && !is_latin1 && enc_kind == CVM_ENC_RAW_UESC);
     if (is_raw_uesc) {
         uint8_t *buf = (uint8_t *)malloc((size_t)sl * 4U + 16U);
         if (!buf) abort();
@@ -1273,8 +1359,7 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         free(buf);
         return r;
     }
-    bool is_uesc = (!is_utf8 && !is_ascii && !is_latin1 &&
-        (cvm_ascii_caseeq(enc, "unicode_escape") || cvm_ascii_caseeq(enc, "unicode-escape")));
+    bool is_uesc = (!is_utf8 && !is_ascii && !is_latin1 && enc_kind == CVM_ENC_UESC);
     if (is_uesc) {
         uint8_t *buf = (uint8_t *)malloc((size_t)sl * 4U + 1U);
         if (!buf) abort();
@@ -1297,9 +1382,9 @@ static CvmValue str_m_encode(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
         free(buf);
         return r;
     }
-    if (cvm_ascii_caseeq(enc, "punycode"))
+    if (enc_kind == CVM_ENC_PUNYCODE)
         return cvm_encode_punycode_cold(vm, data, sl);
-    if (cvm_ascii_caseeq(enc, "idna"))
+    if (enc_kind == CVM_ENC_IDNA)
         return cvm_encode_idna_cold(vm, data, sl);
     if (!is_ascii && !is_latin1) {
         /* Pure-ASCII input encodes verbatim under every error handler

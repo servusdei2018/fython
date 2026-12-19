@@ -12,6 +12,34 @@ static uint16_t alloc_shape_id(CvmVM *vm) {
     return id;
 }
 
+/* Fast exact-name comparison for attribute keys stored in shapes and slots.
+ * Non-string values keep the full generic equality fallback. */
+__attribute__((noinline)) static bool shape_attr_name_equal(CvmValue a, CvmValue b) {
+    if (a == b) return true;
+    if (cvm_is_sstr(a)) {
+        uint8_t la = cvm_sstr_len(a);
+        if (cvm_is_sstr(b)) return false;
+        if (!cvm_is_obj(b) || cvm_as_obj(b)->kind != CVM_OBJ_STRING) return cvm_val_equal(a, b);
+        const CvmString *sb = (const CvmString *)cvm_as_obj(b);
+        if (sb->len != la) return false;
+        char ta[8];
+        cvm_sstr_bytes(a, ta);
+        return la == 0 || memcmp(ta, sb->data, la) == 0;
+    }
+    if (!cvm_is_obj(a) || cvm_as_obj(a)->kind != CVM_OBJ_STRING) return cvm_val_equal(a, b);
+    const CvmString *sa = (const CvmString *)cvm_as_obj(a);
+    if (cvm_is_sstr(b)) {
+        uint8_t lb = cvm_sstr_len(b);
+        if (sa->len != lb) return false;
+        char tb[8];
+        cvm_sstr_bytes(b, tb);
+        return lb == 0 || memcmp(sa->data, tb, lb) == 0;
+    }
+    if (!cvm_is_obj(b) || cvm_as_obj(b)->kind != CVM_OBJ_STRING) return cvm_val_equal(a, b);
+    const CvmString *sb = (const CvmString *)cvm_as_obj(b);
+    return sa->len == sb->len && (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0);
+}
+
 CvmShape *cvm_shape_new_root(CvmVM *vm, CvmType *owner_type) {
     uint8_t cls = 0;
     CvmShape *s = (CvmShape *)cvm_raw_alloc(&vm->alloc, sizeof(CvmShape), &cls);
@@ -31,7 +59,7 @@ CvmShape *cvm_shape_new_root(CvmVM *vm, CvmType *owner_type) {
 
 CvmShape *cvm_shape_transition(CvmVM *vm, CvmShape *shape, CvmValue attr_name) {
     for (uint16_t i = 0; i < shape->trans_len; i++) {
-        if (cvm_val_equal(shape->transitions[i].attr_name, attr_name)) {
+        if (shape_attr_name_equal(shape->transitions[i].attr_name, attr_name)) {
             return shape->transitions[i].next;
         }
     }
@@ -77,7 +105,7 @@ CvmShape *cvm_shape_transition(CvmVM *vm, CvmShape *shape, CvmValue attr_name) {
 
 int32_t cvm_shape_lookup(const CvmShape *shape, CvmValue attr_name) {
     for (const CvmShape *s = shape; s != NULL && s->slot_idx != 0xFFFFU; s = s->parent) {
-        if (cvm_val_equal(s->attr_name, attr_name)) {
+        if (shape_attr_name_equal(s->attr_name, attr_name)) {
             return (int32_t)s->slot_idx;
         }
     }
@@ -196,7 +224,7 @@ CvmInstance *cvm_instance_new(CvmVM *vm, CvmType *type) {
 
 static int32_t find_fixed_slot(const CvmType *type, CvmValue attr_name) {
     for (uint16_t i = 0; i < type->num_fixed_slots; i++) {
-        if (cvm_val_equal(type->slot_names[i], attr_name)) {
+        if (shape_attr_name_equal(type->slot_names[i], attr_name)) {
             return (int32_t)i;
         }
     }

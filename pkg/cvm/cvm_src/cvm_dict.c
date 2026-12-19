@@ -136,6 +136,14 @@ static inline uint32_t dict_str_hash_fast(CvmValue key) {
     return cvm_val_hash(key);
 }
 
+static inline uint32_t dict_key_hash_vm(CvmVM *vm, CvmValue key) {
+    if (cvm_is_sstr(key)) return dict_str_hash_fast(key);
+    if (CVM_LIKELY(cvm_is_obj(key)) && cvm_as_obj(key)->kind == CVM_OBJ_STRING) {
+        return dict_str_hash_fast(key);
+    }
+    return cvm_val_hash_vm(vm, key);
+}
+
 static uint32_t dk_find_empty_slot(const CvmDictKeys *dk, uint32_t hash) {
     uint32_t mask = dk->dk_size - 1U;
     uint32_t i = hash & mask;
@@ -338,7 +346,7 @@ bool cvm_dict_get(CvmDict *d, CvmValue key, CvmValue *out_val) {
     if (d == NULL || d->count == 0 || d->keys == NULL) {
         return false;
     }
-    uint32_t h = cvm_val_hash_vm(d->vm, key);
+    uint32_t h = dict_key_hash_vm(d->vm, key);
     int32_t ix = dk_lookup_index(d->vm, d->keys, key, h);
     if (ix < 0) {
         return false;
@@ -528,7 +536,7 @@ void cvm_dict_set_str(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
         d->values = NULL;
         d->hdr.aux = CVM_SLAB_HEAP_CLS;
     }
-    uint32_t h = cvm_val_hash_vm(vm, key);
+    uint32_t h = dict_key_hash_vm(vm, key);
 
     if (CVM_UNLIKELY(d->values != NULL)) {
         int32_t ix = dk_lookup_index(d->vm, d->keys, key, h);
@@ -650,7 +658,7 @@ void cvm_dict_set(CvmVM *vm, CvmDict *d, CvmValue key, CvmValue val) {
         d->values = NULL;
         d->hdr.aux = CVM_SLAB_HEAP_CLS;
     }
-    uint32_t h = cvm_val_hash_vm(vm, key);
+    uint32_t h = dict_key_hash_vm(vm, key);
 
     /* Split-table fast path: update existing key in-place without combining. */
     if (d->values != NULL) {

@@ -689,6 +689,7 @@ enum : uint32_t {
     CVM_TPFLAG_CUSTOM_DELATTR  = 1U << 6,
     CVM_TPFLAG_BUILTIN_SUBCLASS = 1U << 7,
     CVM_TPFLAG_DEFAULT_NEW     = 1U << 8,
+    CVM_TPFLAG_NO_DATA_DESCR   = 1U << 9,
 };
 
 enum : uint16_t {

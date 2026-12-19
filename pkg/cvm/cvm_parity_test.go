@@ -4055,3 +4055,175 @@ RESULT_MIX = repr(MIX)
 		t.Fatalf("JitLiveArenas after Close = %d, want 0", n)
 	}
 }
+
+func TestShapeNameLookupParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Plain:
+    pass
+
+class Slotted:
+    __slots__ = ("alpha", "beta_2", "gamma_long_name")
+    def __init__(self, a, b, c):
+        self.alpha = a
+        self.beta_2 = b
+        self.gamma_long_name = c
+
+class SubSlotted(Slotted):
+    __slots__ = ("delta",)
+    def __init__(self, a, b, c, d):
+        super().__init__(a, b, c)
+        self.delta = d
+
+names = ["a", "alpha", "beta_2", "x_y_z_" + str(7), "n" * 40]
+objs = [Plain() for _ in range(6)]
+for j, o in enumerate(objs):
+    for i, n in enumerate(names):
+        setattr(o, n, "v%d_%d" % (j, i))
+for j, o in enumerate(objs):
+    print([getattr(o, n) for n in reversed(names)])
+for o in objs:
+    for n in names:
+        delattr(o, n)
+    print(hasattr(o, names[0]), hasattr(o, names[-1]))
+
+s = Slotted(1, "two", [3])
+d = SubSlotted(4, "five", "six", 7)
+print(s.alpha, s.beta_2, s.gamma_long_name)
+print(d.alpha, d.beta_2, d.gamma_long_name, d.delta)
+d.alpha = 40
+d.delta = 70
+print(d.alpha, d.delta)
+for n in ("missing", "alph", "alpha_long", "beta_2"):
+    print(n, hasattr(d, n))
+`)
+}
+
+func TestNoDataDescriptorFlagParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Base:
+    def __init__(self):
+        self._x = 0
+    @property
+    def x(self):
+        return self._x
+    @x.setter
+    def x(self, v):
+        self._x = v + 1
+
+class Child(Base):
+    __slots__ = ("y",)
+    def __init__(self):
+        super().__init__()
+        self.y = 10
+
+c = Child()
+c.x = 5
+c.y = 20
+print(c.x, c.y, c._x)
+object.__setattr__(c, "x", 9)
+print(c.x, c.y)
+
+class Desc:
+    def __set__(self, obj, val):
+        obj._v = val * 3
+
+class WithDesc:
+    __slots__ = ("_v",)
+    d = Desc()
+
+u = WithDesc()
+object.__setattr__(u, "d", 7)
+print(u._v)
+u.d = 5
+print(u._v)
+
+class Dyn:
+    pass
+
+d = Dyn()
+object.__setattr__(d, "value", 1)
+print(d.value)
+def get_value(self):
+    return self._value
+def set_value(self, v):
+    self._value = v * 2
+Dyn.value = property(get_value, set_value)
+d.value = 3
+print(d.value)
+object.__setattr__(d, "value", 5)
+print(d.value)
+`)
+}
+
+func TestDictStringHashFastPathParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Key:
+    def __init__(self, v):
+        self.v = v
+    def __hash__(self):
+        return self.v * 7
+    def __eq__(self, other):
+        return isinstance(other, Key) and self.v == other.v
+
+d = {}
+for i in range(100):
+    k = ("s" * i) if i < 5 else ("key_%d" % i)
+    d[k] = i
+    if i % 3 == 0:
+        d[k] = -i
+print(len(d), d[""], d["ssss"], d["key_99"])
+for i in range(0, 100, 2):
+    del d[("s" * i) if i < 5 else ("key_%d" % i)]
+print(len(d), "key_99" in d, "key_98" in d)
+s = set(["alpha", "beta", "alpha", "long_exact_string_key"])
+print(len(s), "alpha" in s, "missing" in s)
+k1 = Key(3)
+k2 = Key(3)
+dd = {k1: "a"}
+print(dd[k2], dd.get(Key(4), "none"))
+dd[k2] = "b"
+print(dd[k1], len(dd))
+for bad in ([], {}, set()):
+    try:
+        dd[bad] = 1
+    except Exception as e:
+        print(type(e).__name__)
+print("k" in dd, 3 in dd, (1, 2) in dd)
+`)
+}
+
+func TestCodecFastPathsParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+texts = ["", "ascii", "caf\u00e9", "\u20ac\U0001f600"]
+encs = ("utf-8", "UTF-8", "utf8", "utf_8", "ascii", "us-ascii", "latin-1", "latin1", "iso-8859-1", "iso8859-1", "utf-8-sig", "utf_8_sig")
+for t in texts:
+    for enc in encs:
+        for errs in ("strict", "surrogatepass", "surrogateescape", "backslashreplace", "ignore", "replace", "xmlcharrefreplace"):
+            try:
+                b = t.encode(enc, errs)
+                print("enc", repr(t), enc, errs, b.hex())
+            except Exception as e:
+                print("enc", repr(t), enc, errs, type(e).__name__)
+for t in ("a\ud800b", "\udc80", "\udfff"):
+    for enc in ("utf-8", "UTF-8", "utf8", "utf_8"):
+        for errs in ("strict", "surrogatepass", "surrogateescape", "backslashreplace", "ignore", "replace", "xmlcharrefreplace"):
+            try:
+                b = t.encode(enc, errs)
+                print("enc", repr(t), enc, errs, b.hex())
+            except Exception as e:
+                print("enc", repr(t), enc, errs, type(e).__name__)
+datas = [b"", b"ascii", b"caf\xc3\xa9", b"\xe2\x82\xac\xf0\x9f\x98\x80",
+         b"\xed\xa0\x80", b"a\xed\xa0\x80b", b"\xed\xa0", b"\xa0\x80",
+         b"\xed\xbf\xbf", b"\xc0\x80", b"\xf4\x90\x80\x80", b"\xff"]
+for d in datas:
+    for enc in encs:
+        for errs in ("strict", "surrogatepass", "surrogateescape", "backslashreplace", "ignore", "replace"):
+            if enc in ("ascii", "us-ascii") and errs == "surrogatepass" and any(x >= 0x80 for x in d):
+                continue
+            try:
+                s = d.decode(enc, errs)
+                print("dec", d.hex(), enc, errs, len(s), [ord(c) for c in s])
+            except Exception as e:
+                print("dec", d.hex(), enc, errs, type(e).__name__)
+`)
+}

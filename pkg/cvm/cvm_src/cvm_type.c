@@ -594,6 +594,44 @@ static inline bool cvm_is_cacheable_dunder(CvmValue v) {
     return k == CVM_OBJ_FUNC || k == CVM_OBJ_METHOD_DESCR || k == CVM_OBJ_BUILTIN_FN;
 }
 
+static bool type_mro_has_data_dunder(CvmVM *vm, const CvmType *tp) {
+    if (tp == NULL || tp->mro == NULL) return false;
+    CvmValue k_set = make_cstr(vm, "__set__");
+    CvmValue k_del = make_cstr(vm, "__delete__");
+    bool found = false;
+    for (uint32_t i = 0; i < tp->mro->len && !found; i++) {
+        const CvmType *c = (const CvmType *)cvm_as_obj(tp->mro->items[i]);
+        if (c->dict == NULL) continue;
+        CvmValue tmp = CVM_UNBOUND;
+        if (cvm_dict_get(c->dict, k_set, &tmp) || cvm_dict_get(c->dict, k_del, &tmp)) found = true;
+    }
+    cvm_decref(vm, k_set);
+    cvm_decref(vm, k_del);
+    return found;
+}
+
+static bool dict_value_is_data_descriptor(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v)) return false;
+    CvmObjHeader *h = cvm_as_obj(v);
+    switch ((CvmObjKind)h->kind) {
+    case CVM_OBJ_PROPERTY:
+    case CVM_OBJ_METHOD_DESCR:
+    case CVM_OBJ_GO_PROXY:
+    case CVM_OBJ_TYPE:
+        return true;
+    case CVM_OBJ_INSTANCE: {
+        CvmInstance *inst = (CvmInstance *)h;
+        if (inst->base_val != CVM_UNBOUND && cvm_is_obj(inst->base_val) &&
+            cvm_as_obj(inst->base_val)->kind == CVM_OBJ_GO_PROXY) {
+            return true;
+        }
+        return type_mro_has_data_dunder(vm, inst->type);
+    }
+    default:
+        return false;
+    }
+}
+
 static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     bool custom_getattr = false;
     bool custom_setattr = false;
@@ -618,6 +656,7 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
     bool seen_lt = false, seen_le = false, seen_gt = false, seen_ge = false;
     bool seen_eq = false, seen_ne = false, seen_hash = false;
     bool seen_bool = false, seen_len = false;
+    bool has_data_descr = false;
 
     if (t->mro != NULL) {
         uint32_t n = t->mro->len;
@@ -629,6 +668,17 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
                 builtin_base = true;
             }
             if (c->dict == NULL) continue;
+            if (!has_data_descr) {
+                uint32_t dn = cvm_dict_nentries(c->dict);
+                for (uint32_t di = 0; di < dn; di++) {
+                    CvmValue dk = CVM_UNBOUND, dv = CVM_UNBOUND;
+                    if (!cvm_dict_entry_at_idx(c->dict, di, &dk, &dv)) continue;
+                    if (dict_value_is_data_descriptor(vm, dv)) {
+                        has_data_descr = true;
+                        break;
+                    }
+                }
+            }
             CvmValue tmp;
             if (!custom_getattr &&
                 (dict_get_cstr(vm, c->dict, "__getattribute__", &tmp) ||
@@ -723,6 +773,11 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
         t->tp_flags |= CVM_TPFLAG_DEFAULT_NEW;
     } else {
         t->tp_flags &= ~CVM_TPFLAG_DEFAULT_NEW;
+    }
+    if (has_data_descr) {
+        t->tp_flags &= ~CVM_TPFLAG_NO_DATA_DESCR;
+    } else {
+        t->tp_flags |= CVM_TPFLAG_NO_DATA_DESCR;
     }
     t->cached_init_fn = init_fn;
     t->cached_new_fn = new_fn;
@@ -1859,6 +1914,16 @@ static bool type_chain_contains(CvmType *tp, CvmType *target);
 static bool cvm_weakref_hash_vm(CvmVM *vm, CvmValue key, uint32_t *out);
 
 uint32_t cvm_val_hash_vm(CvmVM *vm, CvmValue key) {
+    if (CVM_LIKELY(cvm_is_obj(key)) && cvm_as_obj(key)->kind == CVM_OBJ_STRING) {
+        return ((const CvmString *)cvm_as_obj(key))->hash;
+    }
+    if (cvm_is_sstr(key)) {
+        uint64_t x = (uint64_t)key;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return (uint32_t)x;
+    }
     if (cvm_is_obj(key) && cvm_as_obj(key)->kind == CVM_OBJ_WEAKREF) {
         uint32_t wh = 0;
         if (cvm_weakref_hash_vm(vm, key, &wh)) return wh;
@@ -3847,14 +3912,17 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
             }
         }
 
-        CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
-        if (cls_attr != CVM_UNBOUND) {
-            bool handled = false;
-            bool ok = descr_set(vm, cls_attr, obj, val, &handled);
-            if (handled) return ok;
+        bool name_is_class = val_eq_cstr(name, "__class__");
+        if ((tp->tp_flags & CVM_TPFLAG_NO_DATA_DESCR) == 0 || name_is_class) {
+            CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+            if (cls_attr != CVM_UNBOUND) {
+                bool handled = false;
+                bool ok = descr_set(vm, cls_attr, obj, val, &handled);
+                if (handled) return ok;
+            }
         }
 
-        if (val_eq_cstr(name, "__class__")) {
+        if (name_is_class) {
             if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_TYPE) {
                 cvm_set_exception(vm, "TypeError", "__class__ must be set to a class");
                 return false;
@@ -8073,7 +8141,7 @@ static CvmValue object_m_setattr(CvmVM *vm, const CvmValue *args, uint32_t argc,
          * __set__ descriptors); mock's side_effect property relies on
          * this (NonCallableMock.__setattr__ forwards allowed names here).
          * Mirrors cvm_setattr's descriptor step without its dispatch. */
-        {
+        if ((inst->type->tp_flags & CVM_TPFLAG_NO_DATA_DESCR) == 0) {
             CvmValue cls_attr = cvm_type_lookup_mro(inst->type, name);
             if (cls_attr != CVM_UNBOUND) {
                 bool handled = false;
