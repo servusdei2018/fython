@@ -386,6 +386,20 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         if (p->attrs != NULL) visit(cvm_from_obj(p->attrs), ctx);
         break;
     }
+    case CVM_OBJ_LAZY_IMPORT: {
+        CvmLazyImport *li = (CvmLazyImport *)h;
+        if (li->module != CVM_UNBOUND) visit(li->module, ctx);
+        if (li->symbol != CVM_UNBOUND) visit(li->symbol, ctx);
+        if (li->package != CVM_UNBOUND) visit(li->package, ctx);
+        break;
+    }
+    case CVM_OBJ_ASYNCGEN_STEP: {
+        CvmAsyncGenStep *st = (CvmAsyncGenStep *)h;
+        if (st->gen != NULL) visit(cvm_from_obj(st->gen), ctx);
+        if (st->send_val != CVM_UNBOUND) visit(st->send_val, ctx);
+        if (st->throw_exc != CVM_UNBOUND) visit(st->throw_exc, ctx);
+        break;
+    }
     case CVM_OBJ_LRU_CACHE: {
         CvmLRUCache *c = (CvmLRUCache *)h;
         if (c->user_func != CVM_UNBOUND) visit(c->user_func, ctx);
@@ -751,6 +765,21 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         if (args != NULL) cvm_decref(vm, cvm_from_obj(args));
         if (kw != NULL) cvm_decref(vm, cvm_from_obj(kw));
         if (attrs != NULL) cvm_decref(vm, cvm_from_obj(attrs));
+        break;
+    }
+    case CVM_OBJ_LAZY_IMPORT: {
+        CvmLazyImport *li = (CvmLazyImport *)h;
+        CvmValue mv = li->module, sv = li->symbol, pv = li->package;
+        li->module = CVM_UNBOUND;
+        li->symbol = CVM_UNBOUND;
+        li->package = CVM_UNBOUND;
+        if (mv != CVM_UNBOUND) cvm_decref(vm, mv);
+        if (sv != CVM_UNBOUND) cvm_decref(vm, sv);
+        if (pv != CVM_UNBOUND) cvm_decref(vm, pv);
+        break;
+    }
+    case CVM_OBJ_ASYNCGEN_STEP: {
+        cvm_asyncgen_step_clear(vm, (CvmAsyncGenStep *)h);
         break;
     }
     case CVM_OBJ_LRU_CACHE: {

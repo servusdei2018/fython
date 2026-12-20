@@ -113,6 +113,10 @@ static CvmValue op_add(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     if (!op_expect_argc(vm, "add", argc, 2)) return CVM_UNBOUND;
     return cvm_vm_binop(vm, CVM_OP_BINARY_ADD, args[0], args[1]);
 }
+static CvmValue op_inplace_common(CvmVM *vm, const CvmValue *args, uint32_t argc,
+                                  const char *iname, const char *dunder,
+                                  uint8_t opcode);
+
 __attribute__((noinline))
 static CvmValue op_iadd(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
@@ -123,7 +127,7 @@ static CvmValue op_iadd(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
         cvm_incref(args[0]);
         return args[0];
     }
-    return cvm_vm_binop(vm, CVM_OP_BINARY_ADD, args[0], args[1]);
+    return op_inplace_common(vm, args, argc, "iadd", "__iadd__", CVM_OP_BINARY_ADD);
 }
 static CvmValue op_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
@@ -385,9 +389,39 @@ static CvmValue op_length_hint(CvmVM *vm, const CvmValue *args, uint32_t argc, C
             return CVM_UNBOUND;
         }
     }
+    if (cvm_is_obj(args[0])) {
+        CvmValue k = cvm_string_new_ascii(vm, "__length_hint__", 15);
+        CvmValue fn = cvm_getattr(vm, args[0], k);
+        cvm_decref(vm, k);
+        if (fn == CVM_UNBOUND) {
+            if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") == 0) {
+                cvm_clear_exception(vm);
+            } else if (vm->exc_pending) {
+                return CVM_UNBOUND;
+            }
+        } else if (fn != CVM_NONE) {
+            CvmValue r = cvm_call_value(vm, fn, NULL, 0, NULL);
+            cvm_decref(vm, fn);
+            if (r == CVM_UNBOUND) return CVM_UNBOUND;
+            int64_t hint = 0;
+            if (!cvm_val_as_i64(r, &hint)) {
+                cvm_decref(vm, r);
+                cvm_set_exception(vm, "TypeError", "__length_hint__ must return an integer");
+                return CVM_UNBOUND;
+            }
+            cvm_decref(vm, r);
+            if (hint < 0) {
+                cvm_set_exception(vm, "ValueError", "__length_hint__() should return >= 0");
+                return CVM_UNBOUND;
+            }
+            return cvm_int_from_i64(vm, hint);
+        } else {
+            cvm_decref(vm, fn);
+        }
+    }
     int64_t n = cvm_val_len(vm, args[0]);
     if (n >= 0) return cvm_int_from_i64(vm, n);
-    cvm_clear_exception(vm);
+    if (vm->exc_pending) cvm_clear_exception(vm);
     return cvm_int_from_i64(vm, def);
 }
 

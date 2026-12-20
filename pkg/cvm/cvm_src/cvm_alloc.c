@@ -212,6 +212,7 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
                (size_t)((const CvmInstance *)h)->inline_cap * sizeof(CvmValue);
     case CVM_OBJ_BOUND_METHOD: return gc_pad + sizeof(CvmBoundMethod);
     case CVM_OBJ_PROPERTY:     return gc_pad + sizeof(CvmProperty);
+    case CVM_OBJ_MEMBER_DESCR: return sizeof(CvmMemberDescr);
     case CVM_OBJ_STATICMETHOD: return gc_pad + sizeof(CvmStaticMethod);
     case CVM_OBJ_CLASSMETHOD:  return gc_pad + sizeof(CvmClassMethod);
     case CVM_OBJ_SUPER:        return gc_pad + sizeof(CvmSuper);
@@ -230,6 +231,8 @@ static size_t cvm_obj_total_bytes(const CvmObjHeader *h) {
     case CVM_OBJ_TRACEBACK:    return gc_pad + sizeof(CvmTraceback);
     case CVM_OBJ_FRAME:        return gc_pad + sizeof(CvmFrameObj);
     case CVM_OBJ_WEAKREF:      return gc_pad + sizeof(CvmWeakRef);
+    case CVM_OBJ_LAZY_IMPORT:  return gc_pad + sizeof(CvmLazyImport);
+    case CVM_OBJ_ASYNCGEN_STEP: return gc_pad + sizeof(CvmAsyncGenStep);
     default:                   return gc_pad + sizeof(CvmObjHeader);
     }
 }
@@ -665,6 +668,21 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         if (attrs != NULL) cvm_decref(vm, cvm_from_obj(attrs));
         break;
     }
+    case CVM_OBJ_LAZY_IMPORT: {
+        CvmLazyImport *li = (CvmLazyImport *)h;
+        CvmValue mv = li->module, sv = li->symbol, pv = li->package;
+        li->module = CVM_UNBOUND;
+        li->symbol = CVM_UNBOUND;
+        li->package = CVM_UNBOUND;
+        if (mv != CVM_UNBOUND) cvm_decref(vm, mv);
+        if (sv != CVM_UNBOUND) cvm_decref(vm, sv);
+        if (pv != CVM_UNBOUND) cvm_decref(vm, pv);
+        break;
+    }
+    case CVM_OBJ_ASYNCGEN_STEP: {
+        cvm_asyncgen_step_clear(vm, (CvmAsyncGenStep *)h);
+        break;
+    }
     case CVM_OBJ_SHAPE:
         cvm_shape_dealloc(vm, (CvmShape *)h);
         break;
@@ -826,6 +844,11 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_decref(vm, p->fdel);
         cvm_decref(vm, p->doc);
         cvm_decref(vm, p->owner);
+        break;
+    }
+    case CVM_OBJ_MEMBER_DESCR: {
+        CvmMemberDescr *m = (CvmMemberDescr *)h;
+        cvm_decref(vm, m->name);
         break;
     }
     case CVM_OBJ_STATICMETHOD:
@@ -1579,6 +1602,13 @@ void cvm_immortals_release_refs(CvmVM *vm) {
         }
         case CVM_OBJ_METHOD_DESCR: {
             CvmMethodDescr *md = (CvmMethodDescr *)h;
+            CvmValue nm = md->name;
+            md->name = CVM_NONE;
+            cvm_decref(vm, nm);
+            break;
+        }
+        case CVM_OBJ_MEMBER_DESCR: {
+            CvmMemberDescr *md = (CvmMemberDescr *)h;
             CvmValue nm = md->name;
             md->name = CVM_NONE;
             cvm_decref(vm, nm);

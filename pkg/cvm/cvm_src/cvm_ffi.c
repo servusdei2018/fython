@@ -59,6 +59,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     vm->active_exc = CVM_UNBOUND;
     vm->weakref_go_ref = CVM_UNBOUND;
     vm->weakref_go_proxy = CVM_UNBOUND;
+    vm->codec_lookup_fallback = CVM_UNBOUND;
     cvm_slab_init(&vm->alloc);
     cvm_gc_init(vm);
     vm->vm_id = vm_id;
@@ -118,6 +119,15 @@ void cvm_vm_destroy(CvmVM *vm) {
     free(vm->fin_queue);
     vm->fin_queue = NULL;
     vm->fin_cap = 0;
+    if (vm->codec_error_handlers != NULL) {
+        cvm_decref(vm, cvm_from_obj(vm->codec_error_handlers));
+        vm->codec_error_handlers = NULL;
+    }
+    if (vm->codec_lookup_fallback != CVM_UNBOUND) {
+        CvmValue v = vm->codec_lookup_fallback;
+        vm->codec_lookup_fallback = CVM_UNBOUND;
+        cvm_decref(vm, v);
+    }
     cvm_exc_destroy(vm);
     if (vm->globals != NULL) {
         cvm_decref(vm, cvm_from_obj(vm->globals));

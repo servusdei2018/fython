@@ -208,6 +208,35 @@ func initMultiprocessingTypes() {
 		return val.ObjectVal(&c.inst.Header)
 	}
 
+	ctxCtor := func(name string, tp *val.PyType) {
+		mpContextType.Dict.Set(val.InternString(name), val.NewBuiltinFuncVal("DefaultContext."+name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NoneVal()
+			}
+			return tp.Slots.TpCall(ctx, val.TypeVal(tp), args[1:], kwnames)
+		}))
+	}
+	ctxCtor("Process", mpProcessType)
+	ctxCtor("Queue", mpQueueType)
+	ctxCtor("SimpleQueue", mpQueueType)
+	ctxCtor("Lock", mpLockType)
+	ctxCtor("RLock", mpRLockType)
+	ctxCtor("Event", mpEventType)
+	ctxCtor("Value", mpValueType)
+	ctxCtor("Array", mpArrayType)
+	ctxCtor("Pool", mpPoolType)
+	mpContextType.Dict.Set(val.InternString("Pipe"), val.NewBuiltinFuncVal("DefaultContext.Pipe", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		q1 := &pyQueue{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mpQueueType}, Shape: mpQueueType.RootShape}, ch: make(chan val.Value, 16)}
+		q2 := &pyQueue{inst: val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: mpQueueType}, Shape: mpQueueType.RootShape}, ch: q1.ch}
+		return val.NewTupleVal(val.ObjectVal(&q1.inst.Header), val.ObjectVal(&q2.inst.Header))
+	}))
+	mpContextType.Dict.Set(val.InternString("get_start_method"), val.NewBuiltinFuncVal("DefaultContext.get_start_method", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NewStringVal("spawn")
+	}))
+	mpContextType.Dict.Set(val.InternString("set_start_method"), val.NewBuiltinFuncVal("DefaultContext.set_start_method", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+
 	// The process methods.
 	mpProcessType.Dict.Set(val.InternString("start"), val.NewBuiltinFuncVal("Process.start", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		p := (*pyProcess)(val.AsPointer(args[0]))
@@ -1019,6 +1048,26 @@ func (e *Engine) createMultiprocessingModule() val.Value {
 		return val.ObjectVal(&c.inst.Header)
 	}))
 
+	mod.Dict.Set(val.InternString("allow_connection_pickling"), val.NewBuiltinFuncVal("allow_connection_pickling", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+
+	return modVal
+}
+
+// createMultiprocessingContextModule builds the multiprocessing.context module.
+func (e *Engine) createMultiprocessingContextModule() val.Value {
+	initMultiprocessingTypes()
+	modVal := val.NewModuleVal("multiprocessing.context", "multiprocessing context")
+	mod := modVal.AsModule()
+	mod.Dict.Set(val.InternString("Process"), val.TypeVal(mpProcessType))
+	mod.Dict.Set(val.InternString("SpawnProcess"), val.TypeVal(mpProcessType))
+	mod.Dict.Set(val.InternString("ForkProcess"), val.TypeVal(mpProcessType))
+	mod.Dict.Set(val.InternString("ForkServerProcess"), val.TypeVal(mpProcessType))
+	mod.Dict.Set(val.InternString("BaseProcess"), val.TypeVal(mpProcessType))
+	mod.Dict.Set(val.InternString("DefaultContext"), val.TypeVal(mpContextType))
+	mod.Dict.Set(val.InternString("BaseContext"), val.TypeVal(mpContextType))
+	mod.Dict.Set(val.InternString("SpawnContext"), val.TypeVal(mpContextType))
 	return modVal
 }
 

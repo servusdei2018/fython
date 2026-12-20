@@ -1204,6 +1204,17 @@ func newIOFileTextAttrGetter(attrName string, name val.Value, isEnc bool, def st
 	})
 }
 
+// FileIsBinary reports whether v is an open text/binary file wrapper and
+// whether its underlying raw stream is in binary mode.
+func FileIsBinary(v val.Value) bool {
+	initIOTypes()
+	if FileType == nil || v.Kind() != val.KindInstance || v.Type() != FileType {
+		return false
+	}
+	pf := (*pyFile)(val.AsPointer(v))
+	return pf.binary
+}
+
 // EnsureIOTypes initializes BytesIOType, StringIOType, and FileType.
 func EnsureIOTypes() {
 	initIOTypes()

@@ -194,7 +194,7 @@ type pyCsvWriter struct {
 
 type pyCsvReader struct {
 	inst     val.PyInstance
-	iter     val.Value
+	iter     *val.PyIter
 	dialect  *csvDialect
 	lineNum  int64
 	fieldBuf []byte
@@ -397,8 +397,13 @@ func csvEmitField(ctx *val.ExecContext, fields []val.Value, s string, useBuf boo
 }
 
 func csvReadNextRow(ctx *val.ExecContext, pr *pyCsvReader) (val.Value, val.IterStatus) {
-	itObj := pr.iter.AsIter()
-	lineVal, ok := itObj.Next()
+	if pr.iter == nil {
+		return val.NoneVal(), val.IterError
+	}
+	lineVal, ok := pr.iter.NextCtx(ctx)
+	if ctx.HasException() {
+		return val.NoneVal(), val.IterError
+	}
 	if !ok {
 		return val.NoneVal(), val.IterExhausted
 	}
@@ -534,7 +539,11 @@ func csvReadNextRow(ctx *val.ExecContext, pr *pyCsvReader) (val.Value, val.IterS
 			break
 		}
 		if inQuotes {
-			nextVal, ok := itObj.Next()
+			nextVal, ok := pr.iter.NextCtx(ctx)
+			if ctx.HasException() {
+				pr.fieldBuf = fieldBuf[:0]
+				return val.NoneVal(), val.IterError
+			}
 			if !ok {
 				if d.strict {
 					pr.fieldBuf = fieldBuf[:0]
@@ -818,7 +827,13 @@ func (e *Engine) createCsvModule() val.Value {
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
-		it := val.NewIterVal(pa[0])
+		it := iterFor(ctx, pa[0])
+		if it == nil || ctx.HasException() {
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "argument 1 must be an iterator"))
+			}
+			return val.NoneVal()
+		}
 		pr := &pyCsvReader{
 			inst: val.PyInstance{
 				Header: val.ObjectHeader{Kind: val.KindInstance, Type: csvReaderType},

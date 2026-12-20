@@ -26,135 +26,136 @@ typedef struct CvmAstSpec {
     const char *fields;     /* comma-separated field names, or "" */
     const char *opt_fields; /* comma-separated optional non-list fields (class default None) */
     uint8_t     has_pos;    /* 1 -> _attributes = ('lineno', 'col_offset', 'end_lineno', 'end_col_offset') */
+    const char *ftypes;     /* comma-separated field type specs for _field_types */
 } CvmAstSpec;
 
 /* All 125 Python 3.15 _ast node classes (ordered bases-first). */
 static const CvmAstSpec kAstSpecs[] = {
-    { "alias",            NULL,            "name,asname",                                                 "asname",                         1 },
-    { "arg",              NULL,            "arg,annotation,type_comment",                                 "annotation,type_comment",        1 },
-    { "arguments",        NULL,            "posonlyargs,args,vararg,kwonlyargs,kw_defaults,kwarg,defaults","vararg,kwarg",                  0 },
-    { "boolop",           NULL,            "",                                                            "",                               0 },
-    { "cmpop",            NULL,            "",                                                            "",                               0 },
-    { "comprehension",    NULL,            "target,iter,ifs,is_async",                                    "",                               0 },
-    { "excepthandler",    NULL,            "",                                                            "",                               1 },
-    { "expr",             NULL,            "",                                                            "",                               1 },
-    { "expr_context",     NULL,            "",                                                            "",                               0 },
-    { "keyword",          NULL,            "arg,value",                                                   "arg",                            1 },
-    { "match_case",       NULL,            "pattern,guard,body",                                          "guard",                          0 },
-    { "mod",              NULL,            "",                                                            "",                               0 },
-    { "operator",         NULL,            "",                                                            "",                               0 },
-    { "pattern",          NULL,            "",                                                            "",                               1 },
-    { "stmt",             NULL,            "",                                                            "",                               1 },
-    { "type_ignore",      NULL,            "",                                                            "",                               0 },
-    { "type_param",       NULL,            "",                                                            "",                               1 },
-    { "unaryop",          NULL,            "",                                                            "",                               0 },
-    { "withitem",         NULL,            "context_expr,optional_vars",                                  "optional_vars",                  0 },
-    { "Add",              "operator",      "",                                                            "",                               0 },
-    { "And",              "boolop",        "",                                                            "",                               0 },
-    { "AnnAssign",        "stmt",          "target,annotation,value,simple",                              "value",                          1 },
-    { "Assert",           "stmt",          "test,msg",                                                    "msg",                            1 },
-    { "Assign",           "stmt",          "targets,value,type_comment",                                  "type_comment",                   1 },
-    { "AsyncFor",         "stmt",          "target,iter,body,orelse,type_comment",                        "type_comment",                   1 },
-    { "AsyncFunctionDef", "stmt",          "name,args,body,decorator_list,returns,type_comment,type_params","returns,type_comment",         1 },
-    { "AsyncWith",        "stmt",          "items,body,type_comment",                                     "type_comment",                   1 },
-    { "Attribute",        "expr",          "value,attr,ctx",                                              "",                               1 },
-    { "AugAssign",        "stmt",          "target,op,value",                                             "",                               1 },
-    { "Await",            "expr",          "value",                                                       "",                               1 },
-    { "BinOp",            "expr",          "left,op,right",                                               "",                               1 },
-    { "BitAnd",           "operator",      "",                                                            "",                               0 },
-    { "BitOr",            "operator",      "",                                                            "",                               0 },
-    { "BitXor",           "operator",      "",                                                            "",                               0 },
-    { "BoolOp",           "expr",          "op,values",                                                   "",                               1 },
-    { "Break",            "stmt",          "",                                                            "",                               1 },
-    { "Call",             "expr",          "func,args,keywords",                                          "",                               1 },
-    { "ClassDef",         "stmt",          "name,bases,keywords,body,decorator_list,type_params",         "",                               1 },
-    { "Compare",          "expr",          "left,ops,comparators",                                        "",                               1 },
-    { "Constant",         "expr",          "value,kind",                                                  "kind",                           1 },
-    { "Continue",         "stmt",          "",                                                            "",                               1 },
-    { "Del",              "expr_context",  "",                                                            "",                               0 },
-    { "Delete",           "stmt",          "targets",                                                     "",                               1 },
-    { "Dict",             "expr",          "keys,values",                                                 "",                               1 },
-    { "DictComp",         "expr",          "key,value,generators",                                        "value",                          1 },
-    { "Div",              "operator",      "",                                                            "",                               0 },
-    { "Eq",               "cmpop",         "",                                                            "",                               0 },
-    { "ExceptHandler",    "excepthandler", "type,name,body",                                              "type,name",                      1 },
-    { "Expr",             "stmt",          "value",                                                       "",                               1 },
-    { "Expression",       "mod",           "body",                                                        "",                               0 },
-    { "FloorDiv",         "operator",      "",                                                            "",                               0 },
-    { "For",              "stmt",          "target,iter,body,orelse,type_comment",                        "type_comment",                   1 },
-    { "FormattedValue",   "expr",          "value,conversion,format_spec",                                "format_spec",                    1 },
-    { "FunctionDef",      "stmt",          "name,args,body,decorator_list,returns,type_comment,type_params","returns,type_comment",         1 },
-    { "FunctionType",     "mod",           "argtypes,returns",                                            "",                               0 },
-    { "GeneratorExp",     "expr",          "elt,generators",                                              "",                               1 },
-    { "Global",           "stmt",          "names",                                                       "",                               1 },
-    { "Gt",               "cmpop",         "",                                                            "",                               0 },
-    { "GtE",              "cmpop",         "",                                                            "",                               0 },
-    { "If",               "stmt",          "test,body,orelse",                                            "",                               1 },
-    { "IfExp",            "expr",          "test,body,orelse",                                            "",                               1 },
-    { "Import",           "stmt",          "names,is_lazy",                                               "is_lazy",                        1 },
-    { "ImportFrom",       "stmt",          "module,names,level,is_lazy",                                  "module,level,is_lazy",           1 },
-    { "In",               "cmpop",         "",                                                            "",                               0 },
-    { "Interactive",      "mod",           "body",                                                        "",                               0 },
-    { "Interpolation",    "expr",          "value,str,conversion,format_spec",                            "format_spec",                    1 },
-    { "Invert",           "unaryop",       "",                                                            "",                               0 },
-    { "Is",               "cmpop",         "",                                                            "",                               0 },
-    { "IsNot",            "cmpop",         "",                                                            "",                               0 },
-    { "JoinedStr",        "expr",          "values",                                                      "",                               1 },
-    { "LShift",           "operator",      "",                                                            "",                               0 },
-    { "Lambda",           "expr",          "args,body",                                                   "",                               1 },
-    { "List",             "expr",          "elts,ctx",                                                    "",                               1 },
-    { "ListComp",         "expr",          "elt,generators",                                              "",                               1 },
-    { "Load",             "expr_context",  "",                                                            "",                               0 },
-    { "Lt",               "cmpop",         "",                                                            "",                               0 },
-    { "LtE",              "cmpop",         "",                                                            "",                               0 },
-    { "MatMult",          "operator",      "",                                                            "",                               0 },
-    { "Match",            "stmt",          "subject,cases",                                               "",                               1 },
-    { "MatchAs",          "pattern",       "pattern,name",                                                "pattern,name",                   1 },
-    { "MatchClass",       "pattern",       "cls,patterns,kwd_attrs,kwd_patterns",                         "",                               1 },
-    { "MatchMapping",     "pattern",       "keys,patterns,rest",                                          "rest",                           1 },
-    { "MatchOr",          "pattern",       "patterns",                                                    "",                               1 },
-    { "MatchSequence",    "pattern",       "patterns",                                                    "",                               1 },
-    { "MatchSingleton",   "pattern",       "value",                                                       "",                               1 },
-    { "MatchStar",        "pattern",       "name",                                                        "name",                           1 },
-    { "MatchValue",       "pattern",       "value",                                                       "",                               1 },
-    { "Mod",              "operator",      "",                                                            "",                               0 },
-    { "Module",           "mod",           "body,type_ignores",                                           "",                               0 },
-    { "Mult",             "operator",      "",                                                            "",                               0 },
-    { "Name",             "expr",          "id,ctx",                                                      "",                               1 },
-    { "NamedExpr",        "expr",          "target,value",                                                "",                               1 },
-    { "Nonlocal",         "stmt",          "names",                                                       "",                               1 },
-    { "Not",              "unaryop",       "",                                                            "",                               0 },
-    { "NotEq",            "cmpop",         "",                                                            "",                               0 },
-    { "NotIn",            "cmpop",         "",                                                            "",                               0 },
-    { "Or",               "boolop",        "",                                                            "",                               0 },
-    { "ParamSpec",        "type_param",    "name,default_value",                                          "default_value",                  1 },
-    { "Pass",             "stmt",          "",                                                            "",                               1 },
-    { "Pow",              "operator",      "",                                                            "",                               0 },
-    { "RShift",           "operator",      "",                                                            "",                               0 },
-    { "Raise",            "stmt",          "exc,cause",                                                   "exc,cause",                      1 },
-    { "Return",           "stmt",          "value",                                                       "value",                          1 },
-    { "Set",              "expr",          "elts",                                                        "",                               1 },
-    { "SetComp",          "expr",          "elt,generators",                                              "",                               1 },
-    { "Slice",            "expr",          "lower,upper,step",                                            "lower,upper,step",               1 },
-    { "Starred",          "expr",          "value,ctx",                                                   "",                               1 },
-    { "Store",            "expr_context",  "",                                                            "",                               0 },
-    { "Sub",              "operator",      "",                                                            "",                               0 },
-    { "Subscript",        "expr",          "value,slice,ctx",                                             "",                               1 },
-    { "TemplateStr",      "expr",          "values",                                                      "",                               1 },
-    { "Try",              "stmt",          "body,handlers,orelse,finalbody",                              "",                               1 },
-    { "TryStar",          "stmt",          "body,handlers,orelse,finalbody",                              "",                               1 },
-    { "Tuple",            "expr",          "elts,ctx",                                                    "",                               1 },
-    { "TypeAlias",        "stmt",          "name,type_params,value",                                      "",                               1 },
-    { "TypeIgnore",       "type_ignore",   "lineno,tag",                                                  "",                               0 },
-    { "TypeVar",          "type_param",    "name,bound,default_value",                                    "bound,default_value",            1 },
-    { "TypeVarTuple",     "type_param",    "name,default_value",                                          "default_value",                  1 },
-    { "UAdd",             "unaryop",       "",                                                            "",                               0 },
-    { "USub",             "unaryop",       "",                                                            "",                               0 },
-    { "UnaryOp",          "expr",          "op,operand",                                                  "",                               1 },
-    { "While",            "stmt",          "test,body,orelse",                                            "",                               1 },
-    { "With",             "stmt",          "items,body,type_comment",                                     "type_comment",                   1 },
-    { "Yield",            "expr",          "value",                                                       "value",                          1 },
-    { "YieldFrom",        "expr",          "value",                                                       "",                               1 },
+    { "alias",            NULL,            "name,asname",                                                 "asname",                         1 , "name:str,asname:str?" },
+    { "arg",              NULL,            "arg,annotation,type_comment",                                 "annotation,type_comment",        1 , "arg:str,annotation:expr?,type_comment:str?" },
+    { "arguments",        NULL,            "posonlyargs,args,vararg,kwonlyargs,kw_defaults,kwarg,defaults","vararg,kwarg",                  0 , "posonlyargs:arg*,args:arg*,vararg:arg?,kwonlyargs:arg*,kw_defaults:expr*,kwarg:arg?,defaults:expr*" },
+    { "boolop",           NULL,            "",                                                            "",                               0 , "" },
+    { "cmpop",            NULL,            "",                                                            "",                               0 , "" },
+    { "comprehension",    NULL,            "target,iter,ifs,is_async",                                    "",                               0 , "target:expr,iter:expr,ifs:expr*,is_async:int" },
+    { "excepthandler",    NULL,            "",                                                            "",                               1 , "" },
+    { "expr",             NULL,            "",                                                            "",                               1 , "" },
+    { "expr_context",     NULL,            "",                                                            "",                               0 , "" },
+    { "keyword",          NULL,            "arg,value",                                                   "arg",                            1 , "arg:str?,value:expr" },
+    { "match_case",       NULL,            "pattern,guard,body",                                          "guard",                          0 , "pattern:pattern,guard:expr?,body:stmt*" },
+    { "mod",              NULL,            "",                                                            "",                               0 , "" },
+    { "operator",         NULL,            "",                                                            "",                               0 , "" },
+    { "pattern",          NULL,            "",                                                            "",                               1 , "" },
+    { "stmt",             NULL,            "",                                                            "",                               1 , "" },
+    { "type_ignore",      NULL,            "",                                                            "",                               0 , "" },
+    { "type_param",       NULL,            "",                                                            "",                               1 , "" },
+    { "unaryop",          NULL,            "",                                                            "",                               0 , "" },
+    { "withitem",         NULL,            "context_expr,optional_vars",                                  "optional_vars",                  0 , "context_expr:expr,optional_vars:expr?" },
+    { "Add",              "operator",      "",                                                            "",                               0 , "" },
+    { "And",              "boolop",        "",                                                            "",                               0 , "" },
+    { "AnnAssign",        "stmt",          "target,annotation,value,simple",                              "value",                          1 , "target:expr,annotation:expr,value:expr?,simple:int" },
+    { "Assert",           "stmt",          "test,msg",                                                    "msg",                            1 , "test:expr,msg:expr?" },
+    { "Assign",           "stmt",          "targets,value,type_comment",                                  "type_comment",                   1 , "targets:expr*,value:expr,type_comment:str?" },
+    { "AsyncFor",         "stmt",          "target,iter,body,orelse,type_comment",                        "type_comment",                   1 , "target:expr,iter:expr,body:stmt*,orelse:stmt*,type_comment:str?" },
+    { "AsyncFunctionDef", "stmt",          "name,args,body,decorator_list,returns,type_comment,type_params","returns,type_comment",         1 , "name:str,args:arguments,body:stmt*,decorator_list:expr*,returns:expr?,type_comment:str?,type_params:type_param*" },
+    { "AsyncWith",        "stmt",          "items,body,type_comment",                                     "type_comment",                   1 , "items:withitem*,body:stmt*,type_comment:str?" },
+    { "Attribute",        "expr",          "value,attr,ctx",                                              "",                               1 , "value:expr,attr:str,ctx:expr_context" },
+    { "AugAssign",        "stmt",          "target,op,value",                                             "",                               1 , "target:expr,op:operator,value:expr" },
+    { "Await",            "expr",          "value",                                                       "",                               1 , "value:expr" },
+    { "BinOp",            "expr",          "left,op,right",                                               "",                               1 , "left:expr,op:operator,right:expr" },
+    { "BitAnd",           "operator",      "",                                                            "",                               0 , "" },
+    { "BitOr",            "operator",      "",                                                            "",                               0 , "" },
+    { "BitXor",           "operator",      "",                                                            "",                               0 , "" },
+    { "BoolOp",           "expr",          "op,values",                                                   "",                               1 , "op:boolop,values:expr*" },
+    { "Break",            "stmt",          "",                                                            "",                               1 , "" },
+    { "Call",             "expr",          "func,args,keywords",                                          "",                               1 , "func:expr,args:expr*,keywords:keyword*" },
+    { "ClassDef",         "stmt",          "name,bases,keywords,body,decorator_list,type_params",         "",                               1 , "name:str,bases:expr*,keywords:keyword*,body:stmt*,decorator_list:expr*,type_params:type_param*" },
+    { "Compare",          "expr",          "left,ops,comparators",                                        "",                               1 , "left:expr,ops:cmpop*,comparators:expr*" },
+    { "Constant",         "expr",          "value,kind",                                                  "kind",                           1 , "value:object,kind:str?" },
+    { "Continue",         "stmt",          "",                                                            "",                               1 , "" },
+    { "Del",              "expr_context",  "",                                                            "",                               0 , "" },
+    { "Delete",           "stmt",          "targets",                                                     "",                               1 , "targets:expr*" },
+    { "Dict",             "expr",          "keys,values",                                                 "",                               1 , "keys:expr*,values:expr*" },
+    { "DictComp",         "expr",          "key,value,generators",                                        "value",                          1 , "key:expr,value:expr?,generators:comprehension*" },
+    { "Div",              "operator",      "",                                                            "",                               0 , "" },
+    { "Eq",               "cmpop",         "",                                                            "",                               0 , "" },
+    { "ExceptHandler",    "excepthandler", "type,name,body",                                              "type,name",                      1 , "type:expr?,name:str?,body:stmt*" },
+    { "Expr",             "stmt",          "value",                                                       "",                               1 , "value:expr" },
+    { "Expression",       "mod",           "body",                                                        "",                               0 , "body:expr" },
+    { "FloorDiv",         "operator",      "",                                                            "",                               0 , "" },
+    { "For",              "stmt",          "target,iter,body,orelse,type_comment",                        "type_comment",                   1 , "target:expr,iter:expr,body:stmt*,orelse:stmt*,type_comment:str?" },
+    { "FormattedValue",   "expr",          "value,conversion,format_spec",                                "format_spec",                    1 , "value:expr,conversion:int,format_spec:expr?" },
+    { "FunctionDef",      "stmt",          "name,args,body,decorator_list,returns,type_comment,type_params","returns,type_comment",         1 , "name:str,args:arguments,body:stmt*,decorator_list:expr*,returns:expr?,type_comment:str?,type_params:type_param*" },
+    { "FunctionType",     "mod",           "argtypes,returns",                                            "",                               0 , "argtypes:expr*,returns:expr" },
+    { "GeneratorExp",     "expr",          "elt,generators",                                              "",                               1 , "elt:expr,generators:comprehension*" },
+    { "Global",           "stmt",          "names",                                                       "",                               1 , "names:str*" },
+    { "Gt",               "cmpop",         "",                                                            "",                               0 , "" },
+    { "GtE",              "cmpop",         "",                                                            "",                               0 , "" },
+    { "If",               "stmt",          "test,body,orelse",                                            "",                               1 , "test:expr,body:stmt*,orelse:stmt*" },
+    { "IfExp",            "expr",          "test,body,orelse",                                            "",                               1 , "test:expr,body:expr,orelse:expr" },
+    { "Import",           "stmt",          "names,is_lazy",                                               "is_lazy",                        1 , "names:alias*,is_lazy:int?" },
+    { "ImportFrom",       "stmt",          "module,names,level,is_lazy",                                  "module,level,is_lazy",           1 , "module:str?,names:alias*,level:int?,is_lazy:int?" },
+    { "In",               "cmpop",         "",                                                            "",                               0 , "" },
+    { "Interactive",      "mod",           "body",                                                        "",                               0 , "body:stmt*" },
+    { "Interpolation",    "expr",          "value,str,conversion,format_spec",                            "format_spec",                    1 , "value:expr,str:object,conversion:int,format_spec:expr?" },
+    { "Invert",           "unaryop",       "",                                                            "",                               0 , "" },
+    { "Is",               "cmpop",         "",                                                            "",                               0 , "" },
+    { "IsNot",            "cmpop",         "",                                                            "",                               0 , "" },
+    { "JoinedStr",        "expr",          "values",                                                      "",                               1 , "values:expr*" },
+    { "LShift",           "operator",      "",                                                            "",                               0 , "" },
+    { "Lambda",           "expr",          "args,body",                                                   "",                               1 , "args:arguments,body:expr" },
+    { "List",             "expr",          "elts,ctx",                                                    "",                               1 , "elts:expr*,ctx:expr_context" },
+    { "ListComp",         "expr",          "elt,generators",                                              "",                               1 , "elt:expr,generators:comprehension*" },
+    { "Load",             "expr_context",  "",                                                            "",                               0 , "" },
+    { "Lt",               "cmpop",         "",                                                            "",                               0 , "" },
+    { "LtE",              "cmpop",         "",                                                            "",                               0 , "" },
+    { "MatMult",          "operator",      "",                                                            "",                               0 , "" },
+    { "Match",            "stmt",          "subject,cases",                                               "",                               1 , "subject:expr,cases:match_case*" },
+    { "MatchAs",          "pattern",       "pattern,name",                                                "pattern,name",                   1 , "pattern:pattern?,name:str?" },
+    { "MatchClass",       "pattern",       "cls,patterns,kwd_attrs,kwd_patterns",                         "",                               1 , "cls:expr,patterns:pattern*,kwd_attrs:str*,kwd_patterns:pattern*" },
+    { "MatchMapping",     "pattern",       "keys,patterns,rest",                                          "rest",                           1 , "keys:expr*,patterns:pattern*,rest:str?" },
+    { "MatchOr",          "pattern",       "patterns",                                                    "",                               1 , "patterns:pattern*" },
+    { "MatchSequence",    "pattern",       "patterns",                                                    "",                               1 , "patterns:pattern*" },
+    { "MatchSingleton",   "pattern",       "value",                                                       "",                               1 , "value:object" },
+    { "MatchStar",        "pattern",       "name",                                                        "name",                           1 , "name:str?" },
+    { "MatchValue",       "pattern",       "value",                                                       "",                               1 , "value:expr" },
+    { "Mod",              "operator",      "",                                                            "",                               0 , "" },
+    { "Module",           "mod",           "body,type_ignores",                                           "",                               0 , "body:stmt*,type_ignores:type_ignore*" },
+    { "Mult",             "operator",      "",                                                            "",                               0 , "" },
+    { "Name",             "expr",          "id,ctx",                                                      "",                               1 , "id:str,ctx:expr_context" },
+    { "NamedExpr",        "expr",          "target,value",                                                "",                               1 , "target:expr,value:expr" },
+    { "Nonlocal",         "stmt",          "names",                                                       "",                               1 , "names:str*" },
+    { "Not",              "unaryop",       "",                                                            "",                               0 , "" },
+    { "NotEq",            "cmpop",         "",                                                            "",                               0 , "" },
+    { "NotIn",            "cmpop",         "",                                                            "",                               0 , "" },
+    { "Or",               "boolop",        "",                                                            "",                               0 , "" },
+    { "ParamSpec",        "type_param",    "name,default_value",                                          "default_value",                  1 , "name:str,default_value:expr?" },
+    { "Pass",             "stmt",          "",                                                            "",                               1 , "" },
+    { "Pow",              "operator",      "",                                                            "",                               0 , "" },
+    { "RShift",           "operator",      "",                                                            "",                               0 , "" },
+    { "Raise",            "stmt",          "exc,cause",                                                   "exc,cause",                      1 , "exc:expr?,cause:expr?" },
+    { "Return",           "stmt",          "value",                                                       "value",                          1 , "value:expr?" },
+    { "Set",              "expr",          "elts",                                                        "",                               1 , "elts:expr*" },
+    { "SetComp",          "expr",          "elt,generators",                                              "",                               1 , "elt:expr,generators:comprehension*" },
+    { "Slice",            "expr",          "lower,upper,step",                                            "lower,upper,step",               1 , "lower:expr?,upper:expr?,step:expr?" },
+    { "Starred",          "expr",          "value,ctx",                                                   "",                               1 , "value:expr,ctx:expr_context" },
+    { "Store",            "expr_context",  "",                                                            "",                               0 , "" },
+    { "Sub",              "operator",      "",                                                            "",                               0 , "" },
+    { "Subscript",        "expr",          "value,slice,ctx",                                             "",                               1 , "value:expr,slice:expr,ctx:expr_context" },
+    { "TemplateStr",      "expr",          "values",                                                      "",                               1 , "values:expr*" },
+    { "Try",              "stmt",          "body,handlers,orelse,finalbody",                              "",                               1 , "body:stmt*,handlers:excepthandler*,orelse:stmt*,finalbody:stmt*" },
+    { "TryStar",          "stmt",          "body,handlers,orelse,finalbody",                              "",                               1 , "body:stmt*,handlers:excepthandler*,orelse:stmt*,finalbody:stmt*" },
+    { "Tuple",            "expr",          "elts,ctx",                                                    "",                               1 , "elts:expr*,ctx:expr_context" },
+    { "TypeAlias",        "stmt",          "name,type_params,value",                                      "",                               1 , "name:expr,type_params:type_param*,value:expr" },
+    { "TypeIgnore",       "type_ignore",   "lineno,tag",                                                  "",                               0 , "lineno:int,tag:str" },
+    { "TypeVar",          "type_param",    "name,bound,default_value",                                    "bound,default_value",            1 , "name:str,bound:expr?,default_value:expr?" },
+    { "TypeVarTuple",     "type_param",    "name,default_value",                                          "default_value",                  1 , "name:str,default_value:expr?" },
+    { "UAdd",             "unaryop",       "",                                                            "",                               0 , "" },
+    { "USub",             "unaryop",       "",                                                            "",                               0 , "" },
+    { "UnaryOp",          "expr",          "op,operand",                                                  "",                               1 , "op:unaryop,operand:expr" },
+    { "While",            "stmt",          "test,body,orelse",                                            "",                               1 , "test:expr,body:stmt*,orelse:stmt*" },
+    { "With",             "stmt",          "items,body,type_comment",                                     "type_comment",                   1 , "items:withitem*,body:stmt*,type_comment:str?" },
+    { "Yield",            "expr",          "value",                                                       "value",                          1 , "value:expr?" },
+    { "YieldFrom",        "expr",          "value",                                                       "",                               1 , "value:expr" },
 };
 
 static CvmValue ast_csv_to_tuple(CvmVM *vm, const char *csv) {
@@ -286,6 +287,73 @@ static CvmType *ast_make_subclass(CvmVM *vm, const char *name, CvmType *base,
     return tp;
 }
 
+static CvmValue ast_lookup_type_name(CvmVM *vm, CvmDict *moddict, const char *s, uint32_t len) {
+    CvmValue out = CVM_UNBOUND;
+    if (len == 3 && memcmp(s, "str", 3) == 0) {
+        out = cvm_from_obj(vm->type_str);
+    } else if (len == 3 && memcmp(s, "int", 3) == 0) {
+        out = cvm_from_obj(vm->type_int);
+    } else if (len == 6 && memcmp(s, "object", 6) == 0) {
+        out = cvm_from_obj(vm->type_object);
+    } else {
+        CvmValue key = cvm_string_new_ascii(vm, s, len);
+        CvmValue tv = CVM_UNBOUND;
+        if (cvm_dict_get_str(moddict, key, &tv)) out = tv;
+        cvm_decref(vm, key);
+    }
+    if (out == CVM_UNBOUND || !cvm_is_obj(out)) out = cvm_from_obj(vm->type_object);
+    cvm_incref(out);
+    return out;
+}
+
+static void ast_attach_field_types(CvmVM *vm, CvmDict *moddict, const char *spec, CvmType *tp) {
+    CvmDict *ft = cvm_dict_new(vm, 8);
+    if (spec != NULL && spec[0] != '\0') {
+        const char *p = spec;
+        while (*p != '\0') {
+            const char *ent_end = p;
+            while (*ent_end != '\0' && *ent_end != ',') ent_end++;
+            const char *colon = p;
+            while (colon < ent_end && *colon != ':') colon++;
+            if (colon < ent_end) {
+                uint32_t name_len = (uint32_t)(colon - p);
+                const char *ts = colon + 1;
+                const char *te = ent_end;
+                bool is_list = false, is_opt = false;
+                while (te > ts && (te[-1] == '*' || te[-1] == '?')) {
+                    if (te[-1] == '*') is_list = true;
+                    if (te[-1] == '?') is_opt = true;
+                    te--;
+                }
+                CvmValue fname = cvm_string_new_ascii(vm, p, name_len);
+                CvmValue base = ast_lookup_type_name(vm, moddict, ts, (uint32_t)(te - ts));
+                CvmValue ftype = base;
+                cvm_incref(base);
+                if (is_list) {
+                    CvmValue list_tp = cvm_from_obj(vm->type_list);
+                    CvmValue alias = cvm_make_generic_alias(vm, list_tp, base);
+                    cvm_decref(vm, ftype);
+                    ftype = alias;
+                }
+                if (is_opt && !is_list) {
+                    CvmValue uni = cvm_make_union2(vm, ftype, CVM_NONE);
+                    cvm_decref(vm, ftype);
+                    ftype = uni;
+                }
+                cvm_dict_set(vm, ft, fname, ftype);
+                cvm_decref(vm, fname);
+                cvm_decref(vm, base);
+                cvm_decref(vm, ftype);
+            }
+            p = (*ent_end == ',') ? ent_end + 1 : ent_end;
+        }
+    }
+    CvmValue kft = cvm_string_new_ascii(vm, "_field_types", 12);
+    cvm_dict_set(vm, tp->dict, kft, cvm_from_obj(ft));
+    cvm_decref(vm, kft);
+    cvm_decref(vm, cvm_from_obj(ft));
+}
+
 static void cvm_ast_ensure_init(CvmVM *vm) {
     if (vm->ast_module != CVM_UNBOUND && vm->ast_module != 0) {
         return;
@@ -353,6 +421,16 @@ static void cvm_ast_ensure_init(CvmVM *vm) {
         CvmType *tp = ast_make_subclass(vm, sp->name, base_tp, sp->fields, sp->opt_fields,
                                         sp->has_pos, pos_attrs_tuple, empty_tuple, mod_name_ast);
         ast_dict_set_cstr(vm, mod->dict, sp->name, cvm_from_obj(tp));
+    }
+    for (size_t i = 0; i < nspecs; i++) {
+        const CvmAstSpec *sp = &kAstSpecs[i];
+        CvmValue k = cvm_string_new_ascii(vm, sp->name, (uint32_t)strlen(sp->name));
+        CvmValue tv = CVM_UNBOUND;
+        bool found = cvm_dict_get_str(mod->dict, k, &tv);
+        cvm_decref(vm, k);
+        if (found && cvm_is_obj(tv) && cvm_as_obj(tv)->kind == CVM_OBJ_TYPE) {
+            ast_attach_field_types(vm, mod->dict, sp->ftypes, (CvmType *)cvm_as_obj(tv));
+        }
     }
 
     /* Compile flags */

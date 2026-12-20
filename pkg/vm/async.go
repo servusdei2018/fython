@@ -98,20 +98,31 @@ func (q *LockFreeTaskQueue) Pop() *val.PyTask {
 
 // EventLoop manages coroutine scheduling and bridges tasks to Go's runtime network poller.
 type EventLoop struct {
-	engine         *Engine
-	vm             *VM
-	ownsVM         bool
-	queue          *LockFreeTaskQueue
-	mode           AsyncMode
-	stopChan       chan struct{}
-	running        atomic.Bool
-	activeTask     atomic.Pointer[val.PyTask]
-	callSoonMu     sync.Mutex
-	callSoonExecMu sync.Mutex
-	callSoon       []func()
-	tasksMu        sync.Mutex
-	tasks          map[*val.PyTask]struct{}
-	taskSeq        atomic.Uint64
+	engine              *Engine
+	vm                  *VM
+	ownsVM              bool
+	loopVal             val.Value
+	queue               *LockFreeTaskQueue
+	mode                AsyncMode
+	stopChan            chan struct{}
+	running             atomic.Bool
+	activeTask          atomic.Pointer[val.PyTask]
+	callSoonMu          sync.Mutex
+	callSoonExecMu      sync.Mutex
+	callSoon            []func()
+	tasksMu             sync.Mutex
+	tasks               map[*val.PyTask]struct{}
+	taskSeq             atomic.Uint64
+	closed              atomic.Bool
+	handlerMu           sync.Mutex
+	exceptionHandler    val.Value
+	hasExceptionHandler bool
+	taskFactory         val.Value
+	hasTaskFactory      bool
+	debug               bool
+	ioMu                sync.Mutex
+	readers             map[int]*asyncIOWatcher
+	writers             map[int]*asyncIOWatcher
 }
 
 // Time returns the event loop's monotonic clock in seconds (sharing time.monotonic()).
@@ -198,6 +209,10 @@ func (l *EventLoop) drainCallSoon() {
 
 var (
 	currentEventLoop atomic.Pointer[EventLoop]
+	// AsyncAwaitableCancelHook lets a native awaitable type accept a pending
+	// task cancellation by throwing at its suspended await point rather than
+	// abruptly cancelling the outer task (used by CVM coroutine awaitables).
+	AsyncAwaitableCancelHook func(aw val.Value, exc val.Value) bool
 )
 
 // GetCurrentEventLoop returns the thread/process active event loop.
@@ -382,6 +397,10 @@ func (l *EventLoop) RunUntilCompleteIn(target val.Value, parent *val.PyContext) 
 		}
 		return res, nil
 	default:
+		if target.HeaderPtr() != nil && target.Type() != nil && target.Type().Slots.TpIterNext != nil {
+			rootTask = l.CreateTaskFromAwaitableIn(target, parent)
+			break
+		}
 		return val.NoneVal(), fmt.Errorf("TypeError: a coroutine was expected, got %s", target.Type().Name)
 	}
 
@@ -435,6 +454,87 @@ func (l *EventLoop) runSingleThread(rootTask *val.PyTask) (val.Value, error) {
 		return val.NoneVal(), &asyncPyError{exc: exc}
 	}
 	return res, nil
+}
+
+// pumpUntil advances the event loop until target completes, leaving other
+// pending tasks queued for subsequent pump calls (used by blocking portals).
+func (l *EventLoop) pumpUntil(target *val.PyFuture) {
+	if target == nil || target.IsDone() {
+		return
+	}
+	for !target.IsDone() {
+		ranAny := false
+		for !target.IsDone() {
+			task := l.queue.Pop()
+			if task == nil {
+				break
+			}
+			ranAny = true
+			l.stepTask(l.vm, task)
+		}
+		if target.IsDone() {
+			break
+		}
+		l.drainCallSoon()
+		if target.IsDone() {
+			break
+		}
+		if !ranAny {
+			if task := l.queue.Pop(); task != nil {
+				l.stepTask(l.vm, task)
+				continue
+			}
+			select {
+			case <-l.queue.wake:
+			case <-target.DoneChan():
+			case <-l.stopChan:
+			}
+		}
+	}
+}
+
+// pumpFor advances the event loop for at most d, processing queued tasks and
+// callbacks and sleeping for timer/wakeups while idle. It returns promptly
+// once a group of ready work has been processed so cooperative waiters can
+// re-check external predicates between pump calls.
+func (l *EventLoop) pumpFor(d time.Duration) {
+	if l == nil || d <= 0 {
+		return
+	}
+	deadline := time.Now().Add(d)
+	for {
+		ran := false
+		for {
+			task := l.queue.Pop()
+			if task == nil {
+				break
+			}
+			ran = true
+			l.stepTask(l.vm, task)
+		}
+		l.drainCallSoon()
+		if task := l.queue.Pop(); task != nil {
+			l.stepTask(l.vm, task)
+			continue
+		}
+		if ran {
+			return
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-l.queue.wake:
+			timer.Stop()
+		case <-timer.C:
+			return
+		case <-l.stopChan:
+			timer.Stop()
+			return
+		}
+	}
 }
 
 func (l *EventLoop) runMultiCore(rootTask *val.PyTask) (val.Value, error) {
@@ -540,6 +640,10 @@ func (l *EventLoop) stepTask(vm *VM, task *val.PyTask) {
 		aw := task.Awaitable
 		if aw.IsNone() || aw.HeaderPtr() == nil {
 			return
+		}
+		if !pendingCancel.IsNone() && pendingCancel.HeaderPtr() != nil &&
+			AsyncAwaitableCancelHook != nil && AsyncAwaitableCancelHook(aw, pendingCancel) {
+			pendingCancel = val.Value{}
 		}
 		if !pendingCancel.IsNone() && pendingCancel.HeaderPtr() != nil {
 			if isSyncAwaitableNeedingCancelStep(aw) {

@@ -265,6 +265,26 @@ static bool sre_subject_view(CvmValue v, char tmp[8], const char **out, uint32_t
         *out_is_bytes = 1;
         return true;
     }
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_BYTEARRAY) {
+        const CvmByteArray *b = (const CvmByteArray *)cvm_as_obj(v);
+        *out = (const char *)b->data;
+        *out_len = b->len;
+        *out_is_bytes = 1;
+        return true;
+    }
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_MEMORYVIEW) {
+        const CvmMemoryView *mv = (const CvmMemoryView *)cvm_as_obj(v);
+        if (mv->released) return false;
+        int64_t itemsize = (int64_t)(mv->hdr.aux & 0xFFU);
+        if (itemsize == 0) itemsize = 1;
+        if (mv->stride != 1 && mv->stride != itemsize) return false;
+        int64_t total = mv->len * (mv->stride == 1 ? 1 : itemsize);
+        if (total < 0 || total > 0x7FFFFFFFLL) return false;
+        *out = (const char *)mv->ptr;
+        *out_len = (uint32_t)total;
+        *out_is_bytes = 1;
+        return true;
+    }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
         const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
         if (inst->base_val != CVM_UNBOUND) {
@@ -2412,6 +2432,49 @@ static CvmValue sre_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
 
 /* ---------------- _sre.compile / template / case helpers ---------------- */
 
+static CvmValue sre_p_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) return cvm_string_new(vm, "re.compile('')", 14);
+    CvmSrePattern *p = (CvmSrePattern *)cvm_as_obj(args[0]);
+    CvmValue pr = cvm_val_to_repr(vm, p->pattern_str == CVM_UNBOUND ? CVM_NONE : p->pattern_str);
+    char tmp[8];
+    const char *ps = NULL;
+    uint32_t pl = 0;
+    if (!cvm_str_view(pr, tmp, &ps, &pl)) {
+        cvm_decref(vm, pr);
+        ps = "''"; pl = 2;
+    }
+    static const struct { uint32_t bit; const char *name; } flag_names[] = {
+        {1U, "TEMPLATE"}, {2U, "IGNORECASE"}, {4U, "LOCALE"}, {8U, "MULTILINE"},
+        {16U, "DOTALL"}, {64U, "VERBOSE"}, {128U, "DEBUG"}, {256U, "ASCII"},
+    };
+    char fbuf[160];
+    uint32_t fpos = 0;
+    uint32_t flags = p->flags & ~32U;
+    for (size_t i = 0; i < sizeof(flag_names) / sizeof(flag_names[0]); i++) {
+        if (flags & flag_names[i].bit) {
+            int n = snprintf(fbuf + fpos, sizeof(fbuf) - fpos, "%sre.%s",
+                             fpos == 0 ? "" : "|", flag_names[i].name);
+            if (n > 0 && (size_t)n < sizeof(fbuf) - fpos) fpos += (uint32_t)n;
+        }
+    }
+    size_t total = 11U + pl + (fpos ? 2U + fpos : 0U) + 2U;
+    char *buf = (char *)malloc(total);
+    if (!buf) abort();
+    uint32_t out = 0;
+    memcpy(buf, "re.compile(", 11); out += 11;
+    memcpy(buf + out, ps, pl); out += pl;
+    if (fpos) {
+        buf[out++] = ','; buf[out++] = ' ';
+        memcpy(buf + out, fbuf, fpos); out += fpos;
+    }
+    buf[out++] = ')';
+    CvmValue res = cvm_string_new(vm, buf, out);
+    free(buf);
+    cvm_decref(vm, pr);
+    return res;
+}
+
 static void sre_ensure_types(CvmVM *vm) {
     if (vm->type_sre_pattern == NULL) {
         vm->type_sre_pattern = sre_make_type(vm, "Pattern");
@@ -2427,6 +2490,7 @@ static void sre_ensure_types(CvmVM *vm) {
         sre_reg_method(vm, vm->type_sre_pattern, "scanner", sre_m_scanner);
         sre_reg_method(vm, vm->type_sre_pattern, "__reduce__", sre_m_reduce);
         sre_reg_method(vm, vm->type_sre_pattern, "__getstate__", sre_m_reduce);
+        sre_reg_method(vm, vm->type_sre_pattern, "__repr__", sre_p_repr);
     }
     if (vm->type_sre_match == NULL) {
         vm->type_sre_match = sre_make_type(vm, "Match");
@@ -2486,7 +2550,11 @@ static CvmValue sre_fn_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     if (pat->groupindex != CVM_UNBOUND) cvm_incref(args[4]);
     pat->indexgroup = (args[5] == CVM_UNBOUND) ? CVM_NONE : args[5];
     if (pat->indexgroup != CVM_UNBOUND) cvm_incref(args[5]);
-    pat->is_bytes = (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_BYTES) ? 1 : 0;
+    pat->is_bytes = 0;
+    if (cvm_is_obj(args[0])) {
+        uint8_t pk = cvm_as_obj(args[0])->kind;
+        pat->is_bytes = (pk == CVM_OBJ_BYTES || pk == CVM_OBJ_BYTEARRAY || pk == CVM_OBJ_MEMORYVIEW) ? 1 : 0;
+    }
     /* Parse INFO block. */
     pat->info_mask = 0;
     if (ncode >= 5 && code[0] == SRE_INFO) {
@@ -2548,7 +2616,11 @@ static CvmValue sre_fn_template(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     t->indexgroup = args[1];
     cvm_incref(args[1]);
     t->groupindex = CVM_NONE;
-    t->is_bytes = (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_BYTES) ? 1 : 0;
+    t->is_bytes = 0;
+    if (cvm_is_obj(args[0])) {
+        uint8_t pk = cvm_as_obj(args[0])->kind;
+        t->is_bytes = (pk == CVM_OBJ_BYTES || pk == CVM_OBJ_BYTEARRAY || pk == CVM_OBJ_MEMORYVIEW) ? 1 : 0;
+    }
     return cvm_from_obj((void *)t);
 }
 

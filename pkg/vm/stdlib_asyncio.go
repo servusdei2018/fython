@@ -587,6 +587,9 @@ func runnerDoClose(ctx *val.ExecContext, r *pyRunner) {
 			}
 		}
 	}
+	if loop != nil {
+		loop.closed.Store(true)
+	}
 	r.mu.Lock()
 	r.state = 2
 	r.loop = nil
@@ -908,6 +911,11 @@ func (e *Engine) createAsyncioModule() val.Value {
 				return futVal
 			}
 			fut.SetResult(result)
+			return futVal
+		}
+		if secs > 1e15 {
+			/* Effectively infinite sleep (e.g. anyio.sleep_forever):
+			 * leave the future pending until task cancellation. */
 			return futVal
 		}
 
@@ -1443,14 +1451,37 @@ func (e *Engine) createAsyncioModule() val.Value {
 	mod.Dict.Set(val.InternString("get_event_loop"), val.NewBuiltinFuncVal("get_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		loop := GetCurrentEventLoopCtx(ctx)
 		if loop == nil {
-			loop = NewEventLoop(e, e.asyncMode)
+			var curVM *VM
+			if ctx != nil && ctx.VM != nil {
+				curVM, _ = ctx.VM.(*VM)
+			}
+			var prevLoop *EventLoop
+			if curVM != nil {
+				prevLoop = curVM.EventLoop()
+			}
+			loop = NewEventLoopWithVM(e, e.asyncMode, curVM)
+			if curVM != nil && prevLoop != nil {
+				curVM.SetEventLoop(prevLoop)
+			}
 			SetCurrentEventLoop(loop)
 		}
 		return newPyEventLoopVal(loop)
 	}))
 
 	mod.Dict.Set(val.InternString("new_event_loop"), val.NewBuiltinFuncVal("new_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return newPyEventLoopVal(NewEventLoop(e, e.asyncMode))
+		var curVM *VM
+		if ctx != nil && ctx.VM != nil {
+			curVM, _ = ctx.VM.(*VM)
+		}
+		var prevLoop *EventLoop
+		if curVM != nil {
+			prevLoop = curVM.EventLoop()
+		}
+		loop := NewEventLoopWithVM(e, e.asyncMode, curVM)
+		if curVM != nil && prevLoop != nil {
+			curVM.SetEventLoop(prevLoop)
+		}
+		return newPyEventLoopVal(loop)
 	}))
 
 	mod.Dict.Set(val.InternString("set_event_loop"), val.NewBuiltinFuncVal("set_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1468,6 +1499,8 @@ func (e *Engine) createAsyncioModule() val.Value {
 	// Abstract & base loop/protocol/transport classes
 	mod.Dict.Set(val.InternString("AbstractEventLoop"), val.TypeVal(EventLoopType))
 	mod.Dict.Set(val.InternString("BaseEventLoop"), val.TypeVal(EventLoopType))
+	mod.Dict.Set(val.InternString("SelectorEventLoop"), val.TypeVal(EventLoopType))
+	mod.Dict.Set(val.InternString("EventLoop"), val.TypeVal(EventLoopType))
 	for _, clsName := range []string{
 		"BaseProtocol", "Protocol", "BufferedProtocol", "DatagramProtocol", "SubprocessProtocol",
 		"BaseTransport", "ReadTransport", "WriteTransport", "Transport", "DatagramTransport", "SubprocessTransport",
@@ -1535,22 +1568,191 @@ func (e *Engine) createAsyncioModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "wait() missing 1 required positional argument: 'fs'"))
 			return val.NoneVal()
 		}
-		items := val.ExtractIterableItems(ctx, args[0])
-		if ctx.HasException() {
-			return val.NoneVal()
-		}
-		done := val.NewSetVal()
-		pending := val.NewSetVal()
-		for _, item := range items {
-			if item.IsFuture() || item.IsTask() {
-				done.AsSet().Add(item)
-			} else {
-				pending.AsSet().Add(item)
+		timeoutVal := val.NoneVal()
+		hasTimeout := false
+		returnWhen := "ALL_COMPLETED"
+		for i, kw := range kwnames {
+			v := args[len(args)-len(kwnames)+i]
+			switch kw.AsString() {
+			case "timeout":
+				timeoutVal = v
+				hasTimeout = true
+			case "return_when":
+				if v.IsAnyString() {
+					returnWhen = v.AsString()
+				}
 			}
 		}
-		futVal := val.NewFutureVal()
-		futVal.AsFuture().SetResult(val.NewTupleVal(done, pending))
-		return futVal
+		rawItems := val.ExtractIterableItems(ctx, args[0])
+		if ctx != nil && ctx.HasException() {
+			return val.NoneVal()
+		}
+		if len(rawItems) == 0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "Set of Tasks/Futures is empty."))
+			return val.NoneVal()
+		}
+		loop := GetCurrentEventLoopCtx(ctx)
+		if loop == nil {
+			loop = NewEventLoop(e, e.asyncMode)
+			SetCurrentEventLoop(loop)
+		}
+		var parent *val.PyContext
+		if ctx != nil && ctx.VM != nil {
+			parent = ctx.VM.(*VM).ActiveContext()
+		}
+		type waitItem struct {
+			val  val.Value
+			fut  *val.PyFuture
+			done bool
+		}
+		items := make([]*waitItem, 0, len(rawItems))
+		for _, it := range rawItems {
+			var childFut *val.PyFuture
+			orig := it
+			switch {
+			case it.IsTask():
+				childFut = &it.AsTask().Future
+			case it.IsFuture():
+				childFut = it.AsFuture()
+			case it.IsCoroutine():
+				t := loop.CreateTaskIn(it, parent)
+				childFut = &t.Future
+				orig = val.ObjectVal(&t.Header)
+			case it.HeaderPtr() != nil && it.Type() != nil && it.Type().Slots.TpIterNext != nil:
+				t := loop.CreateTaskFromAwaitableIn(it, parent)
+				childFut = &t.Future
+				orig = val.ObjectVal(&t.Header)
+			default:
+				continue
+			}
+			items = append(items, &waitItem{val: orig, fut: childFut, done: childFut.IsDone()})
+		}
+		if len(items) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "Passing coroutines is forbidden, use tasks explicitly."))
+			return val.NoneVal()
+		}
+		outerVal := val.NewFutureVal()
+		outer := outerVal.AsFuture()
+		var mu sync.Mutex
+		finished := false
+		remaining := 0
+		for _, wi := range items {
+			if !wi.done {
+				remaining++
+			}
+		}
+		buildSets := func() (val.Value, val.Value) {
+			done := val.NewSetVal()
+			pending := val.NewSetVal()
+			for _, wi := range items {
+				if wi.done {
+					done.AsSet().Add(wi.val)
+				} else {
+					pending.AsSet().Add(wi.val)
+				}
+			}
+			return done, pending
+		}
+		resolve := func() {
+			mu.Lock()
+			if finished {
+				mu.Unlock()
+				return
+			}
+			finished = true
+			done, pending := buildSets()
+			mu.Unlock()
+			outer.SetResult(val.NewTupleVal(done, pending))
+		}
+		checkComplete := func() {
+			mu.Lock()
+			if finished {
+				mu.Unlock()
+				return
+			}
+			need := false
+			switch returnWhen {
+			case "FIRST_COMPLETED":
+				for _, wi := range items {
+					if wi.done {
+						need = true
+						break
+					}
+				}
+			case "FIRST_EXCEPTION":
+				for _, wi := range items {
+					if wi.done {
+						_, exc := wi.fut.Result()
+						if !exc.IsNone() && exc.HeaderPtr() != nil && !wi.fut.IsCancelled() {
+							need = true
+							break
+						}
+					}
+				}
+				if !need && remaining == 0 {
+					need = true
+				}
+			default:
+				need = remaining == 0
+			}
+			if need {
+				finished = true
+				done, pending := buildSets()
+				mu.Unlock()
+				outer.SetResult(val.NewTupleVal(done, pending))
+				return
+			}
+			mu.Unlock()
+		}
+		if hasTimeout && !timeoutVal.IsNone() {
+			var secs float64
+			switch {
+			case timeoutVal.IsFloat64():
+				secs = timeoutVal.AsFloat64()
+			case timeoutVal.IsInt64():
+				secs = float64(timeoutVal.AsInt64())
+			}
+			if secs <= 0 {
+				resolve()
+				return outerVal
+			}
+			timer := time.AfterFunc(time.Duration(secs*float64(time.Second)), func() {
+				resolve()
+			})
+			outer.AddDoneCallback(func(v val.Value) { timer.Stop() })
+		}
+		for _, wi := range items {
+			w := wi
+			w.fut.AddDoneCallback(func(v val.Value) {
+				mu.Lock()
+				changed := false
+				if !w.done {
+					w.done = true
+					if remaining > 0 {
+						remaining--
+					}
+					changed = true
+				}
+				mu.Unlock()
+				if changed {
+					checkComplete()
+				}
+			})
+		}
+		for _, wi := range items {
+			if !wi.done && wi.fut.IsDone() {
+				mu.Lock()
+				if !wi.done {
+					wi.done = true
+					if remaining > 0 {
+						remaining--
+					}
+				}
+				mu.Unlock()
+			}
+		}
+		checkComplete()
+		return outerVal
 	}))
 
 	mod.Dict.Set(val.InternString("wrap_future"), val.NewBuiltinFuncVal("wrap_future", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

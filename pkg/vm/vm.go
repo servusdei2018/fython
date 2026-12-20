@@ -3339,6 +3339,18 @@ func (vm *VM) unwind(st *loopState, ip int) (int, int, loopCtl) {
 					}
 				}
 				sp := st.base + co.NumLocals + matched.TargetStackDepth
+				if matched.EndIP == matched.StartIP+1 && matched.StartIP >= 0 && matched.StartIP < len(co.Code) &&
+					matched.TargetIP >= 0 && matched.TargetIP < len(co.Code) &&
+					Opcode(co.Code[matched.StartIP]>>24) == OP_AWAIT &&
+					Opcode(co.Code[matched.TargetIP]>>24) == OP_DUP_TOP &&
+					st.sp > st.base+co.NumLocals && st.sp <= len(st.stack) {
+					// Async-for/comprehension synthetic handler: OP_AWAIT leaves
+					// the awaitable in the result slot on error, and the handler
+					// resumes the enclosing expression, so keep every live slot
+					// below it instead of truncating to the compiler's recorded
+					// depth (which omits outer call temporaries).
+					sp = st.sp - 1
+				}
 				if matched.PushLasti {
 					st.stack[sp] = val.Int64Val(int64(faultIP))
 					sp++
@@ -5065,6 +5077,7 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 		case ctlNext:
 			continue
 		case ctlRaise:
+			st.sp = sp
 			ip, sp, ctl = vm.unwind(st, ip)
 			if ctl == ctlExit {
 				return st.result

@@ -95,6 +95,18 @@ var supportedHashAlgorithms = map[string]hashAlgorithmInfo{
 		digestSize:  64,
 		blockSize:   72,
 	},
+	"shake_128": {
+		name:        "shake_128",
+		constructor: nil,
+		digestSize:  0,
+		blockSize:   168,
+	},
+	"shake_256": {
+		name:        "shake_256",
+		constructor: nil,
+		digestSize:  0,
+		blockSize:   136,
+	},
 }
 
 func normalizeHashName(name string) string {
@@ -134,7 +146,16 @@ type pyHash struct {
 	inst   val.PyInstance
 	info   hashAlgorithmInfo
 	h      hash.Hash
+	shake  *sha3.SHAKE
 	chunks [][]byte
+}
+
+func (ph *pyHash) write(p []byte) {
+	if ph.shake != nil {
+		ph.shake.Write(p)
+		return
+	}
+	ph.h.Write(p)
 }
 
 func newHashVal(info hashAlgorithmInfo, initialData []byte) val.Value {
@@ -145,12 +166,19 @@ func newHashVal(info hashAlgorithmInfo, initialData []byte) val.Value {
 			Shape:  hashType.RootShape,
 		},
 		info: info,
-		h:    info.constructor(),
+	}
+	switch info.name {
+	case "shake_128":
+		ph.shake = sha3.NewSHAKE128()
+	case "shake_256":
+		ph.shake = sha3.NewSHAKE256()
+	default:
+		ph.h = info.constructor()
 	}
 	if len(initialData) > 0 {
 		dataCopy := make([]byte, len(initialData))
 		copy(dataCopy, initialData)
-		ph.h.Write(dataCopy)
+		ph.write(dataCopy)
 		ph.chunks = [][]byte{dataCopy}
 	}
 	return val.ObjectVal(&ph.inst.Header)
@@ -220,7 +248,7 @@ func initHashlibTypes() {
 			}
 			dataCopy := make([]byte, len(data))
 			copy(dataCopy, data)
-			ph.h.Write(dataCopy)
+			ph.write(dataCopy)
 			ph.chunks = append(ph.chunks, dataCopy)
 			return val.NoneVal()
 		}))
@@ -231,6 +259,21 @@ func initHashlibTypes() {
 				return val.NoneVal()
 			}
 			ph := (*pyHash)(val.AsPointer(args[0]))
+			if ph.shake != nil {
+				if len(args) < 2 || !args[1].IsInt64() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "digest() missing required argument 'length' (pos 1)"))
+					return val.NoneVal()
+				}
+				n := int(args[1].AsInt64())
+				if n < 0 {
+					ctx.Raise(val.NewException(val.ValueErrorType, "length must be non-negative"))
+					return val.NoneVal()
+				}
+				sh := *ph.shake
+				res := make([]byte, n)
+				sh.Read(res)
+				return val.NewBytesVal(res)
+			}
 			res := ph.h.Sum(nil)
 			return val.NewBytesVal(res)
 		}))
@@ -241,6 +284,21 @@ func initHashlibTypes() {
 				return val.NoneVal()
 			}
 			ph := (*pyHash)(val.AsPointer(args[0]))
+			if ph.shake != nil {
+				if len(args) < 2 || !args[1].IsInt64() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "hexdigest() missing required argument 'length' (pos 1)"))
+					return val.NoneVal()
+				}
+				n := int(args[1].AsInt64())
+				if n < 0 {
+					ctx.Raise(val.NewException(val.ValueErrorType, "length must be non-negative"))
+					return val.NoneVal()
+				}
+				sh := *ph.shake
+				res := make([]byte, n)
+				sh.Read(res)
+				return val.NewStringVal(hex.EncodeToString(res))
+			}
 			res := ph.h.Sum(nil)
 			return val.NewStringVal(hex.EncodeToString(res))
 		}))
@@ -256,7 +314,7 @@ func initHashlibTypes() {
 			for _, chunk := range ph.chunks {
 				chunkCopy := make([]byte, len(chunk))
 				copy(chunkCopy, chunk)
-				clonePh.h.Write(chunkCopy)
+				clonePh.write(chunkCopy)
 				clonePh.chunks = append(clonePh.chunks, chunkCopy)
 			}
 			return clone
@@ -604,6 +662,94 @@ func (e *Engine) createHashlibModule() val.Value {
 		}
 
 		return val.NewBytesVal(dk[:dklen])
+	})
+
+	// scrypt(password, *, salt, n, r, p, maxmem=0, dklen=64)
+	set("scrypt", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "scrypt() missing required argument 'password'"))
+			return val.NoneVal()
+		}
+		if pa[0].IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "password must be bytes-like object"))
+			return val.NoneVal()
+		}
+		password, ok := getBytesFromValue(pa[0])
+		if !ok {
+			ctx.Raise(val.NewException(val.TypeErrorType, "password must be bytes-like object"))
+			return val.NoneVal()
+		}
+		saltVal, hasSalt := kwArg(args, kwnames, "salt")
+		if !hasSalt {
+			if len(pa) > 1 {
+				saltVal = pa[1]
+			} else {
+				ctx.Raise(val.NewException(val.TypeErrorType, "scrypt() missing required argument 'salt'"))
+				return val.NoneVal()
+			}
+		}
+		if saltVal.IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "salt must be bytes-like object"))
+			return val.NoneVal()
+		}
+		salt, ok := getBytesFromValue(saltVal)
+		if !ok {
+			ctx.Raise(val.NewException(val.TypeErrorType, "salt must be bytes-like object"))
+			return val.NoneVal()
+		}
+		getInt := func(name string, pos int, def int) (int, bool) {
+			if v, has := kwArg(args, kwnames, name); has {
+				if !v.IsInt64() && !v.IsBool() {
+					ctx.Raise(val.NewException(val.TypeErrorType, name+" must be an integer"))
+					return 0, false
+				}
+				return int(v.AsInt64()), true
+			}
+			if len(pa) > pos {
+				v := pa[pos]
+				if !v.IsInt64() && !v.IsBool() {
+					ctx.Raise(val.NewException(val.TypeErrorType, name+" must be an integer"))
+					return 0, false
+				}
+				return int(v.AsInt64()), true
+			}
+			if def < 0 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "scrypt() missing required argument '"+name+"'"))
+				return 0, false
+			}
+			return def, true
+		}
+		n, ok := getInt("n", 2, -1)
+		if !ok {
+			return val.NoneVal()
+		}
+		r, ok := getInt("r", 3, -1)
+		if !ok {
+			return val.NoneVal()
+		}
+		p, ok := getInt("p", 4, -1)
+		if !ok {
+			return val.NoneVal()
+		}
+		maxmem, ok := getInt("maxmem", 5, 0)
+		if !ok {
+			return val.NoneVal()
+		}
+		dklen, ok := getInt("dklen", 6, 64)
+		if !ok {
+			return val.NoneVal()
+		}
+		if len(pa) > 7 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "scrypt() takes at most 7 positional arguments"))
+			return val.NoneVal()
+		}
+		params, err := scryptValidate(n, r, p, dklen, maxmem)
+		if err != nil {
+			ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
+			return val.NoneVal()
+		}
+		return val.NewBytesVal(scryptDeriveKey(password, salt, params, dklen))
 	})
 
 	return modVal

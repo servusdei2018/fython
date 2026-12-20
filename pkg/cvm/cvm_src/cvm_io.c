@@ -1697,12 +1697,338 @@ static CvmValue iobase_m_tell(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     return r;
 }
 
-static CvmValue iobase_m_read(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)args;
-    (void)argc;
+static CvmValue iobase_get_bound(CvmVM *vm, CvmValue self, const char *name, uint32_t n) {
+    CvmValue k = cvm_string_new(vm, name, n);
+    CvmValue fn = cvm_getattr(vm, self, k);
+    cvm_decref(vm, k);
+    return fn;
+}
+
+static bool io_value_is_empty(CvmValue v) {
+    char tmp[8];
+    const char *sp = NULL;
+    uint32_t sl = 0;
+    if (cvm_str_view(v, tmp, &sp, &sl)) return sl == 0;
+    const uint8_t *bp = NULL;
+    uint32_t bl = 0;
+    if (cvm_bytes_view(v, &bp, &bl)) return bl == 0;
+    return false;
+}
+
+static bool io_self_is_text(CvmVM *vm, CvmValue self) {
+    CvmType *t = cvm_val_type(vm, self);
+    return t != NULL && cvm_type_is_subclass(t, vm->type_textiobase);
+}
+
+static CvmValue iobase_m_readline(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
-    cvm_set_exception(vm, "UnsupportedOperation", "read");
-    return CVM_UNBOUND;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "readline() missing self");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    int64_t limit = -1;
+    if (argc >= 2 && args[1] != CVM_NONE) {
+        if (!cvm_val_as_i64(args[1], &limit)) {
+            cvm_set_exception(vm, "TypeError", "argument should be integer or None");
+            return CVM_UNBOUND;
+        }
+    }
+    CvmValue rf = iobase_get_bound(vm, self, "read", 4);
+    if (rf == CVM_UNBOUND) return CVM_UNBOUND;
+    size_t cap = 64;
+    size_t len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) abort();
+    int kind = 0;
+    int64_t count = 0;
+    for (;;) {
+        if (limit >= 0 && count >= limit) break;
+        CvmValue one = cvm_from_smi(1);
+        CvmValue chunk = cvm_call_value(vm, rf, &one, 1, NULL);
+        if (chunk == CVM_UNBOUND) {
+            free(buf);
+            cvm_decref(vm, rf);
+            return CVM_UNBOUND;
+        }
+        char tmp[8];
+        const char *sp = NULL;
+        uint32_t sl = 0;
+        const uint8_t *bp = NULL;
+        uint32_t bl = 0;
+        bool is_s = cvm_str_view(chunk, tmp, &sp, &sl);
+        bool is_b = !is_s && cvm_bytes_view(chunk, &bp, &bl);
+        if (!is_s && !is_b) {
+            cvm_decref(vm, chunk);
+            cvm_decref(vm, rf);
+            free(buf);
+            cvm_set_exception(vm, "TypeError", "read() should return bytes or str");
+            return CVM_UNBOUND;
+        }
+        if ((sl == 0 && is_s) || (bl == 0 && !is_s)) {
+            cvm_decref(vm, chunk);
+            break;
+        }
+        if (kind == 0) {
+            kind = is_s ? 1 : 2;
+        } else if ((kind == 1) != is_s) {
+            cvm_decref(vm, chunk);
+            cvm_decref(vm, rf);
+            free(buf);
+            cvm_set_exception(vm, "TypeError", "read() returned mixed str and bytes");
+            return CVM_UNBOUND;
+        }
+        const uint8_t *ptr = is_s ? (const uint8_t *)sp : bp;
+        uint32_t n = is_s ? sl : bl;
+        if (len + n + 1 > cap) {
+            while (len + n + 1 > cap) cap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) abort();
+            buf = nb;
+        }
+        memcpy(buf + len, ptr, n);
+        len += n;
+        count += 1;
+        bool nl = false;
+        for (uint32_t i = 0; i < n; i++) {
+            if (ptr[i] == '\n') { nl = true; break; }
+        }
+        cvm_decref(vm, chunk);
+        if (nl) break;
+    }
+    cvm_decref(vm, rf);
+    CvmValue res;
+    if (kind == 1 || (kind == 0 && io_self_is_text(vm, self))) {
+        res = cvm_string_new(vm, (const char *)buf, (uint32_t)len);
+    } else {
+        res = cvm_from_obj(cvm_bytes_new(vm, buf, (uint32_t)len));
+    }
+    free(buf);
+    return res;
+}
+
+static CvmValue iobase_m_readlines(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "readlines() missing self");
+        return CVM_UNBOUND;
+    }
+    int64_t hint = -1;
+    if (argc >= 2 && args[1] != CVM_NONE) {
+        if (!cvm_val_as_i64(args[1], &hint)) {
+            cvm_set_exception(vm, "TypeError", "argument should be integer or None");
+            return CVM_UNBOUND;
+        }
+    }
+    CvmValue self = args[0];
+    CvmValue rl = iobase_get_bound(vm, self, "readline", 8);
+    if (rl == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmList *lst = cvm_list_new(vm, 4);
+    int64_t total = 0;
+    for (;;) {
+        CvmValue line = cvm_call_value(vm, rl, NULL, 0, NULL);
+        if (line == CVM_UNBOUND) {
+            cvm_decref(vm, rl);
+            cvm_decref(vm, cvm_from_obj(lst));
+            return CVM_UNBOUND;
+        }
+        if (io_value_is_empty(line)) {
+            cvm_decref(vm, line);
+            break;
+        }
+        char tmp[8];
+        const char *sp = NULL;
+        uint32_t sl = 0;
+        const uint8_t *bp = NULL;
+        uint32_t bl = 0;
+        if (cvm_str_view(line, tmp, &sp, &sl)) {
+            total += (int64_t)sl;
+        } else if (cvm_bytes_view(line, &bp, &bl)) {
+            total += (int64_t)bl;
+        }
+        cvm_list_append(vm, lst, line);
+        cvm_decref(vm, line);
+        if (hint > 0 && total >= hint) break;
+    }
+    cvm_decref(vm, rl);
+    return cvm_from_obj(lst);
+}
+
+static CvmValue iobase_m_writelines(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2) {
+        cvm_set_exception(vm, "TypeError", "writelines() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue wf = iobase_get_bound(vm, args[0], "write", 5);
+    if (wf == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue it = cvm_get_iter(vm, args[1]);
+    if (it == CVM_UNBOUND) {
+        cvm_decref(vm, wf);
+        return CVM_UNBOUND;
+    }
+    for (;;) {
+        bool ex = false;
+        CvmValue item = cvm_iter_next(vm, it, &ex);
+        if (ex) break;
+        if (item == CVM_UNBOUND) {
+            cvm_decref(vm, it);
+            cvm_decref(vm, wf);
+            return CVM_UNBOUND;
+        }
+        CvmValue r = cvm_call_value(vm, wf, &item, 1, NULL);
+        cvm_decref(vm, item);
+        if (r == CVM_UNBOUND) {
+            cvm_decref(vm, it);
+            cvm_decref(vm, wf);
+            return CVM_UNBOUND;
+        }
+        cvm_decref(vm, r);
+    }
+    cvm_decref(vm, it);
+    cvm_decref(vm, wf);
+    return CVM_NONE;
+}
+
+static CvmValue iobase_m_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "__iter__() missing self");
+        return CVM_UNBOUND;
+    }
+    cvm_incref(args[0]);
+    return args[0];
+}
+
+static CvmValue iobase_m_next(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "__next__() missing self");
+        return CVM_UNBOUND;
+    }
+    CvmValue rl = iobase_get_bound(vm, args[0], "readline", 8);
+    if (rl == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue line = cvm_call_value(vm, rl, NULL, 0, NULL);
+    cvm_decref(vm, rl);
+    if (line == CVM_UNBOUND) return CVM_UNBOUND;
+    if (io_value_is_empty(line)) {
+        cvm_decref(vm, line);
+        cvm_set_exception(vm, "StopIteration", "");
+        return CVM_UNBOUND;
+    }
+    return line;
+}
+
+static CvmValue rawio_m_read(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "read() missing self");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    int64_t size = -1;
+    if (argc >= 2 && args[1] != CVM_NONE) {
+        if (!cvm_val_as_i64(args[1], &size)) {
+            cvm_set_exception(vm, "TypeError", "argument should be integer or None");
+            return CVM_UNBOUND;
+        }
+    }
+    if (size < 0) {
+        CvmValue raf = iobase_get_bound(vm, self, "readall", 7);
+        if (raf == CVM_UNBOUND) return CVM_UNBOUND;
+        CvmValue r = cvm_call_value(vm, raf, NULL, 0, NULL);
+        cvm_decref(vm, raf);
+        return r;
+    }
+    if (size == 0) return cvm_from_obj(cvm_bytes_new(vm, (const uint8_t *)"", 0));
+    if (size > 0x7FFFFFFFLL) {
+        cvm_set_exception(vm, "MemoryError", "");
+        return CVM_UNBOUND;
+    }
+    CvmValue ri = iobase_get_bound(vm, self, "readinto", 8);
+    if (ri == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmByteArray *ba = cvm_bytearray_new(vm, NULL, (uint32_t)size);
+    CvmValue buf = cvm_from_obj(ba);
+    CvmValue n = cvm_call_value(vm, ri, &buf, 1, NULL);
+    cvm_decref(vm, ri);
+    if (n == CVM_UNBOUND) {
+        cvm_decref(vm, buf);
+        return CVM_UNBOUND;
+    }
+    if (n == CVM_NONE) {
+        cvm_decref(vm, n);
+        cvm_decref(vm, buf);
+        return CVM_NONE;
+    }
+    int64_t nv = 0;
+    if (!cvm_val_as_i64(n, &nv) || nv < 0 || nv > (int64_t)ba->len) {
+        cvm_decref(vm, n);
+        cvm_decref(vm, buf);
+        cvm_set_exception(vm, "ValueError", "readinto() result out of range");
+        return CVM_UNBOUND;
+    }
+    cvm_decref(vm, n);
+    CvmBytes *res = cvm_bytes_new(vm, ba->data, (uint32_t)nv);
+    cvm_decref(vm, buf);
+    return cvm_from_obj(res);
+}
+
+static CvmValue rawio_m_readall(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) {
+        cvm_set_exception(vm, "TypeError", "readall() missing self");
+        return CVM_UNBOUND;
+    }
+    CvmValue self = args[0];
+    CvmValue ri = iobase_get_bound(vm, self, "readinto", 8);
+    if (ri == CVM_UNBOUND) return CVM_UNBOUND;
+    size_t cap = 65536;
+    size_t total = 0;
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) abort();
+    for (;;) {
+        CvmByteArray *ba = cvm_bytearray_new(vm, NULL, 65536);
+        CvmValue buf = cvm_from_obj(ba);
+        CvmValue n = cvm_call_value(vm, ri, &buf, 1, NULL);
+        if (n == CVM_UNBOUND) {
+            cvm_decref(vm, buf);
+            cvm_decref(vm, ri);
+            free(out);
+            return CVM_UNBOUND;
+        }
+        if (n == CVM_NONE) {
+            cvm_decref(vm, n);
+            cvm_decref(vm, buf);
+            continue;
+        }
+        int64_t nv = 0;
+        if (!cvm_val_as_i64(n, &nv) || nv < 0 || nv > (int64_t)ba->len) {
+            cvm_decref(vm, n);
+            cvm_decref(vm, buf);
+            cvm_decref(vm, ri);
+            free(out);
+            cvm_set_exception(vm, "ValueError", "readinto() result out of range");
+            return CVM_UNBOUND;
+        }
+        cvm_decref(vm, n);
+        if (nv == 0) {
+            cvm_decref(vm, buf);
+            break;
+        }
+        if (total + (size_t)nv > cap) {
+            while (total + (size_t)nv > cap) cap *= 2;
+            uint8_t *no = (uint8_t *)realloc(out, cap);
+            if (!no) abort();
+            out = no;
+        }
+        memcpy(out + total, ba->data, (size_t)nv);
+        total += (size_t)nv;
+        cvm_decref(vm, buf);
+    }
+    cvm_decref(vm, ri);
+    CvmBytes *res = cvm_bytes_new(vm, out, (uint32_t)total);
+    free(out);
+    return cvm_from_obj(res);
 }
 
 static CvmValue iobase_m_false(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -1711,6 +2037,31 @@ static CvmValue iobase_m_false(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     (void)kw;
     (void)argc;
     return CVM_FALSE;
+}
+
+#define IO_UNSUP_FN(fn_name, msg) \
+    static CvmValue fn_name(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { \
+        (void)args; (void)argc; (void)kw; \
+        cvm_set_exception(vm, "UnsupportedOperation", msg); \
+        return CVM_UNBOUND; \
+    }
+
+IO_UNSUP_FN(iobase_m_truncate, "truncate")
+IO_UNSUP_FN(iobase_m_fileno, "fileno")
+IO_UNSUP_FN(text_m_read, "read")
+IO_UNSUP_FN(text_m_readline, "readline")
+IO_UNSUP_FN(text_m_write, "write")
+IO_UNSUP_FN(io_m_detach, "detach")
+IO_UNSUP_FN(buf_m_read, "read")
+IO_UNSUP_FN(buf_m_read1, "read1")
+IO_UNSUP_FN(buf_m_write, "write")
+
+static CvmValue rawio_m_notimpl(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args;
+    (void)argc;
+    (void)kw;
+    cvm_set_exception(vm, "NotImplementedError", "");
+    return CVM_UNBOUND;
 }
 
 /* --- Bridge snapshot API (see cvm_bridge.go) --- */
@@ -1772,10 +2123,50 @@ void cvm_io_register_methods(CvmVM *vm) {
         reg_io_method(vm, ibt, "__exit__", iobase_m_exit);
         reg_io_method(vm, ibt, "seek", iobase_m_seek);
         reg_io_method(vm, ibt, "tell", iobase_m_tell);
-        reg_io_method(vm, ibt, "read", iobase_m_read);
         reg_io_method(vm, ibt, "readable", iobase_m_false);
         reg_io_method(vm, ibt, "writable", iobase_m_false);
         reg_io_method(vm, ibt, "seekable", iobase_m_false);
+        reg_io_method(vm, ibt, "isatty", iobase_m_false);
+        reg_io_method(vm, ibt, "fileno", iobase_m_fileno);
+        reg_io_method(vm, ibt, "truncate", iobase_m_truncate);
+        reg_io_method(vm, ibt, "readline", iobase_m_readline);
+        reg_io_method(vm, ibt, "readlines", iobase_m_readlines);
+        reg_io_method(vm, ibt, "writelines", iobase_m_writelines);
+        reg_io_method(vm, ibt, "__iter__", iobase_m_iter);
+        reg_io_method(vm, ibt, "__next__", iobase_m_next);
+    }
+    if (vm->type_rawiobase != NULL) {
+        CvmType *rt = vm->type_rawiobase;
+        reg_io_method(vm, rt, "read", rawio_m_read);
+        reg_io_method(vm, rt, "readinto", rawio_m_notimpl);
+        reg_io_method(vm, rt, "readall", rawio_m_readall);
+        reg_io_method(vm, rt, "write", rawio_m_notimpl);
+    }
+    if (vm->type_textiobase != NULL) {
+        CvmType *tt = vm->type_textiobase;
+        reg_io_method(vm, tt, "read", text_m_read);
+        reg_io_method(vm, tt, "readline", text_m_readline);
+        reg_io_method(vm, tt, "write", text_m_write);
+        reg_io_method(vm, tt, "detach", io_m_detach);
+        CvmValue kenc = cvm_string_new(vm, "encoding", 8);
+        CvmValue kerr = cvm_string_new(vm, "errors", 6);
+        CvmValue knl = cvm_string_new(vm, "newlines", 8);
+        cvm_dict_set(vm, tt->dict, kenc, CVM_NONE);
+        cvm_dict_set(vm, tt->dict, kerr, CVM_NONE);
+        cvm_dict_set(vm, tt->dict, knl, CVM_NONE);
+        cvm_decref(vm, kenc);
+        cvm_decref(vm, kerr);
+        cvm_decref(vm, knl);
+        cvm_type_modified(vm, tt);
+    }
+    if (vm->type_bufferediobase != NULL) {
+        CvmType *bi = vm->type_bufferediobase;
+        reg_io_method(vm, bi, "read", buf_m_read);
+        reg_io_method(vm, bi, "read1", buf_m_read1);
+        reg_io_method(vm, bi, "readinto", buf_m_read);
+        reg_io_method(vm, bi, "readinto1", buf_m_read1);
+        reg_io_method(vm, bi, "write", buf_m_write);
+        reg_io_method(vm, bi, "detach", io_m_detach);
     }
     CvmType *st = vm->type_stringio;
     reg_io_method(vm, st, "__init__", sio_m_init);

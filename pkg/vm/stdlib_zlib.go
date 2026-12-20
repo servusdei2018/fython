@@ -535,30 +535,27 @@ func (d *pyZlibDecompress) decompress(data []byte, maxLen int) ([]byte, error) {
 			closeReader = fr
 		case d.wbits > 15 && d.wbits <= 31:
 			gzr, err := gzip.NewReader(br)
-			if err == nil {
-				r = gzr
-				closeReader = gzr
-			} else {
-				r = br
+			if err != nil {
+				return nil, err
 			}
+			r = gzr
+			closeReader = gzr
 		case d.wbits > 31:
 			switch {
 			case len(d.inBuf) >= 2 && d.inBuf[0] == 0x1f && d.inBuf[1] == 0x8b:
 				gzr, err := gzip.NewReader(br)
-				if err == nil {
-					r = gzr
-					closeReader = gzr
-				} else {
-					r = br
+				if err != nil {
+					return nil, err
 				}
+				r = gzr
+				closeReader = gzr
 			case len(d.inBuf) >= 1 && (d.inBuf[0] == 0x78 || d.inBuf[0] == 0x58):
 				zr, err := zlib.NewReader(br)
-				if err == nil {
-					r = zr
-					closeReader = zr
-				} else {
-					r = br
+				if err != nil {
+					return nil, err
 				}
+				r = zr
+				closeReader = zr
 			default:
 				fr := flate.NewReader(br)
 				r = fr
@@ -566,12 +563,11 @@ func (d *pyZlibDecompress) decompress(data []byte, maxLen int) ([]byte, error) {
 			}
 		default:
 			zr, err := zlib.NewReader(br)
-			if err == nil {
-				r = zr
-				closeReader = zr
-			} else {
-				r = br
+			if err != nil {
+				return nil, err
 			}
+			r = zr
+			closeReader = zr
 		}
 
 		decoded, err := io.ReadAll(r)

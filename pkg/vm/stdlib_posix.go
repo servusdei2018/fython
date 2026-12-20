@@ -512,6 +512,11 @@ func installPosix(osMod *val.PyModule) {
 	osMod.Dict.Set(val.InternString("O_CREAT"), val.Int64Val(int64(syscall.O_CREAT)))
 	osMod.Dict.Set(val.InternString("O_EXCL"), val.Int64Val(int64(syscall.O_EXCL)))
 	osMod.Dict.Set(val.InternString("O_TRUNC"), val.Int64Val(int64(syscall.O_TRUNC)))
+	osMod.Dict.Set(val.InternString("O_NONBLOCK"), val.Int64Val(int64(syscall.O_NONBLOCK)))
+	osMod.Dict.Set(val.InternString("O_CLOEXEC"), val.Int64Val(int64(syscall.O_CLOEXEC)))
+	osMod.Dict.Set(val.InternString("O_DIRECTORY"), val.Int64Val(int64(syscall.O_DIRECTORY)))
+	osMod.Dict.Set(val.InternString("O_NOFOLLOW"), val.Int64Val(int64(syscall.O_NOFOLLOW)))
+	osMod.Dict.Set(val.InternString("O_SYNC"), val.Int64Val(int64(syscall.O_SYNC)))
 	osMod.Dict.Set(val.InternString("O_BINARY"), val.Int64Val(0))
 	osMod.Dict.Set(val.InternString("O_TEXT"), val.Int64Val(0))
 	osMod.Dict.Set(val.InternString("F_OK"), val.Int64Val(0))
@@ -911,9 +916,108 @@ func installPosix(osMod *val.PyModule) {
 	set("getuid", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.Int64Val(int64(os.Getuid()))
 	})
+	set("geteuid", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.Int64Val(int64(os.Geteuid()))
+	})
 	set("getgid", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.Int64Val(int64(os.Getgid()))
 	})
+	set("getegid", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.Int64Val(int64(os.Getegid()))
+	})
+	set("mkfifo", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "mkfifo() missing required argument 'path' (pos 1)"))
+			return val.NoneVal()
+		}
+		p := pathArg(ctx, pa[0])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		mode := int64(0o666)
+		if len(pa) > 1 {
+			m, ok := intOf(ctx, pa[1])
+			if !ok {
+				return val.NoneVal()
+			}
+			mode = m
+		}
+		if v, ok := kwArg(args, kwnames, "mode"); ok {
+			m, ok := intOf(ctx, v)
+			if !ok {
+				return val.NoneVal()
+			}
+			mode = m
+		}
+		if err := syscall.Mkfifo(p, uint32(mode)); err != nil {
+			return raiseOSError(ctx, err, p)
+		}
+		return val.NoneVal()
+	})
+
+	set("pathconf", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "pathconf() missing required argument 'path' (pos 1)"))
+			return val.NoneVal()
+		}
+		if len(pa) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "pathconf() missing required argument 'name' (pos 2)"))
+			return val.NoneVal()
+		}
+		p := pathArg(ctx, pa[0])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		if _, err := os.Stat(p); err != nil {
+			return raiseOSError(ctx, err, p)
+		}
+		name := ""
+		if pa[1].IsAnyString() {
+			name = pa[1].AsString()
+		} else if n, ok := intOf(ctx, pa[1]); ok {
+			switch n {
+			case 0:
+				name = "PC_LINK_MAX"
+			case 1:
+				name = "PC_MAX_CANON"
+			case 2:
+				name = "PC_MAX_INPUT"
+			case 3:
+				name = "PC_NAME_MAX"
+			case 4:
+				name = "PC_PATH_MAX"
+			case 5:
+				name = "PC_PIPE_BUF"
+			case 6:
+				name = "PC_CHOWN_RESTRICTED"
+			case 7:
+				name = "PC_NO_TRUNC"
+			case 8:
+				name = "PC_VDISABLE"
+			}
+		} else {
+			return val.NoneVal()
+		}
+		switch name {
+		case "PC_PATH_MAX":
+			return val.Int64Val(4096)
+		case "PC_NAME_MAX":
+			return val.Int64Val(255)
+		case "PC_PIPE_BUF":
+			return val.Int64Val(4096)
+		case "PC_LINK_MAX", "PC_MAX_CANON", "PC_MAX_INPUT":
+			return val.Int64Val(255)
+		case "PC_CHOWN_RESTRICTED", "PC_NO_TRUNC":
+			return val.Int64Val(1)
+		case "PC_VDISABLE":
+			return val.Int64Val(0)
+		}
+		ctx.Raise(val.NewException(val.ValueErrorType, "unrecognized configuration name"))
+		return val.NoneVal()
+	})
+
 	set("stat", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		pa := posArgs(args, kwnames)
 		if len(pa) < 1 {

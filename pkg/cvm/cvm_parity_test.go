@@ -4227,3 +4227,58 @@ for d in datas:
                 print("dec", d.hex(), enc, errs, type(e).__name__)
 `)
 }
+
+func TestTier4WebAsyncComprehensionAndBoundIteratorNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import asyncio, itertools, threading
+
+async def agen():
+    for i in range(4):
+        yield i
+
+async def main():
+    print(list([x async for x in agen()]))
+    print(sum([x async for x in agen()]))
+    print(repr(sorted(({x: x * x async for x in agen()}).items())))
+    print(repr(sorted({x async for x in agen()})))
+    print([str(x) async for x in agen() if x % 2 == 0])
+    print(len([x async for x in agen()]), list([x * 2 async for x in agen()]))
+
+    class Counter:
+        tick = itertools.count().__next__
+
+    c = Counter()
+    print(Counter.tick(), c.tick(), Counter.tick(), c.tick())
+
+asyncio.run(main())
+
+seen = []
+def worker():
+    seen.append("done")
+th = threading.Thread(target=worker)
+th.start()
+th.join()
+print(th.is_alive(), seen)
+`)
+}
+
+func TestTier4ContextVarsGatherParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import asyncio, contextvars
+
+var = contextvars.ContextVar("var", default=1)
+
+async def worker(v):
+    var.set(v)
+    await asyncio.sleep(0)
+    return var.get()
+
+async def main():
+    before = var.get()
+    a, b = await asyncio.gather(worker(2), worker(3))
+    return before, a, b, var.get()
+
+a, b, c, d = asyncio.run(main())
+print(repr((a, b, c, d)))
+`)
+}

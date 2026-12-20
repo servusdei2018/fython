@@ -77,6 +77,7 @@ typedef enum : uint8_t {
     CVM_OBJ_BYTES        = 11,
     CVM_OBJ_BYTEARRAY    = 12,
     CVM_OBJ_MEMORYVIEW   = 13,
+    CVM_OBJ_MEMBER_DESCR = 14,
     /* Cycle-capable containers (preceded by 16 B CvmGCHead) */
     CVM_OBJ_TUPLE        = 16,
     CVM_OBJ_LIST         = 17,
@@ -114,6 +115,8 @@ typedef enum : uint8_t {
     CVM_OBJ_BYTESIO      = 49,
     CVM_OBJ_FRAME        = 50,
     CVM_OBJ_WEAKREF      = 51,
+    CVM_OBJ_LAZY_IMPORT  = 52,
+    CVM_OBJ_ASYNCGEN_STEP = 53,
 } CvmObjKind;
 
 /* Header flags (low 4 bits); high 4 bits store slab size_cls (0..9, 0xF = malloc). */
@@ -595,6 +598,17 @@ typedef struct CvmPartial {
  * exist; live objects are chained on vm->weakref_head and are marked
  * dead (referent = CVM_UNBOUND) by cvm_weakrefs_fire_for when the
  * referent is deallocated. The callback, when not CVM_NONE, is owned. */
+/* PEP 810 lazy import placeholder. Owns its string values; resolution is
+ * driven by cold load/attribute paths and replaces the owner dict slot. */
+typedef struct CvmLazyImport {
+    CvmObjHeader hdr;
+    CvmValue     module;
+    CvmValue     symbol;
+    CvmValue     package;
+    int32_t      level;
+    uint8_t      return_leaf;
+} CvmLazyImport;
+
 typedef struct CvmWeakRef CvmWeakRef;
 struct CvmWeakRef {
     CvmObjHeader hdr;
@@ -690,6 +704,7 @@ enum : uint32_t {
     CVM_TPFLAG_BUILTIN_SUBCLASS = 1U << 7,
     CVM_TPFLAG_DEFAULT_NEW     = 1U << 8,
     CVM_TPFLAG_NO_DATA_DESCR   = 1U << 9,
+    CVM_TPFLAG_TYPING_GENERIC  = 1U << 10,
 };
 
 enum : uint16_t {
@@ -970,7 +985,19 @@ struct CvmGenerator {
     uint16_t       num_cells;
     uint8_t        state;
     uint8_t        yield_from_primed;
+    uint8_t        suspend_await;
 };
+
+typedef struct CvmAsyncGenStep {
+    CvmObjHeader   hdr;
+    CvmGenerator  *gen;
+    CvmValue       send_val;
+    CvmValue       throw_exc;
+    uint8_t        is_throw;
+    uint8_t        begun;
+    uint8_t        close_mode;
+    uint8_t        pad;
+} CvmAsyncGenStep;
 
 struct CvmType {
     CvmObjHeader   hdr;
@@ -1050,6 +1077,12 @@ typedef struct CvmProperty {
     CvmValue     doc;
     CvmValue     owner;
 } CvmProperty;
+
+typedef struct CvmMemberDescr {
+    CvmObjHeader hdr;
+    CvmValue     name;
+    CvmType     *owner; /* borrowed */
+} CvmMemberDescr;
 
 typedef struct CvmStaticMethod {
     CvmObjHeader hdr;
@@ -1192,6 +1225,7 @@ enum : uint32_t {
     CVM_PROXY_FLAG_BUILTIN_FN = 1U << 1,
     CVM_PROXY_FLAG_TYPE      = 1U << 2,
     CVM_PROXY_FLAG_TYPING_GENERIC = 1U << 3,
+    CVM_PROXY_FLAG_BOUND_METHOD  = 1U << 4,
 };
 
 /* One saved active_exc slot. owner_fp is the 1-based vm->fp of the frame
@@ -1466,6 +1500,20 @@ struct CvmVM {
     CvmValue          *repr_active;
     uint32_t           repr_active_len;
     uint32_t           repr_active_cap;
+
+    /* PEP 810 lazy-import placeholder type (appended last: hot field offsets unchanged). */
+    CvmType           *type_lazy_import;
+
+    /* Native io subtype hierarchy fields (appended last: hot field offsets unchanged). */
+    CvmType           *type_rawiobase;
+    CvmType           *type_unsupported_operation;
+    CvmType           *type_member_descriptor;
+
+    /* Custom _codecs error-handler registry (appended last: hot field offsets unchanged). */
+    CvmDict           *codec_error_handlers;
+    CvmValue           codec_lookup_fallback;
+    /* Borrowed root object.__class__ property descriptor (appended last). */
+    CvmValue           object_class_descr;
 };
 
 /* Value tag helpers */
@@ -1592,6 +1640,7 @@ void      cvm_slab_free_buf(CvmVM *vm, void *ptr, uint8_t cls);
 
 CvmValue  cvm_int_from_i64(CvmVM *vm, int64_t n);
 bool      cvm_val_as_i64(CvmValue v, int64_t *out);
+bool      cvm_val_as_index_i64(CvmVM *vm, CvmValue v, int64_t *out);
 CvmValue  cvm_float_new(CvmVM *vm, double d);
 CvmValue  cvm_string_new(CvmVM *vm, const char *s, uint32_t len);
 /* Caller guarantees every byte is ASCII; skips the ASCII scan. */
@@ -1638,6 +1687,7 @@ void         cvm_dict_dealloc(CvmVM *vm, CvmDict *d);
 uint32_t     cvm_dict_nentries(const CvmDict *d);
 bool         cvm_dict_entry_at_idx(const CvmDict *d, uint32_t idx, CvmValue *out_k, CvmValue *out_v);
 bool         cvm_dict_update_val(CvmVM *vm, CvmDict *d, CvmValue other);
+bool         cvm_dict_unpack_mapping(CvmVM *vm, CvmDict *d, CvmValue other);
 CvmDictView *cvm_dict_view_new(CvmVM *vm, CvmDict *d, uint16_t kind);
 void         cvm_dict_register_methods(CvmVM *vm);
 
@@ -1698,6 +1748,7 @@ bool         cvm_normalize_slice(CvmVM *vm, CvmValue start_v, CvmValue stop_v, C
                                  int64_t length, int64_t *out_start, int64_t *out_stop,
                                  int64_t *out_step, int64_t *out_slicelen);
 CVM_COLD_HELPER CvmValue cvm_add_slow(CvmVM *vm, CvmValue a, CvmValue b);
+CVM_COLD_HELPER CvmValue cvm_pow_slow(CvmVM *vm, CvmValue a, CvmValue b);
 CvmValue     cvm_list_concat(CvmVM *vm, CvmList *a, CvmList *b);
 CvmValue     cvm_list_repeat(CvmVM *vm, CvmList *a, int64_t n);
 CvmValue     cvm_list_slice(CvmVM *vm, CvmList *a, CvmValue start, CvmValue stop, CvmValue step);
@@ -1754,6 +1805,8 @@ CvmValue       cvm_bytes_repeat(CvmVM *vm, const uint8_t *a, uint32_t alen, int6
 CvmValue       cvm_bytes_slice(CvmVM *vm, const uint8_t *a, uint32_t alen, CvmValue start, CvmValue stop, CvmValue step, bool as_ba);
 CvmValue       cvm_bytes_decode_val(CvmVM *vm, const uint8_t *data, uint32_t len, const char *encoding);
 CvmValue       cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len, const char *encoding, const char *errors);
+bool           cvm_bytearray_delitem(CvmVM *vm, CvmByteArray *ba, CvmValue key);
+void         cvm_codecs_install(CvmVM *vm, CvmValue module);
 bool           cvm_bytes_view(CvmValue v, const uint8_t **out_ptr, uint32_t *out_len);
 uint32_t       cvm_bytes_hash(CvmBytes *b);
 int            cvm_bytes_cmp(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen);
@@ -1779,6 +1832,7 @@ bool         cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool
 CvmValue     cvm_import_name(CvmVM *vm, CvmValue name);
 CvmValue     cvm_importlib_import_module_fn(CvmVM *vm);
 void         cvm_sys_install_encoding_fns(CvmVM *vm, CvmDict *sys_dict);
+void         cvm_sys_install_displayhook(CvmVM *vm, CvmDict *sys_dict);
 CvmValue     cvm_pathfinder_find_distributions_bound(CvmVM *vm, CvmValue name, CvmValue proxy);
 CvmValue     cvm_import_from(CvmVM *vm, CvmValue mod, CvmValue sym);
 CvmValue     cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return_leaf, CvmDict *globals);
@@ -1787,6 +1841,13 @@ CvmValue     cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *
 bool         cvm_import_star_ex(CvmVM *vm, CvmValue mod, CvmDict *globals);
 void         cvm_module_register_builtins(CvmVM *vm);
 CvmValue     cvm_exec_with_globals(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmDict *locals_dict);
+CvmValue     cvm_exec_with_globals_mapping(CvmVM *vm, CvmCodeObject *code, CvmDict *globals,
+                                           CvmDict *locals_dict, CvmValue locals_mapping);
+bool         cvm_val_is_lazy_import(CvmValue v);
+CvmValue     cvm_lazy_import_new(CvmVM *vm, CvmValue module, CvmValue symbol, int32_t level,
+                                 CvmValue package, bool return_leaf);
+CVM_COLD_HELPER CvmValue cvm_resolve_lazy_import(CvmVM *vm, CvmValue lazy, CvmDict *owner,
+                                                 CvmValue key);
 void         cvm_builtins_init(CvmVM *vm);
 void         cvm_builtins_destroy(CvmVM *vm);
 
@@ -1819,6 +1880,7 @@ CvmValue     cvm_call_type_dunder(CvmVM *vm, CvmValue obj, CvmValue fn,
                                   const CvmValue *extra_args, uint32_t extra_argc);
 CvmValue     cvm_make_interpolation_obj(CvmVM *vm, CvmValue value, CvmValue expr, CvmValue conv, CvmValue spec);
 CvmValue     cvm_make_union2(CvmVM *vm, CvmValue x, CvmValue y);
+CvmValue     cvm_make_generic_alias(CvmVM *vm, CvmValue origin, CvmValue item);
 CvmValue     cvm_make_template_parts(CvmVM *vm, const CvmValue *items, uint32_t ninterps);
 bool         cvm_instance_get_slot(const CvmInstance *inst, CvmValue attr_name, CvmValue *out_val, uint16_t *out_slot_idx);
 bool         cvm_instance_set_slot(CvmVM *vm, CvmInstance *inst, CvmValue attr_name, CvmValue val,
@@ -2011,6 +2073,13 @@ void          cvm_gen_pool_destroy(CvmVM *vm);
 void          cvm_gen_register_methods(CvmVM *vm);
 CvmValue      cvm_gen_resume_dispatch(CvmVM *vm, CvmGenerator *gen, CvmValue send_val,
                                       bool is_throw, CvmValue throw_exc, bool *exhausted);
+int           cvm_coro_step_stack(CvmVM *vm, CvmValue *stack, uint32_t *lenp, uint32_t cap,
+                                  CvmValue send_val, int is_throw, CvmValue throw_exc,
+                                  CvmValue *out, char *err_type, uint32_t err_type_cap,
+                                  char *err_msg, uint32_t err_msg_cap);
+CvmValue      cvm_asyncgen_step_new(CvmVM *vm, CvmGenerator *gen, CvmValue send_val,
+                                    bool is_throw, CvmValue throw_exc, bool close_mode);
+void          cvm_asyncgen_step_clear(CvmVM *vm, CvmAsyncGenStep *st);
 
 /* Full Python argument binding helper (cvm_vm.c) */
 CVM_COLD_HELPER bool cvm_bind_args(CvmVM *vm, CvmFunc *fn, const CvmValue *pos_args, uint32_t npos,

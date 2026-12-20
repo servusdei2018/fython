@@ -224,6 +224,9 @@ func hasLiveWaitersLocked(waiters []*val.PyFuture) bool {
 }
 
 func newPyEventLoopVal(loop *EventLoop) val.Value {
+	if loop != nil && loop.loopVal.HeaderPtr() != nil {
+		return loop.loopVal
+	}
 	el := &pyEventLoop{
 		inst: val.PyInstance{
 			Header: val.ObjectHeader{Kind: val.KindInstance, Type: EventLoopType},
@@ -231,7 +234,11 @@ func newPyEventLoopVal(loop *EventLoop) val.Value {
 		},
 		loop: loop,
 	}
-	return val.ObjectVal(&el.inst.Header)
+	v := val.ObjectVal(&el.inst.Header)
+	if loop != nil {
+		loop.loopVal = v
+	}
+	return v
 }
 
 func newSyncAwaitable(aw *pySyncAwaitable) val.Value {
@@ -1292,6 +1299,25 @@ func (aw *pySyncAwaitable) step(ctx *val.ExecContext) (val.Value, val.IterStatus
 	return val.NoneVal(), val.IterExhausted
 }
 
+func loopArgFD(ctx *val.ExecContext, v val.Value) (int, bool) {
+	if v.IsInt64() {
+		return int(v.AsInt64()), true
+	}
+	if v.IsInstance() {
+		if fv, ok := v.AsInstance().GetAttr(val.InternString("fileno")); ok && fv.HeaderPtr() != nil && !fv.IsNone() {
+			fr := ctx.Call(fv, nil, nil)
+			if ctx.HasException() {
+				ctx.ClearException()
+				return 0, false
+			}
+			if fr.IsInt64() {
+				return int(fr.AsInt64()), true
+			}
+		}
+	}
+	return 0, false
+}
+
 func initAsyncIOSyncTypes() {
 	asyncioSyncOnce.Do(func() {
 		// Native awaitable type
@@ -1432,22 +1458,310 @@ func initAsyncIOSyncTypes() {
 			return handle
 		}))
 		EventLoopType.Dict.Set(val.InternString("get_task_factory"), val.NewBuiltinFuncVal("get_task_factory", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 && val.IsInstance(args[0], EventLoopType) {
+				l := asEventLoopObj(args[0]).loop
+				l.handlerMu.Lock()
+				f, ok := l.taskFactory, l.hasTaskFactory
+				l.handlerMu.Unlock()
+				if ok && f.HeaderPtr() != nil {
+					return f
+				}
+			}
 			return val.NoneVal()
 		}))
 		EventLoopType.Dict.Set(val.InternString("set_task_factory"), val.NewBuiltinFuncVal("set_task_factory", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("set_task_factory() missing required argument: 'factory'"))
+				return val.NoneVal()
+			}
+			l := asEventLoopObj(args[0]).loop
+			l.handlerMu.Lock()
+			if args[1].IsNone() {
+				l.taskFactory = val.Value{}
+				l.hasTaskFactory = false
+			} else {
+				l.taskFactory = args[1]
+				l.hasTaskFactory = true
+			}
+			l.handlerMu.Unlock()
 			return val.NoneVal()
 		}))
 		EventLoopType.Dict.Set(val.InternString("get_debug"), val.NewBuiltinFuncVal("get_debug", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 && val.IsInstance(args[0], EventLoopType) {
+				return val.BoolVal(asEventLoopObj(args[0]).loop.debug)
+			}
 			return val.BoolVal(false)
 		}))
 		EventLoopType.Dict.Set(val.InternString("set_debug"), val.NewBuiltinFuncVal("set_debug", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 2 && val.IsInstance(args[0], EventLoopType) {
+				asEventLoopObj(args[0]).loop.debug = args[1].AsBool()
+			}
 			return val.NoneVal()
 		}))
 		EventLoopType.Dict.Set(val.InternString("is_closed"), val.NewBuiltinFuncVal("is_closed", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return val.BoolVal(false)
+			if len(args) >= 1 && val.IsInstance(args[0], EventLoopType) {
+				return val.BoolVal(asEventLoopObj(args[0]).loop.closed.Load())
+			}
+			return val.BoolVal(true)
 		}))
 		EventLoopType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 && val.IsInstance(args[0], EventLoopType) {
+				l := asEventLoopObj(args[0]).loop
+				if l != nil {
+					l.closed.Store(true)
+					l.closeIOWatchers()
+				}
+			}
 			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("set_exception_handler"), val.NewBuiltinFuncVal("set_exception_handler", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("set_exception_handler() missing required argument: 'handler'"))
+				return val.NoneVal()
+			}
+			l := asEventLoopObj(args[0]).loop
+			l.handlerMu.Lock()
+			if args[1].IsNone() {
+				l.exceptionHandler = val.Value{}
+				l.hasExceptionHandler = false
+			} else {
+				l.exceptionHandler = args[1]
+				l.hasExceptionHandler = true
+			}
+			l.handlerMu.Unlock()
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("default_exception_handler"), val.NewBuiltinFuncVal("default_exception_handler", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("call_exception_handler"), val.NewBuiltinFuncVal("call_exception_handler", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NoneVal()
+			}
+			l := asEventLoopObj(args[0]).loop
+			l.handlerMu.Lock()
+			h, ok := l.exceptionHandler, l.hasExceptionHandler
+			l.handlerMu.Unlock()
+			if !ok || h.HeaderPtr() == nil {
+				return val.NoneVal()
+			}
+			if ctx != nil {
+				ctx.Call(h, []val.Value{args[0], args[1]}, nil)
+				if ctx.HasException() {
+					ctx.ClearException()
+				}
+			}
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("shutdown_asyncgens"), val.NewBuiltinFuncVal("shutdown_asyncgens", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			fut := val.NewFutureVal()
+			fut.AsFuture().SetResult(val.NoneVal())
+			return fut
+		}))
+		EventLoopType.Dict.Set(val.InternString("shutdown_default_executor"), val.NewBuiltinFuncVal("shutdown_default_executor", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			fut := val.NewFutureVal()
+			fut.AsFuture().SetResult(val.NoneVal())
+			return fut
+		}))
+		EventLoopType.Dict.Set(val.InternString("call_at"), val.NewBuiltinFuncVal("call_at", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			pa := posArgs(args, kwnames)
+			if len(pa) < 3 {
+				ctx.Raise(val.NewTypeError("call_at() missing required arguments"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(pa[0]).loop
+			when, _ := toFloat(ctx, pa[1])
+			delay := when - loop.Time()
+			if delay < 0 {
+				delay = 0
+			}
+			cb := pa[2]
+			cbArgs := append([]val.Value(nil), pa[3:]...)
+			var cancelled atomic.Bool
+			dur := time.Duration(delay * float64(time.Second))
+			schedule := func() {
+				loop.CallSoonThreadsafe(func() {
+					if cancelled.Load() {
+						return
+					}
+					v := loop.vm
+					if v == nil {
+						v = loop.engine.AcquireVM()
+						defer loop.engine.ReleaseVM(v)
+					}
+					prevLoop := v.EventLoop()
+					v.SetEventLoop(loop)
+					defer v.SetEventLoop(prevLoop)
+					v.execCtx.Call(cb, cbArgs, nil)
+					if v.execCtx.HasException() {
+						v.execCtx.ClearException()
+					}
+				})
+			}
+			if dur <= 0 {
+				schedule()
+			} else {
+				time.AfterFunc(dur, func() {
+					if !cancelled.Load() {
+						schedule()
+					}
+				})
+			}
+			handle := val.NewInstanceOfType(val.ObjectType)
+			handle.AsInstance().SetAttr(val.InternString("cancel"), val.NewBuiltinFuncVal("TimerHandle.cancel", func(c *val.ExecContext, call val.Value, a []val.Value, kw []val.Value) val.Value {
+				cancelled.Store(true)
+				return val.NoneVal()
+			}))
+			handle.AsInstance().SetAttr(val.InternString("cancelled"), val.NewBuiltinFuncVal("TimerHandle.cancelled", func(c *val.ExecContext, call val.Value, a []val.Value, kw []val.Value) val.Value {
+				return val.BoolVal(cancelled.Load())
+			}))
+			return handle
+		}))
+		EventLoopType.Dict.Set(val.InternString("_pump_until"), val.NewBuiltinFuncVal("_pump_until", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("_pump_until() missing required argument"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(args[0]).loop
+			target := args[1]
+			var tf *val.PyFuture
+			switch {
+			case target.IsTask():
+				tf = &target.AsTask().Future
+			case target.IsFuture():
+				tf = target.AsFuture()
+			default:
+				ctx.Raise(val.NewTypeError("_pump_until() requires a Future or Task"))
+				return val.NoneVal()
+			}
+			var gvm *VM
+			if ctx != nil && ctx.VM != nil {
+				gvm, _ = ctx.VM.(*VM)
+			}
+			if gvm != nil {
+				loop.vm = gvm
+				loop.ownsVM = false
+				prevLoop := gvm.EventLoop()
+				gvm.SetEventLoop(loop)
+				defer gvm.SetEventLoop(prevLoop)
+			}
+			prevCur := GetCurrentEventLoop()
+			SetCurrentEventLoop(loop)
+			defer SetCurrentEventLoop(prevCur)
+			prevRun := loop.running.Swap(true)
+			defer loop.running.Store(prevRun)
+			loop.pumpUntil(tf)
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("_pump_for"), val.NewBuiltinFuncVal("_pump_for", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("_pump_for() missing required argument"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(args[0]).loop
+			var secs float64
+			if args[1].IsFloat64() {
+				secs = args[1].AsFloat64()
+			} else if args[1].IsInt64() {
+				secs = float64(args[1].AsInt64())
+			}
+			var gvm *VM
+			if ctx != nil && ctx.VM != nil {
+				gvm, _ = ctx.VM.(*VM)
+			}
+			if gvm != nil {
+				loop.vm = gvm
+				loop.ownsVM = false
+				prevLoop := gvm.EventLoop()
+				gvm.SetEventLoop(loop)
+				defer gvm.SetEventLoop(prevLoop)
+			}
+			prevCur := GetCurrentEventLoop()
+			SetCurrentEventLoop(loop)
+			defer SetCurrentEventLoop(prevCur)
+			prevRun := loop.running.Swap(true)
+			defer loop.running.Store(prevRun)
+			loop.pumpFor(time.Duration(secs * float64(time.Second)))
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("create_connection"), val.NewBuiltinFuncVal("create_connection", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("create_connection() missing required argument: 'protocol_factory'"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(args[0]).loop
+			return loop.engine.loopCreateConnection(ctx, loop, args, kwnames)
+		}))
+		EventLoopType.Dict.Set(val.InternString("create_server"), val.NewBuiltinFuncVal("create_server", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("create_server() missing required argument: 'protocol_factory'"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(args[0]).loop
+			return loop.engine.loopCreateServer(ctx, loop, args, kwnames, false)
+		}))
+		EventLoopType.Dict.Set(val.InternString("create_unix_server"), val.NewBuiltinFuncVal("create_unix_server", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewTypeError("create_unix_server() missing required argument: 'protocol_factory'"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(args[0]).loop
+			return loop.engine.loopCreateServer(ctx, loop, args, kwnames, true)
+		}))
+		EventLoopType.Dict.Set(val.InternString("set_event_loop"), val.NewBuiltinFuncVal("set_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("add_reader"), val.NewBuiltinFuncVal("add_reader", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			pa := posArgs(args, kwnames)
+			if len(pa) < 3 {
+				ctx.Raise(val.NewTypeError("add_reader() missing required arguments"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(pa[0]).loop
+			fd, ok := loopArgFD(ctx, pa[1])
+			if !ok {
+				ctx.Raise(val.NewTypeError("add_reader() argument must be an int or have fileno()"))
+				return val.NoneVal()
+			}
+			loop.addIOReader(fd, pa[2], pa[3:])
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("remove_reader"), val.NewBuiltinFuncVal("remove_reader", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(false)
+			}
+			fd, ok := loopArgFD(ctx, args[1])
+			if !ok {
+				return val.BoolVal(false)
+			}
+			loop := asEventLoopObj(args[0]).loop
+			return val.BoolVal(loop.removeIOReader(fd))
+		}))
+		EventLoopType.Dict.Set(val.InternString("add_writer"), val.NewBuiltinFuncVal("add_writer", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			pa := posArgs(args, kwnames)
+			if len(pa) < 3 {
+				ctx.Raise(val.NewTypeError("add_writer() missing required arguments"))
+				return val.NoneVal()
+			}
+			loop := asEventLoopObj(pa[0]).loop
+			fd, ok := loopArgFD(ctx, pa[1])
+			if !ok {
+				ctx.Raise(val.NewTypeError("add_writer() argument must be an int or have fileno()"))
+				return val.NoneVal()
+			}
+			loop.addIOWriter(fd, pa[2], pa[3:])
+			return val.NoneVal()
+		}))
+		EventLoopType.Dict.Set(val.InternString("remove_writer"), val.NewBuiltinFuncVal("remove_writer", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.BoolVal(false)
+			}
+			fd, ok := loopArgFD(ctx, args[1])
+			if !ok {
+				return val.BoolVal(false)
+			}
+			loop := asEventLoopObj(args[0]).loop
+			return val.BoolVal(loop.removeIOWriter(fd))
 		}))
 		EventLoopType.Dict.Set(val.InternString("stop"), val.NewBuiltinFuncVal("stop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return val.NoneVal()
@@ -1540,6 +1854,25 @@ func initAsyncIOSyncTypes() {
 			}
 			return newPyEventLoopVal(loop)
 		})
+		getCallbacks := val.NewBuiltinFuncVal("_callbacks", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return val.NewListVal()
+		})
+		getLoopProp := val.NewBuiltinFuncVal("_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 && args[0].IsTask() {
+				if l, ok := args[0].AsTask().Loop.(*EventLoop); ok && l != nil {
+					return newPyEventLoopVal(l)
+				}
+			}
+			loop := GetCurrentEventLoopCtx(ctx)
+			if loop != nil {
+				return newPyEventLoopVal(loop)
+			}
+			return val.NoneVal()
+		})
+		val.FutureType.Dict.Set(val.InternString("_callbacks"), val.NewPropertyVal(getCallbacks, val.Value{}, val.Value{}))
+		val.FutureType.Dict.Set(val.InternString("_loop"), val.NewPropertyVal(getLoopProp, val.Value{}, val.Value{}))
+		val.TaskType.Dict.Set(val.InternString("_callbacks"), val.NewPropertyVal(getCallbacks, val.Value{}, val.Value{}))
+		val.TaskType.Dict.Set(val.InternString("_loop"), val.NewPropertyVal(getLoopProp, val.Value{}, val.Value{}))
 		val.FutureType.Dict.Set(val.InternString("add_done_callback"), addDoneCB)
 		val.FutureType.Dict.Set(val.InternString("remove_done_callback"), removeDoneCB)
 		val.FutureType.Dict.Set(val.InternString("get_loop"), getLoopFn)
@@ -1549,8 +1882,12 @@ func initAsyncIOSyncTypes() {
 		val.TaskType.Dict.Set(val.InternString("get_loop"), getLoopFn)
 		val.TaskType.Dict.Set(val.InternString("get_coro"), val.NewBuiltinFuncVal("get_coro", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) >= 1 && args[0].IsTask() {
-				if coro := args[0].AsTask().Coro; coro != nil {
+				t := args[0].AsTask()
+				if coro := t.Coro; coro != nil {
 					return val.ObjectVal(&coro.Header)
+				}
+				if t.Awaitable.HeaderPtr() != nil && !t.Awaitable.IsNone() {
+					return t.Awaitable
 				}
 			}
 			return val.NoneVal()

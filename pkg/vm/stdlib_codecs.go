@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -578,6 +579,22 @@ func (e *Engine) createCodecsModule() val.Value {
 		return val.NoneVal()
 	}))
 
+	mod.Dict.Set(val.InternString("unregister"), val.NewModuleFuncVal("unregister", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "unregister() takes 1 argument"))
+			return val.NoneVal()
+		}
+		searchMu.Lock()
+		for i := range slices.Backward(searchFuncs) {
+			if searchFuncs[i] == args[0] {
+				searchFuncs = append(searchFuncs[:i], searchFuncs[i+1:]...)
+				break
+			}
+		}
+		searchMu.Unlock()
+		return val.NoneVal()
+	}))
+
 	mod.Dict.Set(val.InternString("lookup"), val.NewModuleFuncVal("lookup", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "lookup() takes 1 argument"))
@@ -586,6 +603,10 @@ func (e *Engine) createCodecsModule() val.Value {
 		enc := args[0].AsString()
 		norm := normalizeEncoding(enc)
 
+		if modName, codecInfoName, ok := val.CanonicalCodecName(enc); ok {
+			return makeCodecInfoForName(modName, codecInfoName)
+		}
+
 		searchMu.RLock()
 		funcs := make([]val.Value, len(searchFuncs))
 		copy(funcs, searchFuncs)
@@ -593,13 +614,12 @@ func (e *Engine) createCodecsModule() val.Value {
 
 		for _, fn := range funcs {
 			res := ctx.Invoke1(fn, val.NewStringVal(norm))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
 			if !res.IsNone() {
 				return res
 			}
-		}
-
-		if modName, codecInfoName, ok := val.CanonicalCodecName(enc); ok {
-			return makeCodecInfoForName(modName, codecInfoName)
 		}
 
 		ctx.Raise(val.NewException(val.LookupErrorType, "unknown encoding: "+enc))
@@ -786,41 +806,92 @@ func (e *Engine) createCodecsModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("raw_unicode_escape_decode"), val.NewModuleFuncVal("raw_unicode_escape_decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "raw_unicode_escape_decode() takes at least 1 argument"))
 			return val.NoneVal()
 		}
 		var b []byte
 		switch {
-		case args[0].IsBytes():
-			b = args[0].AsBytes().Data
-		case args[0].IsByteArray():
-			b = args[0].AsByteArray().Data
+		case pa[0].IsBytes():
+			b = pa[0].AsBytes().Data
+		case pa[0].IsByteArray():
+			b = pa[0].AsByteArray().Data
 		default:
-			b = []byte(args[0].AsString())
+			b = []byte(pa[0].AsString())
 		}
-		return val.NewTupleVal(val.NewStringVal(string(b)), val.Int64Val(int64(len(b))))
+		errs := codecErrorsArg(args, kwnames, 1)
+		s, err := val.DecodeBytesWithErrors(b, "raw_unicode_escape", errs)
+		if err != nil {
+			raiseCodecError(ctx, err, false)
+			return val.NoneVal()
+		}
+		return val.NewTupleVal(val.NewStringVal(s), val.Int64Val(int64(len(b))))
 	}))
 
 	mod.Dict.Set(val.InternString("encode"), makeCodecEncodeCallable())
 
 	mod.Dict.Set(val.InternString("decode"), val.NewModuleFuncVal("decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
+		pa := posArgs(args, kwnames)
+		if len(pa) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "decode() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		var b []byte
-		switch {
-		case args[0].IsBytes():
-			b = args[0].AsBytes().Data
-		case args[0].IsByteArray():
-			b = args[0].AsByteArray().Data
-		case args[0].IsMemoryView():
-			b = args[0].AsMemoryView().Buf
-		default:
-			b = []byte(args[0].AsString())
+		enc := "utf-8"
+		if len(pa) > 1 && !pa[1].IsNone() {
+			if !pa[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "decode() argument 'encoding' must be str"))
+				return val.NoneVal()
+			}
+			enc = pa[1].AsString()
+		} else if v, ok := kwArg(args, kwnames, "encoding"); ok && !v.IsNone() {
+			if !v.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "decode() argument 'encoding' must be str"))
+				return val.NoneVal()
+			}
+			enc = v.AsString()
 		}
-		return val.NewStringVal(string(b))
+		errs := "strict"
+		if len(pa) > 2 && !pa[2].IsNone() {
+			if !pa[2].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "decode() argument 'errors' must be str"))
+				return val.NoneVal()
+			}
+			errs = pa[2].AsString()
+		} else if v, ok := kwArg(args, kwnames, "errors"); ok && !v.IsNone() {
+			if !v.IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "decode() argument 'errors' must be str"))
+				return val.NoneVal()
+			}
+			errs = v.AsString()
+		}
+		norm := strings.ToLower(enc)
+		norm = strings.ReplaceAll(norm, "-", "_")
+		norm = strings.ReplaceAll(norm, " ", "_")
+		var b []byte
+		if pa[0].IsAnyString() {
+			if norm != "unicode_escape" && norm != "unicodeescape" &&
+				norm != "raw_unicode_escape" && norm != "rawunicodeescape" {
+				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required, not 'str'"))
+				return val.NoneVal()
+			}
+			b = []byte(pa[0].AsString())
+		} else {
+			var ok bool
+			b, ok = codecExtractBytes(ctx, pa[0])
+			if !ok {
+				return val.NoneVal()
+			}
+		}
+		s, handled, err := decodeWTF8ForCodec(b, norm, errs)
+		if !handled {
+			s, err = val.DecodeBytesWithErrors(b, enc, errs)
+		}
+		if err != nil {
+			raiseCodecError(ctx, err, false)
+			return val.NoneVal()
+		}
+		return val.NewStringVal(s)
 	}))
 
 	return modVal

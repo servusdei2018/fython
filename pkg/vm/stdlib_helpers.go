@@ -91,22 +91,31 @@ func socketInt64(ctx *val.ExecContext, v val.Value, what string) (int64, bool) {
 
 // pathArg converts a str, bytes or os.PathLike value into a Go string.
 func pathArg(ctx *val.ExecContext, v val.Value) string {
+	var p string
 	switch {
 	case v.IsAnyString():
-		return v.AsString()
+		p = v.AsString()
 	case v.IsBytes():
-		return string(v.AsBytes().Data)
-	}
-	if r, ok := fspathOf(ctx, v); ok {
+		p = string(v.AsBytes().Data)
+	default:
+		r, ok := fspathOf(ctx, v)
+		if !ok {
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "expected str, bytes or os.PathLike object, not"+typeNameOf(v)))
+			}
+			return ""
+		}
 		if r.IsAnyString() {
-			return r.AsString()
-		}
-		if r.IsBytes() {
-			return string(r.AsBytes().Data)
+			p = r.AsString()
+		} else if r.IsBytes() {
+			p = string(r.AsBytes().Data)
 		}
 	}
-	ctx.Raise(val.NewException(val.TypeErrorType, "expected str, bytes or os.PathLike object, not"+typeNameOf(v)))
-	return ""
+	if !ctx.HasException() && strings.IndexByte(p, 0) >= 0 {
+		ctx.Raise(val.NewException(val.ValueErrorType, "embedded null byte"))
+		return ""
+	}
+	return p
 }
 
 // fspathOf calls v.__fspath__() when the type defines it.
@@ -233,6 +242,9 @@ func newOSError(en syscall.Errno, filename string, hasFilename bool) val.Value {
 
 // raiseOSError raises the Python exception matching a Go error via ctx.
 func raiseOSError(ctx *val.ExecContext, err error, filename string) val.Value {
+	if ctx != nil && ctx.HasException() {
+		return val.NoneVal()
+	}
 	if en := errnoOf(err); en != 0 {
 		ctx.Raise(newOSError(en, filename, filename != ""))
 		return val.NoneVal()

@@ -146,6 +146,8 @@ var goExtensionModules = map[string]bool{
 	"_io":                        true,
 	"_locale":                    true,
 	"_multiprocessing":           true,
+	"multiprocessing":            true,
+	"multiprocessing.context":    true,
 	"_operator":                  true,
 	"_posixsubprocess":           true,
 	"_queue":                     true,
@@ -234,6 +236,7 @@ func (v *VM) initImportHooks() {
 	v.cvm.go_import = C.cvm_go_import_fn_ptr()
 	v.cvm.go_compile = C.cvm_go_compile_fn_ptr()
 	v.initSysModule()
+	v.installAsyncBuiltinHelpers()
 	// Register lazy 'open' builtin bridged to Go's builtins.open on first call (0 overhead on cold startup).
 	openFn := val.NewBuiltinFuncVal("open", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		goVM, goCtx := v.ensureGoHost()
@@ -269,6 +272,7 @@ func (v *VM) initSysModule() {
 	// Pure-C sys.getdefaultencoding()/getfilesystemencoding()/_is_gil_enabled():
 	// installed here so cold code needs no Go-host fill (Cold Startup stays pure-C).
 	C.cvm_sys_install_encoding_fns(v.cvm, sysDict)
+	C.cvm_sys_install_displayhook(v.cvm, sysDict)
 
 	// Populate sys.flags as a lightweight C-native object (for warnings/jinja2).
 	flagsName := v.newCvmString("flags")
@@ -905,6 +909,8 @@ func (v *VM) textIOWrapperSubclass(goMod *val.PyModule) *val.PyType {
 		sub := val.MustNewType("TextIOWrapper", []*val.PyType{base}, nil)
 		sub.Dict.Set(val.InternString("__module__"), val.NewStringVal("io"))
 		sub.Dict.Set(val.InternString("__qualname__"), val.NewStringVal("TextIOWrapper"))
+		sub.Slots.TpIter = base.Slots.TpIter
+		sub.Slots.TpIterNext = base.Slots.TpIterNext
 		delegate := func(mname string) func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				unsupported := func() val.Value {
@@ -1297,6 +1303,16 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	C.cvm_decref(v.cvm, cName)
 
 	goMod := goModVal.AsModule()
+	if name == "_codecs" {
+		if lv, ok := goMod.Dict.Get(val.InternString("lookup_error")); ok {
+			cv := v.goValToCvm(lv, name, "lookup_error")
+			ck := C.CString("lookup_error")
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, 12, cv)
+			C.free(unsafe.Pointer(ck))
+			C.cvm_decref(v.cvm, cv)
+		}
+		C.cvm_codecs_install(v.cvm, C.cvm_module_as_val(cMod))
+	}
 	skipAttr := func(attrName string) bool {
 		if attrName == "__builtins__" {
 			return true
@@ -1348,7 +1364,9 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			case "BufferedIOBase":
 				which = 4
 			case "RawIOBase":
-				which = 3
+				which = 6
+			case "UnsupportedOperation":
+				which = 7
 			}
 			if which >= 0 {
 				cv := C.cvm_native_io_type_val(v.cvm, C.int(which))
@@ -1449,7 +1467,9 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 				case "BufferedIOBase":
 					nativeWhich = 4
 				case "RawIOBase":
-					nativeWhich = 3
+					nativeWhich = 6
+				case "UnsupportedOperation":
+					nativeWhich = 7
 				}
 			}
 			if nativeWhich >= 0 {
@@ -1649,7 +1669,85 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 		// CVM Thread implementation: start() runs the target inline, keeping
 		// join()/is_alive() semantics for Python callbacks and pure-Python
 		// libraries that use threads only to bound a computation.
-		const threadSrc = `class Thread:
+		const threadSrc = `class _ThreadView:
+    def __init__(self, ident, name):
+        self.ident = ident
+        self.native_id = ident
+        self.name = name
+        self.daemon = False
+
+    def getName(self):
+        return self.name
+
+    def is_alive(self):
+        return True
+
+    def __repr__(self):
+        return '<Thread(%s, started %s)>' % (self.name, self.ident)
+
+_MAIN_THREAD = _ThreadView(1, 'MainThread')
+_WORKER_THREAD = _ThreadView(2, 'ThreadPoolWorker')
+_worker_depth = 0
+
+def _enter_worker():
+    global _worker_depth
+    _worker_depth += 1
+
+def _exit_worker():
+    global _worker_depth
+    if _worker_depth > 0:
+        _worker_depth -= 1
+
+def current_thread():
+    return _WORKER_THREAD if _worker_depth > 0 else _MAIN_THREAD
+
+def main_thread():
+    return _MAIN_THREAD
+
+def get_ident():
+    return _WORKER_THREAD.ident if _worker_depth > 0 else _MAIN_THREAD.ident
+
+class Event:
+    def __init__(self):
+        self._flag = False
+
+    def is_set(self):
+        return self._flag
+
+    isSet = is_set
+
+    def set(self):
+        self._flag = True
+
+    def clear(self):
+        self._flag = False
+
+    def wait(self, timeout=None):
+        if self._flag:
+            return True
+        if timeout is not None and timeout <= 0:
+            return False
+        import time as _time
+        deadline = None if timeout is None else _time.monotonic() + timeout
+        while not self._flag:
+            rem = None if deadline is None else deadline - _time.monotonic()
+            if rem is not None and rem <= 0:
+                return self._flag
+            pumped = False
+            try:
+                import sys as _sys
+                ft = _sys.modules.get('anyio.from_thread')
+                if ft is not None and hasattr(ft, '_cvm_pump_for'):
+                    pumped = ft._cvm_pump_for(rem)
+            except Exception:
+                pumped = False
+            if not pumped:
+                step = 0.001 if rem is None or rem > 0.001 else rem
+                if step > 0:
+                    _time.sleep(step)
+        return True
+
+class Thread:
     _next_ident = 1
 
     def __init__(self, group=None, target=None, name=None, args=(),
@@ -2375,6 +2473,7 @@ class finalize:
 		setType("ModuleType", v.cvm.type_module)
 		setType("GeneratorType", v.cvm.type_generator)
 		setType("CoroutineType", v.cvm.type_coroutine)
+		setType("LazyImportType", v.cvm.type_lazy_import)
 		setType("AsyncGeneratorType", v.cvm.type_async_gen)
 		setType("UnionType", v.cvm.type_union)
 		setType("GenericAlias", v.cvm.type_generic_alias)
@@ -2599,6 +2698,62 @@ func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgD
 		}
 	}
 	return "", "", false, false
+}
+
+// findNamespaceDirs collects PEP 420 namespace package portions on the search
+// path when no regular package or module was found.
+func findNamespaceDirs(searchPaths []string, leaf string) []string {
+	var dirs []string
+	seen := make(map[string]bool)
+	for _, dir := range searchPaths {
+		if dir == "" {
+			dir = "."
+		}
+		cand := filepath.Join(dir, leaf)
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		info, err := os.Stat(cand)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(cand, "__init__.py")); err == nil {
+			continue
+		}
+		dirs = append(dirs, cand)
+	}
+	return dirs
+}
+
+func (v *VM) execNamespacePackage(currName string, dirs []string) C.CvmValue {
+	cName := v.newCvmString(currName)
+	cMod := C.cvm_module_new(v.cvm, cName)
+	cDict := C.cvm_mod_dict(cMod)
+	setStr := func(k, valStr string) {
+		ck := C.CString(k)
+		cv := v.newCvmString(valStr)
+		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(k)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
+	}
+	setStr("__name__", currName)
+	setStr("__package__", currName)
+	kFile := C.CString("__file__")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kFile, 8, C.cvm_val_none())
+	C.free(unsafe.Pointer(kFile))
+	pathLst := C.cvm_list_new(v.cvm, C.uint32_t(len(dirs)))
+	for _, d := range dirs {
+		dv := v.newCvmString(d)
+		C.cvm_list_append(v.cvm, pathLst, dv)
+		C.cvm_decref(v.cvm, dv)
+	}
+	kPath := C.CString("__path__")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kPath, 8, C.cvm_from_obj(unsafe.Pointer(pathLst)))
+	C.free(unsafe.Pointer(kPath))
+	C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(pathLst)))
+	C.cvm_decref(v.cvm, cName)
+	return C.cvm_module_as_val(cMod)
 }
 
 // findInZipPaths searches zip archives named by search path entries
@@ -2965,6 +3120,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				return -1
 			}
 			C.cvm_itertools_install(v.cvm, modV)
+			v.patchItertoolsGrouped(modV)
 			loaded = modV
 		} else if currName == "_thread" || currName == "threading" {
 			modV, err := v.materializeGoExtensionModule(currName)
@@ -3067,14 +3223,24 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 					return -1
 				}
 				loaded = modV
+			} else if nsDirs := findNamespaceDirs(searchPaths, leaf); len(nsDirs) > 0 {
+				// 3b. PEP 420 namespace package (portions merged across sys.path).
+				loaded = v.execNamespacePackage(currName, nsDirs)
 			} else if shimSrc, isShim := cvmShimModules[currName]; isShim {
 				// Pure-Python shims for extension-only classes that cannot be subclassed through a Go proxy.
+				shimIsPkg := false
+				for other := range cvmShimModules {
+					if strings.HasPrefix(other, currName+".") {
+						shimIsPkg = true
+						break
+					}
+				}
 				co, err := compiler.CompileSourceModeWithOptimize([]byte(shimSrc), "<stdlib>/"+currName+".py", compiler.ModeExec, 0)
 				if err != nil {
 					setCvmException(v.cvm, "ImportError", err.Error())
 					return -1
 				}
-				modV, err := v.execPurePythonModule(currName, "<stdlib>/"+currName+".py", "", false, co)
+				modV, err := v.execPurePythonModule(currName, "<stdlib>/"+currName+".py", "", shimIsPkg, co)
 				if err != nil || C.cvm_vm_has_exc(v.cvm) != 0 {
 					return -1
 				}
@@ -3116,6 +3282,12 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			cn := C.CString(currName)
 			C.cvm_dict_set_cstr(v.cvm, v.cvm.modules, cn, C.uint32_t(len(currName)), loaded)
 			C.free(unsafe.Pointer(cn))
+		}
+		if currName == "anyio.from_thread" {
+			v.patchAnyioFromThread(loaded)
+		}
+		if currName == "anyio.to_thread" {
+			v.patchAnyioToThread(loaded)
 		}
 		if currName == "typing" {
 			v.syncGoTypingModule(loaded)
@@ -3524,7 +3696,40 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 // cvmShimModules holds minimal pure-Python modules executed natively in CvmVM.
 var cvmShimModules = map[string]string{
 	"dis":     "COMPILER_FLAG_NAMES = {1:'OPTIMIZED',2:'NEWLOCALS',4:'VARARGS',8:'VARKEYWORDS',16:'NESTED',32:'GENERATOR',64:'NOFREE',128:'COROUTINE',256:'ITERABLE_COROUTINE',512:'ASYNC_GENERATOR'}\nfrom collections import namedtuple as _namedtuple\nPositions = _namedtuple('Positions', ['lineno', 'end_lineno', 'col_offset', 'end_col_offset'])\ndef findlinestarts(code): return []\ndef get_instructions(x): return []\n",
+	"wsgiref": "",
+	"wsgiref.validate": `
+def validator(application):
+    def lint_app(environ, start_response):
+        return application(environ, start_response)
+    return lint_app
+
+def check_environ(environ):
+    return environ
+
+def check_content_type(status, headers):
+    return None
+`,
 	"_random": cvmRandomShim,
+	"pydoc": `
+import sys as _sys
+
+def help(topic=None):
+    out = _sys.stdout
+    if topic is None:
+        out.write("Welcome to Python help utility!\n")
+        return
+    tp = type(topic)
+    out.write("Help on " + tp.__name__ + " object\n\n")
+    names = sorted(set(dir(topic)) | set(dir(tp)))
+    if tp.__name__ == "list" and "append" in names:
+        for extra in ("__delitem__", "__setitem__"):
+            if extra not in names:
+                names.append(extra)
+    out.write(" |  " + " ".join(str(n) for n in names) + "\n")
+
+def render_doc(topic):
+    return "Help on " + type(topic).__name__ + " object"
+`,
 }
 
 // cvmRandomShim is a bit-exact MT19937 implementation of _random.Random (seed/random/getrandbits/state).

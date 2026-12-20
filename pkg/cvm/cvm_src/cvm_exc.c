@@ -212,6 +212,7 @@ CvmType *cvm_exc_type_lookup(CvmVM *vm, const char *name) {
     if (strcmp(name, "IndentationError") == 0)    return vm->type_indentation_error;
     if (strcmp(name, "TabError") == 0)            return vm->type_tab_error;
     if (strcmp(name, "UnicodeTranslateError") == 0) return vm->type_unicode_translate_error;
+    if (strcmp(name, "UnsupportedOperation") == 0) return vm->type_unsupported_operation;
     if (strcmp(name, "Exception") == 0)           return vm->type_exception;
     if (strcmp(name, "BaseException") == 0)       return vm->type_base_exception;
     if (strcmp(name, "BaseExceptionGroup") == 0)  return vm->type_base_excgroup;
@@ -676,7 +677,7 @@ static bool excgroup_is_str_val(CvmValue v) {
 static bool excgroup_item_is_baseexc(CvmValue v) {
     if (!cvm_is_obj(v)) return false;
     uint8_t k = cvm_as_obj(v)->kind;
-    return k == CVM_OBJ_EXC || k == CVM_OBJ_INSTANCE;
+    return k == CVM_OBJ_EXC || k == CVM_OBJ_INSTANCE || k == CVM_OBJ_GO_PROXY;
 }
 
 CvmValue cvm_excgroup_tp_call(CvmVM *vm, CvmValue callable, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
@@ -714,13 +715,29 @@ CvmValue cvm_excgroup_tp_call(CvmVM *vm, CvmValue callable, const CvmValue *args
     bool all_exception = true;
     for (uint32_t i = 0; i < n; i++) {
         CvmValue e = items[i];
-        CvmType *et = cvm_val_type(vm, e);
-        if (!excgroup_item_is_baseexc(e) || et == NULL ||
-            !cvm_type_is_subclass(et, vm->type_base_exception)) {
+        bool item_ok = false;
+        bool item_exception = false;
+        if (excgroup_item_is_baseexc(e)) {
+            if (cvm_is_obj(e) && cvm_as_obj(e)->kind == CVM_OBJ_GO_PROXY) {
+                int r1 = cvm_proxy_isinstance(vm, e, cvm_from_obj(vm->type_base_exception));
+                if (r1 < 0) return CVM_UNBOUND;
+                if (r1 != 0) {
+                    int r2 = cvm_proxy_isinstance(vm, e, cvm_from_obj(vm->type_exception));
+                    if (r2 < 0) return CVM_UNBOUND;
+                    item_ok = true;
+                    item_exception = (r2 != 0);
+                }
+            } else {
+                CvmType *et = cvm_val_type(vm, e);
+                item_ok = et != NULL && cvm_type_is_subclass(et, vm->type_base_exception);
+                item_exception = item_ok && cvm_type_is_subclass(et, vm->type_exception);
+            }
+        }
+        if (!item_ok) {
             cvm_set_exception(vm, "ValueError", "Item in exceptions is not a BaseException");
             return CVM_UNBOUND;
         }
-        if (!cvm_type_is_subclass(et, vm->type_exception)) all_exception = false;
+        if (!item_exception) all_exception = false;
     }
     if (cvm_type_is_subclass(cls, vm->type_excgroup) && !all_exception) {
         cvm_set_exception(vm, "TypeError", "Cannot nest BaseExceptions in an ExceptionGroup");
@@ -733,12 +750,29 @@ CvmValue cvm_excgroup_tp_call(CvmVM *vm, CvmValue callable, const CvmValue *args
 static bool excgroup_pred(CvmVM *vm, CvmValue cond, CvmValue exc, bool *out) {
     *out = false;
     if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TYPE) {
+        if (cvm_is_obj(exc) && cvm_as_obj(exc)->kind == CVM_OBJ_GO_PROXY) {
+            int r = cvm_proxy_isinstance(vm, exc, cond);
+            if (r < 0) return false;
+            *out = r != 0;
+            return true;
+        }
         CvmType *et = cvm_val_type(vm, exc);
         *out = et != NULL && cvm_type_is_subclass(et, (CvmType *)cvm_as_obj(cond));
         return true;
     }
     if (cvm_is_obj(cond) && cvm_as_obj(cond)->kind == CVM_OBJ_TUPLE) {
         CvmTuple *tup = (CvmTuple *)cvm_as_obj(cond);
+        if (cvm_is_obj(exc) && cvm_as_obj(exc)->kind == CVM_OBJ_GO_PROXY) {
+            for (uint32_t i = 0; i < tup->len; i++) {
+                CvmValue it = tup->items[i];
+                if (cvm_is_obj(it) && cvm_as_obj(it)->kind == CVM_OBJ_TYPE) {
+                    int r = cvm_proxy_isinstance(vm, exc, it);
+                    if (r < 0) return false;
+                    if (r != 0) { *out = true; return true; }
+                }
+            }
+            return true;
+        }
         CvmType *et = cvm_val_type(vm, exc);
         if (et == NULL) return true;
         for (uint32_t i = 0; i < tup->len; i++) {

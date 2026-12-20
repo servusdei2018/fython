@@ -4,6 +4,7 @@ package cvm
 
 /*
 #cgo CFLAGS: -std=c23 -O3 -Wall -Wextra -Werror
+#cgo LDFLAGS: -lm
 
 #include "cvm_cgo_helpers.h"
 
@@ -43,19 +44,52 @@ const Available = true
 type GoCallable func(v *VM, args []any) (any, error)
 
 type goHandleSlot struct {
-	gen     uint32
-	live    bool
-	isVal   bool
-	fn      GoCallable
-	pyVal   val.Value
-	modName string
-	symName string
-	next    int32
+	gen      uint32
+	live     bool
+	isVal    bool
+	fn       GoCallable
+	pyVal    val.Value
+	modName  string
+	symName  string
+	cacheKey unsafe.Pointer
+	next     int32
 }
 
 type cleanupArg struct {
 	vm  *VM
 	val C.CvmValue
+}
+
+// cvmCtxRefEntry records a CVM value referenced by a Go contextvars slot.
+type cvmCtxRefEntry struct {
+	val     C.CvmValue
+	cleanup runtime.Cleanup
+}
+
+type cvmCtxCleanupArg struct {
+	vm  *VM
+	id  uintptr
+	val C.CvmValue
+}
+
+var (
+	cvmCtxRefTypeOnce sync.Once
+	cvmCtxRefType     *val.PyType
+)
+
+func getCvmCtxRefType() *val.PyType {
+	cvmCtxRefTypeOnce.Do(func() {
+		t := val.MustNewType("_CvmContextValue", []*val.PyType{val.ObjectType}, nil)
+		t.InvalidateVersion()
+		cvmCtxRefType = t
+	})
+	return cvmCtxRefType
+}
+
+// cvmCtxRef is a tiny Go-native wrapper whose address identifies a stored
+// CvmValue in ctxRefs. It is never exposed to Python bytecode.
+type cvmCtxRef struct {
+	Header val.ObjectHeader
 }
 
 // Handle owns a single C refcount on an exported CvmValue.
@@ -80,6 +114,7 @@ type VM struct {
 	// bridge: repeated wraps of the same Go type or module return the
 	// same C proxy object so `is` comparisons hold in Python code.
 	typeHandleCache map[unsafe.Pointer]typeProxyEntry
+	valueProxyCache map[unsafe.Pointer]typeProxyEntry
 
 	goHostOnce    sync.Once
 	goVM          *vm.VM
@@ -104,10 +139,12 @@ type VM struct {
 	pendingDecref     []C.CvmValue
 	callbackHandles   []*Handle
 	cvmCallbacks      map[*val.PyBuiltinFunc]*Handle
+	cvmExcBackrefs    map[unsafe.Pointer]C.CvmValue
 	mirrorTypeCache   map[unsafe.Pointer]*val.PyType
 	mirrorBackrefs    map[unsafe.Pointer]C.CvmValue
 	mirrorByCv        map[uintptr]val.Value
 	mirrorActive      atomic.Bool
+	ctxRefs           map[uintptr]cvmCtxRefEntry
 	closed            bool
 	lastLiveObjects   uint64
 	lastJitLiveArenas uint64
@@ -167,10 +204,17 @@ func (v *VM) Close() {
 	v.closed = true
 	pending := v.pendingDecref
 	v.pendingDecref = nil
+	ctxRefs := v.ctxRefs
+	v.ctxRefs = nil
 	cbHandles := v.callbackHandles
 	v.callbackHandles = nil
 	v.cvmCallbacks = nil
 	v.pendingMu.Unlock()
+
+	for _, ent := range ctxRefs {
+		ent.cleanup.Stop()
+		pending = append(pending, ent.val)
+	}
 
 	for _, h := range cbHandles {
 		if h != nil && h.released.CompareAndSwap(false, true) {
@@ -195,6 +239,7 @@ func (v *VM) Close() {
 		C.cvm_decref(v.cvm, ent.cv)
 	}
 	v.typeHandleCache = nil
+	v.valueProxyCache = nil
 	v.handleMu.Unlock()
 
 	v.pendingMu.Lock()
@@ -203,6 +248,10 @@ func (v *VM) Close() {
 	}
 	v.mirrorBackrefs = nil
 	v.mirrorByCv = nil
+	for _, src := range v.cvmExcBackrefs {
+		C.cvm_decref(v.cvm, src)
+	}
+	v.cvmExcBackrefs = nil
 	v.pendingMu.Unlock()
 
 	C.cvm_vm_destroy(v.cvm)
@@ -240,6 +289,53 @@ func (v *VM) drainPendingDecrefs() {
 	for _, cv := range pending {
 		C.cvm_decref(v.cvm, cv)
 	}
+}
+
+func (v *VM) makeCtxRefValue(cv C.CvmValue) val.Value {
+	C.cvm_incref(cv)
+	ref := &cvmCtxRef{Header: val.ObjectHeader{Kind: val.KindNative, Type: getCvmCtxRefType()}}
+	id := uintptr(unsafe.Pointer(ref))
+	cleanup := runtime.AddCleanup(ref, v.cleanupCtxRef, cvmCtxCleanupArg{vm: v, id: id, val: cv})
+	v.pendingMu.Lock()
+	if v.closed {
+		v.pendingMu.Unlock()
+		cleanup.Stop()
+		C.cvm_decref(v.cvm, cv)
+		return val.NoneVal()
+	}
+	if v.ctxRefs == nil {
+		v.ctxRefs = make(map[uintptr]cvmCtxRefEntry)
+	}
+	v.ctxRefs[id] = cvmCtxRefEntry{val: cv, cleanup: cleanup}
+	v.pendingMu.Unlock()
+	return val.ObjectVal(&ref.Header)
+}
+
+func (v *VM) cleanupCtxRef(arg cvmCtxCleanupArg) {
+	v.pendingMu.Lock()
+	if ent, ok := v.ctxRefs[arg.id]; ok {
+		delete(v.ctxRefs, arg.id)
+		if !v.closed {
+			v.pendingDecref = append(v.pendingDecref, ent.val)
+		}
+	}
+	v.pendingMu.Unlock()
+}
+
+// lookupCtxRef returns the original CVM value for a Go context wrapper,
+// incremented for the caller, or false if it is not a recorded wrapper.
+func (v *VM) lookupCtxRef(pv val.Value) (C.CvmValue, bool) {
+	if cvmCtxRefType == nil || pv.HeaderPtr() == nil || pv.Type() != cvmCtxRefType {
+		return 0, false
+	}
+	v.pendingMu.Lock()
+	ent, ok := v.ctxRefs[uintptr(unsafe.Pointer(pv.HeaderPtr()))]
+	v.pendingMu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	C.cvm_incref(ent.val)
+	return ent.val, true
 }
 
 func (v *VM) wrapOwnedHandle(cv C.CvmValue) *Handle {
@@ -323,15 +419,23 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 	if !slot.live || slot.gen != gen {
 		return
 	}
+	wasVal := slot.isVal
+	cacheKey := slot.cacheKey
 	slot.live = false
 	slot.isVal = false
 	slot.fn = nil
 	slot.pyVal = val.NoneVal()
 	slot.modName = ""
 	slot.symName = ""
+	slot.cacheKey = nil
 	slot.next = v.freeHead
 	v.freeHead = int32(idx)
 	v.liveGoCnt--
+	if wasVal && cacheKey != nil && v.valueProxyCache != nil {
+		if ent, ok := v.valueProxyCache[cacheKey]; ok && ent.hid == handleID {
+			delete(v.valueProxyCache, cacheKey)
+		}
+	}
 }
 
 func (v *VM) clearAllGoHandles() {
@@ -344,10 +448,12 @@ func (v *VM) clearAllGoHandles() {
 		v.handles[i].pyVal = val.NoneVal()
 		v.handles[i].modName = ""
 		v.handles[i].symName = ""
+		v.handles[i].cacheKey = nil
 	}
 	v.freeHead = -1
 	v.liveGoCnt = 0
 	v.typeHandleCache = nil
+	v.valueProxyCache = nil
 }
 
 func (v *VM) drainDeadGoHandles() {

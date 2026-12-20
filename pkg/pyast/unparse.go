@@ -52,13 +52,27 @@ const (
 // compiler-generated "<builder:...>" function names that templating and
 // routing builders synthesize -- is hex-encoded.
 func encodeSynthIdent(name string) string {
-	if isIdentifier(name) {
+	if isIdentifier(name) && !isPythonKeyword(name) {
 		return name
 	}
 	if strings.HasPrefix(name, "@") {
 		return SynthAtPrefix + name[1:]
 	}
 	return SynthIdPrefix + hex.EncodeToString([]byte(name))
+}
+
+// isPythonKeyword reports whether name is a reserved Python keyword that
+// cannot appear verbatim as an identifier in source text.
+func isPythonKeyword(name string) bool {
+	switch name {
+	case "False", "None", "True", "and", "as", "assert", "async", "await",
+		"break", "class", "continue", "def", "del", "elif", "else", "except",
+		"finally", "for", "from", "global", "if", "import", "in", "is",
+		"lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+		"while", "with", "yield":
+		return true
+	}
+	return false
 }
 
 // IsSynthIdent reports whether name carries a synthesized-identifier prefix.
@@ -1247,6 +1261,16 @@ func (u *unparser) fieldBody(values []*Node, quote string, spec bool) (body stri
 			b, ex := u.fieldBody(v.List("values"), quote, spec)
 			exprs = append(exprs, ex...)
 			sb.WriteString(b)
+		default:
+			// JoinedStr nodes may hold arbitrary expressions directly (as
+			// synthesized by ast-based builders) rather than wrapping them
+			// in FormattedValue; render them like an implicit f-string field.
+			text := u.exprText(v, pTest+1)
+			if strings.HasPrefix(text, "{") {
+				text = " " + text
+			}
+			exprs = append(exprs, text)
+			sb.WriteString("{" + text + "}")
 		}
 	}
 	return sb.String(), exprs

@@ -150,6 +150,7 @@ static void json_raise_error(CvmVM *vm, const char *msg, CvmValue doc, uint32_t 
         bool have = false;
         if (vm->modules != NULL) {
             have = cvm_dict_get(vm->modules, mod_name, &mod);
+            if (have && mod != CVM_UNBOUND) cvm_incref(mod);
         }
         cvm_decref(vm, mod_name);
         if (have && mod != CVM_UNBOUND) {
@@ -1428,6 +1429,22 @@ static bool enc_encode(EncCtx *c, JBuf *b, CvmValue v, int level) {
     }
     if (cvm_is_obj(v)) {
         uint8_t k = cvm_as_obj(v)->kind;
+        if (k == CVM_OBJ_INSTANCE) {
+            const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
+            CvmType *it = inst->type;
+            if (it != NULL && (cvm_type_is_subclass(it, vm->type_dict) ||
+                               cvm_type_is_subclass(it, vm->type_list) ||
+                               cvm_type_is_subclass(it, vm->type_tuple) ||
+                               cvm_type_is_subclass(it, vm->type_str))) {
+                CvmValue bv = inst->base_val;
+                if (bv != CVM_UNBOUND && cvm_is_obj(bv)) {
+                    cvm_incref(bv);
+                    bool ok = enc_encode(c, b, bv, level);
+                    cvm_decref(vm, bv);
+                    return ok;
+                }
+            }
+        }
         c->depth++;
         bool ok;
         if (k == CVM_OBJ_LIST) {
@@ -1505,6 +1522,19 @@ static bool enc_flat_encode(EncCtx *c, JBuf *b, CvmValue v, int level, bool asci
     }
     if (cvm_is_obj(v)) {
         uint8_t k = cvm_as_obj(v)->kind;
+        if (k == CVM_OBJ_INSTANCE) {
+            const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);
+            CvmType *it = inst->type;
+            if (it != NULL && (cvm_type_is_subclass(it, vm->type_dict) ||
+                               cvm_type_is_subclass(it, vm->type_list) ||
+                               cvm_type_is_subclass(it, vm->type_tuple) ||
+                               cvm_type_is_subclass(it, vm->type_str))) {
+                CvmValue bv = inst->base_val;
+                if (bv != CVM_UNBOUND && cvm_is_obj(bv)) {
+                    return enc_flat_encode(c, b, bv, level + 1, ascii_only);
+                }
+            }
+        }
         if (k == CVM_OBJ_FLOAT) {
             double d = ((const CvmFloat *)cvm_as_obj(v))->val;
             if (isnan(d) || isinf(d)) {

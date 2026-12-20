@@ -890,11 +890,40 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
         sb_append(sb, abuf, (size_t)an);
         return;
     }
+    case CVM_OBJ_ASYNCGEN_STEP: {
+        char abuf[64];
+        int an = snprintf(abuf, sizeof(abuf), "<async_generator_step at 0x%llx>",
+                          (unsigned long long)(uintptr_t)h);
+        if (an > 0) sb_append(sb, abuf, (size_t)an);
+        return;
+    }
+    case CVM_OBJ_LAZY_IMPORT: {
+        const CvmLazyImport *li = (const CvmLazyImport *)h;
+        char tmp[8]; const char *p = NULL; uint32_t l = 0;
+        sb_append_cstr(sb, "<lazy_import '");
+        if (cvm_str_view(li->module, tmp, &p, &l)) sb_append(sb, p, l);
+        if (cvm_str_view(li->symbol, tmp, &p, &l) && l > 0) {
+            sb_append_char(sb, '.');
+            sb_append(sb, p, l);
+        }
+        sb_append_cstr(sb, "'>");
+        return;
+    }
     case CVM_OBJ_PROPERTY: {
         char abuf[48];
         int an = snprintf(abuf, sizeof(abuf), "<property object at 0x%llx>",
                           (unsigned long long)(uintptr_t)h);
         sb_append(sb, abuf, (size_t)an);
+        return;
+    }
+    case CVM_OBJ_MEMBER_DESCR: {
+        CvmMemberDescr *m = (CvmMemberDescr *)h;
+        char ntmp[8];
+        const char *np = NULL;
+        uint32_t nl = 0;
+        sb_append_cstr(sb, "<member '");
+        if (cvm_str_view(m->name, ntmp, &np, &nl)) sb_append(sb, np, nl);
+        sb_append_cstr(sb, "'>");
         return;
     }
     case CVM_OBJ_MODULE:

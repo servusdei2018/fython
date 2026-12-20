@@ -158,6 +158,18 @@ static inline int cvm_vm_has_exc(const CvmVM *vm) {
     return vm->exc_pending ? 1 : 0;
 }
 
+/* Transfer ownership of the pending exception value out of the VM and clear
+ * the pending exception state. Returns CVM_UNBOUND when no value is stored. */
+static inline CvmValue cvm_take_exc_val(CvmVM *vm) {
+    if (!vm->exc_pending) return CVM_UNBOUND;
+    CvmValue v = vm->exc_val;
+    vm->exc_val = CVM_UNBOUND;
+    vm->exc_pending = false;
+    vm->exc_type[0] = '\0';
+    vm->exc_msg[0] = '\0';
+    return v;
+}
+
 static inline void cvm_exc_top_frame(const CvmVM *vm, char *buf, uint32_t cap) {
     if (cap == 0) return;
     buf[0] = '\0';
@@ -272,6 +284,8 @@ static inline CvmValue cvm_native_io_type_val(CvmVM *vm, int which) {
     case 3: t = vm->type_iobase; break;
     case 4: t = vm->type_bufferediobase; break;
     case 5: t = vm->type_deque; break;
+    case 6: t = vm->type_rawiobase; break;
+    case 7: t = vm->type_unsupported_operation; break;
     default: break;
     }
     if (t == NULL) return CVM_UNBOUND;

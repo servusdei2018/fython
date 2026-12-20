@@ -37,6 +37,13 @@ static int seq_val_cmp(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
     if (cvm_is_obj(a) && cvm_is_obj(b)) {
         const CvmObjHeader *ha = cvm_as_obj(a);
         const CvmObjHeader *hb = cvm_as_obj(b);
+        if ((ha->kind == CVM_OBJ_BYTES || ha->kind == CVM_OBJ_BYTEARRAY) &&
+            (hb->kind == CVM_OBJ_BYTES || hb->kind == CVM_OBJ_BYTEARRAY)) {
+            const uint8_t *ba = NULL, *bb = NULL; uint32_t bla = 0, blb = 0;
+            cvm_bytes_view(a, &ba, &bla);
+            cvm_bytes_view(b, &bb, &blb);
+            return cvm_bytes_cmp(ba, bla, bb, blb);
+        }
         if (ha->kind == CVM_OBJ_TUPLE && hb->kind == CVM_OBJ_TUPLE) {
             return cvm_tuple_richcmp(vm, (const CvmTuple *)ha, (const CvmTuple *)hb, err);
         }
@@ -46,48 +53,74 @@ static int seq_val_cmp(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
         if (ha->kind == CVM_OBJ_INSTANCE || hb->kind == CVM_OBJ_INSTANCE ||
             ha->kind == CVM_OBJ_GO_PROXY || hb->kind == CVM_OBJ_GO_PROXY) {
             /* Instance rich comparison via __lt__ / reflected __gt__,
-             * mirroring cvm_instance_richcmp in the VM compare path. */
+             * mirroring cvm_instance_richcmp in the VM compare path.
+             * A three-way result needs both directions so classes that
+             * define only __lt__ (URLPattern, sortable records) order
+             * correctly. */
             CvmType *ta = cvm_val_type(vm, a);
+            CvmType *tb = cvm_val_type(vm, b);
+            CvmValue cargs_ab[2] = { a, b };
+            CvmValue cargs_ba[2] = { b, a };
+            bool tried = false;
+            bool lt = false;
             CvmValue k_lt = cvm_string_new(vm, "__lt__", 6);
             CvmValue fn = (ta != NULL) ? cvm_type_lookup_mro(ta, k_lt) : CVM_UNBOUND;
-            cvm_decref(vm, k_lt);
-            if (fn != CVM_UNBOUND) {
-                CvmValue cargs[2] = { a, b };
-                CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
-                if (r == CVM_UNBOUND) { *err = true; return 0; }
+            if (fn != CVM_UNBOUND && fn != CVM_NONE) {
+                CvmValue r = cvm_call_value(vm, fn, cargs_ab, 2, NULL);
+                if (r == CVM_UNBOUND) { cvm_decref(vm, k_lt); *err = true; return 0; }
                 if (r != CVM_NOT_IMPL) {
-                    bool lt = cvm_val_truthy(r);
+                    tried = true;
+                    lt = cvm_val_truthy(r);
+                }
+                cvm_decref(vm, r);
+            }
+            if (!tried) {
+                CvmValue k_gt = cvm_string_new(vm, "__gt__", 6);
+                CvmValue gfn = (tb != NULL) ? cvm_type_lookup_mro(tb, k_gt) : CVM_UNBOUND;
+                cvm_decref(vm, k_gt);
+                if (gfn != CVM_UNBOUND && gfn != CVM_NONE) {
+                    CvmValue r = cvm_call_value(vm, gfn, cargs_ba, 2, NULL);
+                    if (r == CVM_UNBOUND) { cvm_decref(vm, k_lt); *err = true; return 0; }
+                    if (r != CVM_NOT_IMPL) {
+                        tried = true;
+                        lt = cvm_val_truthy(r);
+                    }
                     cvm_decref(vm, r);
-                    if (lt) return -1;
+                }
+            }
+            if (tried) {
+                if (lt) { cvm_decref(vm, k_lt); return -1; }
+                bool tried_rev = false;
+                bool lt_rev = false;
+                CvmValue fnb = (tb != NULL) ? cvm_type_lookup_mro(tb, k_lt) : CVM_UNBOUND;
+                if (fnb != CVM_UNBOUND && fnb != CVM_NONE) {
+                    CvmValue r = cvm_call_value(vm, fnb, cargs_ba, 2, NULL);
+                    if (r == CVM_UNBOUND) { cvm_decref(vm, k_lt); *err = true; return 0; }
+                    if (r != CVM_NOT_IMPL) {
+                        tried_rev = true;
+                        lt_rev = cvm_val_truthy(r);
+                    }
+                    cvm_decref(vm, r);
+                }
+                if (!tried_rev) {
                     CvmValue k_gt = cvm_string_new(vm, "__gt__", 6);
                     CvmValue gfn = (ta != NULL) ? cvm_type_lookup_mro(ta, k_gt) : CVM_UNBOUND;
                     cvm_decref(vm, k_gt);
-                    if (gfn != CVM_UNBOUND) {
-                        CvmValue gr = cvm_call_value(vm, gfn, cargs, 2, NULL);
-                        if (gr == CVM_UNBOUND) { *err = true; return 0; }
-                        bool gt = (gr != CVM_NOT_IMPL) && cvm_val_truthy(gr);
-                        cvm_decref(vm, gr);
-                        return gt ? 1 : 0;
+                    if (gfn != CVM_UNBOUND && gfn != CVM_NONE) {
+                        CvmValue r = cvm_call_value(vm, gfn, cargs_ab, 2, NULL);
+                        if (r == CVM_UNBOUND) { cvm_decref(vm, k_lt); *err = true; return 0; }
+                        if (r != CVM_NOT_IMPL) {
+                            tried_rev = true;
+                            lt_rev = cvm_val_truthy(r);
+                        }
+                        cvm_decref(vm, r);
                     }
-                    return 0;
                 }
-                cvm_decref(vm, r);
+                cvm_decref(vm, k_lt);
+                if (lt_rev) return 1;
+                return 0;
             }
-            CvmType *tb = cvm_val_type(vm, b);
-            CvmValue k_gt = cvm_string_new(vm, "__gt__", 6);
-            CvmValue gfn = (tb != NULL) ? cvm_type_lookup_mro(tb, k_gt) : CVM_UNBOUND;
-            cvm_decref(vm, k_gt);
-            if (gfn != CVM_UNBOUND) {
-                CvmValue cargs[2] = { b, a };
-                CvmValue r = cvm_call_value(vm, gfn, cargs, 2, NULL);
-                if (r == CVM_UNBOUND) { *err = true; return 0; }
-                if (r != CVM_NOT_IMPL) {
-                    bool gt = cvm_val_truthy(r);
-                    cvm_decref(vm, r);
-                    return gt ? -1 : 0;
-                }
-                cvm_decref(vm, r);
-            }
+            cvm_decref(vm, k_lt);
         }
     }
     *err = true;

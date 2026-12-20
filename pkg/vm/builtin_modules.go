@@ -143,6 +143,7 @@ func init() {
 		"_statistics":             func(vm *VM) val.Value { return vm.engine.createStatisticsExtModule() },
 		"_zoneinfo":               func(vm *VM) val.Value { return vm.engine.createZoneInfoModule() },
 		"multiprocessing":         func(vm *VM) val.Value { return vm.engine.createMultiprocessingModule() },
+		"multiprocessing.context": func(vm *VM) val.Value { return vm.engine.createMultiprocessingContextModule() },
 		"_multiprocessing":        func(vm *VM) val.Value { return vm.engine.createMultiprocessingCoreModule() },
 		"gettext":                 func(vm *VM) val.Value { return vm.engine.createGettextModule() },
 		"locale":                  func(vm *VM) val.Value { return vm.engine.createLocaleModule() },

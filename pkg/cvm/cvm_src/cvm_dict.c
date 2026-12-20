@@ -1058,9 +1058,29 @@ static CvmValue dict_m_setdefault(CvmVM *vm, const CvmValue *args, uint32_t argc
     return def;
 }
 
+static bool dict_subclass_custom_iter(CvmVM *vm, CvmValue v) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return false;
+    CvmType *tp = ((const CvmInstance *)cvm_as_obj(v))->type;
+    if (tp == NULL || tp->mro == NULL) return false;
+    for (uint32_t i = 0; i < tp->mro->len; i++) {
+        CvmValue mv = tp->mro->items[i];
+        if (!cvm_is_obj(mv) || cvm_as_obj(mv)->kind != CVM_OBJ_TYPE) continue;
+        CvmType *c = (CvmType *)cvm_as_obj(mv);
+        if (c == vm->type_dict) return false;
+        if (c->dict != NULL) {
+            CvmValue name = cvm_string_new(vm, "__iter__", 8);
+            CvmValue tmp = CVM_UNBOUND;
+            bool found = cvm_dict_get_str(c->dict, name, &tmp);
+            cvm_decref(vm, name);
+            if (found) return true;
+        }
+    }
+    return false;
+}
+
 bool cvm_dict_update_val(CvmVM *vm, CvmDict *d, CvmValue other) {
     CvmDict *od = unwrap_dict_val(other);
-    if (od != NULL) {
+    if (od != NULL && !dict_subclass_custom_iter(vm, other)) {
         uint32_t n = cvm_dict_nentries(od);
         for (uint32_t i = 0; i < n; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
@@ -1165,6 +1185,25 @@ bool cvm_dict_update_val(CvmVM *vm, CvmDict *d, CvmValue other) {
     return true;
 }
 
+bool cvm_dict_unpack_mapping(CvmVM *vm, CvmDict *d, CvmValue other) {
+    if (!cvm_is_obj(other)) {
+        cvm_set_exception(vm, "TypeError", "mapping expected for ** unpacking");
+        return false;
+    }
+    if (unwrap_dict_val(other) == NULL) {
+        CvmValue kk = cvm_string_new(vm, "keys", 4);
+        CvmValue keys_fn = cvm_getattr(vm, other, kk);
+        cvm_decref(vm, kk);
+        if (keys_fn == CVM_UNBOUND) {
+            if (vm->exc_pending) cvm_clear_exception(vm);
+            cvm_set_exception(vm, "TypeError", "mapping expected for ** unpacking");
+            return false;
+        }
+        cvm_decref(vm, keys_fn);
+    }
+    return cvm_dict_update_val(vm, d, other);
+}
+
 static CvmValue dict_m_update(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     CvmDict *d = expect_dict_self(vm, args, argc, "update");
     if (!d) return CVM_UNBOUND;
@@ -1215,6 +1254,50 @@ static CvmValue dict_m_copy(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     CvmDict *d = expect_dict_self(vm, args, argc, "copy");
     if (!d) return CVM_UNBOUND;
     return cvm_from_obj(cvm_dict_copy(vm, d));
+}
+
+static CvmValue dict_merge_plain(CvmVM *vm, CvmDict *left, CvmDict *right) {
+    CvmDict *res = cvm_dict_copy(vm, left);
+    uint32_t n = cvm_dict_nentries(right);
+    for (uint32_t i = 0; i < n; i++) {
+        CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+        if (cvm_dict_entry_at_idx(right, i, &k, &v)) {
+            cvm_dict_set(vm, res, k, v);
+            if (vm->exc_pending) {
+                cvm_decref(vm, cvm_from_obj(res));
+                return CVM_UNBOUND;
+            }
+        }
+    }
+    return cvm_from_obj(res);
+}
+
+static CvmValue dict_m_or(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmDict *left = unwrap_dict_val(args[0]);
+    CvmDict *right = unwrap_dict_val(args[1]);
+    if (left == NULL || right == NULL) return CVM_NOT_IMPL;
+    return dict_merge_plain(vm, left, right);
+}
+
+static CvmValue dict_m_ror(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmDict *right = unwrap_dict_val(args[0]);
+    CvmDict *left = unwrap_dict_val(args[1]);
+    if (left == NULL || right == NULL) return CVM_NOT_IMPL;
+    return dict_merge_plain(vm, left, right);
+}
+
+static CvmValue dict_m_ior(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) return CVM_NOT_IMPL;
+    CvmDict *dst = unwrap_dict_val(args[0]);
+    if (dst == NULL) return CVM_NOT_IMPL;
+    if (!cvm_dict_update_val(vm, dst, args[1])) return CVM_UNBOUND;
+    cvm_incref(args[0]);
+    return args[0];
 }
 
 static CvmValue dict_m_clear(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
@@ -2157,6 +2240,9 @@ void cvm_dict_register_methods(CvmVM *vm) {
     reg_dict_method(vm, "copy", dict_m_copy);
     reg_dict_method(vm, "clear", dict_m_clear);
     reg_dict_method(vm, "popitem", dict_m_popitem);
+    reg_dict_method(vm, "__or__", dict_m_or);
+    reg_dict_method(vm, "__ror__", dict_m_ror);
+    reg_dict_method(vm, "__ior__", dict_m_ior);
     reg_dict_method(vm, "__getitem__", dict_m_getitem);
     reg_dict_method(vm, "__setitem__", dict_m_setitem);
     reg_dict_method(vm, "__delitem__", dict_m_delitem);
