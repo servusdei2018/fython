@@ -340,6 +340,11 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 				return err
 			}
 		}
+		for _, kwDefExpr := range st.arena.GetExprSlice(fnDef.KWDefaults) {
+			if err := st.visitExpr(kwDefExpr); err != nil {
+				return err
+			}
+		}
 
 		// Function scope
 		fnScope := NewScope(ScopeFunction, fnDef.Name, st.cur)
@@ -360,7 +365,9 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 		for _, tp := range st.arena.GetTypeParamSlice(fnDef.TypeParams) {
 			fnScope.Bound[mangleNameInScope(fnScope, tp.Name)] = true
 			if tp.Bound != ExprNone {
-				_ = st.visitExpr(tp.Bound)
+				if err := st.visitExpr(tp.Bound); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -422,7 +429,9 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 		for _, tp := range st.arena.GetTypeParamSlice(clsDef.TypeParams) {
 			clsScope.Bound[mangleNameInScope(clsScope, tp.Name)] = true
 			if tp.Bound != ExprNone {
-				_ = st.visitExpr(tp.Bound)
+				if err := st.visitExpr(tp.Bound); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -676,7 +685,9 @@ func (st *SymbolTable) visitStmt(stmtID StmtID) error {
 		for _, tp := range st.arena.GetTypeParamSlice(alias.TypeParams) {
 			st.cur.Bound[mangleNameInScope(st.cur, tp.Name)] = true
 			if tp.Bound != ExprNone {
-				_ = st.visitExpr(tp.Bound)
+				if err := st.visitExpr(tp.Bound); err != nil {
+					return err
+				}
 			}
 		}
 		if err := st.visitExpr(alias.Value); err != nil {
@@ -1043,6 +1054,11 @@ func (st *SymbolTable) visitExpr(exprID ExprID) error {
 		fnDef := &st.arena.FuncDefs[expr.Extra]
 		for _, defExpr := range st.arena.GetExprSlice(fnDef.Defaults) {
 			if err := st.visitExpr(defExpr); err != nil {
+				return err
+			}
+		}
+		for _, kwDefExpr := range st.arena.GetExprSlice(fnDef.KWDefaults) {
+			if err := st.visitExpr(kwDefExpr); err != nil {
 				return err
 			}
 		}

@@ -4464,3 +4464,55 @@ print("code", c.co_firstlineno, c.co_name)
 print("dis", "LOAD_FAST" in dis.opmap, "NOP" in dis.opmap)
 `)
 }
+
+func TestHypothesisSupportHelpersNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gc, math, sys, unicodedata, weakref
+
+# sum() start= keyword
+assert sum([[1], [2, 3]], start=[]) == [1, 2, 3]
+assert sum([], start=10) == 10
+try:
+    sum([1], 0, start=0)
+    assert False
+except TypeError:
+    pass
+
+# bytes ASCII methods
+assert b"hELLo".capitalize() == b"Hello"
+assert b"aBc123".swapcase() == b"AbC123"
+assert b"hello world_foo".title() == b"Hello World_Foo"
+assert b"a\tb\nc\td".expandtabs(4) == b"a   b\nc   d"
+assert b"abc".islower() and not b"aBc".islower() and not b"123".islower()
+assert b"ABC".isupper() and not b"aBc".isupper() and not b"123".isupper()
+assert b"Hello World".istitle() and not b"Hello world".istitle()
+
+# UTF-8 reversed() and negative-step slicing
+assert list(reversed("aé")) == ["é", "a"]
+assert "aé"[::-1] == "éa"
+assert "ab\U0001f600cd"[::-1] == "dc\U0001f600ba"
+assert "ab\U0001f600cd"[4:0:-2] == "d\U0001f600"
+
+# math.expm1 / log1p
+assert abs(math.expm1(0.0)) == 0.0
+assert abs(math.expm1(1.0) - (math.e - 1.0)) < 1e-12
+assert abs(math.log1p(0.0)) == 0.0
+assert abs(math.log1p(math.e - 1.0) - 1.0) < 1e-12
+
+# sys / gc / weakref / unicodedata helpers
+o = object()
+assert sys.getrefcount(o) >= 2
+assert sys.gettrace() is None
+assert sys.monitoring.get_tool(0) is None
+assert isinstance(gc.get_referrers(o), list)
+w = weakref.WeakValueDictionary()
+assert isinstance(w.data, dict)
+assert unicodedata.category(chr(0xD800)) == "Cs"
+
+# kwonly default lambda scopes
+def kw_default_fn(*, fn=lambda: 7):
+    return fn()
+assert kw_default_fn() == 7
+print("hypothesis-helpers-ok")
+`)
+}

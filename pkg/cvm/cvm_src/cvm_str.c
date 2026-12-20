@@ -412,22 +412,42 @@ CvmValue cvm_str_slice(CvmVM *vm, CvmValue s, CvmValue start_v, CvmValue stop_v,
     char *buf = (char *)malloc((size_t)ls + 1);
     if (!buf) abort();
     size_t out_len = 0;
-    int64_t want = start;
-    int64_t remaining = slicelen;
-    uint32_t bi = 0;
-    int64_t cp = 0;
-    while (bi < ls && remaining > 0) {
-        uint32_t clen = utf8_clen_at(ps, ls, bi);
-        if (cp == want) {
-            memcpy(buf + out_len, ps + bi, clen);
-            out_len += clen;
-            remaining--;
-            want += step;
-            if (step > 0 && want >= stop) break;
-            if (step < 0 && want <= stop) break;
+    if (step > 0) {
+        int64_t want = start;
+        int64_t remaining = slicelen;
+        uint32_t bi = 0;
+        int64_t cp = 0;
+        while (bi < ls && remaining > 0) {
+            uint32_t clen = utf8_clen_at(ps, ls, bi);
+            if (cp == want) {
+                memcpy(buf + out_len, ps + bi, clen);
+                out_len += clen;
+                remaining--;
+                want += step;
+                if (want >= stop) break;
+            }
+            bi += clen;
+            cp++;
         }
-        bi += clen;
-        cp++;
+    } else {
+        uint32_t *offs = (uint32_t *)malloc(((size_t)ncp + 1) * sizeof(uint32_t));
+        if (!offs) {
+            free(buf);
+            abort();
+        }
+        uint32_t bi = 0;
+        for (int64_t cp = 0; cp < ncp; cp++) {
+            offs[cp] = bi;
+            bi += utf8_clen_at(ps, ls, bi);
+        }
+        offs[ncp] = ls;
+        for (int64_t i = 0, cur = start; i < slicelen; i++, cur += step) {
+            uint32_t b0 = offs[cur];
+            uint32_t clen = offs[cur + 1] - b0;
+            memcpy(buf + out_len, ps + b0, clen);
+            out_len += clen;
+        }
+        free(offs);
     }
     CvmValue res = cvm_string_new(vm, buf, (uint32_t)out_len);
     free(buf);

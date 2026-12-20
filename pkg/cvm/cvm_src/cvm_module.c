@@ -698,7 +698,16 @@ CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *glob
     cvm_decref(vm, k_name);
     if (mod_name == CVM_UNBOUND) {
         cvm_clear_exception(vm);
-        cvm_set_exception(vm, "ImportError", "cannot import name");
+        char st[8];
+        const char *sp = NULL;
+        uint32_t sl = 0;
+        if (cvm_str_view(sym, st, &sp, &sl)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "cannot import name '%.*s'", (int)sl, sp);
+            cvm_set_exception(vm, "ImportError", msg);
+        } else {
+            cvm_set_exception(vm, "ImportError", "cannot import name");
+        }
         return CVM_UNBOUND;
     }
 
@@ -714,18 +723,29 @@ CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *glob
         memcpy(buf + l1 + 1U, p2, l2);
         buf[full_len] = '\0';
         CvmValue full_name = cvm_string_new(vm, buf, full_len);
-        free(buf);
-        cvm_decref(vm, mod_name);
 
         CvmValue sub = cvm_import_name_ex(vm, full_name, 0, true, globals);
         cvm_decref(vm, full_name);
         if (sub != CVM_UNBOUND) {
+            free(buf);
+            cvm_decref(vm, mod_name);
             return sub;
         }
         if (vm->exc_pending && strcmp(vm->exc_type, "ModuleNotFoundError") == 0) {
-            cvm_clear_exception(vm);
-            cvm_set_exception(vm, "ImportError", "cannot import name");
+            /* Only rewrite to "cannot import name" when the missing module is
+             * the submodule itself; preserve nested ModuleNotFoundError messages. */
+            char expected[256];
+            snprintf(expected, sizeof(expected), "No module named '%s'", buf);
+            if (strcmp(vm->exc_msg, expected) == 0) {
+                cvm_clear_exception(vm);
+                char msg[384];
+                snprintf(msg, sizeof(msg), "cannot import name '%.*s' from '%.*s'",
+                         (int)l2, p2, (int)l1, p1);
+                cvm_set_exception(vm, "ImportError", msg);
+            }
         }
+        free(buf);
+        cvm_decref(vm, mod_name);
         return CVM_UNBOUND;
     }
     cvm_decref(vm, mod_name);

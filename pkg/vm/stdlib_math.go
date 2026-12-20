@@ -279,6 +279,41 @@ func (e *Engine) createMathModule() val.Value {
 		return val.Float64Val(math.Copysign(x, y))
 	}))
 
+	// expm1(x)
+	mod.Dict.Set(val.InternString("expm1"), val.NewBuiltinFuncVal("expm1", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "expm1() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		res := math.Expm1(x)
+		if math.IsInf(res, 0) && !math.IsInf(x, 0) {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "math range error"))
+			return val.NoneVal()
+		}
+		return val.Float64Val(res)
+	}))
+
+	// log1p(x)
+	mod.Dict.Set(val.InternString("log1p"), val.NewBuiltinFuncVal("log1p", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "log1p() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		x, ok := toFloat(ctx, args[0])
+		if !ok {
+			return val.NoneVal()
+		}
+		if x <= -1.0 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "math domain error"))
+			return val.NoneVal()
+		}
+		return val.Float64Val(math.Log1p(x))
+	}))
+
 	// fmod(x, y)
 	mod.Dict.Set(val.InternString("fmod"), val.NewBuiltinFuncVal("fmod", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 2 {

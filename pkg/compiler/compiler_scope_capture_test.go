@@ -278,6 +278,44 @@ assert mg == "module-global" and read_mg() == "module-global"
 RESULT = "ok"
 `,
 		},
+		{
+			name: "kwonly default lambda scopes and closures",
+			src: `
+def f(*, like=lambda: 42):
+    return like()
+assert f() == 42
+
+async def af(*, like=lambda: 42):
+    return like()
+assert af is not None
+
+g = lambda *, like=lambda: 42: like()
+assert g() == 42
+assert g(like=lambda: 9) == 9
+
+def outer(x):
+    def inner(*, fn=lambda: x):
+        return fn()
+    return inner()
+assert outer(7) == 7
+
+def nested(*, fn=lambda y=1: (lambda z: y + z)(2)):
+    return fn()
+assert nested() == 3
+
+def shadowed(x):
+    val = x + 10
+    def inner(x=1, *, fn=lambda: val):
+        return x, fn()
+    return inner()
+assert shadowed(5) == (1, 15)
+
+def gen_kw(*, make=lambda: (v for v in range(3))):
+    return list(make())
+assert gen_kw() == [0, 1, 2]
+RESULT = "ok"
+`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

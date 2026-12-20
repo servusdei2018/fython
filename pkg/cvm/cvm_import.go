@@ -1195,6 +1195,12 @@ var nativeModuleAttrRegistry = map[nativeModuleAttrKey]nativeModuleAttrBuilder{
 		C.cvm_decref(v.cvm, an)
 		return cv, true, true
 	},
+	{"gc", "get_referrers"}: func(v *VM, _, attrName string, _ *val.PyModule) (C.CvmValue, bool, bool) {
+		an := v.newCvmString(attrName)
+		cv := C.cvm_gc_get_referrers_builtin(v.cvm, an)
+		C.cvm_decref(v.cvm, an)
+		return cv, true, true
+	},
 	{"_weakref", "ref"}:   buildWeakrefNativeAttr(0),
 	{"weakref", "ref"}:    buildWeakrefNativeAttr(0),
 	{"_weakref", "proxy"}: buildWeakrefNativeAttr(1),
@@ -1275,6 +1281,64 @@ const cvmOSWalkSrc = `def walk(top, topdown=True, onerror=None, followlinks=Fals
                 yield item
         yield top, dirs, nondirs
 `
+
+func (v *VM) materializeNativeExtensionDirect(name, filePath string) (C.CvmValue, error) {
+	v.ensureSysGoExtras()
+	goVM, _ := v.ensureGoHost()
+	goModVal, submods, err := goVM.ImportNativeExtensionDirect(name, filePath)
+	if err != nil {
+		return C.cvm_val_unbound(), err
+	}
+	modV := v.wrapGoModuleValue(name, goModVal)
+	for subName, subVal := range submods {
+		subModV := v.wrapGoModuleValue(subName, subVal)
+		// Also attach leaf attribute onto parent module if parent is already cached.
+		if idx := strings.LastIndex(subName, "."); idx >= 0 {
+			parentName := subName[:idx]
+			leaf := subName[idx+1:]
+			if pVal, ok := v.lookupCachedModule(parentName); ok {
+				if pm := C.cvm_val_as_module(pVal); pm != nil {
+					cl := C.CString(leaf)
+					C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), subModV)
+					C.free(unsafe.Pointer(cl))
+				}
+				C.cvm_decref(v.cvm, pVal)
+			}
+		}
+		C.cvm_decref(v.cvm, subModV)
+	}
+	return modV, nil
+}
+
+func (v *VM) wrapGoModuleValue(name string, goModVal val.Value) C.CvmValue {
+	if !goModVal.IsModule() {
+		return v.goValToCvm(goModVal, name, name)
+	}
+	cName := v.newCvmString(name)
+	cMod := C.cvm_module_new(v.cvm, cName)
+	cDict := C.cvm_mod_dict(cMod)
+	kName := C.CString("__name__")
+	C.cvm_dict_set_cstr(v.cvm, cDict, kName, 8, cName)
+	C.free(unsafe.Pointer(kName))
+	C.cvm_dict_set(v.cvm, v.cvm.modules, cName, C.cvm_module_as_val(cMod))
+	C.cvm_decref(v.cvm, cName)
+	goMod := goModVal.AsModule()
+	for _, it := range goMod.Dict.Items() {
+		if !it.Key.IsAnyString() {
+			continue
+		}
+		k := it.Key.AsString()
+		if k == "__builtins__" {
+			continue
+		}
+		cv := v.goValToCvm(it.Value, name, k)
+		ck := C.CString(k)
+		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(k)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
+	}
+	return C.cvm_module_as_val(cMod)
+}
 
 func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	v.ensureSysGoExtras()
@@ -1965,6 +2029,7 @@ del _fython_env_init
 class WeakValueDictionary:
     def __init__(self, other=None):
         self._data = {}
+        self.data = self._data
         if other is not None:
             self.update(other)
 
@@ -2722,8 +2787,13 @@ func isUnderNativeExtModule(name string) bool {
 }
 
 func findNativeExtensionOnPaths(searchPaths []string, leaf string) bool {
+	_, ok := findNativeExtensionPathOnPaths(searchPaths, leaf)
+	return ok
+}
+
+func findNativeExtensionPathOnPaths(searchPaths []string, leaf string) (string, bool) {
 	if leaf == "" {
-		return false
+		return "", false
 	}
 	suffixes := vm.ExtensionSuffixes()
 	for _, dir := range searchPaths {
@@ -2733,11 +2803,11 @@ func findNativeExtensionOnPaths(searchPaths []string, leaf string) bool {
 		for _, suf := range suffixes {
 			cand := filepath.Join(dir, leaf+suf)
 			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-				return true
+				return cand, true
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgDir string, isPkg bool, found bool) {
@@ -3254,10 +3324,11 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 					return -1
 				}
 				loaded = modV
-			} else if findNativeExtensionOnPaths(searchPaths, leaf) {
-				// 2a. Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded via Go shim bridge.
+			} else if extPath, ok := findNativeExtensionPathOnPaths(searchPaths, leaf); ok {
+				// 2a. Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded directly
+				// via Go shim bridge without re-executing parent packages on goVM.
 				recordNativeExtModule(currName)
-				modV, err := v.materializeGoExtensionModule(currName)
+				modV, err := v.materializeNativeExtensionDirect(currName, extPath)
 				if err != nil {
 					excType, excMsg := splitGoErr(err)
 					setCvmException(v.cvm, excType, excMsg)

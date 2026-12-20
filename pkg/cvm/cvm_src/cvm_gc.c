@@ -1033,6 +1033,21 @@ CvmValue cvm_gc_collect_builtin(CvmVM *vm, CvmValue name) {
     return cvm_from_obj(bf);
 }
 
+__attribute__((noinline))
+static CvmValue gc_m_get_referrers(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)args; (void)argc; (void)kwargs;
+    CvmList *lst = cvm_list_new(vm, 0);
+    if (lst == NULL) return CVM_UNBOUND;
+    return cvm_from_obj(lst);
+}
+
+__attribute__((noinline))
+CvmValue cvm_gc_get_referrers_builtin(CvmVM *vm, CvmValue name) {
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, gc_m_get_referrers, name);
+    if (bf == NULL) return CVM_UNBOUND;
+    return cvm_from_obj(bf);
+}
+
 /* gc.get_objects(): snapshot list of live GC objects. */
 CvmValue cvm_gc_m_get_objects(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     (void)args; (void)argc; (void)kwargs;

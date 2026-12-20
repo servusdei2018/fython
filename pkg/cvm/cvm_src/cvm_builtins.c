@@ -1463,13 +1463,33 @@ static CvmValue bi_min(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
 static CvmValue bi_max(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) { return bi_minmax(vm, args, argc, kw, true); }
 
 static CvmValue bi_sum(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)kw;
     if (argc < 1 || argc > 2) {
         cvm_set_exception(vm, "TypeError", "sum() expected 1 or 2 arguments");
         return CVM_UNBOUND;
     }
     CvmValue acc = (argc == 2) ? args[1] : cvm_from_smi(0);
-    cvm_incref(acc);
+    if (kw != NULL && kw->count > 0) {
+        if (kw->count > 1) {
+            cvm_set_exception(vm, "TypeError", "sum() takes at most 1 keyword argument");
+            return CVM_UNBOUND;
+        }
+        CvmValue k_start = cvm_string_new(vm, "start", 5);
+        CvmValue kw_start = CVM_UNBOUND;
+        bool found = cvm_dict_get_str(kw, k_start, &kw_start);
+        cvm_decref(vm, k_start);
+        if (!found) {
+            cvm_set_exception(vm, "TypeError", "sum() got an unexpected keyword argument");
+            return CVM_UNBOUND;
+        }
+        if (argc == 2) {
+            cvm_set_exception(vm, "TypeError", "sum() got multiple values for argument 'start'");
+            return CVM_UNBOUND;
+        }
+        acc = kw_start;
+        cvm_incref(acc);
+    } else {
+        cvm_incref(acc);
+    }
     CvmValue it = cvm_get_iter(vm, args[0]);
     if (it == CVM_UNBOUND) { cvm_decref(vm, acc); return CVM_UNBOUND; }
     for (;;) {
@@ -2201,12 +2221,17 @@ static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     }
     int64_t len = 0;
     if (cvm_is_sstr(obj)) {
-        len = (int64_t)cvm_sstr_len(obj);
+        char tmp[8];
+        cvm_sstr_bytes(obj, tmp);
+        len = cvm_utf8_char_len(tmp, cvm_sstr_len(obj));
     } else if (cvm_is_obj(obj)) {
         const CvmObjHeader *h = cvm_as_obj(obj);
         if (h->kind == CVM_OBJ_LIST) len = (int64_t)((const CvmList *)h)->len;
         else if (h->kind == CVM_OBJ_TUPLE) len = (int64_t)((const CvmTuple *)h)->len;
-        else if (h->kind == CVM_OBJ_STRING) len = (int64_t)((const CvmString *)h)->len;
+        else if (h->kind == CVM_OBJ_STRING) {
+            const CvmString *s = (const CvmString *)h;
+            len = cvm_utf8_char_len(s->data, s->len);
+        }
         else if (h->kind == CVM_OBJ_RANGE) len = cvm_range_len((const CvmRange *)h);
         else {
             cvm_set_exception(vm, "TypeError", "object is not reversible");
@@ -3323,6 +3348,23 @@ static CvmValue sys_audit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
     return CVM_NONE;
 }
 
+__attribute__((noinline))
+static CvmValue sys_getrefcount(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "sys.getrefcount() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue v = args[0];
+    if (cvm_is_obj(v)) {
+        CvmObjHeader *h = (CvmObjHeader *)cvm_as_obj(v);
+        if (h != NULL) {
+            return cvm_from_smi((int64_t)(h->refcnt & ~CVM_OBJ_IMMORTAL));
+        }
+    }
+    return cvm_from_smi(1);
+}
+
 static CvmValue sys_getrecursionlimit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)args; (void)argc; (void)kw;
     return cvm_from_smi((int64_t)vm->max_frames);
@@ -3562,6 +3604,8 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
         mod_set_fn(vm, m->dict, "get_int_max_str_digits", sys_get_int_max_str_digits);
         mod_set_fn(vm, m->dict, "set_int_max_str_digits", sys_set_int_max_str_digits);
         mod_set_fn(vm, m->dict, "audit", sys_audit);
+        mod_set_fn(vm, m->dict, "getrefcount", sys_getrefcount);
+        mod_set_fn(vm, m->dict, "gettrace", mon_noop);
         mod_set_fn(vm, m->dict, "getrecursionlimit", sys_getrecursionlimit);
         mod_set_fn(vm, m->dict, "setrecursionlimit", sys_setrecursionlimit);
         mod_set_fn(vm, m->dict, "exc_info", sys_exc_info);
@@ -3606,6 +3650,7 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
             mod_set_cstr(vm, mon->dict, "OPTIMIZER_ID", cvm_from_smi(3));
             mod_set_fn(vm, mon->dict, "use_tool_id", mon_noop);
             mod_set_fn(vm, mon->dict, "free_tool_id", mon_noop);
+            mod_set_fn(vm, mon->dict, "get_tool", mon_noop);
             mod_set_fn(vm, mon->dict, "register_callback", mon_noop);
             mod_set_fn(vm, mon->dict, "set_events", mon_noop);
             mod_set_fn(vm, mon->dict, "get_events", mon_zero);

@@ -1869,6 +1869,7 @@ CvmValue    cvm_weakref_call(CvmVM *vm, CvmWeakRef *wr, const CvmValue *args, ui
 bool        cvm_weakref_equal_vm(CvmVM *vm, CvmValue a, CvmValue b);
 CvmValue    cvm_weakref_builtin(CvmVM *vm, int is_proxy, CvmValue fallback, CvmValue name);
 CvmValue    cvm_gc_collect_builtin(CvmVM *vm, CvmValue name);
+CvmValue    cvm_gc_get_referrers_builtin(CvmVM *vm, CvmValue name);
 CvmValue     cvm_complex_new(CvmVM *vm, double re, double im);
 CvmValue     cvm_type_mappingproxy_val(CvmVM *vm);
 void         cvm_iter_register_methods(CvmVM *vm);

@@ -394,3 +394,53 @@ func findExecSlot(slots unsafe.Pointer) unsafe.Pointer {
 	}
 	return nil
 }
+
+// ImportNativeExtensionDirect loads a native extension module directly from
+// filePath and registers it under name without re-executing parent packages.
+// Returns the initialized module and any submodules (prefixed with name+".")
+// registered in sys.modules during initialization.
+func (vm *VM) ImportNativeExtensionDirect(name, filePath string) (val.Value, map[string]val.Value, error) {
+	if vm.sandboxBlocksNative() {
+		return val.NoneVal(), nil, errors.New("PermissionError: native extensions and ctypes are disabled by sandbox policy")
+	}
+	internedName := val.InternString(name)
+	modVal := val.NewModuleVal(name, filePath)
+	mod := modVal.AsModule()
+	if idx := strings.LastIndex(name, "."); idx >= 0 {
+		mod.Package = name[:idx]
+	}
+	mod.Dict.Set(val.InternString("__package__"), val.NewStringVal(mod.Package))
+	loaderVal := newExtensionFileLoaderVal(name, filePath)
+	specVal := newModuleSpecVal(name, loaderVal, filePath, false, nil)
+	mod.Dict.Set(val.InternString("__loader__"), loaderVal)
+	mod.Dict.Set(val.InternString("__spec__"), specVal)
+	vm.modules.Set(internedName, modVal)
+	if err := execExtensionModule(&vm.execCtx, modVal, filePath); err != nil {
+		vm.modules.Delete(internedName)
+		return val.NoneVal(), nil, err
+	}
+	if !vm.unhandledException.IsNone() && vm.unhandledException.HeaderPtr() != nil {
+		exc := vm.unhandledException
+		vm.unhandledException = val.NoneVal()
+		vm.modules.Delete(internedName)
+		return val.NoneVal(), nil, fmt.Errorf("ImportError: %v", exc)
+	}
+	if replaced, ok := vm.modules.Get(internedName); ok && !replaced.IsNone() {
+		modVal = replaced
+	}
+	prefix := name + "."
+	var submods map[string]val.Value
+	for _, it := range vm.modules.Items() {
+		if !it.Key.IsAnyString() {
+			continue
+		}
+		k := it.Key.AsString()
+		if strings.HasPrefix(k, prefix) && !it.Value.IsNone() {
+			if submods == nil {
+				submods = make(map[string]val.Value)
+			}
+			submods[k] = it.Value
+		}
+	}
+	return modVal, submods, nil
+}

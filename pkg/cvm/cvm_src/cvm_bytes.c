@@ -2798,6 +2798,193 @@ static CvmValue bytes_m_upper(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     return cvm_from_obj(res);
 }
 
+__attribute__((noinline))
+static CvmValue bytes_m_capitalize(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "capitalize() requires bytes");
+        return CVM_UNBOUND;
+    }
+    CvmBytes *res = cvm_bytes_new(vm, p, len);
+    if (len > 0) {
+        if (res->data[0] >= 'a' && res->data[0] <= 'z') res->data[0] -= 32;
+        for (uint32_t i = 1; i < len; i++) {
+            if (res->data[i] >= 'A' && res->data[i] <= 'Z') res->data[i] += 32;
+        }
+    }
+    return cvm_from_obj(res);
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_swapcase(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "swapcase() requires bytes");
+        return CVM_UNBOUND;
+    }
+    CvmBytes *res = cvm_bytes_new(vm, p, len);
+    for (uint32_t i = 0; i < len; i++) {
+        if (res->data[i] >= 'a' && res->data[i] <= 'z') res->data[i] -= 32;
+        else if (res->data[i] >= 'A' && res->data[i] <= 'Z') res->data[i] += 32;
+    }
+    return cvm_from_obj(res);
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_title(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "title() requires bytes");
+        return CVM_UNBOUND;
+    }
+    CvmBytes *res = cvm_bytes_new(vm, p, len);
+    bool prev_cased = false;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = res->data[i];
+        bool is_lower = (c >= 'a' && c <= 'z');
+        bool is_upper = (c >= 'A' && c <= 'Z');
+        if (is_lower) {
+            if (!prev_cased) res->data[i] = (uint8_t)(c - 32);
+            prev_cased = true;
+        } else if (is_upper) {
+            if (prev_cased) res->data[i] = (uint8_t)(c + 32);
+            prev_cased = true;
+        } else {
+            prev_cased = false;
+        }
+    }
+    return cvm_from_obj(res);
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_expandtabs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if ((argc != 1 && argc != 2) || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "expandtabs() requires bytes and optional tabsize");
+        return CVM_UNBOUND;
+    }
+    int64_t tabsize = 8;
+    if (argc == 2) {
+        if (!cvm_is_smi(args[1])) {
+            cvm_set_exception(vm, "TypeError", "tabsize must be int");
+            return CVM_UNBOUND;
+        }
+        tabsize = cvm_as_smi(args[1]);
+    }
+    size_t cap = (size_t)len;
+    size_t col = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c == '\t') {
+            if (tabsize > 0) {
+                size_t add = (size_t)tabsize - (col % (size_t)tabsize);
+                cap += add - 1;
+                col += add;
+            } else {
+                cap -= 1;
+            }
+        } else if (c == '\n' || c == '\r') {
+            col = 0;
+        } else {
+            col++;
+        }
+    }
+    uint8_t *buf = (uint8_t *)malloc(cap > 0 ? cap : 1);
+    if (!buf) abort();
+    size_t out = 0;
+    col = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c == '\t') {
+            if (tabsize > 0) {
+                size_t add = (size_t)tabsize - (col % (size_t)tabsize);
+                memset(buf + out, ' ', add);
+                out += add;
+                col += add;
+            }
+        } else {
+            buf[out++] = c;
+            if (c == '\n' || c == '\r') col = 0;
+            else col++;
+        }
+    }
+    CvmBytes *res = cvm_bytes_new(vm, buf, (uint32_t)out);
+    free(buf);
+    return cvm_from_obj(res);
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_islower(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "islower() requires bytes");
+        return CVM_UNBOUND;
+    }
+    bool has_cased = false;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c >= 'A' && c <= 'Z') return CVM_FALSE;
+        if (c >= 'a' && c <= 'z') has_cased = true;
+    }
+    return has_cased ? CVM_TRUE : CVM_FALSE;
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_isupper(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "isupper() requires bytes");
+        return CVM_UNBOUND;
+    }
+    bool has_cased = false;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c >= 'a' && c <= 'z') return CVM_FALSE;
+        if (c >= 'A' && c <= 'Z') has_cased = true;
+    }
+    return has_cased ? CVM_TRUE : CVM_FALSE;
+}
+
+__attribute__((noinline))
+static CvmValue bytes_m_istitle(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    const uint8_t *p = NULL;
+    uint32_t len = 0;
+    if (argc != 1 || !cvm_bytes_view(args[0], &p, &len)) {
+        cvm_set_exception(vm, "TypeError", "istitle() requires bytes");
+        return CVM_UNBOUND;
+    }
+    bool has_cased = false;
+    bool prev_cased = false;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c >= 'A' && c <= 'Z') {
+            if (prev_cased) return CVM_FALSE;
+            has_cased = true;
+            prev_cased = true;
+        } else if (c >= 'a' && c <= 'z') {
+            if (!prev_cased) return CVM_FALSE;
+            has_cased = true;
+            prev_cased = true;
+        } else {
+            prev_cased = false;
+        }
+    }
+    return has_cased ? CVM_TRUE : CVM_FALSE;
+}
+
 static CvmValue mv_m_tobytes(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_MEMORYVIEW) {
@@ -3983,6 +4170,13 @@ void cvm_bytes_register_methods(CvmVM *vm) {
         reg_bytes_meth(vm, btypes[i], "take_bytes", bytes_m_take_bytes);
         reg_bytes_meth(vm, btypes[i], "lower", bytes_m_lower);
         reg_bytes_meth(vm, btypes[i], "upper", bytes_m_upper);
+        reg_bytes_meth(vm, btypes[i], "capitalize", bytes_m_capitalize);
+        reg_bytes_meth(vm, btypes[i], "swapcase", bytes_m_swapcase);
+        reg_bytes_meth(vm, btypes[i], "title", bytes_m_title);
+        reg_bytes_meth(vm, btypes[i], "expandtabs", bytes_m_expandtabs);
+        reg_bytes_meth(vm, btypes[i], "islower", bytes_m_islower);
+        reg_bytes_meth(vm, btypes[i], "isupper", bytes_m_isupper);
+        reg_bytes_meth(vm, btypes[i], "istitle", bytes_m_istitle);
         reg_bytes_meth(vm, btypes[i], "isdigit", bytes_m_isdigit);
         reg_bytes_meth(vm, btypes[i], "isalpha", bytes_m_isalpha);
         reg_bytes_meth(vm, btypes[i], "isalnum", bytes_m_isalnum);

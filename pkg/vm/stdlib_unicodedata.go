@@ -20,6 +20,11 @@ func unicodedataChar(ctx *val.ExecContext, fn string, args []val.Value, i int) (
 		return 0, false
 	}
 	s := a.AsString()
+	// Accept WTF-8/CESU-8 lone surrogates (0xD800..0xDFFF, 3 bytes) as a single codepoint.
+	if len(s) == 3 && s[0] == 0xED && s[1] >= 0xA0 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF {
+		r := (rune(s[0]&0x0F) << 12) | (rune(s[1]&0x3F) << 6) | rune(s[2]&0x3F)
+		return r, true
+	}
 	if utf8.RuneCountInString(s) != 1 {
 		ctx.Raise(val.NewException(val.TypeErrorType, fn+"() argument "+strconv.Itoa(i+1)+" must be a unicode character, not a string of length "+strconv.Itoa(utf8.RuneCountInString(s))))
 		return 0, false
