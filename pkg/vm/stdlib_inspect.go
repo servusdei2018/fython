@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -76,11 +77,89 @@ func initInspectTypes() {
 
 		ParamKindType = val.MustNewType("_ParameterKind", []*val.PyType{val.ObjectType}, nil)
 		ParamKindType.Dict.Set(val.InternString("__module__"), val.InternString("inspect"))
-		kindPosOnly = val.Int64Val(0)
-		kindPosOrKw = val.Int64Val(1)
-		kindVarPos = val.Int64Val(2)
-		kindKwOnly = val.Int64Val(3)
-		kindVarKw = val.Int64Val(4)
+		ParamKindType.Dict.Set(val.InternString("__int__"), val.NewBuiltinFuncVal("__int__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.Int64Val(-1)
+			}
+			return val.Int64Val(paramKindToInt(args[0]))
+		}))
+		ParamKindType.Dict.Set(val.InternString("__index__"), val.NewBuiltinFuncVal("__index__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.Int64Val(-1)
+			}
+			return val.Int64Val(paramKindToInt(args[0]))
+		}))
+		ParamKindType.Dict.Set(val.InternString("__hash__"), val.NewBuiltinFuncVal("__hash__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.Int64Val(0)
+			}
+			return val.Int64Val(paramKindToInt(args[0]))
+		}))
+		ParamKindType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 && args[0].IsInstance() {
+				if nv, ok := args[0].AsInstance().GetAttr(val.InternString("name")); ok && nv.IsAnyString() {
+					return val.NewStringVal("<_ParameterKind." + nv.AsString() + ": " + strconv.FormatInt(paramKindToInt(args[0]), 10) + ">")
+				}
+			}
+			return val.NewStringVal("<_ParameterKind>")
+		}))
+		ParamKindType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 && args[0].IsInstance() {
+				if dv, ok := args[0].AsInstance().GetAttr(val.InternString("description")); ok && dv.IsAnyString() {
+					return dv
+				}
+			}
+			return val.NewStringVal("")
+		}))
+		cmpParamKind := func(op string) val.Value {
+			return val.NewBuiltinFuncVal(op, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 2 {
+					return val.NotImplementedVal()
+				}
+				a := paramKindToInt(args[0])
+				b := paramKindToInt(args[1])
+				if a < 0 || b < 0 {
+					if op == "__eq__" {
+						return val.BoolVal(false)
+					}
+					if op == "__ne__" {
+						return val.BoolVal(true)
+					}
+					return val.NotImplementedVal()
+				}
+				switch op {
+				case "__eq__":
+					return val.BoolVal(a == b)
+				case "__ne__":
+					return val.BoolVal(a != b)
+				case "__lt__":
+					return val.BoolVal(a < b)
+				case "__le__":
+					return val.BoolVal(a <= b)
+				case "__gt__":
+					return val.BoolVal(a > b)
+				case "__ge__":
+					return val.BoolVal(a >= b)
+				}
+				return val.NotImplementedVal()
+			})
+		}
+		for _, op := range []string{"__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"} {
+			ParamKindType.Dict.Set(val.InternString(op), cmpParamKind(op))
+		}
+		makeParamKind := func(name, desc string, v int64) val.Value {
+			inst := val.NewInstanceOfType(ParamKindType)
+			inst.AsInstance().SetAttr(val.InternString("name"), val.InternString(name))
+			inst.AsInstance().SetAttr(val.InternString("value"), val.Int64Val(v))
+			inst.AsInstance().SetAttr(val.InternString("_value"), val.Int64Val(v))
+			inst.AsInstance().SetAttr(val.InternString("description"), val.InternString(desc))
+			return inst
+		}
+		kindPosOnly = makeParamKind("POSITIONAL_ONLY", "positional-only", 0)
+		kindPosOrKw = makeParamKind("POSITIONAL_OR_KEYWORD", "positional or keyword", 1)
+		kindVarPos = makeParamKind("VAR_POSITIONAL", "variadic positional", 2)
+		kindKwOnly = makeParamKind("KEYWORD_ONLY", "keyword-only", 3)
+		kindVarKw = makeParamKind("VAR_KEYWORD", "variadic keyword", 4)
 		ParamKindType.Dict.Set(val.InternString("POSITIONAL_ONLY"), kindPosOnly)
 		ParamKindType.Dict.Set(val.InternString("POSITIONAL_OR_KEYWORD"), kindPosOrKw)
 		ParamKindType.Dict.Set(val.InternString("VAR_POSITIONAL"), kindVarPos)
@@ -165,16 +244,17 @@ func initInspectTypes() {
 			dflt := val.GetAttrCtx(ctx, self, defaultKey)
 			ann := val.GetAttrCtx(ctx, self, annotationKey)
 			// positional overrides
-			if len(args) > 1 && !args[1].IsNone() {
+			npos := len(args) - len(kwnames)
+			if npos > 1 && !args[1].IsNone() {
 				name = args[1]
 			}
-			if len(args) > 2 && !args[2].IsNone() {
+			if npos > 2 && !args[2].IsNone() {
 				kind = args[2]
 			}
-			if len(args) > 3 && !args[3].IsNone() {
+			if npos > 3 && !args[3].IsNone() {
 				dflt = args[3]
 			}
-			if len(args) > 4 {
+			if npos > 4 {
 				ann = args[4]
 			}
 			for _, kw := range kwnames {
@@ -350,10 +430,11 @@ func initInspectTypes() {
 			self := args[0]
 			paramsVal := val.GetAttrCtx(ctx, self, paramsKey)
 			retAnn := val.GetAttrCtx(ctx, self, retAnnKey)
-			if len(args) > 1 && !args[1].IsNone() {
+			npos := len(args) - len(kwnames)
+			if npos > 1 && !args[1].IsNone() {
 				paramsVal = args[1]
 			}
-			if len(args) > 2 {
+			if npos > 2 {
 				retAnn = args[2]
 			}
 			for i, kw := range kwnames {
@@ -363,6 +444,33 @@ func initInspectTypes() {
 					paramsVal = v
 				case "return_annotation":
 					retAnn = v
+				}
+			}
+			if !paramsVal.IsDict() {
+				var items []val.Value
+				hasItems := false
+				if paramsVal.IsList() {
+					items = paramsVal.AsList().Items
+					hasItems = true
+				} else if paramsVal.IsTuple() {
+					items = paramsVal.AsTuple().Items
+					hasItems = true
+				} else if lv := ctx.Call(val.TypeVal(val.ListType), []val.Value{paramsVal}, nil); !ctx.HasException() && lv.IsList() {
+					items = lv.AsList().Items
+					hasItems = true
+				} else if ctx.HasException() {
+					return val.NoneVal()
+				}
+				if hasItems {
+					pd := val.NewDictVal(len(items))
+					for _, p := range items {
+						pn := val.GetAttrCtx(ctx, p, nameKey)
+						if ctx.HasException() {
+							return val.NoneVal()
+						}
+						pd.AsDict().Set(pn, p)
+					}
+					paramsVal = pd
 				}
 			}
 			inst := val.NewInstanceOfType(SignatureType)

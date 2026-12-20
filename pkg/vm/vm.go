@@ -1766,7 +1766,32 @@ func (vm *VM) initBuiltins() {
 			vmInstance := ctx.VM.(*VM)
 			namesMap := make(map[string]bool)
 			co := vmInstance.activeCO
-			if co != nil {
+			if co != nil && (co.Flags&CO_OPTIMIZED) == 0 {
+				var mapping *val.PyDict
+				if vmInstance.activeState != nil {
+					if curLocals := vmInstance.activeState.curLocals; curLocals.IsDict() {
+						mapping = curLocals.AsDict()
+					}
+				}
+				if mapping == nil {
+					if vmInstance.activeFrameIdx >= 0 && vmInstance.activeFrameIdx < len(vmInstance.frames) {
+						fVal := vmInstance.materializeFrame(vmInstance.activeFrameIdx)
+						if fVal.IsFrame() {
+							mapping = fVal.AsFrame().Globals
+						}
+					}
+				}
+				if mapping == nil {
+					mapping = vmInstance.globals
+				}
+				if mapping != nil {
+					for _, e := range mapping.Entries {
+						if e.Active && e.Key.IsAnyString() {
+							namesMap[e.Key.AsString()] = true
+						}
+					}
+				}
+			} else if co != nil {
 				for _, p := range co.ParamNames {
 					namesMap[p.AsString()] = true
 				}

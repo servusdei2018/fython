@@ -284,10 +284,23 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	default:
 		*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = blk
 	}
-	// tp_name at offset 24 (after PyVarObject: refcnt8+type8+size8)
-	nameBytes := append([]byte(t.Name), 0)
-	a.typeNames[blk] = nameBytes
-	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = unsafe.Pointer(&nameBytes[0])
+	// tp_name at offset 24 (after PyVarObject: refcnt8+type8+size8).
+	// Allocate NUL-terminated name bytes in mmap memory so no unpinned Go
+	// pointer is stored in non-Go arena memory (GOEXPERIMENT=cgocheck2).
+	nameLen := len(t.Name) + 1
+	if len(a.customPages) == 0 || a.customPages[len(a.customPages)-1].next+nameLen > len(a.customPages[len(a.customPages)-1].data) {
+		data, _, err := arenaMmap(256 * 1024)
+		if err != nil {
+			panic("val: shadow type name mmap failed: " + err.Error())
+		}
+		a.customPages = append(a.customPages, arenaPage{data: data, next: 0})
+	}
+	npg := &a.customPages[len(a.customPages)-1]
+	nptr := unsafe.Pointer(&npg.data[npg.next])
+	copy(npg.data[npg.next:npg.next+len(t.Name)], t.Name)
+	npg.data[npg.next+len(t.Name)] = 0
+	npg.next += (nameLen + 7) &^ 7
+	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = nptr
 	// tp_basicsize at 32: plausible size per kind
 	bs := int64(32)
 	switch t.Name {

@@ -1,6 +1,7 @@
 package capi
 
 import (
+	"runtime"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/dynload"
@@ -12,7 +13,10 @@ import (
 // Table order is defined in shim/fython_abi3_shim.h (FythonSlot enum). Keep in sync.
 type BindFunc func(table unsafe.Pointer, n int32) int32
 
-var bound bool
+var (
+	bound              bool
+	shimTypeNamePinner runtime.Pinner
+)
 
 // BuildDispatchTable returns Go slice of callback uintptr values in shim slot order.
 // This is used by pkg/vm loader after dlopen(shim) to fill shim table.
@@ -388,10 +392,12 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
 		}
 	}
-	// tp_name: need stable C string. Allocate Go bytes and keep alive via global pool.
+	// tp_name: need stable C string. Allocate Go bytes, pin with a package-level
+	// Pinner for cgocheck2, and keep alive via global pool.
 	nameBytes := append([]byte(t.Name), 0)
 	// Keep alive forever
 	shimTypeNamePool = append(shimTypeNamePool, nameBytes)
+	shimTypeNamePinner.Pin(&nameBytes[0])
 	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = unsafe.Pointer(&nameBytes[0])
 	bs := int64(32)
 	switch t.Name {

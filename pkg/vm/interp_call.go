@@ -3679,7 +3679,9 @@ unwrapCall:
 					return rIP, rSP, rCtl
 				}
 			}
-		} else if (tp.Flags&val.FlagHeapType) != 0 && (tp.Flags&val.FlagHasCExtBase) == 0 && !val.IsSubclass(tp, val.TypeType) && !tp.HasInit() {
+		} else if false && (tp.Flags&val.FlagHeapType) != 0 && (tp.Flags&val.FlagHasCExtBase) == 0 && !val.IsSubclass(tp, val.TypeType) && !tp.HasInit() {
+			// Disabled: custom __new__ may return a subclass instance whose own __init__ must run
+			// via TypeType.Slots.TpCall (CPython data-model rule).
 			meta := tp.Header.Type
 			if meta == nil || meta == val.TypeType || meta.UsesDefaultTypeCall() {
 				if newFn := tp.DunderNewVal(); newFn.IsFunction() {

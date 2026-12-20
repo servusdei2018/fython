@@ -1399,8 +1399,8 @@ func initTimeDeltaType() {
 	// Both orders are accepted so subclass/reflected dispatch stays correct.
 	timedeltaMul := func(ctx *val.ExecContext, a, b val.Value) val.Value {
 		tdVal, other := a, b
-		if a.Type() != timedeltaType {
-			if b.Type() != timedeltaType {
+		if !val.IsSubclass(a.Type(), timedeltaType) {
+			if !val.IsSubclass(b.Type(), timedeltaType) {
 				return val.NotImplementedVal()
 			}
 			tdVal, other = b, a
@@ -1464,12 +1464,12 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__floordiv__"), val.NewBuiltinFuncVal("__floordiv__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
 		t1 := (*pyTimeDelta)(val.AsPointer(args[0]))
 		a := (t1.days*86400+t1.seconds)*1000000 + t1.microseconds
-		if args[1].Type() == timedeltaType {
+		if val.IsSubclass(args[1].Type(), timedeltaType) {
 			t2 := (*pyTimeDelta)(val.AsPointer(args[1]))
 			b := (t2.days*86400+t2.seconds)*1000000 + t2.microseconds
 			if b == 0 {
@@ -1507,7 +1507,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__mod__"), val.NewBuiltinFuncVal("__mod__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType || args[1].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) || !val.IsSubclass(args[1].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
 		t1 := (*pyTimeDelta)(val.AsPointer(args[0]))
@@ -1526,7 +1526,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__divmod__"), val.NewBuiltinFuncVal("__divmod__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType || args[1].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) || !val.IsSubclass(args[1].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
 		t1 := (*pyTimeDelta)(val.AsPointer(args[0]))

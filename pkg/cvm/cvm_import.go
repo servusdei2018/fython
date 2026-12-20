@@ -2018,6 +2018,69 @@ del _fython_env_init
 			}
 		}
 	}
+	if name == "types" {
+		const typesNewClassSrc = `def _fython_resolve_bases(bases):
+    new_bases = list(bases)
+    updated = False
+    shift = 0
+    for i, base in enumerate(bases):
+        if isinstance(base, type):
+            continue
+        if not hasattr(base, "__mro_entries__"):
+            continue
+        new_base = base.__mro_entries__(bases)
+        updated = True
+        if not isinstance(new_base, tuple):
+            raise TypeError("__mro_entries__ must return a tuple")
+        new_bases[i + shift:i + shift + 1] = new_base
+        shift += len(new_base) - 1
+    return tuple(new_bases) if updated else bases
+
+def _fython_calc_meta(meta, bases):
+    winner = meta
+    for base in bases:
+        base_type = type(base)
+        if issubclass(winner, base_type):
+            continue
+        if issubclass(base_type, winner):
+            winner = base_type
+            continue
+        raise TypeError("metaclass conflict")
+    return winner
+
+def new_class(name, bases=(), kwds=None, exec_body=None):
+    resolved_bases = _fython_resolve_bases(bases)
+    if kwds is None:
+        kwds = {}
+    else:
+        kwds = dict(kwds)
+    if "metaclass" in kwds:
+        meta = kwds.pop("metaclass")
+    else:
+        meta = type(resolved_bases[0]) if resolved_bases else type
+    if isinstance(meta, type):
+        meta = _fython_calc_meta(meta, resolved_bases)
+    if hasattr(meta, "__prepare__"):
+        ns = meta.__prepare__(name, resolved_bases, **kwds)
+    else:
+        ns = {}
+    if exec_body is not None:
+        exec_body(ns)
+    if resolved_bases is not bases:
+        ns["__orig_bases__"] = bases
+    return meta(name, resolved_bases, ns, **kwds)
+`
+		if ncCo, err := compiler.CompileString(typesNewClassSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(ncCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
 	if name == "weakref" {
 		// The Go-host WeakValueDictionary/WeakKeyDictionary/WeakSet store
 		// Go weak pointers to bridge wrappers, which retain the underlying

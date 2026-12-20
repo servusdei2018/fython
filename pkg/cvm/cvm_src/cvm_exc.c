@@ -322,14 +322,14 @@ bool cvm_instance_exc_chain(CvmVM *vm, CvmValue obj, CvmValue active, bool is_ca
     CvmType *tp = cvm_val_type(vm, obj);
     if (tp == NULL || (tp->tp_flags & CVM_TPFLAG_IS_EXC) == 0) return false;
     CvmValue k = cvm_string_new(vm, is_cause ? "__cause__" : "__context__", is_cause ? 9 : 11);
-    CvmValue cur = cvm_getattr(vm, obj, k);
-    if (cur == CVM_UNBOUND) { cvm_clear_exception(vm); cur = CVM_NONE; }
-    bool set = (cur == CVM_NONE);
-    if (set) cvm_setattr(vm, obj, k, active);
-    cvm_decref(vm, cur);
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(obj);
+    CvmValue cur = CVM_NONE;
+    bool has_cur = cvm_instance_get_slot(inst, k, &cur, NULL);
+    bool set = (!has_cur || cur == CVM_NONE || cur == CVM_UNBOUND);
+    if (set) cvm_instance_set_slot(vm, inst, k, active, NULL, NULL);
     if (is_cause && set) {
         CvmValue ks = cvm_string_new(vm, "__suppress_context__", 20);
-        cvm_setattr(vm, obj, ks, CVM_TRUE);
+        cvm_instance_set_slot(vm, inst, ks, CVM_TRUE, NULL, NULL);
         cvm_decref(vm, ks);
     }
     cvm_decref(vm, k);
@@ -641,7 +641,7 @@ void cvm_exc_prepend_tb(CvmVM *vm, CvmValue exc_val, const CvmCodeObject *co, ui
             cvm_dict_get(inst->dict, k, &cur_tb);
         }
         CvmTraceback *tb = cvm_traceback_new(vm, cur_tb, lineno, co->name, co->filename, cvm_from_obj((void *)co), pc, globals_v, locals_v);
-        cvm_setattr(vm, exc_val, k, cvm_from_obj(tb));
+        cvm_instance_set_slot(vm, inst, k, cvm_from_obj(tb), NULL, NULL);
         cvm_decref(vm, cvm_from_obj(tb));
         cvm_decref(vm, k);
     }
@@ -1018,9 +1018,8 @@ CvmValue cvm_exc_with_traceback(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         exc->tb = tb;
     } else if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_INSTANCE) {
         CvmValue k = cvm_string_new(vm, "__traceback__", 13);
-        bool ok = cvm_setattr(vm, self, k, tb);
+        cvm_instance_set_slot(vm, (CvmInstance *)cvm_as_obj(self), k, tb, NULL, NULL);
         cvm_decref(vm, k);
-        if (!ok) return CVM_UNBOUND;
     } else {
         cvm_set_exception(vm, "TypeError", "with_traceback() argument must be a traceback object");
         return CVM_UNBOUND;
@@ -1053,7 +1052,7 @@ CvmValue cvm_exc_add_note(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
         if (notes == CVM_UNBOUND) {
             cvm_clear_exception(vm);
             notes = cvm_from_obj(cvm_list_new(vm, 4));
-            if (!cvm_setattr(vm, self, k, notes)) {
+            if (!cvm_instance_set_slot(vm, (CvmInstance *)cvm_as_obj(self), k, notes, NULL, NULL)) {
                 cvm_decref(vm, k);
                 cvm_decref(vm, notes);
                 return CVM_UNBOUND;

@@ -780,6 +780,7 @@ func initWeakrefTypes(e *Engine) {
 			dataDict := val.NewDictVal(16)
 			dataDict.AsDict().MarkShared()
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
+			val.SetAttrCtx(ctx, self, val.InternString("data"), dataDict)
 			if len(args) > 1 && args[1].IsDict() {
 				srcDict := args[1].AsDict()
 				setitem, _, _ := self.Type().LookupMRO(val.DunderSetItem)
@@ -959,6 +960,7 @@ func initWeakrefTypes(e *Engine) {
 			dataDict := val.NewDictVal(16)
 			dataDict.AsDict().MarkShared()
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
+			val.SetAttrCtx(ctx, self, val.InternString("data"), dataDict)
 			if len(args) > 1 && args[1].IsDict() {
 				srcDict := args[1].AsDict()
 				setitem, _, _ := self.Type().LookupMRO(val.DunderSetItem)
@@ -1129,6 +1131,49 @@ func initWeakrefTypes(e *Engine) {
 			}
 			return val.NoneVal()
 		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewIterVal(val.NewListVal())
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey)
+			if !data.IsDict() {
+				return val.NewIterVal(val.NewListVal())
+			}
+			d := data.AsDict()
+			var liveKeys []val.Value
+			for _, e := range d.Entries {
+				if !e.Active {
+					continue
+				}
+				if e.Value.IsWeakRef() && e.Value.AsWeakRef().WP.Value() == nil {
+					continue
+				}
+				liveKeys = append(liveKeys, e.Key)
+			}
+			return val.NewIterVal(val.NewListFromOwnedSlice(liveKeys))
+		}))
+
+		WeakValueDictionaryType.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey)
+			if !data.IsDict() {
+				return val.NewListVal()
+			}
+			d := data.AsDict()
+			var liveKeys []val.Value
+			for _, e := range d.Entries {
+				if !e.Active {
+					continue
+				}
+				if e.Value.IsWeakRef() && e.Value.AsWeakRef().WP.Value() == nil {
+					continue
+				}
+				liveKeys = append(liveKeys, e.Key)
+			}
+			return val.NewListFromOwnedSlice(liveKeys)
+		}))
 		WeakValueDictionaryType.InvalidateVersion()
 
 		// WeakSet
@@ -1143,6 +1188,7 @@ func initWeakrefTypes(e *Engine) {
 			dataDict := val.NewDictVal(16)
 			dataDict.AsDict().MarkShared()
 			val.SetAttrCtx(ctx, self, dataKey, dataDict)
+			val.SetAttrCtx(ctx, self, val.InternString("data"), dataDict)
 			if len(args) > 1 {
 				addFn, _, _ := self.Type().LookupMRO(val.InternString("add"))
 				weakSetIterate(ctx, args[1], func(item val.Value) {
@@ -2222,6 +2268,49 @@ func initWeakrefTypes(e *Engine) {
 				}
 			}
 			return val.NoneVal()
+		}))
+		WeakValueDictionaryType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewIterVal(val.NewListVal())
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey)
+			if !data.IsDict() {
+				return val.NewIterVal(val.NewListVal())
+			}
+			d := data.AsDict()
+			var liveKeys []val.Value
+			for _, e := range d.Entries {
+				if !e.Active {
+					continue
+				}
+				if e.Value.IsWeakRef() && e.Value.AsWeakRef().WP.Value() == nil {
+					continue
+				}
+				liveKeys = append(liveKeys, e.Key)
+			}
+			return val.NewIterVal(val.NewListFromOwnedSlice(liveKeys))
+		}))
+
+		WeakValueDictionaryType.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewListVal()
+			}
+			data := val.GetAttrCtx(ctx, args[0], dataKey)
+			if !data.IsDict() {
+				return val.NewListVal()
+			}
+			d := data.AsDict()
+			var liveKeys []val.Value
+			for _, e := range d.Entries {
+				if !e.Active {
+					continue
+				}
+				if e.Value.IsWeakRef() && e.Value.AsWeakRef().WP.Value() == nil {
+					continue
+				}
+				liveKeys = append(liveKeys, e.Key)
+			}
+			return val.NewListFromOwnedSlice(liveKeys)
 		}))
 		WeakValueDictionaryType.InvalidateVersion()
 

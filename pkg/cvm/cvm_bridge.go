@@ -726,8 +726,24 @@ func (v *VM) goValToCvm(pv val.Value, modName, symName string) C.CvmValue {
 			if symName == "" {
 				symName = bf.Name
 			}
-		} else if symName == "" && pv.Kind() == val.KindType {
-			symName = pv.AsType().Name
+		} else if pv.Kind() == val.KindType {
+			switch pv.AsType() {
+			case val.TypeType:
+				if v.cvm.type_type != nil {
+					cv := C.cvm_from_obj(unsafe.Pointer(v.cvm.type_type))
+					C.cvm_incref(cv)
+					return cv
+				}
+			case val.ObjectType:
+				if v.cvm.type_object != nil {
+					cv := C.cvm_from_obj(unsafe.Pointer(v.cvm.type_object))
+					C.cvm_incref(cv)
+					return cv
+				}
+			}
+			if symName == "" {
+				symName = pv.AsType().Name
+			}
 		} else if symName == "" && pv.Kind() == val.KindModule {
 			symName = pv.AsModule().Name
 		}

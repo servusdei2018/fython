@@ -1395,6 +1395,44 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow_at(CvmVM *vm, CvmValue *sp, Cvm
     return r;
 }
 
+__attribute__((noinline))
+static void cvm_set_cmp_type_error(CvmVM *vm, CvmValue a, CvmValue b, uint8_t cmp_op) {
+    const char *op_str = "?";
+    switch ((CvmCompareOp)cmp_op) {
+    case CVM_CMP_LT:  op_str = "<"; break;
+    case CVM_CMP_LTE: op_str = "<="; break;
+    case CVM_CMP_GT:  op_str = ">"; break;
+    case CVM_CMP_GTE: op_str = ">="; break;
+    default: break;
+    }
+    CvmType *ta = cvm_val_type(vm, a);
+    CvmType *tb = cvm_val_type(vm, b);
+    char atmp[8], btmp[8];
+    const char *ap = "object", *bp = "object";
+    uint32_t al = 6, bl = 6;
+    if (ta != NULL) cvm_str_view(ta->name, atmp, &ap, &al);
+    if (tb != NULL) cvm_str_view(tb->name, btmp, &bp, &bl);
+    char msg[192];
+    snprintf(msg, sizeof(msg), "'%s' not supported between instances of '%.*s' and '%.*s'",
+             op_str, (int)(al < 60 ? al : 60), ap, (int)(bl < 60 ? bl : 60), bp);
+    cvm_set_exception(vm, "TypeError", msg);
+}
+
+__attribute__((noinline))
+static CvmValue cvm_call_member_descr_slot(CvmVM *vm, CvmInstance *inst, CvmValue call_fn,
+                                           const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    CvmMemberDescr *md = (CvmMemberDescr *)cvm_as_obj(call_fn);
+    CvmValue sv = CVM_UNBOUND;
+    if (!cvm_instance_get_slot(inst, md->name, &sv, NULL)) {
+        cvm_set_exception(vm, "AttributeError", "object has no attribute '__call__'");
+        return CVM_UNBOUND;
+    }
+    cvm_incref(sv);
+    CvmValue r = cvm_call_value(vm, sv, args, argc, kwargs);
+    cvm_decref(vm, sv);
+    return r;
+}
+
 CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue b, uint8_t cmp_op) {
     bool res = false;
 
@@ -1701,9 +1739,9 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
             }
         }
         if (!ok) {
+            if (!err) cvm_set_cmp_type_error(vm, a, b, cmp_op);
             cvm_decref(vm, a);
             cvm_decref(vm, b);
-            if (!err) cvm_set_exception(vm, "TypeError", "unsupported comparison");
             return CVM_UNBOUND;
         }
         switch ((CvmCompareOp)cmp_op) {
@@ -3399,6 +3437,9 @@ CvmValue cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint
                 if (fk == CVM_OBJ_BUILTIN_FN || fk == CVM_OBJ_STATICMETHOD ||
                     fk == CVM_OBJ_BOUND_METHOD || fk == CVM_OBJ_GO_PROXY) {
                     return cvm_call_value(vm, call_fn, args, argc, kwargs);
+                }
+                if (fk == CVM_OBJ_MEMBER_DESCR) {
+                    return cvm_call_member_descr_slot(vm, inst, call_fn, args, argc, kwargs);
                 }
             }
             CvmValue *cargs = (CvmValue *)malloc((size_t)(argc + 1U) * sizeof(CvmValue));
@@ -10127,11 +10168,12 @@ CVM_COLD_HELPER static void cvm_raise_op_helper(CvmVM *vm, CvmValue **sp_io, uin
         e->cause = cause_inst;
         e->suppress_context = 1;
     } else if (cvm_is_obj(exc_inst) && cvm_as_obj(exc_inst)->kind == CVM_OBJ_INSTANCE) {
+        CvmInstance *einst = (CvmInstance *)cvm_as_obj(exc_inst);
         CvmValue k_cause = cvm_string_new(vm, "__cause__", 9);
-        cvm_setattr(vm, exc_inst, k_cause, cause_inst);
+        cvm_instance_set_slot(vm, einst, k_cause, cause_inst, NULL, NULL);
         cvm_decref(vm, k_cause);
         CvmValue k_sup = cvm_string_new(vm, "__suppress_context__", 20);
-        cvm_setattr(vm, exc_inst, k_sup, CVM_TRUE);
+        cvm_instance_set_slot(vm, einst, k_sup, CVM_TRUE, NULL, NULL);
         cvm_decref(vm, k_sup);
     }
     cvm_raise_exc(vm, exc_inst);

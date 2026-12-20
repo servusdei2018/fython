@@ -2474,6 +2474,49 @@ static CvmValue dt_dt_timestamp(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return cvm_float_new(vm, (double)t + (double)us / 1e6);
 }
 
+__attribute__((noinline))
+static int64_t dt_naive_local_to_utc_us(int y, int m, int d, int h, int mi, int s, int us, int fold) {
+    struct tm tm_dst, tm_std;
+    memset(&tm_dst, 0, sizeof(tm_dst));
+    tm_dst.tm_year = y - 1900;
+    tm_dst.tm_mon = m - 1;
+    tm_dst.tm_mday = d;
+    tm_dst.tm_hour = h;
+    tm_dst.tm_min = mi;
+    tm_dst.tm_sec = s;
+    tm_std = tm_dst;
+    tm_dst.tm_isdst = 1;
+    tm_std.tm_isdst = 0;
+    time_t t_dst = mktime(&tm_dst);
+    time_t t_std = mktime(&tm_std);
+    bool dst_ok = (t_dst != (time_t)-1 && tm_dst.tm_year == y - 1900 && tm_dst.tm_mon == m - 1 &&
+                   tm_dst.tm_mday == d && tm_dst.tm_hour == h && tm_dst.tm_min == mi && tm_dst.tm_sec == s);
+    bool std_ok = (t_std != (time_t)-1 && tm_std.tm_year == y - 1900 && tm_std.tm_mon == m - 1 &&
+                   tm_std.tm_mday == d && tm_std.tm_hour == h && tm_std.tm_min == mi && tm_std.tm_sec == s);
+    time_t chosen;
+    if (dst_ok && std_ok && t_dst != t_std) {
+        time_t earlier = (t_dst < t_std) ? t_dst : t_std;
+        time_t later = (t_dst < t_std) ? t_std : t_dst;
+        chosen = (fold == 0) ? earlier : later;
+    } else if (std_ok && !dst_ok) {
+        chosen = t_std;
+    } else if (dst_ok && !std_ok) {
+        chosen = t_dst;
+    } else {
+        struct tm tm_val;
+        memset(&tm_val, 0, sizeof(tm_val));
+        tm_val.tm_year = y - 1900;
+        tm_val.tm_mon = m - 1;
+        tm_val.tm_mday = d;
+        tm_val.tm_hour = h;
+        tm_val.tm_min = mi;
+        tm_val.tm_sec = s;
+        tm_val.tm_isdst = -1;
+        chosen = mktime(&tm_val);
+    }
+    return (int64_t)chosen * 1000000LL + us;
+}
+
 static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     int y, m, d, h, mi, s, us, f;
     CvmValue tz_self;
@@ -2495,17 +2538,7 @@ static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc,
     } else if (err) {
         return CVM_UNBOUND;
     } else {
-        struct tm tm_val;
-        memset(&tm_val, 0, sizeof(tm_val));
-        tm_val.tm_year = y - 1900;
-        tm_val.tm_mon = m - 1;
-        tm_val.tm_mday = d;
-        tm_val.tm_hour = h;
-        tm_val.tm_min = mi;
-        tm_val.tm_sec = s;
-        tm_val.tm_isdst = -1;
-        time_t t = mktime(&tm_val);
-        utc_us = (int64_t)t * 1000000LL + us;
+        utc_us = dt_naive_local_to_utc_us(y, m, d, h, mi, s, us, f);
     }
     if (tz == CVM_UNBOUND) tz = CVM_NONE;
     if (tz == CVM_NONE) {
@@ -2514,7 +2547,12 @@ static CvmValue dt_dt_astimezone(CvmVM *vm, const CvmValue *args, uint32_t argc,
         localtime_r(&tt, &lt);
         int64_t off_secs = (int64_t)lt.tm_gmtoff;
         CvmValue td = dt_timedelta_make(vm, vm->type_timedelta, 0, off_secs, 0);
-        tz = dt_timezone_make(vm, vm->type_timezone, td, CVM_NONE);
+        CvmValue tz_name = CVM_NONE;
+        if (lt.tm_zone != NULL && lt.tm_zone[0] != '\0') {
+            tz_name = cvm_string_new(vm, lt.tm_zone, (uint32_t)strlen(lt.tm_zone));
+        }
+        tz = dt_timezone_make(vm, vm->type_timezone, td, tz_name);
+        if (tz_name != CVM_NONE) cvm_decref(vm, tz_name);
         cvm_decref(vm, td);
         if (tz == CVM_UNBOUND) return CVM_UNBOUND;
     }
@@ -2757,6 +2795,33 @@ static CvmValue dt_dt_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     return dt_datetime_make(vm, tp, y, m, d, h, mi, s, us, tz, f);
 }
 
+/* PEP 495 cross-tzinfo equality veto: returns true if either side is
+ * fold-ambiguous at its wall time (utcoffset differs when fold is flipped). */
+__attribute__((noinline))
+static bool dt_pep495_veto(CvmVM *vm,
+                           int y1, int m1, int d1, int h1, int mi1, int s1, int u1, CvmValue tz1, int f1, int64_t off1,
+                           int y2, int m2, int d2, int h2, int mi2, int s2, int u2, CvmValue tz2, int f2, int64_t off2,
+                           bool *out_err) {
+    *out_err = false;
+    CvmValue fl1 = dt_datetime_make(vm, vm->type_datetime, y1, m1, d1, h1, mi1, s1, u1, tz1, f1 ^ 1);
+    if (fl1 == CVM_UNBOUND) { *out_err = true; return false; }
+    int64_t fo1 = 0;
+    bool err = false;
+    bool aw = dt_get_utcoffset_us(vm, tz1, fl1, &fo1, &err);
+    cvm_decref(vm, fl1);
+    if (err) { *out_err = true; return false; }
+    if (aw && fo1 != off1) return true;
+
+    CvmValue fl2 = dt_datetime_make(vm, vm->type_datetime, y2, m2, d2, h2, mi2, s2, u2, tz2, f2 ^ 1);
+    if (fl2 == CVM_UNBOUND) { *out_err = true; return false; }
+    int64_t fo2 = 0;
+    aw = dt_get_utcoffset_us(vm, tz2, fl2, &fo2, &err);
+    cvm_decref(vm, fl2);
+    if (err) { *out_err = true; return false; }
+    if (aw && fo2 != off2) return true;
+    return false;
+}
+
 static int dt_dt_cmp(CvmVM *vm, CvmValue a, CvmValue b, bool eq_only, bool *out_err) {
     *out_err = false;
     int y1, m1, d1, h1, mi1, s1, u1, f1; CvmValue tz1;
@@ -2783,11 +2848,23 @@ static int dt_dt_cmp(CvmVM *vm, CvmValue a, CvmValue b, bool eq_only, bool *out_
         if (mi1 != mi2) return (mi1 < mi2) ? -1 : 1;
         if (s1 != s2) return (s1 < s2) ? -1 : 1;
         if (u1 != u2) return (u1 < u2) ? -1 : 1;
+        if (eq_only && aw1 && tz1 != tz2) {
+            bool veto = dt_pep495_veto(vm, y1, m1, d1, h1, mi1, s1, u1, tz1, f1, off1,
+                                       y2, m2, d2, h2, mi2, s2, u2, tz2, f2, off2, out_err);
+            if (*out_err) return 0;
+            if (veto) return 1;
+        }
         return 0;
     }
     int64_t t1 = (dt_ymd_to_ord(y1, m1, d1) * 86400LL + (int64_t)h1 * 3600 + mi1 * 60 + s1) * 1000000LL + u1 - off1;
     int64_t t2 = (dt_ymd_to_ord(y2, m2, d2) * 86400LL + (int64_t)h2 * 3600 + mi2 * 60 + s2) * 1000000LL + u2 - off2;
     if (t1 != t2) return (t1 < t2) ? -1 : 1;
+    if (eq_only && tz1 != tz2) {
+        bool veto = dt_pep495_veto(vm, y1, m1, d1, h1, mi1, s1, u1, tz1, f1, off1,
+                                   y2, m2, d2, h2, mi2, s2, u2, tz2, f2, off2, out_err);
+        if (*out_err) return 0;
+        if (veto) return 1;
+    }
     return 0;
 }
 

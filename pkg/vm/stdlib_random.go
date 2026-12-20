@@ -16,6 +16,7 @@ var (
 
 type pyRandom struct {
 	inst val.PyInstance // must be first: Header lives at offset 0
+	pcg  *rand.PCG
 	rng  *rand.Rand
 	mu   sync.Mutex
 }
@@ -36,6 +37,7 @@ func initRandomClassType() {
 					Header: val.ObjectHeader{Kind: val.KindInstance, Type: cls},
 					Shape:  cls.RootShape,
 				},
+				pcg: pcg,
 				rng: rand.New(pcg),
 			}
 			return val.ObjectVal(&r.inst.Header)
@@ -77,6 +79,7 @@ func initRandomClassType() {
 			}
 			pcg := rand.NewPCG(s1, s2)
 			r.mu.Lock()
+			r.pcg = pcg
 			r.rng = rand.New(pcg)
 			r.mu.Unlock()
 			return val.NoneVal()
@@ -132,6 +135,50 @@ func initRandomClassType() {
 			}
 			bi := new(big.Int).SetBytes(bytes)
 			return val.NewBigIntVal(bi)
+		}))
+
+		t.Dict.Set(val.InternString("getstate"), val.NewBuiltinFuncVal("getstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "descriptor 'getstate' of 'Random' object needs an argument"))
+				return val.NoneVal()
+			}
+			r := (*pyRandom)(val.AsPointer(args[0]))
+			r.mu.Lock()
+			if r.pcg == nil {
+				r.pcg = rand.NewPCG(uint64(time.Now().UnixNano()), uint64(time.Now().UnixNano()>>32))
+				r.rng = rand.New(r.pcg)
+			}
+			b, err := r.pcg.MarshalBinary()
+			r.mu.Unlock()
+			if err != nil {
+				ctx.Raise(val.NewException(val.RuntimeErrorType, err.Error()))
+				return val.NoneVal()
+			}
+			return val.NewBytesVal(b)
+		}))
+
+		t.Dict.Set(val.InternString("setstate"), val.NewBuiltinFuncVal("setstate", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "setstate() takes exactly one argument (0 given)"))
+				return val.NoneVal()
+			}
+			if !args[1].IsBytes() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "state vector must be a bytes object"))
+				return val.NoneVal()
+			}
+			r := (*pyRandom)(val.AsPointer(args[0]))
+			r.mu.Lock()
+			if r.pcg == nil {
+				r.pcg = rand.NewPCG(0, 0)
+				r.rng = rand.New(r.pcg)
+			}
+			err := r.pcg.UnmarshalBinary(args[1].AsBytes().Data)
+			r.mu.Unlock()
+			if err != nil {
+				ctx.Raise(val.NewException(val.ValueErrorType, "invalid random state"))
+				return val.NoneVal()
+			}
+			return val.NoneVal()
 		}))
 
 		t.InvalidateVersion()

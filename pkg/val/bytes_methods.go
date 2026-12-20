@@ -993,6 +993,155 @@ func initBytesMethods() {
 		return BoolVal(isASCII(unsafe.String(unsafe.SliceData(self), len(self))))
 	}
 
+	wrapBytesLike := func(selfArg Value, out []byte) Value {
+		if selfArg.IsByteArray() {
+			return NewByteArrayVal(out)
+		}
+		return NewBytesVal(out)
+	}
+
+	capitalizeFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("capitalize", args)
+		out := make([]byte, len(self))
+		for i, c := range self {
+			if i == 0 {
+				if c >= 'a' && c <= 'z' {
+					c -= 32
+				}
+			} else if c >= 'A' && c <= 'Z' {
+				c += 32
+			}
+			out[i] = c
+		}
+		return wrapBytesLike(args[0], out)
+	}
+
+	swapcaseFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("swapcase", args)
+		out := make([]byte, len(self))
+		for i, c := range self {
+			switch {
+			case c >= 'a' && c <= 'z':
+				c -= 32
+			case c >= 'A' && c <= 'Z':
+				c += 32
+			}
+			out[i] = c
+		}
+		return wrapBytesLike(args[0], out)
+	}
+
+	titleFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("title", args)
+		out := make([]byte, len(self))
+		prevCased := false
+		for i, c := range self {
+			isLower := c >= 'a' && c <= 'z'
+			isUpper := c >= 'A' && c <= 'Z'
+			if isLower || isUpper {
+				if !prevCased && isLower {
+					c -= 32
+				} else if prevCased && isUpper {
+					c += 32
+				}
+				prevCased = true
+			} else {
+				prevCased = false
+			}
+			out[i] = c
+		}
+		return wrapBytesLike(args[0], out)
+	}
+
+	expandtabsFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("expandtabs", args)
+		tabsize := 8
+		npos := len(args) - len(kwnames)
+		if npos >= 2 && args[1].IsInt64() {
+			tabsize = int(args[1].AsInt64())
+		} else {
+			for i, kn := range kwnames {
+				if kn.IsAnyString() && kn.AsString() == "tabsize" && args[npos+i].IsInt64() {
+					tabsize = int(args[npos+i].AsInt64())
+				}
+			}
+		}
+		out := make([]byte, 0, len(self))
+		col := 0
+		for _, c := range self {
+			switch c {
+			case '\t':
+				if tabsize > 0 {
+					incr := tabsize - (col % tabsize)
+					for range incr {
+						out = append(out, ' ')
+					}
+					col += incr
+				}
+			case '\n', '\r':
+				out = append(out, c)
+				col = 0
+			default:
+				out = append(out, c)
+				col++
+			}
+		}
+		return wrapBytesLike(args[0], out)
+	}
+
+	islowerFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("islower", args)
+		cased := false
+		for _, c := range self {
+			if c >= 'A' && c <= 'Z' {
+				return BoolVal(false)
+			}
+			if c >= 'a' && c <= 'z' {
+				cased = true
+			}
+		}
+		return BoolVal(cased)
+	}
+
+	isupperFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("isupper", args)
+		cased := false
+		for _, c := range self {
+			if c >= 'a' && c <= 'z' {
+				return BoolVal(false)
+			}
+			if c >= 'A' && c <= 'Z' {
+				cased = true
+			}
+		}
+		return BoolVal(cased)
+	}
+
+	istitleFn := func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		self := bytesSelf("istitle", args)
+		cased := false
+		prevCased := false
+		for _, c := range self {
+			switch {
+			case c >= 'A' && c <= 'Z':
+				if prevCased {
+					return BoolVal(false)
+				}
+				prevCased = true
+				cased = true
+			case c >= 'a' && c <= 'z':
+				if !prevCased {
+					return BoolVal(false)
+				}
+				prevCased = true
+				cased = true
+			default:
+				prevCased = false
+			}
+		}
+		return BoolVal(cased)
+	}
+
 	for _, t := range []*PyType{BytesType, ByteArrayType} {
 		t.Dict.Set(InternString("count"), NewBuiltinFuncVal("count", countFn))
 		t.Dict.Set(InternString("maketrans"), NewBuiltinFuncVal("maketrans", maketransFn))
@@ -1051,6 +1200,13 @@ func initBytesMethods() {
 		t.Dict.Set(InternString("removeprefix"), NewBuiltinFuncVal("removeprefix", removeprefixFn))
 		t.Dict.Set(InternString("removesuffix"), NewBuiltinFuncVal("removesuffix", removesuffixFn))
 		t.Dict.Set(InternString("isascii"), NewBuiltinFuncVal("isascii", isasciiFn))
+		t.Dict.Set(InternString("capitalize"), NewBuiltinFuncVal("capitalize", capitalizeFn))
+		t.Dict.Set(InternString("swapcase"), NewBuiltinFuncVal("swapcase", swapcaseFn))
+		t.Dict.Set(InternString("title"), NewBuiltinFuncVal("title", titleFn))
+		t.Dict.Set(InternString("expandtabs"), NewBuiltinFuncVal("expandtabs", expandtabsFn))
+		t.Dict.Set(InternString("islower"), NewBuiltinFuncVal("islower", islowerFn))
+		t.Dict.Set(InternString("isupper"), NewBuiltinFuncVal("isupper", isupperFn))
+		t.Dict.Set(InternString("istitle"), NewBuiltinFuncVal("istitle", istitleFn))
 		t.Dict.Set(InternString("startswith"), NewBuiltinFuncVal("startswith", startswithFn))
 		t.Dict.Set(InternString("endswith"), NewBuiltinFuncVal("endswith", endswithFn))
 	}

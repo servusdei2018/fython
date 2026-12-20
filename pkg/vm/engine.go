@@ -511,6 +511,26 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	sysMod.Dict.Set(val.InternString("getrecursionlimit"), val.NewBuiltinFuncVal("getrecursionlimit", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.Int64Val(1000)
 	}))
+	sysMod.Dict.Set(val.InternString("setrecursionlimit"), val.NewBuiltinFuncVal("setrecursionlimit", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
+	sysMod.Dict.Set(val.InternString("getrefcount"), val.NewBuiltinFuncVal("getrefcount", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 || len(kwnames) != 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "sys.getrefcount() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		// Pure-Go runtime is tracing-GC managed (no exact refcounts).
+		// Return 2 for bare object() sentinels and 3 for other objects so
+		// callers comparing against a fresh-object() baseline do not treat
+		// live objects as unreferenced temporaries.
+		if args[0].Type() == val.ObjectType {
+			return val.Int64Val(2)
+		}
+		return val.Int64Val(3)
+	}))
+	sysMod.Dict.Set(val.InternString("gettrace"), val.NewBuiltinFuncVal("gettrace", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
+	}))
 	sysMod.Dict.Set(val.InternString("getfilesystemencoding"), val.NewBuiltinFuncVal("getfilesystemencoding", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NewStringVal("utf-8")
 	}))
@@ -663,6 +683,9 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	}))
 	monDict.Set(val.InternString("get_local_events"), val.NewBuiltinFuncVal("get_local_events", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.Int64Val(0)
+	}))
+	monDict.Set(val.InternString("get_tool"), val.NewBuiltinFuncVal("get_tool", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NoneVal()
 	}))
 	sysMod.Dict.Set(val.InternString("monitoring"), monitoringModVal)
 

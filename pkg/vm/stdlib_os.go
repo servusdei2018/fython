@@ -490,6 +490,38 @@ func (e *Engine) createOSModule() val.Value {
 		return val.NoneVal()
 	}))
 
+	// renames(old, new) — super-rename: create parent dirs for new, rename, prune empty parent dirs of old.
+	osMod.Dict.Set(val.InternString("renames"), val.NewBuiltinFuncVal("renames", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "renames() takes 2 arguments"))
+			return val.NoneVal()
+		}
+		oldPath := pathArg(ctx, args[0])
+		newPath := pathArg(ctx, args[1])
+		if head := filepath.Dir(newPath); head != "" && head != "." {
+			if _, err := os.Stat(head); os.IsNotExist(err) {
+				if err := os.MkdirAll(head, 0777); err != nil {
+					return raiseOSError(ctx, err, head)
+				}
+			}
+		}
+		if err := os.Rename(oldPath, newPath); err != nil {
+			return raiseOSError(ctx, err, oldPath)
+		}
+		head := filepath.Dir(oldPath)
+		for head != "" && head != "." && head != string(filepath.Separator) {
+			if err := os.Remove(head); err != nil {
+				break
+			}
+			next := filepath.Dir(head)
+			if next == head {
+				break
+			}
+			head = next
+		}
+		return val.NoneVal()
+	}))
+
 	// getpid()
 	osMod.Dict.Set(val.InternString("getpid"), val.NewBuiltinFuncVal("getpid", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.Int64Val(int64(os.Getpid()))

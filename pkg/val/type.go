@@ -1041,6 +1041,15 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 				case "__weakref__":
 					continue
 				default:
+					if len(sn) >= 2 && sn[0] == '_' && sn[1] == '_' && (sn[len(sn)-1] != '_' || sn[len(sn)-2] != '_') {
+						i := 0
+						for i < len(name) && name[i] == '_' {
+							i++
+						}
+						if i < len(name) {
+							sn = "_" + name[i:] + sn
+						}
+					}
 					internedSn := InternString(sn)
 					if !seenAttr(internedSn) {
 						cleanSlots = append(cleanSlots, sn)

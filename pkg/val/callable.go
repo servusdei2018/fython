@@ -1959,8 +1959,9 @@ func typeTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value)
 				callInitSubclass(ctx, inst.AsType(), kwArgs, kwnames)
 			}
 		}
-		if cls.HasInit() {
-			initFn := cls.DunderInitVal()
+		instType := inst.Type()
+		if instType.HasInit() {
+			initFn := instType.DunderInitVal()
 			totalInitArgs := 1 + len(args)
 			if ctx != nil {
 				if ctx.SP+totalInitArgs > len(ctx.Stack) {

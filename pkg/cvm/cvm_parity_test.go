@@ -4516,3 +4516,82 @@ assert kw_default_fn() == 7
 print("hypothesis-helpers-ok")
 `)
 }
+
+// TestAttrsAndDatetimeParityNoLeak verifies PEP 495 cross-tzinfo equality
+// veto, types.new_class exec_body execution, object.__type_params__, slotted
+// member_descriptor __call__, frozen BaseException initialization/traceback,
+// comparison TypeError formatting, and module.__class__ with zero leaks.
+func TestAttrsAndDatetimeParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import datetime, os, re, tempfile, types
+
+# object.__type_params__ and module.__class__
+assert object.__type_params__ == ()
+assert re.__class__ is types.ModuleType
+
+# types.new_class exec_body populates namespace on a native CVM type
+def fill(ns):
+    ns["_requirements"] = [1, 2]
+T = types.new_class("T", (object,), {}, fill)
+assert T.__dict__["_requirements"] == [1, 2]
+
+# Slotted instance with __call__ stored in a member_descriptor slot
+class SlottedCallable:
+    __slots__ = ("__call__",)
+    def __init__(self, fn):
+        self.__call__ = fn
+
+sc = SlottedCallable(lambda x: x + 1)
+assert sc(41) == 42
+
+# Frozen BaseException subclass initialization, raise, and chaining
+class FrozenExc(Exception):
+    def __setattr__(self, name, value):
+        raise RuntimeError("frozen")
+
+e = FrozenExc("msg")
+try:
+    raise e
+except FrozenExc as caught:
+    assert caught is e
+    assert caught.__traceback__ is not None
+
+# Comparison TypeError formatting
+class Unordered:
+    pass
+try:
+    Unordered() < Unordered()
+    raise AssertionError("expected TypeError")
+except TypeError as exc:
+    assert "'<' not supported between instances of 'Unordered' and 'Unordered'" == str(exc)
+
+# PEP 495 cross-tzinfo fold veto on ambiguous wall time
+class AmbTZ(datetime.tzinfo):
+    def utcoffset(self, dt):
+        return datetime.timedelta(hours=-4 if dt.fold == 0 else -5)
+    def dst(self, dt):
+        return datetime.timedelta(hours=1 if dt.fold == 0 else 0)
+    def tzname(self, dt):
+        return "EDT" if dt.fold == 0 else "EST"
+
+amb = datetime.datetime(2020, 11, 1, 1, 0, tzinfo=AmbTZ())
+fixed = datetime.datetime(2020, 11, 1, 1, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-4)))
+assert not (amb == fixed)
+assert amb != fixed
+
+# os.renames creates destination parents and prunes empty source parents
+d = tempfile.mkdtemp()
+old_p = os.path.join(d, "src", "sub", "f.txt")
+new_p = os.path.join(d, "dst", "sub", "f.txt")
+os.makedirs(os.path.dirname(old_p))
+with open(old_p, "w") as f:
+    f.write("ok")
+os.renames(old_p, new_p)
+assert os.path.exists(new_p) and not os.path.exists(os.path.dirname(old_p))
+os.remove(new_p)
+os.rmdir(os.path.dirname(new_p))
+os.rmdir(os.path.dirname(os.path.dirname(new_p)))
+os.rmdir(d)
+print("attrs-datetime-parity-ok")
+`)
+}
