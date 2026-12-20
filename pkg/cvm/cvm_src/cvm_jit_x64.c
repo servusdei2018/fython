@@ -716,10 +716,33 @@ static int op_succs(const CvmCodeObject *code, uint32_t pc, int16_t depth, SuccI
         if (depth < 3) return -1;
         out->succ_depth[0] = depth - 3;
         break;
-    case CVM_OP_CALL: {
+    case CVM_OP_CALL:
+    case CVM_OP_CALL_METHOD_PIC:
+    case CVM_OP_CALL_METHOD_PIC_BUILTIN: {
         uint32_t argc = cvm_decode_argA(inst);
         if ((int32_t)argc + 1 > depth) return -1;
         out->succ_depth[0] = depth - (int16_t)argc;
+        break;
+    }
+    case CVM_OP_LOAD_FAST_ATTR: {
+        if (cvm_decode_argA(inst) >= code->num_locals) return -1;
+        uint32_t next_pc = (pc + 1 < code->code_len &&
+                            cvm_decode_op(code->code[pc + 1]) == CVM_OP_NOP)
+                               ? (pc + 2)
+                               : (pc + 1);
+        out->succ[0] = (int32_t)next_pc;
+        out->succ_depth[0] = depth + 1;
+        break;
+    }
+    case CVM_OP_LOAD_GLOBAL_FAST: {
+        if (cvm_decode_argB(inst) >= code->consts_len ||
+            cvm_decode_argC(inst) >= code->num_locals) return -1;
+        uint32_t next_pc = (pc + 1 < code->code_len &&
+                            cvm_decode_op(code->code[pc + 1]) == CVM_OP_NOP)
+                               ? (pc + 2)
+                               : (pc + 1);
+        out->succ[0] = (int32_t)next_pc;
+        out->succ_depth[0] = depth + 2;
         break;
     }
     case CVM_OP_RETURN:
@@ -750,6 +773,20 @@ static int jit_depth_analysis(Ctx *c) {
     uint32_t n = c->code->code_len;
     int16_t *depth = (int16_t *)malloc((n + 1) * sizeof(int16_t));
     if (!depth) return -1;
+    uint8_t *is_jump_tgt = (uint8_t *)calloc(n + 1, sizeof(uint8_t));
+    if (!is_jump_tgt) { free(depth); return -1; }
+    for (uint32_t pc = 0; pc < n; pc++) {
+        uint8_t op = cvm_decode_op(c->code->code[pc]);
+        uint16_t bx = cvm_decode_argBx(c->code->code[pc]);
+        if (op == CVM_OP_JUMP || op == CVM_OP_JUMP_IF_FALSE || op == CVM_OP_JUMP_IF_TRUE ||
+            op == CVM_OP_COMPARE_JUMP_IF_FALSE || op == CVM_OP_COMPARE_JUMP_IF_TRUE ||
+            op == CVM_OP_FOR_ITER_RANGE) {
+            if (bx <= n) is_jump_tgt[bx] = 1;
+        } else if (op == CVM_OP_CMP_CONST_JUMP_IF_FALSE || op == CVM_OP_CMP_CONST_JUMP_IF_TRUE) {
+            uint32_t tgt = pc + cvm_decode_argC(c->code->code[pc]);
+            if (tgt <= n) is_jump_tgt[tgt] = 1;
+        }
+    }
     for (uint32_t i = 0; i <= n; i++) depth[i] = -1;
     depth[0] = 0;
     int changed = 1;
@@ -758,15 +795,32 @@ static int jit_depth_analysis(Ctx *c) {
         changed = 0;
         for (uint32_t pc = 0; pc < n; pc++) {
             if (depth[pc] < 0) continue;
+            uint8_t op = cvm_decode_op(c->code->code[pc]);
+            if ((op == CVM_OP_LOAD_FAST_ATTR || op == CVM_OP_LOAD_GLOBAL_FAST) &&
+                pc + 1 < n && cvm_decode_op(c->code->code[pc + 1]) == CVM_OP_NOP &&
+                is_jump_tgt[pc + 1]) {
+                free(is_jump_tgt);
+                free(depth);
+                return -1;
+            }
             SuccInfo si;
-            if (op_succs(c->code, pc, depth[pc], &si) != 0) { free(depth); return -1; }
+            if (op_succs(c->code, pc, depth[pc], &si) != 0) {
+                free(is_jump_tgt);
+                free(depth);
+                return -1;
+            }
             for (int i = 0; i < si.nsucc; i++) {
                 int32_t s = si.succ[i];
                 if (depth[s] < 0) { depth[s] = si.succ_depth[i]; changed = 1; }
-                else if (depth[s] != si.succ_depth[i]) { free(depth); return -1; }
+                else if (depth[s] != si.succ_depth[i]) {
+                    free(is_jump_tgt);
+                    free(depth);
+                    return -1;
+                }
             }
         }
     }
+    free(is_jump_tgt);
     c->depth_before = depth;
     return 0;
 }
@@ -1997,6 +2051,144 @@ static void emit_body(Ctx *c) {
             b_bind(&c->b, endop);
             break;
         }
+        case CVM_OP_LOAD_FAST_ATTR: {
+            uint16_t reg = cvm_decode_argA(inst);
+            int32_t bad = b_new_label(&c->b);
+            int32_t endop = b_new_label(&c->b);
+            emit_load_local(c, JR_RAX, reg, pc, depth);
+            /* Guard obj is a CVM_OBJ_INSTANCE. */
+            e_mov_rr(e, JR_RCX, JR_RAX);
+            e_and_ri(e, JR_RCX, 7);
+            e_cmp_ri(e, JR_RCX, 0);
+            b_jcc_lab(&c->b, CC_NE, bad);
+            e_cmp_mem8(e, JR_RAX, (int32_t)offsetof(CvmObjHeader, kind), CVM_OBJ_INSTANCE);
+            b_jcc_lab(&c->b, CC_NE, bad);
+            /* Load attr_pic[pc] and guard CVM_IC_INSTANCE_SLOT. */
+            e_load64(e, JR_RDX, JR_RBX, (int32_t)offsetof(CvmCodeObject, attr_pic));
+            e_test_rr(e, JR_RDX, JR_RDX);
+            b_jcc_lab(&c->b, CC_E, bad);
+            e_add_ri(e, JR_RDX, (int32_t)(pc * sizeof(CvmAttrPICEntry)));
+            e_cmp_mem8(e, JR_RDX, (int32_t)offsetof(CvmAttrPICEntry, kind), CVM_IC_INSTANCE_SLOT);
+            b_jcc_lab(&c->b, CC_NE, bad);
+            /* Guard shape_id (hdr.aux) and monotonic type_version. */
+            e_load16zw(e, JR_RCX, JR_RDX, (int32_t)offsetof(CvmAttrPICEntry, shape_id));
+            e_load16zw(e, JR_R8, JR_RAX, (int32_t)offsetof(CvmObjHeader, aux));
+            e_alu_rr(e, 0x39, JR_RCX, JR_R8);
+            b_jcc_lab(&c->b, CC_NE, bad);
+            e_load64(e, JR_R8, JR_RAX, (int32_t)offsetof(CvmInstance, type));
+            e_load64(e, JR_R8, JR_R8, (int32_t)offsetof(CvmType, type_version));
+            e_cmp_reg_mem64(e, JR_R8, JR_RDX, (int32_t)offsetof(CvmAttrPICEntry, type_ver));
+            b_jcc_lab(&c->b, CC_NE, bad);
+            /* Load slots[slot_idx], guard != CVM_UNBOUND, incref, store. */
+            e_load16zw(e, JR_RCX, JR_RDX, (int32_t)offsetof(CvmAttrPICEntry, slot_idx));
+            e_load64(e, JR_RAX, JR_RAX, (int32_t)offsetof(CvmInstance, slots));
+            e_load64_idx(e, JR_RAX, JR_RAX, JR_RCX, 3, 0);
+            e_cmp_ri(e, JR_RAX, (int32_t)CVM_UNBOUND);
+            b_jcc_lab(&c->b, CC_E, bad);
+            emit_incref(c, JR_RAX);
+            emit_store_slot(c, depth, JR_RAX);
+            b_jmp_lab(&c->b, endop);
+            b_bind(&c->b, bad);
+            emit_deopt(c, pc, depth, SIDE_RESUME);
+            b_bind(&c->b, endop);
+            break;
+        }
+        case CVM_OP_LOAD_GLOBAL_FAST: {
+            uint16_t reg = cvm_decode_argC(inst);
+            int32_t bad = b_new_label(&c->b);
+            int32_t skip_bver = b_new_label(&c->b);
+            int32_t endop = b_new_label(&c->b);
+            /* Load local first (deopts cleanly on CVM_UNBOUND, respects pins). */
+            emit_load_local(c, JR_R9, reg, pc, depth);
+            /* Locate current frame f = &vm->frames[vm->fp - 1]. */
+            e_load32(e, JR_RAX, JR_R12, (int32_t)offsetof(CvmVM, fp));
+            e_add_ri(e, JR_RAX, -1);
+            e_imul_ri32(e, JR_RAX, JR_RAX, (int32_t)sizeof(CvmCallFrame));
+            e_lea(e, JR_R8, JR_R12, (int32_t)offsetof(CvmVM, frames));
+            e_alu_rr(e, 0x01, JR_R8, JR_RAX);
+            /* Load gdict = f->globals and ics = code->global_ic. */
+            e_load64(e, JR_R10, JR_R8, (int32_t)offsetof(CvmCallFrame, globals));
+            e_test_rr(e, JR_R10, JR_R10);
+            b_jcc_lab(&c->b, CC_E, bad);
+            e_load64(e, JR_RDX, JR_RBX, (int32_t)offsetof(CvmCodeObject, global_ic));
+            e_test_rr(e, JR_RDX, JR_RDX);
+            b_jcc_lab(&c->b, CC_E, bad);
+            e_add_ri(e, JR_RDX, (int32_t)(pc * sizeof(CvmGlobalICEntry)));
+            /* Guard valid, globals ptr, globals version, and builtins version. */
+            e_cmp_mem8(e, JR_RDX, (int32_t)offsetof(CvmGlobalICEntry, valid), 0);
+            b_jcc_lab(&c->b, CC_E, bad);
+            e_cmp_reg_mem64(e, JR_R10, JR_RDX, (int32_t)offsetof(CvmGlobalICEntry, globals));
+            b_jcc_lab(&c->b, CC_NE, bad);
+            e_load32(e, JR_RAX, JR_R10, (int32_t)offsetof(CvmDict, version));
+            e_cmp_reg_mem32(e, JR_RAX, JR_RDX, (int32_t)offsetof(CvmGlobalICEntry, gver));
+            b_jcc_lab(&c->b, CC_NE, bad);
+            e_load64(e, JR_R10, JR_R12, (int32_t)offsetof(CvmVM, builtins));
+            e_alu_rr(e, 0x31, JR_RAX, JR_RAX);
+            e_test_rr(e, JR_R10, JR_R10);
+            b_jcc_lab(&c->b, CC_E, skip_bver);
+            e_load32(e, JR_RAX, JR_R10, (int32_t)offsetof(CvmDict, version));
+            b_bind(&c->b, skip_bver);
+            e_cmp_reg_mem32(e, JR_RAX, JR_RDX, (int32_t)offsetof(CvmGlobalICEntry, bver));
+            b_jcc_lab(&c->b, CC_NE, bad);
+            /* Load cached_val, guard != CVM_UNBOUND and not a PEP 810 lazy placeholder. */
+            e_load64(e, JR_RAX, JR_RDX, (int32_t)offsetof(CvmGlobalICEntry, cached_val));
+            e_cmp_ri(e, JR_RAX, (int32_t)CVM_UNBOUND);
+            b_jcc_lab(&c->b, CC_E, bad);
+            {
+                int32_t not_lazy = b_new_label(&c->b);
+                e_mov_rr(e, JR_RCX, JR_RAX);
+                e_and_ri(e, JR_RCX, 7);
+                e_cmp_ri(e, JR_RCX, 0);
+                b_jcc_lab(&c->b, CC_NE, not_lazy);
+                e_cmp_mem8(e, JR_RAX, (int32_t)offsetof(CvmObjHeader, kind), CVM_OBJ_LAZY_IMPORT);
+                b_jcc_lab(&c->b, CC_E, bad);
+                b_bind(&c->b, not_lazy);
+            }
+            emit_incref(c, JR_RAX);
+            emit_incref(c, JR_R9);
+            emit_store_slot(c, depth, JR_RAX);
+            emit_store_slot(c, depth + 1, JR_R9);
+            b_jmp_lab(&c->b, endop);
+            b_bind(&c->b, bad);
+            emit_deopt(c, pc, depth, SIDE_RESUME);
+            b_bind(&c->b, endop);
+            break;
+        }
+        case CVM_OP_CALL_METHOD_PIC:
+        case CVM_OP_CALL_METHOD_PIC_BUILTIN: {
+            uint32_t argc = cvm_decode_argA(inst);
+            int32_t ret_slot_idx = (int32_t)depth - (int32_t)argc - 1;
+            int32_t check_exc = b_new_label(&c->b);
+            int32_t do_resume = b_new_label(&c->b);
+            int32_t endop = b_new_label(&c->b);
+            /* Sync VM stack cursors before helper call; call_method_pic returns
+             * CVM_UNBOUND with exc_pending==1 on exception (args already decref'd),
+             * or CVM_UNBOUND with exc_pending==0 on PIC miss (args still owned). */
+            emit_sync_cursors(c, (int32_t)depth);
+            e_mov_rr(e, JR_RDI, JR_R12);                          /* vm */
+            e_lea(e, JR_RSI, JR_R13, slot_disp(c, ret_slot_idx)); /* new_base */
+            e_mov_ri32(e, JR_RDX, (int32_t)argc);                 /* argc */
+            e_mov_rr(e, JR_RCX, JR_RBX);                          /* co */
+            e_mov_ri32(e, JR_R8, (int32_t)pc);                    /* pc */
+            {
+                int adj = (c->align_mod == 8);
+                if (adj) { e_sub_ri(e, JR_RSP, 8); c->align_mod = 0; }
+                e_call_mem(e, JR_R12, (int32_t)offsetof(CvmVM, jit_call_method_pic));
+                if (adj) { e_add_ri(e, JR_RSP, 8); c->align_mod = 8; }
+            }
+            e_cmp_ri(e, JR_RAX, (int32_t)CVM_UNBOUND);
+            b_jcc_lab(&c->b, CC_E, check_exc);
+            emit_store_slot(c, ret_slot_idx, JR_RAX);
+            b_jmp_lab(&c->b, endop);
+            b_bind(&c->b, check_exc);
+            e_cmp_mem8(e, JR_R12, (int32_t)offsetof(CvmVM, exc_pending), 0);
+            b_jcc_lab(&c->b, CC_E, do_resume);
+            emit_deopt(c, pc, (uint16_t)ret_slot_idx, SIDE_UNWIND);
+            b_bind(&c->b, do_resume);
+            emit_deopt(c, pc, depth, SIDE_RESUME);
+            b_bind(&c->b, endop);
+            break;
+        }
         case CVM_OP_RETURN:
             emit_load_slot(c, depth - 1, JR_RDI);
             emit_return(c, (int32_t)depth - 1);
@@ -2226,6 +2418,64 @@ static CvmValue jit_range1_thunk(CvmVM *vm, int64_t stop) {
     return cvm_from_obj(iter_alloc(vm, CVM_ITER_RANGE, 0, CVM_NONE, CVM_NONE, 0, stop, 1));
 }
 
+static uint16_t jit_builtin_recv_key(CvmValue receiver) {
+    if (cvm_is_sstr(receiver)) return CVM_OBJ_STRING;
+    if (cvm_is_obj(receiver)) {
+        uint8_t k = cvm_as_obj(receiver)->kind;
+        switch (k) {
+        case CVM_OBJ_STRING:
+        case CVM_OBJ_LIST:
+        case CVM_OBJ_DICT:
+        case CVM_OBJ_SET:
+        case CVM_OBJ_FROZENSET:
+        case CVM_OBJ_TUPLE:
+        case CVM_OBJ_BYTES:
+        case CVM_OBJ_SRE_PATTERN:
+        case CVM_OBJ_SRE_MATCH:
+            return (uint16_t)k;
+        default:
+            return 0U;
+        }
+    }
+    return 0U;
+}
+
+__attribute__((noinline))
+static CvmValue jit_call_method_pic_thunk(CvmVM *vm, CvmValue *new_base, uint32_t argc,
+                                          const CvmCodeObject *co, uint32_t pc) {
+    const CvmMethodPICEntry *pics = co->method_pic;
+    if (pics == NULL || pc >= co->code_len) return CVM_UNBOUND;
+    const CvmMethodPICEntry *e = &pics[pc];
+    CvmValue receiver = new_base[0];
+    if (e->kind == CVM_METHOD_IC_BUILTIN_DESCR) {
+        uint16_t rkey = jit_builtin_recv_key(receiver);
+        if (rkey == 0U || rkey != e->shape_id) return CVM_UNBOUND;
+        CvmNativeFn descr_fn = (CvmNativeFn)(uintptr_t)e->target_fn;
+        CvmValue *prev_sp = vm->sp_cursor;
+        CvmValue *prev_loc = vm->active_locals;
+        CvmValue res = descr_fn(vm, new_base, argc + 1U, NULL);
+        for (uint32_t i = 0; i <= argc; i++) cvm_decref(vm, new_base[i]);
+        vm->sp_cursor = prev_sp;
+        vm->active_locals = prev_loc;
+        return res;
+    }
+    if (e->kind == CVM_METHOD_IC_FUNC &&
+        cvm_is_obj(receiver) && cvm_as_obj(receiver)->kind == CVM_OBJ_INSTANCE) {
+        const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(receiver);
+        if (inst->hdr.aux != e->shape_id || inst->type->type_version != e->type_ver) {
+            return CVM_UNBOUND;
+        }
+        CvmValue *prev_sp = vm->sp_cursor;
+        CvmValue *prev_loc = vm->active_locals;
+        CvmValue res = cvm_call_value(vm, e->target_fn, new_base, argc + 1U, NULL);
+        for (uint32_t i = 0; i <= argc; i++) cvm_decref(vm, new_base[i]);
+        vm->sp_cursor = prev_sp;
+        vm->active_locals = prev_loc;
+        return res;
+    }
+    return CVM_UNBOUND;
+}
+
 static uint64_t jit_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2443,6 +2693,7 @@ void cvm_jit_vm_init(CvmVM *vm) {
     vm->jit_helpers.unwind_exception = (void *)cvm_unwind_exception;
     vm->jit_helpers.range1 = jit_range1_thunk;
     vm->jit_helpers.resume_dispatch = cvm_jit_resume_dispatch;
+    vm->jit_call_method_pic = jit_call_method_pic_thunk;
 }
 
 void cvm_jit_vm_teardown(CvmVM *vm) {

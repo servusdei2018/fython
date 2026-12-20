@@ -4282,3 +4282,157 @@ a, b, c, d = asyncio.run(main())
 print(repr((a, b, c, d)))
 `)
 }
+
+func TestJitLoadFastAttrDeoptParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Box:
+    def __init__(self, x, y=0):
+        self.x = x
+        self.y = y
+
+def read_x(b):
+    return b.x
+
+# Warm past JIT threshold (64 calls) on steady shape.
+a = Box(3, 1)
+total = 0
+for i in range(90):
+    total += read_x(a)
+print("hit", total)
+
+# Shape transition deopt (new attribute added on second instance).
+b = Box(7, 2)
+b.z = 99
+c = Box(11)
+c.extra = "ok"
+c.x = 12
+print("shape", read_x(b), read_x(c))
+
+# Property/descriptor override deopt.
+Box.x = property(lambda self: 42)
+print("prop", read_x(a), read_x(b))
+del Box.x
+
+# delattr deopt.
+d = Box(5, 6)
+del d.x
+try:
+    read_x(d)
+    print("del", "unexpected")
+except AttributeError:
+    print("del", "AttributeError")
+`)
+}
+
+func TestJitLoadGlobalFastDeoptParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+SCALE = 3
+
+def mul_scale(n):
+    return SCALE + n
+
+s = 0
+for i in range(90):
+    s += mul_scale(i)
+print("hit", s)
+
+# Global dict mutation deopt.
+SCALE = 10
+print("mut", mul_scale(5))
+
+# Builtin shadow deopt.
+def use_len(xs):
+    return len(xs)
+
+print("builtin0", sum(use_len("ab") for _ in range(80)))
+saved_len = len
+len = lambda x: 77
+print("shadow", use_len("ab"))
+len = saved_len
+print("restore", use_len("abc"))
+
+# Module-level lazy-style import resolved before hot reads.
+import math
+def read_pi(k):
+    return int(math.pi * k)
+
+print("math", sum(read_pi(1) for _ in range(80)))
+`)
+}
+
+func TestJitCallMethodPicAndBuiltinDeoptParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Acc:
+    def __init__(self, base):
+        self.base = base
+        self.calls = 0
+
+    def add(self, n):
+        self.calls += 1
+        if n < 0:
+            raise ValueError("neg")
+        return self.base + n
+
+    def rec(self, n):
+        if n <= 0:
+            return 0
+        return 1 + self.rec(n - 1)
+
+def call_add(obj, n):
+    return obj.add(n)
+
+def call_rec(obj, n):
+    return obj.rec(n)
+
+def strip_str(s):
+    return s.strip()
+
+a = Acc(10)
+print("hit", sum(call_add(a, 2) for _ in range(90)), a.calls)
+
+# Exception inside callee must propagate once without re-executing.
+before = a.calls
+try:
+    call_add(a, -1)
+    print("exc", "unexpected")
+except ValueError as e:
+    print("exc", str(e), a.calls - before)
+
+# Subclass PIC-miss deopt.
+class SubAcc(Acc):
+    def add(self, n):
+        self.calls += 10
+        return self.base + n * 2
+
+sa = SubAcc(10)
+print("sub", call_add(sa, 3), sa.calls)
+
+# Monkeypatch PIC-miss deopt.
+def patched(self, n):
+    return 999 + n
+
+Acc.add = patched
+print("patch", call_add(a, 1))
+
+# Nested/recursive method calls.
+print("rec", sum(call_rec(a, 4) for _ in range(80)))
+
+# Builtin method descriptor path (CALL_METHOD_PIC_BUILTIN).
+print("builtin", [strip_str("  hi  ") for _ in range(80)].count("hi"))
+`)
+}
+
+func TestGetattrDunderAndNormalParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Sample:
+    """sample doc"""
+    def __init__(self, value):
+        self.value = value
+
+s = Sample(21)
+print("normal", s.value, getattr(s, "value"))
+print("doc", Sample.__doc__, hasattr(s, "__doc__"))
+print("dict", len(s.__dict__), s.__dict__["value"])
+print("class", s.__class__ is Sample, Sample.__qualname__.endswith("Sample"))
+`)
+}

@@ -427,6 +427,8 @@ typedef CvmValue (*CvmJitResumeFn)(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                                    CvmValue *locals, const CvmValue *consts, uint32_t inst);
 typedef CvmValue (*CvmJitTeardownFn)(CvmVM *vm, CvmValue result, CvmValue *junk_top,
                                      CvmValue *locals);
+typedef CvmValue (*CvmJitCallMethodPicFn)(CvmVM *vm, CvmValue *new_base, uint32_t argc,
+                                          const struct CvmCodeObject *co, uint32_t pc);
 
 /* Fixed-slot runtime stub table, pinned in a register inside emitted code so
  * helper calls are short indirect calls with no large-model address materialisation. */
@@ -1514,6 +1516,8 @@ struct CvmVM {
     CvmValue           codec_lookup_fallback;
     /* Borrowed root object.__class__ property descriptor (appended last). */
     CvmValue           object_class_descr;
+    /* JIT method-PIC helper thunk (appended at strict tail: no pre-existing offset shifts). */
+    CvmJitCallMethodPicFn jit_call_method_pic;
 };
 
 /* Value tag helpers */
