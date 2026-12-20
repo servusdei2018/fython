@@ -138,6 +138,7 @@ func init() {
 		"grp":                     func(vm *VM) val.Value { return vm.engine.createGrpModule() },
 		"pwd":                     func(vm *VM) val.Value { return vm.engine.createPwdModule() },
 		"array":                   func(vm *VM) val.Value { return vm.engine.createArrayModule() },
+		"dis":                     func(vm *VM) val.Value { return vm.engine.createDisModule() },
 		"mmap":                    func(vm *VM) val.Value { return vm.engine.createMmapModule() },
 		"_tracemalloc":            func(vm *VM) val.Value { return vm.engine.createTracemallocModule() },
 		"_statistics":             func(vm *VM) val.Value { return vm.engine.createStatisticsExtModule() },

@@ -498,6 +498,49 @@ func initArrayType() {
 		return val.NewStringVal("array('" + string([]byte{a.typecode}) + "', [" + stringsJoin(parts, ", ") + "])")
 	}))
 
+	arrayMul := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		a := (*pyArray)(val.AsPointer(args[0]))
+		if len(args) < 2 || (!args[1].IsInt64() && !args[1].IsBool()) {
+			return val.NotImplementedVal()
+		}
+		n := int(args[1].AsInt64())
+		var data []byte
+		if n > 0 && len(a.data) > 0 {
+			data = make([]byte, len(a.data)*n)
+			for i := range n {
+				copy(data[i*len(a.data):], a.data)
+			}
+		}
+		res := &pyArray{
+			inst:     val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: arrayType}, Shape: arrayType.RootShape},
+			typecode: a.typecode,
+			data:     data,
+		}
+		return val.ObjectVal(&res.inst.Header)
+	}
+	arrayType.Dict.Set(val.InternString("__mul__"), val.NewBuiltinFuncVal("array.__mul__", arrayMul))
+	arrayType.Dict.Set(val.InternString("__rmul__"), val.NewBuiltinFuncVal("array.__rmul__", arrayMul))
+	arrayType.Dict.Set(val.InternString("__add__"), val.NewBuiltinFuncVal("array.__add__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		a := (*pyArray)(val.AsPointer(args[0]))
+		if len(args) < 2 || args[1].Type() != arrayType {
+			return val.NotImplementedVal()
+		}
+		b := (*pyArray)(val.AsPointer(args[1]))
+		if a.typecode != b.typecode {
+			ctx.Raise(val.NewTypeError("bad argument type for built-in operation"))
+			return val.NoneVal()
+		}
+		data := make([]byte, len(a.data)+len(b.data))
+		copy(data, a.data)
+		copy(data[len(a.data):], b.data)
+		res := &pyArray{
+			inst:     val.PyInstance{Header: val.ObjectHeader{Kind: val.KindInstance, Type: arrayType}, Shape: arrayType.RootShape},
+			typecode: a.typecode,
+			data:     data,
+		}
+		return val.ObjectVal(&res.inst.Header)
+	}))
+
 	// The dunder slots are resolved from the type dictionary, so they have to
 	// be refreshed after the methods were installed.
 	arrayType.InvalidateVersion()

@@ -2490,7 +2490,7 @@ class finalize:
 		setType("ClassMethodDescriptorType", v.cvm.type_classmethod)
 		setType("MethodWrapperType", v.cvm.type_builtin_function)
 		setType("GetSetDescriptorType", v.cvm.type_property)
-		setType("MemberDescriptorType", v.cvm.type_property)
+		setType("MemberDescriptorType", v.cvm.type_member_descriptor)
 		setType("CellType", v.cvm.type_cell)
 		setType("SimpleNamespace", v.cvm.type_simple_namespace)
 		setType("MappingProxyType", v.cvm.type_mappingproxy)
@@ -2680,6 +2680,64 @@ func findDiskLibRe() (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+func (v *VM) goHostHasModule(name string) bool {
+	if v.goVM == nil || !isUnderNativeExtModule(name) {
+		return false
+	}
+	sysMod, err := v.goVM.ImportModule("sys", 0, true, nil)
+	if err != nil || !sysMod.IsModule() {
+		return false
+	}
+	modsVal, ok := sysMod.AsModule().Dict.Get(val.InternString("modules"))
+	if !ok || !modsVal.IsDict() {
+		return false
+	}
+	_, exists := modsVal.AsDict().Get(val.NewStringVal(name))
+	return exists
+}
+
+var (
+	nativeExtMu      sync.RWMutex
+	nativeExtModules = map[string]bool{}
+)
+
+func recordNativeExtModule(name string) {
+	nativeExtMu.Lock()
+	nativeExtModules[name] = true
+	nativeExtMu.Unlock()
+}
+
+func isUnderNativeExtModule(name string) bool {
+	nativeExtMu.RLock()
+	defer nativeExtMu.RUnlock()
+	parts := strings.Split(name, ".")
+	for i := len(parts) - 1; i >= 1; i-- {
+		if nativeExtModules[strings.Join(parts[:i], ".")] {
+			return true
+		}
+	}
+	return false
+}
+
+func findNativeExtensionOnPaths(searchPaths []string, leaf string) bool {
+	if leaf == "" {
+		return false
+	}
+	suffixes := vm.ExtensionSuffixes()
+	for _, dir := range searchPaths {
+		if dir == "" {
+			continue
+		}
+		for _, suf := range suffixes {
+			cand := filepath.Join(dir, leaf+suf)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgDir string, isPkg bool, found bool) {
@@ -3184,6 +3242,25 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 					return -1
 				}
 				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					return -1
+				}
+				loaded = modV
+			} else if isUnderNativeExtModule(currName) && v.goHostHasModule(currName) {
+				// 2a-sub. Nested submodule created by a native extension via PyModule_FromSlotsAndSpec.
+				modV, err := v.materializeGoExtensionModule(currName)
+				if err != nil {
+					excType, excMsg := splitGoErr(err)
+					setCvmException(v.cvm, excType, excMsg)
+					return -1
+				}
+				loaded = modV
+			} else if findNativeExtensionOnPaths(searchPaths, leaf) {
+				// 2a. Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded via Go shim bridge.
+				recordNativeExtModule(currName)
+				modV, err := v.materializeGoExtensionModule(currName)
+				if err != nil {
+					excType, excMsg := splitGoErr(err)
+					setCvmException(v.cvm, excType, excMsg)
 					return -1
 				}
 				loaded = modV
@@ -3695,7 +3772,7 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 
 // cvmShimModules holds minimal pure-Python modules executed natively in CvmVM.
 var cvmShimModules = map[string]string{
-	"dis":     "COMPILER_FLAG_NAMES = {1:'OPTIMIZED',2:'NEWLOCALS',4:'VARARGS',8:'VARKEYWORDS',16:'NESTED',32:'GENERATOR',64:'NOFREE',128:'COROUTINE',256:'ITERABLE_COROUTINE',512:'ASYNC_GENERATOR'}\nfrom collections import namedtuple as _namedtuple\nPositions = _namedtuple('Positions', ['lineno', 'end_lineno', 'col_offset', 'end_col_offset'])\ndef findlinestarts(code): return []\ndef get_instructions(x): return []\n",
+	"dis":     "COMPILER_FLAG_NAMES = {1:'OPTIMIZED',2:'NEWLOCALS',4:'VARARGS',8:'VARKEYWORDS',16:'NESTED',32:'GENERATOR',64:'NOFREE',128:'COROUTINE',256:'ITERABLE_COROUTINE',512:'ASYNC_GENERATOR'}\nopmap = {'CACHE':0,'NOP':30,'RETURN_VALUE':36,'LOAD_CONST':83,'LOAD_FAST':85,'LOAD_FAST_BORROW':86,'LOAD_FAST_BORROW_LOAD_FAST_BORROW':87,'LOAD_FAST_LOAD_FAST':89}\nopname = ['']*256\nfor _k,_v in opmap.items(): opname[_v]=_k\ndel _k,_v\nfrom collections import namedtuple as _namedtuple\nPositions = _namedtuple('Positions', ['lineno', 'end_lineno', 'col_offset', 'end_col_offset'])\ndef findlinestarts(code): return []\ndef get_instructions(x): return []\n",
 	"wsgiref": "",
 	"wsgiref.validate": `
 def validator(application):

@@ -14,6 +14,9 @@ import (
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
+// ExtensionSuffixes returns the ordered platform native extension suffixes.
+func ExtensionSuffixes() []string { return extensionSuffixes() }
+
 // Extension suffixes per platform (CPython 3.15 + PEP 384 abi3).
 func extensionSuffixes() []string {
 	goos := runtime.GOOS
@@ -37,6 +40,16 @@ var (
 
 func ensureShim() (dynload.Handle, error) {
 	shimOnce.Do(func() {
+		capi.SetImportFunc(func(ctx *val.ExecContext, name string) (val.Value, error) {
+			if ctx == nil {
+				return val.NoneVal(), errors.New("no active execution context")
+			}
+			v, ok := ctx.VM.(*VM)
+			if !ok || v == nil {
+				return val.NoneVal(), errors.New("no active VM")
+			}
+			return v.ImportModule(name, 0, false, nil)
+		})
 		candidates := shimCandidates()
 		for _, p := range candidates {
 			h, err := dynload.Open(p)
@@ -185,6 +198,84 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 	if err != nil {
 		return fmt.Errorf("ImportError: %v", err)
 	}
+	// Prefer PEP 793 PyModExport_<short> when present; fall back to legacy PyInit_<short>.
+	exportName := "PyModExport_" + short
+	if sym, err := dynload.Sym(h, exportName); err == nil && sym != 0 {
+		var pyModExport func() unsafe.Pointer
+		dynload.RegisterFunc(&pyModExport, sym)
+		var slots unsafe.Pointer
+		var panicked any
+		if vm != nil {
+			vm.chargeNative()
+		}
+		func() {
+			defer func() { panicked = recover() }()
+			slots = pyModExport()
+		}()
+		if vm != nil {
+			if e, ok := panicked.(error); ok && (errors.Is(e, ErrTimeoutExceeded) || errors.Is(e, ErrStepLimitExceeded)) {
+				panic(e)
+			}
+			vm.checkLimitsContext()
+		}
+		if panicked != nil {
+			if ctx != nil && ctx.HasException() {
+				return errors.New("exception during import")
+			}
+			return fmt.Errorf("ImportError: panic in %s: %v", exportName, panicked)
+		}
+		if ctx != nil && ctx.HasException() {
+			return errors.New("exception during import")
+		}
+		if slots == nil {
+			return fmt.Errorf("ImportError: %s returned NULL", exportName)
+		}
+		var specStub unsafe.Pointer
+		if specVal, ok := mod.Dict.Get(val.InternString("__spec__")); ok && !specVal.IsNone() {
+			specStub = val.ArenaBorrowStub(specVal)
+		}
+		modStub := capi.PyModule_FromSlotsAndSpec(slots, specStub)
+		if modStub == nil {
+			if ctx != nil && ctx.HasException() {
+				return errors.New("exception during import")
+			}
+			return fmt.Errorf("ImportError: PyModule_FromSlotsAndSpec failed for %s", fullName)
+		}
+		createdVal := val.ArenaFromStub(modStub)
+		if createdVal.IsModule() {
+			src := createdVal.AsModule()
+			for _, it := range src.Dict.Items() {
+				mod.Dict.Set(it.Key, it.Value)
+			}
+			if mod.File == "" {
+				mod.File = filePath
+			}
+		}
+		if vm != nil {
+			vm.chargeNative()
+		}
+		execRet := capi.PyModule_Exec(modStub)
+		if vm != nil {
+			vm.checkLimitsContext()
+		}
+		if execRet != 0 || (ctx != nil && ctx.HasException()) {
+			if ctx != nil && ctx.HasException() {
+				return errors.New("exception during import")
+			}
+			return fmt.Errorf("ImportError: PyModule_Exec failed for %s", fullName)
+		}
+		if createdVal.IsModule() {
+			src := createdVal.AsModule()
+			for _, it := range src.Dict.Items() {
+				mod.Dict.Set(it.Key, it.Value)
+			}
+			if mod.File == "" {
+				mod.File = filePath
+			}
+		}
+		return nil
+	}
+
 	// Do not Dlclose — keep loaded for process lifetime (modules stay).
 	sym, err := dynload.Sym(h, initName)
 	if err != nil {

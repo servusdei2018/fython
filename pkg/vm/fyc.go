@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -36,6 +37,7 @@ const (
 	TagComplex
 	TagSet
 	TagFrozenSet
+	TagBigInt
 )
 
 // FycHeader represents the 64-byte deterministic header of a .fyc file.
@@ -118,6 +120,8 @@ func (sc *stringCollector) collectFromValue(v val.Value) {
 			sc.collectFromValue(k)
 			return true
 		})
+	case val.KindBigInt:
+		sc.add(v.AsBigInt().Val.String())
 	case val.KindCode:
 		sc.collectFromCodeObject(AsCodeObject(v))
 	}
@@ -324,6 +328,12 @@ func encodeValue(buf []byte, v val.Value, sc *stringCollector) []byte {
 		buf = append(buf, TagInt64)
 		binary.LittleEndian.PutUint64(tmp8[:], uint64(v.AsInt64()))
 		buf = append(buf, tmp8[:]...)
+
+	case val.KindBigInt:
+		buf = append(buf, TagBigInt)
+		strIdx := sc.add(v.AsBigInt().Val.String())
+		binary.LittleEndian.PutUint32(tmp4[:], strIdx)
+		buf = append(buf, tmp4[:]...)
 
 	case val.KindFloat64:
 		buf = append(buf, TagFloat64)
@@ -884,6 +894,20 @@ func decodeValue(r *binaryReader, stringTable []val.Value) (val.Value, error) {
 			items[i] = item
 		}
 		return val.NewFrozenSetVal(items...), nil
+
+	case TagBigInt:
+		strIdx, err := r.readUint32()
+		if err != nil {
+			return val.NoneVal(), err
+		}
+		if int(strIdx) >= len(stringTable) {
+			return val.NoneVal(), ErrCorruptFycData
+		}
+		bi, ok := new(big.Int).SetString(stringTable[strIdx].AsString(), 10)
+		if !ok {
+			return val.NoneVal(), ErrCorruptFycData
+		}
+		return val.NewBigIntVal(bi), nil
 
 	default:
 		return val.NoneVal(), fmt.Errorf("fyc: unknown constant tag %d", tag)

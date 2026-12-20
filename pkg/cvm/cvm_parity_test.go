@@ -4436,3 +4436,31 @@ print("dict", len(s.__dict__), s.__dict__["value"])
 print("class", s.__class__ is Sample, Sample.__qualname__.endswith("Sample"))
 `)
 }
+
+func TestPEP793ColdPathHelpersNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import dis, types
+from dataclasses import dataclass
+
+@dataclass(slots=True, frozen=True)
+class BaseObs:
+    type: str
+    label: str
+    ts: float
+
+@dataclass(slots=True, frozen=True)
+class InfoObs(BaseObs):
+    type: str
+    title: str
+
+o = InfoObs("info", "ok", 1.5, "hello")
+print("obs", o.type, o.label, o.title, isinstance(BaseObs.type, types.MemberDescriptorType))
+
+def sample():
+    return 1
+
+c = sample.__code__.replace(co_firstlineno=42)
+print("code", c.co_firstlineno, c.co_name)
+print("dis", "LOAD_FAST" in dis.opmap, "NOP" in dis.opmap)
+`)
+}

@@ -27,11 +27,11 @@ struct _fython_object { void *a, *b; };
 struct _fython_typeobject { char dummy[512]; };
 
 // Dispatch table
-static void *dispatch[80] = {0};
+static void *dispatch[FYTHON_SLOT_COUNT] = {0};
 
 int fython_abi3_bind(void **table, int n) {
     if (!table || n <= 0) return -1;
-    if (n > 80) n = 80;
+    if (n > FYTHON_SLOT_COUNT) n = FYTHON_SLOT_COUNT;
     for (int i = 0; i < n; i++) dispatch[i] = table[i];
     return 0;
 }
@@ -89,6 +89,7 @@ void *PyExc_ReferenceError;
 void *PyExc_FloatingPointError;
 void *PyExc_UnboundLocalError;
 void *PyExc_ModuleNotFoundError;
+void *PyExc_UnicodeDecodeError;
 
 // Helper cast macros for handler types.
 #define CALL0(ret_ft, idx) (((ret_ft)dispatch[idx]))
@@ -526,10 +527,181 @@ int PyBuffer_IsContiguous(const void *view, char order) {
     return ((int (*)(const void *, char))dispatch[79])(view, order);
 }
 
+// --- PEP 793 / PEP 803 / abi3t additions ---
+PyObject *PyCMethod_New(void *ml, PyObject *self, PyObject *module, PyTypeObject *cls) {
+    if (!dispatch[80]) return NULL;
+    return ((PyObject *(*)(void *, PyObject *, PyObject *, PyTypeObject *))dispatch[80])(ml, self, module, cls);
+}
+Py_ssize_t PyDict_Size(PyObject *p) {
+    if (!dispatch[81]) return -1;
+    return ((Py_ssize_t (*)(PyObject *))dispatch[81])(p);
+}
+PyObject *PyErr_GetRaisedException(void) {
+    if (!dispatch[82]) return NULL;
+    return ((PyObject *(*)(void))dispatch[82])();
+}
+int PyErr_GivenExceptionMatches(PyObject *err, PyObject *exc) {
+    if (!dispatch[83]) return 0;
+    return ((int (*)(PyObject *, PyObject *))dispatch[83])(err, exc);
+}
+PyObject *PyErr_NewExceptionWithDoc(const char *name, const char *doc, PyObject *base, PyObject *dict) {
+    if (!dispatch[84]) return NULL;
+    return ((PyObject *(*)(const char *, const char *, PyObject *, PyObject *))dispatch[84])(name, doc, base, dict);
+}
+void PyErr_PrintEx(int set_sys_last_vars) {
+    if (!dispatch[85]) return;
+    ((void (*)(int))dispatch[85])(set_sys_last_vars);
+}
+void PyErr_SetRaisedException(PyObject *exc) {
+    if (!dispatch[86]) return;
+    ((void (*)(PyObject *))dispatch[86])(exc);
+}
+void PyErr_WriteUnraisable(PyObject *obj) {
+    if (!dispatch[87]) return;
+    ((void (*)(PyObject *))dispatch[87])(obj);
+}
+PyObject *PyException_GetTraceback(PyObject *ex) {
+    if (!dispatch[88]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[88])(ex);
+}
+PyObject *Py_GetConstantBorrowed(unsigned int constant_id) {
+    if (!dispatch[89]) return NULL;
+    return ((PyObject *(*)(unsigned int))dispatch[89])(constant_id);
+}
+PyObject *PyImport_Import(PyObject *name) {
+    if (!dispatch[90]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[90])(name);
+}
+void _Py_IncRef(PyObject *o) {
+    if (!dispatch[91]) return;
+    ((void (*)(PyObject *))dispatch[91])(o);
+}
+void _Py_DecRef(PyObject *o) {
+    if (!dispatch[92]) return;
+    ((void (*)(PyObject *))dispatch[92])(o);
+}
+void *PyInterpreterState_Get(void) {
+    if (!dispatch[93]) return NULL;
+    return ((void *(*)(void))dispatch[93])();
+}
+int64_t PyInterpreterState_GetID(void *interp) {
+    if (!dispatch[94]) return -1;
+    return ((int64_t (*)(void *))dispatch[94])(interp);
+}
+int Py_IsFinalizing(void) {
+    if (!dispatch[95]) return 0;
+    return ((int (*)(void))dispatch[95])();
+}
+int Py_IsInitialized(void) {
+    if (!dispatch[96]) return 1;
+    return ((int (*)(void))dispatch[96])();
+}
+int Py_IS_TYPE(PyObject *o, PyTypeObject *type) {
+    if (!dispatch[97]) return 0;
+    return ((int (*)(PyObject *, PyTypeObject *))dispatch[97])(o, type);
+}
+PyTypeObject *Py_TYPE(PyObject *o) {
+    if (!dispatch[98]) return NULL;
+    return ((PyTypeObject *(*)(PyObject *))dispatch[98])(o);
+}
+unsigned long long PyLong_AsUnsignedLongLong(PyObject *o) {
+    if (!dispatch[99]) return (unsigned long long)-1;
+    return ((unsigned long long (*)(PyObject *))dispatch[99])(o);
+}
+int PyModule_Exec(PyObject *module) {
+    if (!dispatch[100]) return -1;
+    return ((int (*)(PyObject *))dispatch[100])(module);
+}
+PyObject *PyModule_FromSlotsAndSpec(const void *slots, PyObject *spec) {
+    if (!dispatch[101]) return NULL;
+    return ((PyObject *(*)(const void *, PyObject *))dispatch[101])(slots, spec);
+}
+PyObject *PyModule_GetDict(PyObject *module) {
+    if (!dispatch[102]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[102])(module);
+}
+PyObject *PyModule_GetNameObject(PyObject *module) {
+    if (!dispatch[103]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[103])(module);
+}
+PyObject *PyNumber_Index(PyObject *o) {
+    if (!dispatch[104]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[104])(o);
+}
+PyObject *PyObject_GetAttr(PyObject *o, PyObject *attr_name) {
+    if (!dispatch[105]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[105])(o, attr_name);
+}
+int PyObject_SetAttr(PyObject *o, PyObject *attr_name, PyObject *v) {
+    if (!dispatch[106]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject *))dispatch[106])(o, attr_name, v);
+}
+int PyObject_SetItem(PyObject *o, PyObject *key, PyObject *v) {
+    if (!dispatch[107]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject *))dispatch[107])(o, key, v);
+}
+PyObject *PyObject_VectorcallMethod(PyObject *name, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    if (!dispatch[108]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *const *, size_t, PyObject *))dispatch[108])(name, args, nargsf, kwnames);
+}
+int PyTraceBack_Print(PyObject *v, PyObject *f) {
+    if (!dispatch[109]) return 0;
+    return ((int (*)(PyObject *, PyObject *))dispatch[109])(v, f);
+}
+unsigned long PyType_GetFlags(PyTypeObject *type) {
+    if (!dispatch[110]) return 0;
+    return ((unsigned long (*)(PyTypeObject *))dispatch[110])(type);
+}
+PyObject *PyType_GetModuleName(PyTypeObject *type) {
+    if (!dispatch[111]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *))dispatch[111])(type);
+}
+PyObject *PyType_GetName(PyTypeObject *type) {
+    if (!dispatch[112]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *))dispatch[112])(type);
+}
+PyObject *PyType_GetQualName(PyTypeObject *type) {
+    if (!dispatch[113]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *))dispatch[113])(type);
+}
+void *PyType_GetSlot(PyTypeObject *type, int slot) {
+    if (!dispatch[114]) return NULL;
+    return ((void *(*)(PyTypeObject *, int))dispatch[114])(type, slot);
+}
+PyObject *PyUnicode_AsEncodedString(PyObject *unicode, const char *encoding, const char *errors) {
+    if (!dispatch[115]) return NULL;
+    return ((PyObject *(*)(PyObject *, const char *, const char *))dispatch[115])(unicode, encoding, errors);
+}
+PyObject *PyUnicodeDecodeError_Create(const char *encoding, const char *object, Py_ssize_t length, Py_ssize_t start, Py_ssize_t end, const char *reason) {
+    if (!dispatch[116]) return NULL;
+    return ((PyObject *(*)(const char *, const char *, Py_ssize_t, Py_ssize_t, Py_ssize_t, const char *))dispatch[116])(encoding, object, length, start, end, reason);
+}
+int PyUnicode_EqualToUTF8AndSize(PyObject *unicode, const char *str, Py_ssize_t size) {
+    if (!dispatch[117]) return 0;
+    return ((int (*)(PyObject *, const char *, Py_ssize_t))dispatch[117])(unicode, str, size);
+}
+void PyUnicode_InternInPlace(PyObject **string) {
+    if (!dispatch[118]) return;
+    ((void (*)(PyObject **))dispatch[118])(string);
+}
+void PyCriticalSection_Begin(void *c, PyObject *op) {
+    (void)c;
+    (void)op;
+}
+void PyCriticalSection_End(void *c) {
+    (void)c;
+}
+
 // Additional stubs for robustness (not in dispatch table): return NULL with no crash.
 PyObject *PyUnicode_FromFormat(const char *fmt, ...) { return NULL; }
-PyObject *PyObject_Repr(PyObject *o) { return NULL; }
-PyObject *PyObject_Str(PyObject *o) { return NULL; }
+PyObject *PyObject_Repr(PyObject *o) {
+    if (!dispatch[119]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[119])(o);
+}
+PyObject *PyObject_Str(PyObject *o) {
+    if (!dispatch[120]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[120])(o);
+}
 int PyErr_WarnEx(PyObject *c, PyObject *m, int s) { return 0; }
 void *PyMem_Malloc(size_t n) { return malloc(n); }
 void *PyMem_Realloc(void *p, size_t n) { return realloc(p, n); }

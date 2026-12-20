@@ -2650,7 +2650,7 @@ static CvmValue code_m_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, C
                 cvm_incref(v);
                 cvm_decref(vm, co->filename);
                 co->filename = v;
-            } else if (kl == 16 && memcmp(kp, "co_firstlineno", 16) == 0) {
+            } else if (kl == 14 && memcmp(kp, "co_firstlineno", 14) == 0) {
                 int64_t ln = 0;
                 if (cvm_val_as_i64(v, &ln)) co->first_lineno = (uint16_t)ln;
             } else if (kl == 9 && memcmp(kp, "co_consts", 9) == 0) {
