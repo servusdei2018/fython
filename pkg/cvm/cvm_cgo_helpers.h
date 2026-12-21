@@ -87,6 +87,21 @@ static inline uint32_t cvm_str_extract(CvmValue v, char *buf, uint32_t cap) {
     return ps->len;
 }
 
+typedef struct CvmStrView {
+    const char *ptr;
+    uint32_t len;
+    uint8_t ascii;
+} CvmStrView;
+
+static inline CvmStrView cvm_heap_str_view(CvmValue v) {
+    const CvmString *ps = (const CvmString *)cvm_as_obj(v);
+    CvmStrView out;
+    out.ptr = ps->data;
+    out.len = ps->len;
+    out.ascii = ps->ascii;
+    return out;
+}
+
 static inline uint32_t cvm_tuple_len(CvmValue v) {
     return ((const CvmTuple *)cvm_as_obj(v))->len;
 }

@@ -901,7 +901,8 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	case 100: // SMI
 		return val.Int64Val(int64(C.cvm_as_smi(cv)))
 	case 101, C.CVM_OBJ_STRING:
-		return val.NewStringVal(cvmValToGo(cv).(string))
+		s, ascii := cvmStringFromC(cv, kind)
+		return val.NewStringValWithASCII(s, ascii)
 	case 102: // None
 		return val.NoneVal()
 	case 103: // False

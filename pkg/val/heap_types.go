@@ -7490,12 +7490,10 @@ func (ps *PyString) IsASCII() bool {
 	if s := ps.asciiState.Load(); s != 0 {
 		return s == 1
 	}
-	for i := range len(ps.Data) {
-		if ps.Data[i] >= 0x80 {
-			ps.asciiState.Store(2)
-			return false
-		}
+	if IsASCII(ps.Data) {
+		ps.asciiState.Store(1)
+		return true
 	}
-	ps.asciiState.Store(1)
-	return true
+	ps.asciiState.Store(2)
+	return false
 }

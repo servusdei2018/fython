@@ -173,6 +173,30 @@ func NewStringVal(s string) Value {
 	}
 }
 
+// NewStringValWithASCII creates a string Value like NewStringVal and seeds the
+// cached ASCII classification for heap-allocated strings.
+func NewStringValWithASCII(s string, isASCII bool) Value {
+	if len(s) <= 7 {
+		return SmallStringVal(s)
+	}
+	obj := &PyString{
+		Header: ObjectHeader{
+			Kind: KindString,
+			Type: StrType,
+		},
+		Data: s,
+	}
+	if isASCII {
+		obj.asciiState.Store(1)
+	} else {
+		obj.asciiState.Store(2)
+	}
+	return Value{
+		num: 0,
+		ptr: &obj.Header,
+	}
+}
+
 // NewStringFromBytes materializes a string Value from a scratch byte slice.
 // Lengths <= 7 pack directly into SmallStringFromBytes (0 allocations);
 // longer slices allocate a single Go string copy and *PyString without spare Buf.

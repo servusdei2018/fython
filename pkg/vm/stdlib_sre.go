@@ -291,7 +291,7 @@ func (vm *VM) isPyStringASCII(ps *val.PyString) bool {
 			return e.isASCII
 		}
 	}
-	ascii := val.IsASCII(ps.Data)
+	ascii := ps.IsASCII()
 	idx := vm.reASCIICachePos & 3
 	vm.reASCIICache[idx] = reASCIIEntry{ps: ps, strLen: n, isASCII: ascii}
 	vm.reASCIICachePos = idx + 1
@@ -318,7 +318,7 @@ func asciiSubjectBytesCtx(ctx *val.ExecContext, v val.Value, inlineBuf *[7]byte)
 					return nil, false
 				}
 			}
-			if val.IsASCII(ps.Data) {
+			if ps.IsASCII() {
 				return unsafe.Slice(unsafe.StringData(ps.Data), len(ps.Data)), true
 			}
 		}
@@ -711,7 +711,7 @@ func (p *pyPattern) doMatch(ctx *val.ExecContext, mode sre.Mode, strVal, posV, e
 				if vm != nil {
 					isASCII = vm.isPyStringASCII(ps)
 				} else {
-					isASCII = val.IsASCII(ps.Data)
+					isASCII = ps.IsASCII()
 				}
 				if isASCII {
 					inBytes := unsafe.Slice(unsafe.StringData(ps.Data), len(ps.Data))

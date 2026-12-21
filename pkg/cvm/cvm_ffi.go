@@ -668,16 +668,41 @@ func (v *VM) newCvmString(s string) C.CvmValue {
 	return cv
 }
 
+// cvmStringFromC converts a C string value into a Go string and returns the
+// CVM's cached ASCII classification. Inline short strings decode directly from
+// the tagged CvmValue; heap strings copy once from C memory via C.GoStringN.
+func cvmStringFromC(cv C.CvmValue, kind int) (string, bool) {
+	if kind == 101 { // CVM_TAG_SSTR inline short string
+		raw := uint64(cv)
+		n := int((raw >> 3) & 7)
+		var buf [7]byte
+		ascii := true
+		for i := 0; i < n; i++ {
+			b := byte(raw >> uint(8+8*i))
+			buf[i] = b
+			if b >= 0x80 {
+				ascii = false
+			}
+		}
+		return string(buf[:n]), ascii
+	}
+	view := C.cvm_heap_str_view(cv)
+	if view.len == 0 {
+		return "", view.ascii != 0
+	}
+	return C.GoStringN(view.ptr, C.int(view.len)), view.ascii != 0
+}
+
 func cvmValToGo(cv C.CvmValue) any {
-	switch int(C.cvm_val_kind_go(cv)) {
+	kind := int(C.cvm_val_kind_go(cv))
+	switch kind {
 	case 100: // SMI
 		var out C.int64_t
 		C.cvm_val_as_i64(cv, &out)
 		return int64(out)
-	case 101: // inline short string
-		var buf [8]C.char
-		n := C.cvm_str_extract(cv, &buf[0], 7)
-		return C.GoStringN(&buf[0], C.int(n))
+	case 101, int(C.CVM_OBJ_STRING):
+		s, _ := cvmStringFromC(cv, kind)
+		return s
 	case 102:
 		return nil
 	case 103:
@@ -707,14 +732,6 @@ func cvmValToGo(cv C.CvmValue) any {
 		return res
 	case int(C.CVM_OBJ_FLOAT):
 		return float64(C.cvm_float_val(cv))
-	case int(C.CVM_OBJ_STRING):
-		need := C.cvm_str_extract(cv, nil, 0)
-		if need == 0 {
-			return ""
-		}
-		buf := make([]byte, need)
-		C.cvm_str_extract(cv, (*C.char)(unsafe.Pointer(&buf[0])), need)
-		return string(buf)
 	case int(C.CVM_OBJ_TUPLE):
 		n := uint32(C.cvm_tuple_len(cv))
 		res := make([]any, n)
