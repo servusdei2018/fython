@@ -11,6 +11,92 @@ void cvm_vm_set_bridge_hooks(CvmVM *vm, CvmGoProxyOpFn proxy_op,
     vm->go_compile = compile_fn;
 }
 
+/* Flatten one CvmValue into the bridge-side decode descriptor. Common values
+ * are decoded without further C calls from Go; everything else carries the
+ * original CvmValue in FALLBACK. */
+static inline void cvm_arg_desc_fill(CvmValue v, CvmArgDesc *out) {
+    out->kind = CVM_ARG_FALLBACK;
+    out->flags = 0;
+    out->len = 0;
+    out->raw = (uint64_t)v;
+    out->ptr = NULL;
+    if (cvm_is_smi(v)) {
+        out->kind = CVM_ARG_INT;
+        out->raw = (uint64_t)(int64_t)cvm_as_smi(v);
+        return;
+    }
+    if (cvm_is_sstr(v)) {
+        out->kind = CVM_ARG_STR;
+        out->flags = CVM_ARG_FLAG_SSTR;
+        uint8_t n = cvm_sstr_len(v);
+        char tmp[8];
+        cvm_sstr_bytes(v, tmp);
+        bool ascii = true;
+        for (uint8_t i = 0; i < n; i++) {
+            if ((uint8_t)tmp[i] >= 0x80U) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii) out->flags |= CVM_ARG_FLAG_ASCII;
+        out->raw = (uint64_t)v;
+        return;
+    }
+    if (cvm_is_imm(v)) {
+        if (v == CVM_NONE) {
+            out->kind = CVM_ARG_NONE;
+            return;
+        }
+        if (v == CVM_TRUE || v == CVM_FALSE) {
+            out->kind = CVM_ARG_BOOL;
+            out->raw = (v == CVM_TRUE) ? 1U : 0U;
+            return;
+        }
+        return;
+    }
+    const CvmObjHeader *hdr = cvm_as_obj(v);
+    switch (hdr->kind) {
+    case CVM_OBJ_STRING: {
+        const CvmString *s = (const CvmString *)hdr;
+        out->kind = CVM_ARG_STR;
+        if (s->ascii != 0) out->flags = CVM_ARG_FLAG_ASCII;
+        out->len = (int32_t)s->len;
+        out->ptr = s->data;
+        return;
+    }
+    case CVM_OBJ_BYTES: {
+        const CvmBytes *b = (const CvmBytes *)hdr;
+        out->kind = CVM_ARG_BYTES;
+        out->len = (int32_t)b->len;
+        out->ptr = (const char *)b->data;
+        return;
+    }
+    case CVM_OBJ_FLOAT: {
+        const CvmFloat *f = (const CvmFloat *)hdr;
+        out->kind = CVM_ARG_FLOAT;
+        memcpy(&out->raw, &f->val, sizeof(out->raw));
+        return;
+    }
+    case CVM_OBJ_INT64:
+        out->kind = CVM_ARG_INT;
+        out->raw = (uint64_t)((const CvmInt64 *)hdr)->val;
+        return;
+    case CVM_OBJ_GO_PROXY: {
+        const CvmGoProxy *p = (const CvmGoProxy *)hdr;
+        if ((p->proxy_flags & CVM_PROXY_FLAG_VAL) != 0) {
+            out->kind = CVM_ARG_GO_PROXY;
+            out->raw = p->handle_id;
+            /* Preserve the original object for the rare stale-handle
+             * fallback path; not read on the fast path. */
+            out->ptr = (const char *)hdr;
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
 static inline int cvm_proxy_dispatch(CvmVM *vm, CvmGoProxy *p, CvmProxyOp op,
                                      uint8_t sub_op, CvmValue arg1, CvmValue arg2,
                                      const CvmValue *args, uint32_t argc, CvmDict *kwargs,
@@ -19,8 +105,24 @@ static inline int cvm_proxy_dispatch(CvmVM *vm, CvmGoProxy *p, CvmProxyOp op,
         cvm_set_exception(vm, "RuntimeError", "Go proxy bridge not initialized");
         return -1;
     }
-    return vm->go_proxy_op(vm->vm_id, p->handle_id, (uint8_t)op, sub_op,
-                           arg1, arg2, args, argc, kwargs, out_res);
+    CvmArgDesc stack_args[8];
+    CvmArgDesc *args_desc = stack_args;
+    if (CVM_UNLIKELY(argc > 8)) {
+        args_desc = (CvmArgDesc *)malloc((size_t)argc * sizeof(CvmArgDesc));
+        if (CVM_UNLIKELY(args_desc == NULL)) {
+            cvm_set_exception(vm, "MemoryError", "out of memory");
+            return -1;
+        }
+    }
+    for (uint32_t i = 0; i < argc; i++) {
+        cvm_arg_desc_fill(args[i], &args_desc[i]);
+    }
+    int rc = vm->go_proxy_op(vm->vm_id, p->handle_id, (uint8_t)op, sub_op,
+                             arg1, arg2, args_desc, args, argc, kwargs, out_res);
+    if (CVM_UNLIKELY(args_desc != stack_args)) {
+        free(args_desc);
+    }
+    return rc;
 }
 
 __attribute__((noinline))

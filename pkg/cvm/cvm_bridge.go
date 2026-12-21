@@ -7,15 +7,16 @@ package cvm
 
 extern int cvmInvokeGoProxyOp(uint64_t vm_id, uint64_t handle_id, uint8_t op,
                               uint8_t sub_op, CvmValue arg1, CvmValue arg2,
-                              CvmValue *args, uint32_t argc, CvmDict *kwargs,
-                              CvmValue *out_res);
+                              CvmArgDesc *args_desc, CvmValue *args,
+                              uint32_t argc, CvmDict *kwargs, CvmValue *out_res);
 
 static inline int cvm_go_proxy_op_bridge(uint64_t vm_id, uint64_t handle_id, uint8_t op,
                                          uint8_t sub_op, CvmValue arg1, CvmValue arg2,
+                                         const CvmArgDesc *args_desc,
                                          const CvmValue *args, uint32_t argc, CvmDict *kwargs,
                                          CvmValue *out_res) {
     return cvmInvokeGoProxyOp(vm_id, handle_id, op, sub_op, arg1, arg2,
-                              (CvmValue *)args, argc, kwargs, out_res);
+                              (CvmArgDesc *)args_desc, (CvmValue *)args, argc, kwargs, out_res);
 }
 
 static inline CvmGoProxyOpFn cvm_go_proxy_op_fn_ptr(void) {
@@ -163,6 +164,7 @@ import "C"
 import (
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"sort"
@@ -2290,11 +2292,60 @@ func (v *VM) goTypeOfCvmValue(cv C.CvmValue) *val.PyType {
 	return nil
 }
 
+// cvmArgDescToGoVal decodes a flattened bridge argument descriptor without
+// calling back into C for common value kinds. FALLBACK carries the original
+// CvmValue and uses the full conversion path.
+func (v *VM) cvmArgDescToGoVal(d *C.CvmArgDesc, syncs *[]mutContainerSync) val.Value {
+	switch uint8(d.kind) {
+	case uint8(C.CVM_ARG_NONE):
+		return val.NoneVal()
+	case uint8(C.CVM_ARG_BOOL):
+		return val.BoolVal(d.raw != 0)
+	case uint8(C.CVM_ARG_INT):
+		return val.Int64Val(int64(d.raw))
+	case uint8(C.CVM_ARG_FLOAT):
+		return val.Float64Val(math.Float64frombits(uint64(d.raw)))
+	case uint8(C.CVM_ARG_STR):
+		flags := uint8(d.flags)
+		if flags&uint8(C.CVM_ARG_FLAG_SSTR) != 0 {
+			raw := uint64(d.raw)
+			n := int((raw >> 3) & 7)
+			var buf [7]byte
+			for i := range n {
+				buf[i] = byte(raw >> uint(8+8*i))
+			}
+			return val.NewStringValWithASCII(string(buf[:n]), flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
+		}
+		s := ""
+		if d.len > 0 {
+			s = C.GoStringN(d.ptr, C.int(d.len))
+		}
+		return val.NewStringValWithASCII(s, flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
+	case uint8(C.CVM_ARG_BYTES):
+		n := int(d.len)
+		buf := make([]byte, n)
+		if n > 0 {
+			copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(d.ptr)), n))
+		}
+		return val.NewBytesVal(buf)
+	case uint8(C.CVM_ARG_GO_PROXY):
+		hid := uint64(d.raw)
+		if pv, _, _, ok := v.lookupGoValHandle(hid); ok {
+			return pv
+		}
+		// Rare stale-handle fallback: recover the original proxy object.
+		cv := C.CvmValue(uint64(uintptr(unsafe.Pointer(d.ptr))))
+		return v.wrapCvmCallableForGo(cv)
+	default: // CVM_ARG_FALLBACK
+		return v.cvmValToGoVal(C.CvmValue(d.raw), syncs)
+	}
+}
+
 //export cvmInvokeGoProxyOp
 func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 	subOp C.uint8_t, arg1 C.CvmValue, arg2 C.CvmValue,
-	args *C.CvmValue, argc C.uint32_t, kwargs *C.CvmDict,
-	outRes *C.CvmValue) C.int {
+	argsDesc *C.CvmArgDesc, args *C.CvmValue, argc C.uint32_t,
+	kwargs *C.CvmDict, outRes *C.CvmValue) C.int {
 
 	vmRegMu.RLock()
 	v := vmReg[uint64(vmID)]
@@ -2518,20 +2569,26 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		isOsMod := modName == "os" || modName == "posix" || modName == "nt" || modName == "posixpath" || strings.HasPrefix(modName, "os.") ||
 			((modName == "builtins" || modName == "io") && symName == "open")
 		nestedFspath := modName == "_posixsubprocess" && symName == "fork_exec"
-		_ = isOsMod
+		var descs []C.CvmArgDesc
+		if npos > 0 {
+			descs = unsafe.Slice((*C.CvmArgDesc)(unsafe.Pointer(argsDesc)), npos)
+		}
 		for i := range npos {
-			rawArg := C.cvm_arg_at(args, C.uint32_t(i))
-			if nestedFspath {
-				goArgs[i] = v.cvmValToGoValFspath(rawArg, &syncs)
-				continue
-			}
-			if isOsMod && int(C.cvm_val_kind_go(rawArg)) == int(C.CVM_OBJ_INSTANCE) {
-				if fsv, ok := v.tryFspathConvert(rawArg); ok {
-					goArgs[i] = fsv
+			d := &descs[i]
+			if uint8(d.kind) == uint8(C.CVM_ARG_FALLBACK) {
+				rawArg := C.CvmValue(d.raw)
+				if nestedFspath {
+					goArgs[i] = v.cvmValToGoValFspath(rawArg, &syncs)
 					continue
 				}
+				if isOsMod && int(C.cvm_val_kind_go(rawArg)) == int(C.CVM_OBJ_INSTANCE) {
+					if fsv, ok := v.tryFspathConvert(rawArg); ok {
+						goArgs[i] = fsv
+						continue
+					}
+				}
 			}
-			goArgs[i] = v.cvmValToGoVal(rawArg, &syncs)
+			goArgs[i] = v.cvmArgDescToGoVal(d, &syncs)
 		}
 		copy(goArgs[npos:], kwVals)
 

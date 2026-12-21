@@ -1180,6 +1180,37 @@ typedef struct CvmCallFrame {
 typedef int (*CvmGoInvokeFn)(uint64_t vm_id, uint64_t handle_id,
                              const CvmValue *args, uint32_t argc, CvmValue *out_res);
 
+/* Flattened argument descriptions passed alongside a CvmValue argument
+ * vector so the Go proxy bridge can decode common arguments without
+ * re-entering C per argument. */
+typedef enum : uint8_t {
+    CVM_ARG_NONE     = 0,
+    CVM_ARG_BOOL     = 1,
+    CVM_ARG_INT      = 2,
+    CVM_ARG_FLOAT    = 3,
+    CVM_ARG_STR      = 4,
+    CVM_ARG_BYTES    = 5,
+    CVM_ARG_GO_PROXY = 6,
+    CVM_ARG_FALLBACK = 7,
+} CvmArgKind;
+
+enum : uint8_t {
+    CVM_ARG_FLAG_ASCII = 1U << 0,
+    CVM_ARG_FLAG_SSTR  = 1U << 1,
+};
+
+typedef struct CvmArgDesc {
+    uint8_t     kind;
+    uint8_t     flags;
+    int32_t     len;
+    uint64_t    raw;   /* INT/FLOAT bits, SSTR CvmValue, GO_PROXY handle, or FALLBACK CvmValue */
+    const char *ptr;   /* heap STR/BYTES data; GO_PROXY fallback object pointer */
+} CvmArgDesc;
+
+static_assert(sizeof(CvmArgDesc) == 24, "CvmArgDesc layout");
+static_assert(offsetof(CvmArgDesc, raw) == 8, "CvmArgDesc raw offset");
+static_assert(offsetof(CvmArgDesc, ptr) == 16, "CvmArgDesc ptr offset");
+
 /* Protocol operations forwarded across the C -> Go boundary for CVM_OBJ_GO_PROXY. */
 typedef enum : uint8_t {
     CVM_PROXY_GETATTR    = 1,
@@ -1211,6 +1242,7 @@ typedef enum : uint8_t {
  */
 typedef int (*CvmGoProxyOpFn)(uint64_t vm_id, uint64_t handle_id, uint8_t op,
                               uint8_t sub_op, CvmValue arg1, CvmValue arg2,
+                              const CvmArgDesc *args_desc,
                               const CvmValue *args, uint32_t argc, CvmDict *kwargs,
                               CvmValue *out_res);
 
