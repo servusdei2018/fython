@@ -1716,7 +1716,7 @@ static CvmValue dt_time_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc
     } else if (err) {
         return CVM_UNBOUND;
     }
-    return cvm_string_new(vm, buf, (uint32_t)strlen(buf));
+    return cvm_string_new_ascii(vm, buf, (uint32_t)strlen(buf));
 }
 
 static CvmValue dt_time_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2388,32 +2388,60 @@ static CvmValue dt_dt_strptime(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 static CvmValue dt_dt_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     int y, m, d, h, mi, s, us, f; CvmValue tz;
     dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f);
-    char sep = 'T';
+    const char *sep_ptr = "T";
+    uint32_t sep_len = 1;
+    bool sep_ascii = true;
+    char st[8];
     CvmValue sep_v = CVM_UNBOUND;
     if (argc >= 2) sep_v = args[1];
     else if (kw != NULL) dt_kw_get(vm, kw, "sep", &sep_v);
     if (sep_v != CVM_UNBOUND) {
-        char st[8]; const char *sp = NULL; uint32_t sl = 0;
-        if (!cvm_str_view(sep_v, st, &sp, &sl) || sl != 1) {
-            cvm_set_exception(vm, "TypeError", "isoformat() argument 1 must be a unicode character, not str");
+        const char *sp = NULL; uint32_t sl = 0;
+        if (!cvm_str_view(sep_v, st, &sp, &sl)) {
+            CvmType *stp = cvm_val_type(vm, sep_v);
+            char nt[8]; const char *np = "object"; uint32_t nl = 6;
+            if (stp != NULL) cvm_str_view(stp->name, nt, &np, &nl);
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "isoformat() argument 'sep' must be a unicode character, not %.*s",
+                     (int)nl, np);
+            cvm_set_exception(vm, "TypeError", msg);
             return CVM_UNBOUND;
         }
-        sep = sp[0];
+        uint32_t cp_count = 0;
+        for (uint32_t i = 0; i < sl; i++) {
+            if (((uint8_t)sp[i] & 0xC0U) != 0x80U) cp_count++;
+        }
+        if (cp_count != 1) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "isoformat(): argument 'sep' must be a unicode character, not a string of length %u",
+                     cp_count);
+            cvm_set_exception(vm, "TypeError", msg);
+            return CVM_UNBOUND;
+        }
+        sep_ptr = sp;
+        sep_len = sl;
+        sep_ascii = (sl == 1 && (uint8_t)sp[0] < 0x80U);
     }
     char buf[96];
-    int pos = snprintf(buf, sizeof(buf), "%04d-%02d-%02d%c%02d:%02d:%02d", y, m, d, sep, h, mi, s);
+    int pos = snprintf(buf, sizeof(buf), "%04d-%02d-%02d%.*s%02d:%02d:%02d",
+                       y, m, d, (int)sep_len, sep_ptr, h, mi, s);
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ".%06d", us);
     int64_t off_us = 0; bool err = false;
     if (dt_get_utcoffset_us(vm, tz, args[0], &off_us, &err)) {
         CvmValue os = dt_tz_format_offset(vm, off_us, false);
         char ot[8]; const char *op = NULL; uint32_t ol = 0;
         cvm_str_view(os, ot, &op, &ol);
-        snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%.*s", (int)ol, op);
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%.*s", (int)ol, op);
         cvm_decref(vm, os);
     } else if (err) {
         return CVM_UNBOUND;
     }
-    return cvm_string_new(vm, buf, (uint32_t)strlen(buf));
+    if (sep_ascii) {
+        return cvm_string_new_ascii(vm, buf, (uint32_t)pos);
+    }
+    return cvm_string_new(vm, buf, (uint32_t)pos);
 }
 
 static CvmValue dt_dt_str(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {

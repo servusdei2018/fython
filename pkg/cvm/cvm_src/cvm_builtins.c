@@ -2190,8 +2190,10 @@ static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         CvmValue rev = cvm_dictview_reversed(vm, obj);
         if (rev != CVM_UNBOUND) return rev;
     }
-    if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE) {
-        CvmInstance *inst = (CvmInstance *)cvm_as_obj(obj);
+    if (cvm_is_obj(obj) && (cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(obj)->kind == CVM_OBJ_MAPPINGPROXY)) {
+        CvmInstance *inst = (cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE)
+            ? (CvmInstance *)cvm_as_obj(obj)
+            : NULL;
         /* A Python-defined __reversed__ descriptor wins (CPython precedence).
          * Builtin __reversed__ slots on native base values are still reached
          * via base_val below. */
@@ -2212,7 +2214,7 @@ static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
             if (strcmp(vm->exc_type, "AttributeError") == 0) cvm_clear_exception(vm);
             else return CVM_UNBOUND;
         }
-        if (inst->base_val != CVM_UNBOUND) {
+        if (inst != NULL && inst->base_val != CVM_UNBOUND) {
             obj = inst->base_val;
         }
     }

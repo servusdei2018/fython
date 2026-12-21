@@ -1201,10 +1201,12 @@ var nativeModuleAttrRegistry = map[nativeModuleAttrKey]nativeModuleAttrBuilder{
 		C.cvm_decref(v.cvm, an)
 		return cv, true, true
 	},
-	{"_weakref", "ref"}:   buildWeakrefNativeAttr(0),
-	{"weakref", "ref"}:    buildWeakrefNativeAttr(0),
-	{"_weakref", "proxy"}: buildWeakrefNativeAttr(1),
-	{"weakref", "proxy"}:  buildWeakrefNativeAttr(1),
+	{"_weakref", "ref"}:           buildWeakrefNativeAttr(0),
+	{"weakref", "ref"}:            buildWeakrefNativeAttr(0),
+	{"_weakref", "ReferenceType"}: buildWeakrefNativeAttr(0),
+	{"weakref", "ReferenceType"}:  buildWeakrefNativeAttr(0),
+	{"_weakref", "proxy"}:         buildWeakrefNativeAttr(1),
+	{"weakref", "proxy"}:          buildWeakrefNativeAttr(1),
 	{"threading", "local"}: func(v *VM, _, _ string, _ *val.PyModule) (C.CvmValue, bool, bool) {
 		if v.cvm.type_thread_local != nil {
 			return C.cvm_from_obj(unsafe.Pointer(v.cvm.type_thread_local)), false, true

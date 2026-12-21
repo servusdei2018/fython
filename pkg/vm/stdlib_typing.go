@@ -106,7 +106,7 @@ func initLazyTypingHooks() {
 			initTypingTypes()
 			return GenericAliasType.Slots.TpCall(ctx, val.TypeVal(GenericAliasType), args, kwnames)
 		}))
-		for _, t := range []*val.PyType{val.ListType, val.DictType, val.TupleType, val.SetType, val.FrozenSetType, val.TypeType} {
+		for _, t := range []*val.PyType{val.ListType, val.DictType, val.TupleType, val.SetType, val.FrozenSetType, val.TypeType, val.WeakRefType} {
 			if t != nil {
 				t.Dict.Set(nameClassGetitem, lazyClassGetItem)
 			}

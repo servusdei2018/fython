@@ -320,7 +320,7 @@ func newEnvironVal() val.Value {
 }
 
 func (e *Engine) createOSModule() val.Value {
-	osModVal := val.NewModuleVal("os", "")
+	osModVal := val.NewModuleVal("os", "<stdlib>/lib/os.py")
 	osMod := osModVal.AsModule()
 
 	// Constants

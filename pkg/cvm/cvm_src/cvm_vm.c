@@ -1102,11 +1102,13 @@ CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
         cvm_decref(vm, b);
         return r;
     }
-    /* Custom __or__ / __ror__ on instances */
-    if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) {
-        CvmInstance *inst = (CvmInstance *)cvm_as_obj(a);
+    /* Custom __or__ / __ror__ on instances and mappingproxy */
+    if (cvm_is_obj(a) && (cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(a)->kind == CVM_OBJ_MAPPINGPROXY)) {
+        CvmType *ta = (cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE)
+            ? ((CvmInstance *)cvm_as_obj(a))->type
+            : vm->type_mappingproxy;
         CvmValue k = cvm_string_new(vm, "__or__", 6);
-        CvmValue fn = cvm_type_lookup_mro(inst->type, k);
+        CvmValue fn = cvm_type_lookup_mro(ta, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
             CvmValue r = cvm_call_type_dunder(vm, a, fn, &b, 1);
@@ -1118,10 +1120,12 @@ CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
             cvm_decref(vm, r);
         }
     }
-    if (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE) {
-        CvmInstance *inst = (CvmInstance *)cvm_as_obj(b);
+    if (cvm_is_obj(b) && (cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(b)->kind == CVM_OBJ_MAPPINGPROXY)) {
+        CvmType *tb = (cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)
+            ? ((CvmInstance *)cvm_as_obj(b))->type
+            : vm->type_mappingproxy;
         CvmValue k = cvm_string_new(vm, "__ror__", 7);
-        CvmValue fn = cvm_type_lookup_mro(inst->type, k);
+        CvmValue fn = cvm_type_lookup_mro(tb, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
             CvmValue r = cvm_call_type_dunder(vm, b, fn, &a, 1);
