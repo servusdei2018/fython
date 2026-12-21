@@ -12,10 +12,9 @@ static uint16_t alloc_shape_id(CvmVM *vm) {
     return id;
 }
 
-/* Fast exact-name comparison for attribute keys stored in shapes and slots.
- * Non-string values keep the full generic equality fallback. */
-__attribute__((noinline)) static bool shape_attr_name_equal(CvmValue a, CvmValue b) {
-    if (a == b) return true;
+/* Slow path for mixed string representations, heap strings, and non-strings.
+ * The dominant both-sstr case is handled inline by shape_attr_name_equal. */
+__attribute__((noinline)) static bool shape_attr_name_equal_slow(CvmValue a, CvmValue b) {
     if (cvm_is_sstr(a)) {
         uint8_t la = cvm_sstr_len(a);
         if (cvm_is_sstr(b)) return false;
@@ -38,6 +37,15 @@ __attribute__((noinline)) static bool shape_attr_name_equal(CvmValue a, CvmValue
     if (!cvm_is_obj(b) || cvm_as_obj(b)->kind != CVM_OBJ_STRING) return cvm_val_equal(a, b);
     const CvmString *sb = (const CvmString *)cvm_as_obj(b);
     return sa->len == sb->len && (sa->len == 0 || memcmp(sa->data, sb->data, sa->len) == 0);
+}
+
+/* Exact-name comparison for attribute keys stored in shapes and slots.
+ * Equal sstr values have identical canonical CvmValue encodings, so the
+ * common short-name path stays inline; everything else is outlined. */
+static inline bool shape_attr_name_equal(CvmValue a, CvmValue b) {
+    if (a == b) return true;
+    if (cvm_is_sstr(a) && cvm_is_sstr(b)) return false;
+    return shape_attr_name_equal_slow(a, b);
 }
 
 CvmShape *cvm_shape_new_root(CvmVM *vm, CvmType *owner_type) {
