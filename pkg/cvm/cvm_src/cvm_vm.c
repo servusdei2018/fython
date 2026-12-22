@@ -3697,7 +3697,15 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
             } else {
                 CvmValue slot_val = CVM_UNBOUND;
                 uint16_t slot_idx = 0;
-                if (cvm_instance_get_slot(inst, name, &slot_val, &slot_idx) && inst->dict == NULL) {
+                bool got_slot;
+                if (cls_attr != CVM_UNBOUND && cvm_is_obj(cls_attr) &&
+                    cvm_as_obj(cls_attr)->kind == CVM_OBJ_MEMBER_DESCR) {
+                    got_slot = cvm_member_descr_get_slot(inst, (const CvmMemberDescr *)cvm_as_obj(cls_attr),
+                                                         &slot_val, &slot_idx);
+                } else {
+                    got_slot = cvm_instance_get_slot(inst, name, &slot_val, &slot_idx);
+                }
+                if (got_slot && inst->dict == NULL) {
                     e->kind = CVM_IC_INSTANCE_SLOT;
                     e->type_ver = tp->type_version;
                     e->shape_id = inst->hdr.aux;
@@ -3841,6 +3849,31 @@ CVM_COLD_HELPER static bool cvm_store_attr_slow(CvmVM *vm, CvmValue *sp, CvmValu
             bool is_special = cvm_str_view(name, ntmp, &np, &nl) &&
                               ((nl == 8 && memcmp(np, "__dict__", 8) == 0) ||
                                (nl == 9 && memcmp(np, "__class__", 9) == 0));
+            if (!is_special && cls_attr != CVM_UNBOUND && cvm_is_obj(cls_attr) &&
+                cvm_as_obj(cls_attr)->kind == CVM_OBJ_MEMBER_DESCR) {
+                uint16_t old_sid = inst->hdr.aux;
+                uint16_t slot_idx = 0;
+                ok = cvm_member_descr_set_slot(vm, inst, (CvmMemberDescr *)cvm_as_obj(cls_attr),
+                                               val, &slot_idx, NULL);
+                if (ok && inst->dict == NULL && co != NULL && pc < co->code_len &&
+                    inst->hdr.aux == old_sid) {
+                    CvmAttrPICEntry *pics = ensure_attr_pic(co);
+                    if (pics != NULL) {
+                        CvmAttrPICEntry *e = &pics[pc];
+                        e->type_ver = tp->type_version;
+                        e->shape_id = old_sid;
+                        e->slot_idx = slot_idx;
+                        e->kind = CVM_IC_INSTANCE_SLOT;
+                        e->next_shape = NULL;
+                        e->cached_val = CVM_UNBOUND;
+                    }
+                }
+                cvm_decref(vm, val);
+                if (decref_obj) cvm_decref(vm, obj);
+                vm->sp_cursor = prev_sp;
+                vm->active_locals = prev_loc;
+                return ok;
+            }
             if (!is_descr && !is_special) {
                 uint16_t old_sid = inst->hdr.aux;
                 uint16_t slot_idx = 0;

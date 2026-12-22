@@ -1084,6 +1084,8 @@ typedef struct CvmMemberDescr {
     CvmObjHeader hdr;
     CvmValue     name;
     CvmType     *owner; /* borrowed */
+    uint16_t     slot_idx; /* index in owner->slot_names; 0xFFFF when unresolved */
+    uint16_t     pad;
 } CvmMemberDescr;
 
 typedef struct CvmStaticMethod {
@@ -1925,6 +1927,12 @@ bool         cvm_instance_get_slot(const CvmInstance *inst, CvmValue attr_name, 
 bool         cvm_instance_set_slot(CvmVM *vm, CvmInstance *inst, CvmValue attr_name, CvmValue val,
                                    uint16_t *out_slot_idx, CvmShape **out_next_shape);
 bool         cvm_instance_del_slot(CvmVM *vm, CvmInstance *inst, CvmValue attr_name);
+bool         cvm_member_descr_get_slot(const CvmInstance *inst, const CvmMemberDescr *m,
+                                       CvmValue *out_val, uint16_t *out_slot_idx);
+bool         cvm_member_descr_set_slot(CvmVM *vm, CvmInstance *inst, const CvmMemberDescr *m,
+                                       CvmValue val, uint16_t *out_slot_idx,
+                                       CvmShape **out_next_shape);
+bool         cvm_member_descr_del_slot(CvmVM *vm, CvmInstance *inst, const CvmMemberDescr *m);
 CvmDict     *cvm_instance_get_dict(CvmVM *vm, CvmInstance *inst);
 void         cvm_instance_dealloc(CvmVM *vm, CvmInstance *inst);
 

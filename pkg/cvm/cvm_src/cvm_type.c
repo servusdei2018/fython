@@ -126,6 +126,8 @@ CvmMemberDescr *cvm_member_descr_new(CvmVM *vm, CvmValue name, CvmType *owner) {
     m->name = name;
     cvm_incref(name);
     m->owner = owner;
+    m->slot_idx = 0xFFFFU;
+    m->pad = 0;
     return m;
 }
 
@@ -939,6 +941,15 @@ static CvmValue mangle_slot_name(CvmVM *vm, CvmType *t, CvmValue name) {
     return mangled;
 }
 
+static bool slot_name_equal(CvmValue a, CvmValue b) {
+    char ta[8], tb[8];
+    const char *pa = NULL, *pb = NULL;
+    uint32_t la = 0, lb = 0;
+    if (!cvm_str_view(a, ta, &pa, &la)) return a == b;
+    if (!cvm_str_view(b, tb, &pb, &lb)) return a == b;
+    return la == lb && (la == 0 || memcmp(pa, pb, la) == 0);
+}
+
 static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
     uint32_t count = 0;
     CvmValue *names = NULL;
@@ -1001,6 +1012,12 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
             names[i] = mangled;
         }
     }
+    uint32_t own_count = count;
+    CvmMemberDescr **created_descs = NULL;
+    if (own_count > 0) {
+        created_descs = (CvmMemberDescr **)calloc((size_t)own_count, sizeof(CvmMemberDescr *));
+        if (created_descs == NULL) abort();
+    }
     for (uint32_t i = 0; i < count; i++) {
         char stmp[8];
         const char *sp = NULL;
@@ -1013,6 +1030,7 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
         CvmValue existing = CVM_UNBOUND;
         if (t->dict != NULL && cvm_dict_get_str(t->dict, names[i], &existing)) continue;
         CvmMemberDescr *md = cvm_member_descr_new(vm, names[i], t);
+        created_descs[i] = md;
         CvmValue mdv = cvm_from_obj(md);
         if (t->dict == NULL) t->dict = cvm_dict_new(vm, 8);
         cvm_dict_set(vm, t->dict, names[i], mdv);
@@ -1070,6 +1088,26 @@ static bool init_type_slots(CvmVM *vm, CvmType *t, CvmValue slots_val) {
     }
     t->num_fixed_slots = count;
     t->slot_names = names;
+    for (uint32_t i = 0; i < own_count; i++) {
+        CvmMemberDescr *md = created_descs[i];
+        if (md == NULL) continue;
+        md->slot_idx = 0xFFFFU;
+        {
+            char ctmp[8];
+            const char *cp = NULL;
+            uint32_t cl = 0;
+            /* `__class__` keeps its generic class-assignment semantics. */
+            if (cvm_str_view(md->name, ctmp, &cp, &cl) &&
+                cl == 9 && memcmp(cp, "__class__", 9) == 0) continue;
+        }
+        for (uint32_t j = 0; j < count; j++) {
+            if (slot_name_equal(md->name, names[j])) {
+                md->slot_idx = (uint16_t)j;
+                break;
+            }
+        }
+    }
+    free(created_descs);
     return true;
 }
 
@@ -1392,6 +1430,51 @@ static bool is_data_descriptor(CvmVM *vm, CvmValue d) {
     return false;
 }
 
+bool cvm_member_descr_get_slot(const CvmInstance *inst, const CvmMemberDescr *m,
+                               CvmValue *out_val, uint16_t *out_slot_idx) {
+    CvmType *it = inst->type;
+    if ((it->tp_flags & CVM_TPFLAG_HAS_SLOTS) != 0 &&
+        m->owner == it && m->slot_idx != 0xFFFFU && m->slot_idx < inst->slot_cap) {
+        CvmValue v = inst->slots[m->slot_idx];
+        if (v != CVM_UNBOUND) {
+            *out_val = v;
+            if (out_slot_idx != NULL) *out_slot_idx = m->slot_idx;
+            return true;
+        }
+    }
+    return cvm_instance_get_slot(inst, m->name, out_val, out_slot_idx);
+}
+
+bool cvm_member_descr_set_slot(CvmVM *vm, CvmInstance *inst, const CvmMemberDescr *m,
+                               CvmValue val, uint16_t *out_slot_idx,
+                               CvmShape **out_next_shape) {
+    CvmType *it = inst->type;
+    if ((it->tp_flags & CVM_TPFLAG_HAS_SLOTS) != 0 &&
+        m->owner == it && m->slot_idx != 0xFFFFU && m->slot_idx < inst->slot_cap) {
+        CvmValue old = inst->slots[m->slot_idx];
+        cvm_incref(val);
+        inst->slots[m->slot_idx] = val;
+        if (old != CVM_UNBOUND) cvm_decref(vm, old);
+        if (out_slot_idx != NULL) *out_slot_idx = m->slot_idx;
+        if (out_next_shape != NULL) *out_next_shape = inst->shape;
+        return true;
+    }
+    return cvm_instance_set_slot(vm, inst, m->name, val, out_slot_idx, out_next_shape);
+}
+
+bool cvm_member_descr_del_slot(CvmVM *vm, CvmInstance *inst, const CvmMemberDescr *m) {
+    CvmType *it = inst->type;
+    if ((it->tp_flags & CVM_TPFLAG_HAS_SLOTS) != 0 &&
+        m->owner == it && m->slot_idx != 0xFFFFU && m->slot_idx < inst->slot_cap) {
+        CvmValue old = inst->slots[m->slot_idx];
+        if (old == CVM_UNBOUND) return false;
+        inst->slots[m->slot_idx] = CVM_UNBOUND;
+        cvm_decref(vm, old);
+        return true;
+    }
+    return cvm_instance_del_slot(vm, inst, m->name);
+}
+
 static __attribute__((always_inline)) inline bool descr_get(CvmVM *vm, CvmValue descr, CvmValue obj, CvmType *obj_type, CvmValue *out) {
     if (!cvm_is_obj(descr)) return false;
     CvmObjHeader *h = cvm_as_obj(descr);
@@ -1451,7 +1534,7 @@ static __attribute__((always_inline)) inline bool descr_get(CvmVM *vm, CvmValue 
         }
         if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE) {
             CvmValue sv = CVM_UNBOUND;
-            if (cvm_instance_get_slot((const CvmInstance *)cvm_as_obj(obj), m->name, &sv, NULL)) {
+            if (cvm_member_descr_get_slot((const CvmInstance *)cvm_as_obj(obj), m, &sv, NULL)) {
                 cvm_incref(sv);
                 *out = sv;
                 return true;
@@ -1634,7 +1717,7 @@ static bool descr_set(CvmVM *vm, CvmValue descr, CvmValue obj, CvmValue val, boo
             return false;
         }
         CvmMemberDescr *m = (CvmMemberDescr *)h;
-        return cvm_instance_set_slot(vm, (CvmInstance *)cvm_as_obj(obj), m->name, val, NULL, NULL);
+        return cvm_member_descr_set_slot(vm, (CvmInstance *)cvm_as_obj(obj), m, val, NULL, NULL);
     }
     if (h->kind == CVM_OBJ_PROPERTY) {
         *handled = true;
@@ -1675,7 +1758,7 @@ static bool descr_delete(CvmVM *vm, CvmValue descr, CvmValue obj, bool *handled)
             return false;
         }
         CvmMemberDescr *m = (CvmMemberDescr *)h;
-        if (!cvm_instance_del_slot(vm, (CvmInstance *)cvm_as_obj(obj), m->name)) {
+        if (!cvm_member_descr_del_slot(vm, (CvmInstance *)cvm_as_obj(obj), m)) {
             cvm_set_exception(vm, "AttributeError", "attribute not set");
             return false;
         }
