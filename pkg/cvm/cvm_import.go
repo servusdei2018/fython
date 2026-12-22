@@ -78,6 +78,29 @@ static inline CvmValue cvm_code_as_val(CvmCodeObject *co) {
     return cvm_from_obj(co);
 }
 
+static inline void cvm_re_cache_rewrite_val(CvmVM *vm, CvmValue v, CvmValue filename, int depth) {
+    if (depth > 64 || !cvm_is_obj(v)) return;
+    CvmObjHeader *h = cvm_as_obj(v);
+    if (h->kind == CVM_OBJ_CODE) {
+        CvmCodeObject *co = (CvmCodeObject *)h;
+        cvm_incref(filename);
+        cvm_decref(vm, co->filename);
+        co->filename = filename;
+        for (uint32_t i = 0; i < co->consts_len; i++) {
+            cvm_re_cache_rewrite_val(vm, co->consts[i], filename, depth + 1);
+        }
+    } else if (h->kind == CVM_OBJ_TUPLE) {
+        const CvmTuple *t = (const CvmTuple *)h;
+        for (uint32_t i = 0; i < t->len; i++) {
+            cvm_re_cache_rewrite_val(vm, t->items[i], filename, depth + 1);
+        }
+    }
+}
+
+static inline void cvm_re_cache_rewrite_code_filename(CvmVM *vm, CvmValue code, CvmValue filename) {
+    cvm_re_cache_rewrite_val(vm, code, filename, 0);
+}
+
 static inline CvmValue cvm_vm_builtins_val(CvmVM *vm) {
     return cvm_from_obj(vm->builtins);
 }
@@ -103,12 +126,14 @@ import "C"
 import (
 	"archive/zip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -2743,6 +2768,11 @@ func (v *VM) loadOrCompileDiskPyC(filePath string) (*C.CvmCodeObject, error) {
 	if opt > 0 {
 		fycName = fmt.Sprintf("%s.opt-%d.fyc", base, opt)
 	}
+	if opt == 0 {
+		if cCode := v.loadEmbeddedReFyc(filePath, info); cCode != nil {
+			return cCode, nil
+		}
+	}
 	fycPath := filepath.Join(dir, "__pycache__", fycName)
 	fallbackFyc := diskFallbackFycPath(filePath, opt)
 	if cCode := v.loadFycDirect(fycPath, info.Size(), info.ModTime().UnixNano(), nil); cCode != nil {
@@ -2756,6 +2786,39 @@ func (v *VM) loadOrCompileDiskPyC(filePath string) (*C.CvmCodeObject, error) {
 		return nil, err
 	}
 	return v.lowerCodeObject(co)
+}
+
+// loadEmbeddedReFyc decodes the precompiled re module cache only when the
+// on-disk source matches the fyc header's exact size and SHA-256. Any mismatch
+// or decode failure returns nil so callers fall back to normal compilation.
+func (v *VM) loadEmbeddedReFyc(filePath string, info os.FileInfo) *C.CvmCodeObject {
+	data, ok := embeddedReCacheBytes(filePath)
+	if !ok || len(data) < 64 || info == nil {
+		return nil
+	}
+	src, err := os.ReadFile(filePath)
+	if err != nil || int64(len(src)) != info.Size() {
+		return nil
+	}
+	if binary.LittleEndian.Uint64(data[16:24]) != uint64(len(src)) {
+		return nil
+	}
+	hash := sha256.Sum256(src)
+	var headerHash [32]byte
+	copy(headerHash[:], data[32:64])
+	if headerHash != hash {
+		return nil
+	}
+	hashPtr := (*C.uint8_t)(unsafe.Pointer(&hash[0]))
+	cCode := C.cvm_load_fyc_bytes(v.cvm, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)),
+		hashPtr, C.size_t(32), 0, C.int64_t(len(src)))
+	if cCode == nil {
+		return nil
+	}
+	fnVal := v.newCvmString(filePath)
+	C.cvm_re_cache_rewrite_code_filename(v.cvm, C.cvm_code_as_val(cCode), fnVal)
+	C.cvm_decref(v.cvm, fnVal)
+	return cCode
 }
 
 // loadOrCompileStdlibPyC is the embedded-stdlib counterpart of
@@ -2793,23 +2856,80 @@ func findDiskLibRe() (string, string, bool) {
 	if ph := os.Getenv("PYTHONHOME"); ph != "" {
 		roots = append(roots, filepath.Join(ph, "lib"), filepath.Join(ph, "lib64"))
 	}
+	roots = appendPythonInterpreterRoots(roots, "python3.15")
+	roots = appendPythonInterpreterRoots(roots, "python3")
 	roots = append(roots, "/usr/lib64", "/usr/lib", "/usr/local/lib64", "/usr/local/lib")
+	seen := make(map[string]bool, len(roots))
 	for _, root := range roots {
-		matches, _ := filepath.Glob(filepath.Join(root, "python*", "re", "__init__.py"))
-		for _, initFile := range matches {
-			// Verify MAGIC==20230612 in sibling _constants.py.
-			constFile := filepath.Join(filepath.Dir(initFile), "_constants.py")
-			data, err := os.ReadFile(constFile)
-			if err != nil {
-				continue
-			}
-			if !strings.Contains(string(data), "MAGIC = 20230612") {
-				continue
-			}
-			return initFile, filepath.Dir(initFile), true
+		if root == "" || seen[root] {
+			continue
+		}
+		seen[root] = true
+		if initFile, pkgDir, ok := findDiskLibReInRoot(root); ok {
+			return initFile, pkgDir, true
 		}
 	}
 	return "", "", false
+}
+
+// appendPythonInterpreterRoots resolves name on PATH without spawning a
+// process, follows symlinks to the real interpreter path, and adds its
+// sibling lib and macOS framework Lib roots. Lookup failures are ignored so
+// callers retain their existing fallback order.
+func appendPythonInterpreterRoots(roots []string, name string) []string {
+	exe, err := exec.LookPath(name)
+	if err != nil {
+		return roots
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	info, err := os.Stat(exe)
+	if err != nil || info.IsDir() {
+		return roots
+	}
+	prefix := filepath.Dir(filepath.Dir(exe))
+	roots = append(roots, filepath.Join(prefix, "lib"), filepath.Join(prefix, "lib64"))
+	for _, pattern := range []string{
+		filepath.Join(prefix, "Frameworks", "Python.framework", "Versions", "*", "lib"),
+		filepath.Join(prefix, "..", "Frameworks", "Python.framework", "Versions", "*", "lib"),
+		filepath.Join(prefix, "..", "..", "Frameworks", "Python.framework", "Versions", "*", "lib"),
+	} {
+		matches, _ := filepath.Glob(pattern)
+		roots = append(roots, matches...)
+	}
+	return roots
+}
+
+func findDiskLibReInRoot(root string) (string, string, bool) {
+	// Prefer the CPython 3.15 layout, then accept any python* tree guarded by
+	// the _sre bytecode MAGIC check below.
+	if initFile, pkgDir, ok := validateDiskLibReDir(filepath.Join(root, "python3.15", "re")); ok {
+		return initFile, pkgDir, true
+	}
+	matches, _ := filepath.Glob(filepath.Join(root, "python*", "re", "__init__.py"))
+	for _, initFile := range matches {
+		pkgDir := filepath.Dir(initFile)
+		if _, _, ok := validateDiskLibReDir(pkgDir); ok {
+			return initFile, pkgDir, true
+		}
+	}
+	return "", "", false
+}
+
+func validateDiskLibReDir(pkgDir string) (string, string, bool) {
+	for _, name := range []string{"__init__.py", "_constants.py", "_casefix.py", "_compiler.py", "_parser.py"} {
+		info, err := os.Stat(filepath.Join(pkgDir, name))
+		if err != nil || info.IsDir() {
+			return "", "", false
+		}
+	}
+	// Verify MAGIC==20230612 in sibling _constants.py.
+	data, err := os.ReadFile(filepath.Join(pkgDir, "_constants.py"))
+	if err != nil || !strings.Contains(string(data), "MAGIC = 20230612") {
+		return "", "", false
+	}
+	return filepath.Join(pkgDir, "__init__.py"), pkgDir, true
 }
 
 func (v *VM) goHostHasModule(name string) bool {

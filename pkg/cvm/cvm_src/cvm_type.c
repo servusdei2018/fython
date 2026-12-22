@@ -1392,7 +1392,7 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
     }
 }
 
-CvmValue cvm_type_lookup_mro(const CvmType *t, CvmValue name) {
+__attribute__((noinline)) CvmValue cvm_type_lookup_mro(const CvmType *t, CvmValue name) {
     if (t == NULL || t->mro == NULL) return CVM_UNBOUND;
     uint32_t n = t->mro->len;
     for (uint32_t i = 0; i < n; i++) {
@@ -5045,7 +5045,7 @@ CvmValue cvm_type_of_go_proxy(CvmVM *vm, CvmValue obj) {
 static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args,
                                      uint32_t argc, CvmDict *kwargs);
 
-CvmValue cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+CVM_PRESERVE_MOST CvmValue cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
     if (t == vm->type_type) {
         if (argc == 1 && (kwargs == NULL || kwargs->count == 0)) {
             if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_GO_PROXY) {

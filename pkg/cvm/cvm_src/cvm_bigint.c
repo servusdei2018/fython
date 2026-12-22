@@ -120,7 +120,7 @@ static CvmValue bigint_normalize(CvmVM *vm, const uint32_t *limbs, uint32_t len,
     return cvm_from_obj(bi);
 }
 
-CvmValue cvm_bigint_from_i64(CvmVM *vm, int64_t n) {
+__attribute__((noinline)) CvmValue cvm_bigint_from_i64(CvmVM *vm, int64_t n) {
     if (CVM_LIKELY(cvm_smi_fits(n))) {
         return cvm_from_smi(n);
     }

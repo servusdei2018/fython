@@ -1194,7 +1194,7 @@ bool cvm_set_add(CvmVM *vm, CvmSet *s, CvmValue key) {
     }
 }
 
-bool cvm_set_contains(const CvmSet *s, CvmValue key) {
+__attribute__((noinline)) bool cvm_set_contains(const CvmSet *s, CvmValue key) {
     if (s == NULL || s->count == 0) return false;
     uint32_t h = cvm_val_hash_vm(s->vm, key);
     uint32_t mask = s->cap - 1U;

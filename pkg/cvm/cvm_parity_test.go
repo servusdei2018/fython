@@ -4666,3 +4666,123 @@ for o in objs:
     print(type(o).__name__, isinstance(o, int), isinstance(o, (str, bytes)), isinstance(o, type(o)))
 `)
 }
+
+func TestDiskReDiscoveryValidationFallbackParity(t *testing.T) {
+	writeReTree := func(t *testing.T, magic, omit string) string {
+		t.Helper()
+		root := t.TempDir()
+		dir := filepath.Join(root, "lib", "python3.15", "re")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir fake re: %v", err)
+		}
+		files := map[string]string{
+			"__init__.py":   "FAKE_MARKER = 'fake-disk-re'\n",
+			"_constants.py": magic,
+			"_casefix.py":   "PASS = 1\n",
+			"_compiler.py":  "PASS = 1\n",
+			"_parser.py":    "PASS = 1\n",
+		}
+		for name, body := range files {
+			if name == omit {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+		return root
+	}
+	runNoLeak := func(t *testing.T, script, want string) {
+		t.Helper()
+		got, v := runCVMWithPrint(t, script)
+		v.Close()
+		if got != want {
+			t.Fatalf("output mismatch:\n got: %q\nwant: %q", got, want)
+		}
+		if n := v.LiveObjects(); n != 0 {
+			t.Fatalf("LiveObjects after Close = %d, want 0", n)
+		}
+		if n := v.LiveGoHandles(); n != 0 {
+			t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+		}
+	}
+
+	// Explicit VIRTUAL_ENV precedence discovers and validates a complete tree.
+	t.Run("discovery", func(t *testing.T) {
+		root := writeReTree(t, "MAGIC = 20230612\n", "")
+		t.Setenv("VIRTUAL_ENV", root)
+		runNoLeak(t, "import re\nprint(re.FAKE_MARKER)\n", "fake-disk-re")
+	})
+
+	// Validation rejects bad MAGIC and missing required files, then falls back
+	// to a working re implementation without loading the fake marker.
+	for _, tc := range []struct {
+		name  string
+		magic string
+		omit  string
+	}{
+		{"bad-magic", "MAGIC = 1\n", ""},
+		{"missing-parser", "MAGIC = 20230612\n", "_parser.py"},
+		{"missing-casefix", "MAGIC = 20230612\n", "_casefix.py"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeReTree(t, tc.magic, tc.omit)
+			t.Setenv("VIRTUAL_ENV", root)
+			t.Setenv("PYTHONHOME", "")
+			t.Setenv("PATH", "")
+			runNoLeak(t,
+				"import re\nprint(getattr(re, 'FAKE_MARKER', 'absent'), re.compile(r'(a)(b)').match('ab').group(2))\n",
+				"absent b")
+		})
+	}
+}
+
+func TestDiskReNativeEdgeCaseParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re
+
+print(repr(re.search(r"abc", "xxABCyy", re.I | re.M).span()))
+print(re.findall(r"^\w+", "one\ntwo", re.M))
+print(re.match(r"a.b", "a\nb", re.S).group(0))
+print(re.compile(r"a b # comment", re.X).match("ab").group(0))
+print(re.findall(r"[a-z]+", "ÄBC café", re.I))
+print(re.findall(r"\w+", "café_9 Δ"))
+print(repr(re.compile(r"abc", re.A).match("abc").span()))
+
+print(repr(re.compile(rb"(?P<h>\w+)").match(b"abc").groupdict()))
+print(repr(re.compile(rb"\xff+").match(b"\xff\xff").span()))
+print(repr(re.findall(rb"\d+", b"a12b3")))
+
+print(repr(re.search(r"(?<=foo)bar", "foobar").span()))
+print(repr(re.search(r"foo(?!bar)", "foobaz").span()))
+print(re.search(r"(?<!x)y", "zy").start())
+
+p = re.compile(r"(?P<word>[A-Za-z]+)(?P<num>\d+)")
+m = p.match("abc123")
+print(repr(m.groupdict()), repr(m.groups()), repr(m.span("word")), m.start(2), m.end())
+print(m["num"], m[0], m.lastindex, m.lastgroup)
+print(m.expand(r"\2-\1"))
+print(p.split("abc123 xyz456"))
+print(re.sub(r"(\w+)\s+(\w+)", r"\2 \1", "hello world"))
+print(repr(re.subn(r"\d+", lambda mm: str(int(mm.group(0)) + 1), "a1b20")))
+print(re.compile(r"hello", re.I).sub("hi", "HELLO hello"))
+sc = re.compile(r"\d+").scanner("a12b345")
+sc2 = re.compile(r"\d+").scanner("12b345")
+print(sc.search().group(), repr(sc2.match().span()))
+print([x.group(0) for x in re.finditer(r"\w+", "one two")])
+print(re.fullmatch(r"[a-z]+", "hello") is not None)
+print(re.escape("a.b[c]*"))
+print(re.compile(r"a{2,3}?b").match("aaab").group(0))
+print(p.pattern, bool(p.flags & re.UNICODE), p.groups, p.groupindex["word"], p.groupindex["num"])
+print(m.re is p, m.string, m.pos, m.endpos)
+
+try:
+    re.compile(r"(abc")
+except re.error:
+    print("compile-error")
+try:
+    p.match(123)
+except TypeError:
+    print("type-error")
+`)
+}

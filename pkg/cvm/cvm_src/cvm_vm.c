@@ -7824,7 +7824,7 @@ static bool cvm_attr_confirm_miss(CvmValue obj, CvmValue name) {
     return true;
 }
 
-static bool cvm_attr_miss_cache_hit(const CvmCodeObject *co, uint32_t pc,
+CVM_PRESERVE_MOST static bool cvm_attr_miss_cache_hit(const CvmCodeObject *co, uint32_t pc,
                                     const CvmInstance *inst, CvmValue name) {
     const CvmAttrPICEntry *pics = co->attr_pic;
     if (pics == NULL || pc >= co->code_len || inst->dict != NULL) {

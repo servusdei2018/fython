@@ -1983,7 +1983,7 @@ bool             cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue va
 bool             cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name);
 bool             cvm_hasattr(CvmVM *vm, CvmValue obj, CvmValue name);
 CvmValue         cvm_getattr_default(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue defval);
-CvmValue         cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
+CVM_PRESERVE_MOST CvmValue cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
 
 /* Re-entrant VM call helpers (cvm_vm.c) */
 CvmValue         cvm_call_value(CvmVM *vm, CvmValue callable, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
@@ -1994,7 +1994,7 @@ uint32_t  cvm_val_hash(CvmValue v);
 uint32_t  cvm_val_hash_vm(CvmVM *vm, CvmValue v);
 bool      cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b);
 bool      cvm_val_equal(CvmValue a, CvmValue b);
-bool      cvm_val_truthy(CvmValue v);
+[[clang::preserve_most]] bool      cvm_val_truthy(CvmValue v);
 bool      cvm_val_truthy_full(CvmVM *vm, CvmValue v);
 bool      cvm_uni_is_xid_start(uint32_t cp);
 bool      cvm_uni_is_xid_continue(uint32_t cp);

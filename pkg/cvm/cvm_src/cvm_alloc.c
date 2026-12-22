@@ -1442,7 +1442,7 @@ bool cvm_val_equal(CvmValue a, CvmValue b) {
     return false;
 }
 
-bool cvm_val_truthy(CvmValue v) {
+[[clang::preserve_most]] bool cvm_val_truthy(CvmValue v) {
     if (cvm_is_smi(v)) {
         return v != CVM_TAG_SMI;
     }
