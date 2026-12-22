@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/servusdei2018/fython/pkg/compiler"
@@ -4593,5 +4594,75 @@ os.rmdir(os.path.dirname(new_p))
 os.rmdir(os.path.dirname(os.path.dirname(new_p)))
 os.rmdir(d)
 print("attrs-datetime-parity-ok")
+`)
+}
+
+func TestDarwinExtensionSuffixABI3TParity(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin Mach-O extension suffix order")
+	}
+	suffixes := vm.ExtensionSuffixes()
+	want := []string{".cpython-315-darwin.so", ".abi3-darwin.so", ".abi3.so",
+		".abi3t-darwin.so", ".abi3t.so", ".so"}
+	if len(suffixes) != len(want) {
+		t.Fatalf("ExtensionSuffixes() = %v, want %v", suffixes, want)
+	}
+	for i := range want {
+		if suffixes[i] != want[i] {
+			t.Fatalf("ExtensionSuffixes()[%d] = %q, want %q (full %v)", i, suffixes[i], want[i], suffixes)
+		}
+	}
+	runParityCaseNoLeak(t, `
+import importlib.machinery
+print(importlib.machinery.EXTENSION_SUFFIXES)
+`)
+}
+
+func TestStrftimePlatformDirectiveParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+from datetime import date, time, datetime, timezone, timedelta
+dt = datetime(2020, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(timedelta(hours=-5, minutes=-30)))
+print(dt.strftime("%4Y|%02Y|%-m|%_m|%P|%Q|%E|%1|%:z|%z|%Z|%s|%f"))
+print(datetime(2020, 1, 2, 15, 4, 5).strftime("%I %p %P|%c|%x|%X"))
+print(datetime(999, 1, 2).strftime("%Y|%G|%C|%F|%s"))
+print(date(2020, 1, 2).strftime("%a|%A|%b|%B|%j|%U|%W|%V|%u|%w"))
+print(time(0, 0, 0).strftime("%Y-%m-%d|%I %p|%j|%s"))
+`)
+}
+
+func TestStringEqualityFastPathParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+vals = ["", "a", "abcdefg", "abcdefgh", "abc\0def", "αβγ", "x" * 40, "A"]
+print(sum(a == b for a in vals for b in vals))
+d = {v: i for i, v in enumerate(vals)}
+print([d[v] for v in vals], [("abcdefgh" == "abcdefgi"), ("abc\0def" == "abc\0deg")])
+class S(str):
+    pass
+s = S("abc")
+print(s == "abc", "abc" == s, s == "abd", s != "abc", len(s))
+print(["abc"] == ["abc"], ("abcdefgh", 1) == ("abcdefgh", 1), {"k": "abcdefgh"} == {"k": "abcdefgh"})
+print(float("nan") == float("nan"), 1 == 1.0, True == 1, "abc" == 97)
+`)
+}
+
+func TestIsinstancePrimitiveAndClassSpoofParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Spoof:
+    @property
+    def __class__(self):
+        return int
+sp = Spoof()
+print("spoof", isinstance(sp, int), isinstance(sp, Spoof), isinstance(sp, str))
+class Meta(type):
+    @property
+    def __class__(self):
+        return int
+class C(metaclass=Meta):
+    pass
+print("meta", isinstance(C, int), isinstance(C, type), isinstance(C, Meta))
+objs = [1, True, 1.5, "s", b"b", bytearray(b"x"), [1], (1,), {1: 2}, {1},
+        frozenset({1}), range(2), slice(1, 2), memoryview(b"x")]
+for o in objs:
+    print(type(o).__name__, isinstance(o, int), isinstance(o, (str, bytes)), isinstance(o, type(o)))
 `)
 }

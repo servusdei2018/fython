@@ -1345,6 +1345,26 @@ uint32_t cvm_val_hash(CvmValue v) {
     return (uint32_t)((uintptr_t)h >> 3);
 }
 
+static bool cvm_val_str_view_ref(CvmValue v, CvmValue *out) {
+    while (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((const CvmInstance *)cvm_as_obj(v))->base_val;
+        if (bv == CVM_UNBOUND) return false;
+        v = bv;
+    }
+    *out = v;
+    return cvm_is_sstr(v) ||
+           (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_STRING);
+}
+
+static bool cvm_val_sstr_eq_heap(CvmValue sv, const CvmString *hs) {
+    uint32_t len = cvm_sstr_len(sv);
+    if (len != hs->len) return false;
+    for (uint32_t i = 0; i < len; i++) {
+        if ((uint8_t)(sv >> (8U + i * 8U)) != (uint8_t)hs->data[i]) return false;
+    }
+    return true;
+}
+
 bool cvm_val_equal(CvmValue a, CvmValue b) {
     if (a == b) {
         if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_FLOAT) {
@@ -1363,11 +1383,18 @@ bool cvm_val_equal(CvmValue a, CvmValue b) {
     if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_FLOAT && cvm_is_int_like(b)) {
         return ((const CvmFloat *)cvm_as_obj(a))->val == cvm_int_to_double(b);
     }
-    char ta[8], tb[8];
-    const char *pa = NULL, *pb = NULL;
-    uint32_t la = 0, lb = 0;
-    if (extract_str_view(a, ta, &pa, &la) && extract_str_view(b, tb, &pb, &lb)) {
-        return la == lb && (la == 0 || memcmp(pa, pb, la) == 0);
+    CvmValue sa = CVM_UNBOUND, sb = CVM_UNBOUND;
+    if (cvm_val_str_view_ref(a, &sa) && cvm_val_str_view_ref(b, &sb)) {
+        if (sa == sb) return true;
+        bool a_sstr = cvm_is_sstr(sa);
+        bool b_sstr = cvm_is_sstr(sb);
+        if (a_sstr && b_sstr) return false;
+        if (a_sstr) return cvm_val_sstr_eq_heap(sa, (const CvmString *)cvm_as_obj(sb));
+        if (b_sstr) return cvm_val_sstr_eq_heap(sb, (const CvmString *)cvm_as_obj(sa));
+        const CvmString *ha = (const CvmString *)cvm_as_obj(sa);
+        const CvmString *hb = (const CvmString *)cvm_as_obj(sb);
+        return ha->len == hb->len &&
+               (ha->len == 0 || memcmp(ha->data, hb->data, ha->len) == 0);
     }
     if (cvm_is_obj(a) && cvm_is_obj(b)) {
         const CvmObjHeader *ha = cvm_as_obj(a);

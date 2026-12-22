@@ -14,7 +14,9 @@ int memcmp(const void *, const void *, size_t);
 _Noreturn void abort(void);
 #endif
 
-#if defined(__clang__) && __has_attribute(preserve_none)
+#if defined(__SANITIZE_ADDRESS__)
+#define CVM_OP_CC
+#elif defined(__clang__) && !__has_feature(address_sanitizer) && __has_attribute(preserve_none)
 #define CVM_OP_CC __attribute__((preserve_none))
 #else
 #define CVM_OP_CC

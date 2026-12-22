@@ -6024,6 +6024,29 @@ static bool isinstance_check(CvmVM *vm, CvmType *obj_type, CvmValue cls_arg) {
     return false;
 }
 
+static bool cvm_isinstance_has_spoofable_class(CvmValue obj) {
+    if (!cvm_is_obj(obj)) return false;
+    switch ((CvmObjKind)cvm_as_obj(obj)->kind) {
+    case CVM_OBJ_STRING:
+    case CVM_OBJ_INT64:
+    case CVM_OBJ_FLOAT:
+    case CVM_OBJ_BIGINT:
+    case CVM_OBJ_BYTES:
+    case CVM_OBJ_BYTEARRAY:
+    case CVM_OBJ_TUPLE:
+    case CVM_OBJ_LIST:
+    case CVM_OBJ_DICT:
+    case CVM_OBJ_SET:
+    case CVM_OBJ_FROZENSET:
+    case CVM_OBJ_RANGE:
+    case CVM_OBJ_SLICE:
+    case CVM_OBJ_MEMORYVIEW:
+        return false;
+    default:
+        return true;
+    }
+}
+
 static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, CvmValue cls_arg) {
     if (cvm_is_obj(cls_arg)) {
         CvmObjHeader *h = cvm_as_obj(cls_arg);
@@ -6076,7 +6099,7 @@ static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, Cvm
             }
             /* Slow path only (fast type/MRO check missed): honor a spoofed
              * __class__ attribute (proxy/mock objects), per CPython. */
-            if (!vm->exc_pending && cvm_is_obj(obj)) {
+            if (!vm->exc_pending && cvm_isinstance_has_spoofable_class(obj)) {
                 CvmValue kc = make_cstr(vm, "__class__");
                 CvmValue cv = cvm_getattr(vm, obj, kc);
                 cvm_decref(vm, kc);
