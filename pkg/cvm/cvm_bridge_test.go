@@ -4,6 +4,7 @@ package cvm
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -206,5 +207,101 @@ except ValueError as e:
 	v.Close()
 	if v.LiveObjects() != 0 {
 		t.Fatalf("LiveObjects = %d, want 0", v.LiveObjects())
+	}
+}
+
+func TestGoBridgeStringCachePinsAndEviction(t *testing.T) {
+	v := NewVM()
+	var seen []val.Value
+	record := val.NewBuiltinFuncVal("record", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 1 {
+			val.RaiseTypeError(ctx, "record() takes exactly one argument")
+			return val.NoneVal()
+		}
+		seen = append(seen, args[0])
+		return val.Int64Val(int64(len(seen)))
+	})
+	v.RegisterGoValue("record", record, "testmod", "record")
+
+	execPy(t, v, `
+text = "the exact same heap string passed repeatedly"
+for _ in range(16):
+    record(text)
+ascii_text = "abcdefghijklmnopqrstuvwxyz"
+nonascii_text = "éééééééééééééééé"
+record(ascii_text)
+record(ascii_text)
+record(nonascii_text)
+record(nonascii_text)
+for i in range(12):
+    record("dynamic heap string %02d" % i)
+record(ascii_text)
+record("abc")
+record("")
+`)
+
+	if len(seen) != 35 {
+		t.Fatalf("record calls = %d, want 35", len(seen))
+	}
+	const repeatedText = "the exact same heap string passed repeatedly"
+	for i := range 16 {
+		if seen[i] != seen[0] {
+			t.Fatalf("repeated call %d returned a different value", i)
+		}
+		if got := seen[i].AsString(); got != repeatedText {
+			t.Fatalf("repeated call %d = %q, want %q", i, got, repeatedText)
+		}
+	}
+	if seen[16] != seen[17] {
+		t.Fatalf("ASCII heap string cache miss on repeated call")
+	}
+	if got := seen[16].AsString(); got != "abcdefghijklmnopqrstuvwxyz" || !seen[16].AsStringObj().IsASCII() {
+		t.Fatalf("ASCII heap string = %q ascii=%v", got, seen[16].AsStringObj().IsASCII())
+	}
+	if seen[18] != seen[19] {
+		t.Fatalf("non-ASCII heap string cache miss on repeated call")
+	}
+	if got := seen[18].AsString(); got != "éééééééééééééééé" || seen[18].AsStringObj().IsASCII() {
+		t.Fatalf("non-ASCII heap string = %q ascii=%v", got, seen[18].AsStringObj().IsASCII())
+	}
+	for i := range 12 {
+		want := fmt.Sprintf("dynamic heap string %02d", i)
+		if got := seen[20+i].AsString(); got != want {
+			t.Fatalf("evicted heap string %d = %q, want %q", i, got, want)
+		}
+		if !seen[20+i].AsStringObj().IsASCII() {
+			t.Fatalf("dynamic heap string %d lost ASCII state", i)
+		}
+	}
+	// The earlier ASCII string was evicted by the 12 dynamic insertions;
+	// a fresh call must decode again to a new Go string value while
+	// preserving the already-retained old values.
+	if seen[32] == seen[16] {
+		t.Fatalf("expected evicted ASCII string to miss cache")
+	}
+	if got := seen[32].AsString(); got != "abcdefghijklmnopqrstuvwxyz" || !seen[32].AsStringObj().IsASCII() {
+		t.Fatalf("post-eviction ASCII heap string = %q ascii=%v", got, seen[32].AsStringObj().IsASCII())
+	}
+	if got := seen[33].AsString(); got != "abc" {
+		t.Fatalf("inline sstr = %q, want abc", got)
+	}
+	if got := seen[34].AsString(); got != "" {
+		t.Fatalf("empty string = %q, want empty", got)
+	}
+
+	v.Close()
+	for i, e := range v.strCache {
+		if e.cVal != 0 || e.goVal != (val.Value{}) {
+			t.Fatalf("strCache[%d] not cleared on Close", i)
+		}
+	}
+	if v.strCacheNext != 0 {
+		t.Fatalf("strCacheNext = %d after Close, want 0", v.strCacheNext)
+	}
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects = %d, want 0", n)
+	}
+	if n := v.LiveGoHandles(); n != 0 {
+		t.Fatalf("LiveGoHandles = %d, want 0", n)
 	}
 }

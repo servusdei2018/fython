@@ -1550,6 +1550,8 @@ struct CvmVM {
     CvmValue           object_class_descr;
     /* JIT method-PIC helper thunk (appended at strict tail: no pre-existing offset shifts). */
     CvmJitCallMethodPicFn jit_call_method_pic;
+    /* Go bridge heap-string cache pins (appended at strict tail: no pre-existing offset shifts). */
+    CvmValue str_bridge_pins[8];
 };
 
 /* Value tag helpers */

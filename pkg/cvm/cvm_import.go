@@ -796,10 +796,10 @@ func (v *VM) liveSysPath() []string {
 		return v.computeInitialSysPath()
 	}
 	defer C.cvm_decref(v.cvm, pathVal)
-	return cvmListToStrings(pathVal)
+	return v.cvmListToStrings(pathVal)
 }
 
-func cvmListToStrings(lv C.CvmValue) []string {
+func (v *VM) cvmListToStrings(lv C.CvmValue) []string {
 	if C.cvm_val_as_list(lv) == nil {
 		return nil
 	}
@@ -807,7 +807,7 @@ func cvmListToStrings(lv C.CvmValue) []string {
 	out := make([]string, 0, n)
 	for i := range n {
 		item := C.cvm_list_item(lv, C.uint32_t(i))
-		if s, ok := cvmValToGo(item).(string); ok {
+		if s, ok := v.cvmValToGo(item).(string); ok {
 			out = append(out, s)
 		}
 	}
@@ -825,7 +825,7 @@ func (v *VM) resolveRelativeImportC(name string, level int, globals *C.CvmDict) 
 		pkgVal := C.cvm_dict_get_cstr(v.cvm, globals, kPkg, 11, &found)
 		C.free(unsafe.Pointer(kPkg))
 		if found != 0 {
-			if s, ok := cvmValToGo(pkgVal).(string); ok && s != "" {
+			if s, ok := v.cvmValToGo(pkgVal).(string); ok && s != "" {
 				basePkg = s
 			}
 			C.cvm_decref(v.cvm, pkgVal)
@@ -835,7 +835,7 @@ func (v *VM) resolveRelativeImportC(name string, level int, globals *C.CvmDict) 
 			nameVal := C.cvm_dict_get_cstr(v.cvm, globals, kName, 8, &found)
 			C.free(unsafe.Pointer(kName))
 			if found != 0 {
-				if nameStr, ok := cvmValToGo(nameVal).(string); ok && nameStr != "" {
+				if nameStr, ok := v.cvmValToGo(nameVal).(string); ok && nameStr != "" {
 					kPath := C.CString("__path__")
 					var hasPath C.int
 					pv := C.cvm_dict_get_cstr(v.cvm, globals, kPath, 8, &hasPath)
@@ -3138,7 +3138,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		return -1
 	}
 
-	rawName, _ := cvmValToGo(name).(string)
+	rawName, _ := v.cvmValToGo(name).(string)
 
 	var t0 time.Time
 	if cgoStatsEnabled {
@@ -3358,7 +3358,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				pv := C.cvm_getattr(v.cvm, parentVal, kPath)
 				C.cvm_decref(v.cvm, kPath)
 				if pv != C.cvm_val_unbound() {
-					searchPaths = cvmListToStrings(pv)
+					searchPaths = v.cvmListToStrings(pv)
 					C.cvm_decref(v.cvm, pv)
 				} else {
 					C.cvm_clear_exception(v.cvm)
@@ -3653,7 +3653,7 @@ func (v *VM) cvmTypeNameOf(cv C.CvmValue) string {
 	if tp == nil {
 		return ""
 	}
-	if s, ok := cvmValToGo(tp.name).(string); ok {
+	if s, ok := v.cvmValToGo(tp.name).(string); ok {
 		return s
 	}
 	return ""
@@ -3862,11 +3862,11 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 		setCvmException(v.cvm, "SyntaxError", derr.Error())
 		return -1
 	}
-	fnameStr, _ := cvmValToGo(filename).(string)
+	fnameStr, _ := v.cvmValToGo(filename).(string)
 	if fnameStr == "" {
 		fnameStr = "<string>"
 	}
-	modeStr, _ := cvmValToGo(mode).(string)
+	modeStr, _ := v.cvmValToGo(mode).(string)
 	compMode := compiler.ModeExec
 	switch modeStr {
 	case "exec", "":

@@ -110,6 +110,15 @@ void cvm_vm_destroy(CvmVM *vm) {
         vm->weakref_go_proxy = CVM_UNBOUND;
         cvm_decref(vm, v);
     }
+    /* Release Go bridge heap-string cache pins so teardown settles to
+     * live_objects == 0. */
+    for (int i = 0; i < 8; i++) {
+        CvmValue v = vm->str_bridge_pins[i];
+        vm->str_bridge_pins[i] = 0;
+        if (v != 0 && v != CVM_UNBOUND) {
+            cvm_decref(vm, v);
+        }
+    }
     /* Release deferred-finalize pins without closing (teardown path:
      * dealloc_slow skips finalization while destroying is set). */
     while (vm->fin_len > 0) {

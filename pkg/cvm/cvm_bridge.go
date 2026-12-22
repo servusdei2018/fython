@@ -903,8 +903,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	case 100: // SMI
 		return val.Int64Val(int64(C.cvm_as_smi(cv)))
 	case 101, C.CVM_OBJ_STRING:
-		s, ascii := cvmStringFromC(cv, kind)
-		return val.NewStringValWithASCII(s, ascii)
+		return v.cvmStringValFromC(cv, kind)
 	case 102: // None
 		return val.NoneVal()
 	case 103: // False
@@ -924,7 +923,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		if C.cvm_bigint_extract_i64(cv, &iv) != 0 {
 			return val.Int64Val(int64(iv))
 		}
-		goV := cvmValToGo(cv)
+		goV := v.cvmValToGo(cv)
 		if bi, ok := goV.(*big.Int); ok {
 			return val.NewBigIntVal(bi)
 		}
@@ -1482,7 +1481,7 @@ func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (va
 			var ck, cval C.CvmValue
 			if C.cvm_dict_entry_at(srcDict, C.uint32_t(i), &ck, &cval) != 0 {
 				if kn := C.cvm_val_kind_go(ck); kn == C.CVM_OBJ_STRING || kn == 101 {
-					ks := cvmValToGo(ck).(string)
+					ks := v.cvmValToGo(ck).(string)
 					// Never drain generator/iterator attributes while
 					// snapshotting a mirror; CVM-side state must remain
 					// untouched by an incidental Go bridge conversion.
@@ -2316,11 +2315,17 @@ func (v *VM) cvmArgDescToGoVal(d *C.CvmArgDesc, syncs *[]mutContainerSync) val.V
 			}
 			return val.NewStringValWithASCII(string(buf[:n]), flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
 		}
-		s := ""
 		if d.len > 0 {
-			s = C.GoStringN(d.ptr, C.int(d.len))
+			cv := C.CvmValue(d.raw)
+			if gv, ok := v.cvmStringCacheLookup(cv); ok {
+				return gv
+			}
+			s := C.GoStringN(d.ptr, C.int(d.len))
+			gv := val.NewStringValWithASCII(s, flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
+			v.cvmStringCacheStore(cv, gv)
+			return gv
 		}
-		return val.NewStringValWithASCII(s, flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
+		return val.NewStringValWithASCII("", flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
 	case uint8(C.CVM_ARG_BYTES):
 		n := int(d.len)
 		buf := make([]byte, n)
@@ -2375,7 +2380,7 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 
 	switch uint8(op) {
 	case C.CVM_PROXY_GETATTR:
-		attrName := cvmValToGo(arg1).(string)
+		attrName := v.cvmValToGo(arg1).(string)
 		res := val.GetAttrCtx(ctx, pv, val.InternString(attrName))
 		if ctx.HasException() {
 			if attrName == "__getitem__" {
@@ -2419,7 +2424,7 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		goto done
 
 	case C.CVM_PROXY_SETATTR:
-		attrName := cvmValToGo(arg1).(string)
+		attrName := v.cvmValToGo(arg1).(string)
 		gval := v.cvmValToGoVal(arg2, nil)
 		val.SetAttrCtx(ctx, pv, val.InternString(attrName), gval)
 		if ctx.HasException() {
@@ -2432,7 +2437,7 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		goto done
 
 	case C.CVM_PROXY_DELATTR:
-		attrName := cvmValToGo(arg1).(string)
+		attrName := v.cvmValToGo(arg1).(string)
 		val.DelAttrCtx(ctx, pv, val.InternString(attrName))
 		if ctx.HasException() {
 			propagateGoCtxExcToCvm(v.cvm, ctx)
@@ -2481,7 +2486,7 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 				for i := range capN {
 					var ck, cv C.CvmValue
 					if C.cvm_dict_entry_at(kwVal, C.uint32_t(i), &ck, &cv) != 0 {
-						name := cvmValToGo(ck).(string)
+						name := v.cvmValToGo(ck).(string)
 						kwNames = append(kwNames, val.InternString(name))
 						if name == "default" {
 							kwVals = append(kwVals, v.makeCtxRefValue(cv))
@@ -2570,7 +2575,7 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			for i := range capN {
 				var ck, cv C.CvmValue
 				if C.cvm_dict_entry_at(kwVal, C.uint32_t(i), &ck, &cv) != 0 {
-					kwNames = append(kwNames, val.InternString(cvmValToGo(ck).(string)))
+					kwNames = append(kwNames, val.InternString(v.cvmValToGo(ck).(string)))
 					kwVals = append(kwVals, v.cvmValToGoVal(cv, &syncs))
 				}
 			}

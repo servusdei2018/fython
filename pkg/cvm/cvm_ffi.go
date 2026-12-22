@@ -100,10 +100,21 @@ type Handle struct {
 	released atomic.Bool
 }
 
+type strBridgeCacheEntry struct {
+	cVal  uint64
+	goVal val.Value
+}
+
 // VM wraps an isolated C23 CvmVM instance and its Go-side handle table.
 type VM struct {
 	cvm  *C.CvmVM
 	vmID uint64
+
+	// strCache pins up to 8 heap CvmStrings on the C side so their
+	// decoded Go string values can be reused across bridge calls. Single
+	// owner thread, matching the rest of the VM bridge state.
+	strCache     [8]strBridgeCacheEntry
+	strCacheNext uint8
 
 	handleMu  sync.Mutex
 	handles   []goHandleSlot
@@ -254,6 +265,11 @@ func (v *VM) Close() {
 	v.cvmExcBackrefs = nil
 	v.pendingMu.Unlock()
 
+	// Drop Go references to cached strings so GC can reclaim them; the C
+	// side releases its matching pins in cvm_vm_destroy.
+	v.strCache = [8]strBridgeCacheEntry{}
+	v.strCacheNext = 0
+
 	C.cvm_vm_destroy(v.cvm)
 	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
 	v.lastJitLiveArenas = uint64(C.cvm_jit_live_arenas(v.cvm))
@@ -361,7 +377,7 @@ func (h *Handle) ToGo() any {
 	if h == nil || h.released.Load() {
 		return nil
 	}
-	return cvmValToGo(h.val)
+	return h.vm.cvmValToGo(h.val)
 }
 
 func (v *VM) allocGoHandle(fn GoCallable) uint64 {
@@ -601,7 +617,7 @@ func cvmInvokeGoHandle(vmID C.uint64_t, handleID C.uint64_t, args *C.CvmValue, a
 
 	goArgs := make([]any, uint32(argc))
 	for i := range uint32(argc) {
-		goArgs[i] = cvmValToGo(C.cvm_arg_at(args, C.uint32_t(i)))
+		goArgs[i] = v.cvmValToGo(C.cvm_arg_at(args, C.uint32_t(i)))
 	}
 
 	res, err := fn(v, goArgs)
@@ -668,10 +684,27 @@ func (v *VM) newCvmString(s string) C.CvmValue {
 	return cv
 }
 
-// cvmStringFromC converts a C string value into a Go string and returns the
+func (v *VM) cvmStringCacheLookup(cv C.CvmValue) (val.Value, bool) {
+	key := uint64(cv)
+	for i := range v.strCache {
+		if e := &v.strCache[i]; e.cVal != 0 && e.cVal == key {
+			return e.goVal, true
+		}
+	}
+	return val.Value{}, false
+}
+
+func (v *VM) cvmStringCacheStore(cv C.CvmValue, gv val.Value) {
+	slot := v.strCacheNext & 7
+	v.strCache[slot] = strBridgeCacheEntry{cVal: uint64(cv), goVal: gv}
+	v.strCacheNext++
+	C.cvm_str_cache_pin(v.cvm, C.uint8_t(slot), cv)
+}
+
+// cvmStringValFromC converts a C string value into a Go string value with the
 // CVM's cached ASCII classification. Inline short strings decode directly from
-// the tagged CvmValue; heap strings copy once from C memory via C.GoStringN.
-func cvmStringFromC(cv C.CvmValue, kind int) (string, bool) {
+// the tagged CvmValue; heap strings are cached and pinned for 8 VM slots.
+func (v *VM) cvmStringValFromC(cv C.CvmValue, kind int) val.Value {
 	if kind == 101 { // CVM_TAG_SSTR inline short string
 		raw := uint64(cv)
 		n := int((raw >> 3) & 7)
@@ -684,16 +717,22 @@ func cvmStringFromC(cv C.CvmValue, kind int) (string, bool) {
 				ascii = false
 			}
 		}
-		return string(buf[:n]), ascii
+		return val.NewStringValWithASCII(string(buf[:n]), ascii)
+	}
+	if gv, ok := v.cvmStringCacheLookup(cv); ok {
+		return gv
 	}
 	view := C.cvm_heap_str_view(cv)
 	if view.len == 0 {
-		return "", view.ascii != 0
+		return val.NewStringValWithASCII("", view.ascii != 0)
 	}
-	return C.GoStringN(view.ptr, C.int(view.len)), view.ascii != 0
+	s := C.GoStringN(view.ptr, C.int(view.len))
+	gv := val.NewStringValWithASCII(s, view.ascii != 0)
+	v.cvmStringCacheStore(cv, gv)
+	return gv
 }
 
-func cvmValToGo(cv C.CvmValue) any {
+func (v *VM) cvmValToGo(cv C.CvmValue) any {
 	kind := int(C.cvm_val_kind_go(cv))
 	switch kind {
 	case 100: // SMI
@@ -701,8 +740,7 @@ func cvmValToGo(cv C.CvmValue) any {
 		C.cvm_val_as_i64(cv, &out)
 		return int64(out)
 	case 101, int(C.CVM_OBJ_STRING):
-		s, _ := cvmStringFromC(cv, kind)
-		return s
+		return v.cvmStringValFromC(cv, kind).AsString()
 	case 102:
 		return nil
 	case 103:
@@ -736,14 +774,14 @@ func cvmValToGo(cv C.CvmValue) any {
 		n := uint32(C.cvm_tuple_len(cv))
 		res := make([]any, n)
 		for i := range n {
-			res[i] = cvmValToGo(C.cvm_tuple_item(cv, C.uint32_t(i)))
+			res[i] = v.cvmValToGo(C.cvm_tuple_item(cv, C.uint32_t(i)))
 		}
 		return res
 	case int(C.CVM_OBJ_LIST):
 		n := uint32(C.cvm_list_len(cv))
 		res := make([]any, n)
 		for i := range n {
-			res[i] = cvmValToGo(C.cvm_list_item(cv, C.uint32_t(i)))
+			res[i] = v.cvmValToGo(C.cvm_list_item(cv, C.uint32_t(i)))
 		}
 		return res
 	case int(C.CVM_OBJ_DICT):
@@ -752,7 +790,7 @@ func cvmValToGo(cv C.CvmValue) any {
 		for i := range capN {
 			var ck, cv2 C.CvmValue
 			if C.cvm_dict_entry_at(cv, C.uint32_t(i), &ck, &cv2) != 0 {
-				res[cvmValToGo(ck)] = cvmValToGo(cv2)
+				res[v.cvmValToGo(ck)] = v.cvmValToGo(cv2)
 			}
 		}
 		return res

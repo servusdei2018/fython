@@ -102,6 +102,16 @@ static inline CvmStrView cvm_heap_str_view(CvmValue v) {
     return out;
 }
 
+/* Pin a heap string in slot, releasing the evicted pin after retaining the new one. */
+static inline void cvm_str_cache_pin(CvmVM *vm, uint8_t slot, CvmValue new_val) {
+    CvmValue old = vm->str_bridge_pins[slot];
+    cvm_incref(new_val);
+    vm->str_bridge_pins[slot] = new_val;
+    if (old != 0 && old != CVM_UNBOUND) {
+        cvm_decref(vm, old);
+    }
+}
+
 static inline uint32_t cvm_tuple_len(CvmValue v) {
     return ((const CvmTuple *)cvm_as_obj(v))->len;
 }
