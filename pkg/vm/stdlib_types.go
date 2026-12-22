@@ -336,6 +336,7 @@ func (e *Engine) createTypesModule() val.Value {
 
 		newCls := val.MustNewType(name, bases, ns)
 		newCls.Flags |= val.FlagHeapType
+		val.InstallHeapWeakrefDescriptor(newCls)
 		return val.TypeVal(newCls)
 	}))
 

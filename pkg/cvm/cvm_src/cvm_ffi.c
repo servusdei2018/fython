@@ -96,6 +96,8 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
 
 void cvm_vm_destroy(CvmVM *vm) {
     vm->destroying = true;
+    cvm_monitoring_destroy(vm);
+    cvm_id_hash_destroy(vm);
     free(vm->repr_active);
     vm->repr_active = NULL;
     vm->repr_active_len = 0;

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"unicode"
-	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -722,8 +721,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 		if obj.IsList() || obj.IsDict() || (obj.IsSet() && !obj.IsFrozenSet()) || obj.IsByteArray() {
 			return val.RaiseTypeError(ctx, "unhashable type: '"+tp.Name+"'")
 		}
-		ptrVal := int64(uintptr(unsafe.Pointer(obj.HeaderPtr())))
-		return val.Int64Val(ptrVal)
+		return val.Int64Val(int64(val.ObjectIdentityHash(obj)))
 	}))
 
 	// repr & ascii

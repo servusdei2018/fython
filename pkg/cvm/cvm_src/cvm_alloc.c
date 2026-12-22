@@ -355,6 +355,129 @@ void cvm_gen_finalize_drain(CvmVM *vm) {
     vm->fin_draining = false;
 }
 
+static CvmIdHashEntry *cvm_id_hash_probe(CvmVM *vm, CvmValue key, bool insert, uint32_t hash, uint32_t *out_idx) {
+    (void)hash;
+    if (vm->id_hash_cap == 0) return NULL;
+    uint32_t mask = vm->id_hash_cap - 1U;
+    uint32_t idx = (uint32_t)((uintptr_t)key >> 3) * 2654435761U & mask;
+    uint32_t first_tomb = UINT32_MAX;
+    for (uint32_t step = 0; step < vm->id_hash_cap; step++) {
+        CvmIdHashEntry *e = &vm->id_hash_entries[idx];
+        if (e->state == 0) {
+            if (out_idx != NULL) *out_idx = (first_tomb != UINT32_MAX) ? first_tomb : idx;
+            return e;
+        }
+        if (e->state == 2) {
+            if (first_tomb == UINT32_MAX) first_tomb = idx;
+        } else if (e->key == key) {
+            if (out_idx != NULL) *out_idx = idx;
+            return e;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    (void)insert;
+    if (first_tomb != UINT32_MAX) {
+        if (out_idx != NULL) *out_idx = first_tomb;
+        return &vm->id_hash_entries[first_tomb];
+    }
+    return NULL;
+}
+
+static void cvm_id_hash_rehash(CvmVM *vm, uint32_t new_cap) {
+    CvmIdHashEntry *old = vm->id_hash_entries;
+    uint32_t old_cap = vm->id_hash_cap;
+    CvmIdHashEntry *fresh = (CvmIdHashEntry *)calloc((size_t)new_cap, sizeof(CvmIdHashEntry));
+    if (fresh == NULL) abort();
+    vm->id_hash_entries = fresh;
+    vm->id_hash_cap = new_cap;
+    vm->id_hash_len = 0;
+    vm->id_hash_tombs = 0;
+    if (old != NULL) {
+        for (uint32_t i = 0; i < old_cap; i++) {
+            if (old[i].state != 1) continue;
+            uint32_t dst = 0;
+            CvmIdHashEntry *slot = cvm_id_hash_probe(vm, old[i].key, true, old[i].hash, &dst);
+            if (slot == NULL) abort();
+            slot->key = old[i].key;
+            slot->hash = old[i].hash;
+            slot->state = 1;
+            vm->id_hash_len++;
+        }
+        free(old);
+    }
+}
+
+uint32_t cvm_identity_hash(CvmVM *vm, CvmValue key) {
+    if (!cvm_is_obj(key)) return cvm_val_hash(key);
+    CvmObjHeader *h = cvm_as_obj(key);
+    if (h->kind != CVM_OBJ_INSTANCE) return cvm_val_hash(key);
+    if ((h->flags & CVM_FLAG_HAS_ID_HASH) == 0) {
+        uint64_t seq = ++vm->id_hash_seq;
+        uint64_t x = seq * 0x9e3779b97f4a7c15ULL;
+        x ^= (uint64_t)(uintptr_t)h;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        uint32_t hv = (uint32_t)(x ^ (x >> 32));
+        if (hv == 0) hv = 1;
+        if (vm->id_hash_cap == 0) {
+            cvm_id_hash_rehash(vm, 16);
+        } else if ((uint64_t)(vm->id_hash_len + vm->id_hash_tombs + 1U) * 4U >= (uint64_t)vm->id_hash_cap * 3U) {
+            uint32_t ncap = vm->id_hash_cap * 2U;
+            cvm_id_hash_rehash(vm, ncap);
+        }
+        uint32_t idx = 0;
+        CvmIdHashEntry *slot = cvm_id_hash_probe(vm, key, true, hv, &idx);
+        if (slot == NULL) abort();
+        if (slot->state == 0) {
+            slot->key = key;
+            slot->hash = hv;
+            slot->state = 1;
+            vm->id_hash_len++;
+        }
+        h->flags |= CVM_FLAG_HAS_ID_HASH;
+        return hv;
+    }
+    uint32_t idx = 0;
+    CvmIdHashEntry *slot = cvm_id_hash_probe(vm, key, false, 0, &idx);
+    if (slot != NULL && slot->state == 1 && slot->key == key) return slot->hash;
+    /* Flag set but entry missing (defensive): assign a fresh stable hash. */
+    uint64_t seq = ++vm->id_hash_seq;
+    uint64_t x = (seq * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uintptr_t)h;
+    x ^= x >> 33;
+    uint32_t hv = (uint32_t)x;
+    if (hv == 0) hv = 1;
+    if (vm->id_hash_cap == 0) cvm_id_hash_rehash(vm, 16);
+    if (slot == NULL) slot = cvm_id_hash_probe(vm, key, true, hv, &idx);
+    if (slot != NULL) {
+        if (slot->state == 0) vm->id_hash_len++;
+        slot->key = key;
+        slot->hash = hv;
+        slot->state = 1;
+    }
+    return hv;
+}
+
+void cvm_id_hash_remove(CvmVM *vm, const CvmObjHeader *h) {
+    if (vm->id_hash_cap == 0 || h->kind != CVM_OBJ_INSTANCE) return;
+    uint32_t idx = 0;
+    CvmIdHashEntry *slot = cvm_id_hash_probe(vm, (CvmValue)(uintptr_t)h, false, 0, &idx);
+    if (slot != NULL && slot->state == 1 && slot->key == (CvmValue)(uintptr_t)h) {
+        slot->state = 2;
+        slot->key = CVM_UNBOUND;
+        if (vm->id_hash_len > 0) vm->id_hash_len--;
+        vm->id_hash_tombs++;
+    }
+}
+
+void cvm_id_hash_destroy(CvmVM *vm) {
+    free(vm->id_hash_entries);
+    vm->id_hash_entries = NULL;
+    vm->id_hash_cap = 0;
+    vm->id_hash_len = 0;
+    vm->id_hash_tombs = 0;
+}
+
 CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
     uint8_t kind = h->kind;
     uint8_t cls = cvm_hdr_size_cls(h);
@@ -829,6 +952,9 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         cvm_type_dealloc(vm, (CvmType *)h);
         break;
     case CVM_OBJ_INSTANCE:
+        if (CVM_UNLIKELY((h->flags & CVM_FLAG_HAS_ID_HASH) != 0)) {
+            cvm_id_hash_remove(vm, h);
+        }
         cvm_instance_dealloc(vm, (CvmInstance *)h);
         break;
     case CVM_OBJ_BOUND_METHOD: {

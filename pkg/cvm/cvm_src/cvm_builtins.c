@@ -3306,12 +3306,344 @@ static CvmValue mon_noop(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict
     return CVM_NONE;
 }
 
-static CvmValue mon_zero(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm;
-    (void)args;
-    (void)argc;
+enum {
+    CVM_MONITORING_TOOLS = 6,
+    CVM_MONITORING_EVENT_SLOTS = 19,
+};
+
+typedef struct CvmMonitoringTool {
+    bool in_use;
+    CvmValue name;
+    uint32_t events;
+    CvmValue callbacks[CVM_MONITORING_EVENT_SLOTS];
+    CvmValue *local_codes;
+    uint32_t *local_masks;
+    uint32_t local_len;
+    uint32_t local_cap;
+} CvmMonitoringTool;
+
+struct CvmMonitoringState {
+    CvmMonitoringTool tools[CVM_MONITORING_TOOLS];
+    uint64_t generation;
+    CvmValue disable;
+    CvmValue missing;
+};
+
+static CvmMonitoringState *cvm_monitoring_state(CvmVM *vm) {
+    if (vm->monitoring_state != NULL) return vm->monitoring_state;
+    CvmMonitoringState *st = (CvmMonitoringState *)calloc(1, sizeof(CvmMonitoringState));
+    if (st == NULL) abort();
+    for (int i = 0; i < CVM_MONITORING_TOOLS; i++) {
+        st->tools[i].name = CVM_UNBOUND;
+        for (int j = 0; j < CVM_MONITORING_EVENT_SLOTS; j++) {
+            st->tools[i].callbacks[j] = CVM_UNBOUND;
+        }
+    }
+    st->disable = cvm_from_obj(cvm_instance_new(vm, vm->type_object));
+    st->missing = cvm_from_obj(cvm_instance_new(vm, vm->type_object));
+    vm->monitoring_state = st;
+    return st;
+}
+
+static void mon_release_value(CvmVM *vm, CvmValue *v) {
+    if (*v != CVM_UNBOUND) {
+        CvmValue old = *v;
+        *v = CVM_UNBOUND;
+        cvm_decref(vm, old);
+    }
+}
+
+static void mon_clear_tool_storage(CvmVM *vm, CvmMonitoringTool *t) {
+    for (int j = 0; j < CVM_MONITORING_EVENT_SLOTS; j++) {
+        mon_release_value(vm, &t->callbacks[j]);
+    }
+    for (uint32_t i = 0; i < t->local_len; i++) {
+        mon_release_value(vm, &t->local_codes[i]);
+    }
+    free(t->local_codes);
+    free(t->local_masks);
+    t->local_codes = NULL;
+    t->local_masks = NULL;
+    t->local_len = 0;
+    t->local_cap = 0;
+    t->events = 0;
+}
+
+void cvm_monitoring_destroy(CvmVM *vm) {
+    CvmMonitoringState *st = vm->monitoring_state;
+    if (st == NULL) return;
+    vm->monitoring_state = NULL;
+    for (int i = 0; i < CVM_MONITORING_TOOLS; i++) {
+        CvmMonitoringTool *t = &st->tools[i];
+        mon_clear_tool_storage(vm, t);
+        mon_release_value(vm, &t->name);
+        t->in_use = false;
+    }
+    mon_release_value(vm, &st->disable);
+    mon_release_value(vm, &st->missing);
+    free(st);
+}
+
+static bool mon_check_argc(CvmVM *vm, uint32_t argc, uint32_t want, const char *name) {
+    if (argc != want) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s expected %u arguments, got %u", name, want, (unsigned)argc);
+        cvm_set_exception(vm, "TypeError", buf);
+        return false;
+    }
+    return true;
+}
+
+static bool mon_as_i64(CvmVM *vm, CvmValue v, int64_t *out) {
+    if (cvm_val_as_i64(v, out)) return true;
+    char tmp[8];
+    const char *p = "object";
+    uint32_t l = 6;
+    CvmType *tp = cvm_val_type(vm, v);
+    if (tp != NULL) cvm_str_view(tp->name, tmp, &p, &l);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "'%.*s' object cannot be interpreted as an integer",
+             (int)(l < 80 ? l : 80), p);
+    cvm_set_exception(vm, "TypeError", buf);
+    return false;
+}
+
+static bool mon_tool_id(CvmVM *vm, CvmValue v, int *out) {
+    int64_t n = 0;
+    if (!mon_as_i64(vm, v, &n)) return false;
+    if (n < 0 || n >= CVM_MONITORING_TOOLS) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "invalid tool %lld (must be between 0 and 5)", (long long)n);
+        cvm_set_exception(vm, "ValueError", buf);
+        return false;
+    }
+    *out = (int)n;
+    return true;
+}
+
+static bool mon_event_mask(CvmVM *vm, CvmValue v, uint32_t *out) {
+    int64_t n = 0;
+    if (!mon_as_i64(vm, v, &n)) return false;
+    if (n < 0 || n > ((1LL << 19) - 1LL)) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "invalid event set 0x%x", (unsigned)(uint32_t)n);
+        cvm_set_exception(vm, "ValueError", buf);
+        return false;
+    }
+    *out = (uint32_t)n;
+    return true;
+}
+
+static bool mon_one_event(CvmVM *vm, CvmValue v, int *out) {
+    int64_t n = 0;
+    if (!cvm_val_as_i64(v, &n)) {
+        cvm_set_exception(vm, "ValueError", "The callback can only be set for one event at a time");
+        return false;
+    }
+    if (n <= 0 || n > ((1LL << 19) - 1LL) || (n & (n - 1)) != 0) {
+        cvm_set_exception(vm, "ValueError", "The callback can only be set for one event at a time");
+        return false;
+    }
+    int idx = 0;
+    while (((n >> idx) & 1LL) == 0) idx++;
+    if (idx < 0 || idx >= CVM_MONITORING_EVENT_SLOTS) {
+        cvm_set_exception(vm, "ValueError", "The callback can only be set for one event at a time");
+        return false;
+    }
+    *out = idx;
+    return true;
+}
+
+static CvmValue mon_use_tool_id(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
+    if (!mon_check_argc(vm, argc, 2, "use_tool_id")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    char tmp[8]; const char *p = NULL; uint32_t l = 0;
+    if (!cvm_str_view(args[1], tmp, &p, &l)) {
+        cvm_set_exception(vm, "ValueError", "tool name must be a str");
+        return CVM_UNBOUND;
+    }
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    if (t->in_use) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "tool %d is already in use", id);
+        cvm_set_exception(vm, "ValueError", buf);
+        return CVM_UNBOUND;
+    }
+    mon_clear_tool_storage(vm, t);
+    t->in_use = true;
+    t->name = args[1];
+    cvm_incref(t->name);
+    return CVM_NONE;
+}
+
+static CvmValue mon_free_tool_id(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 1, "free_tool_id")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    mon_clear_tool_storage(vm, t);
+    mon_release_value(vm, &t->name);
+    t->in_use = false;
+    return CVM_NONE;
+}
+
+static CvmValue mon_clear_tool_id(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 1, "clear_tool_id")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    mon_clear_tool_storage(vm, &st->tools[id]);
+    return CVM_NONE;
+}
+
+static CvmValue mon_get_tool(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 1, "get_tool")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    if (!t->in_use || t->name == CVM_UNBOUND) return CVM_NONE;
+    cvm_incref(t->name);
+    return t->name;
+}
+
+static CvmValue mon_register_callback(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 3, "register_callback")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    int idx = 0;
+    if (!mon_one_event(vm, args[1], &idx)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    if (!t->in_use) return CVM_NONE;
+    CvmValue old = t->callbacks[idx];
+    CvmValue ret = CVM_NONE;
+    if (old != CVM_UNBOUND) {
+        ret = old;
+        cvm_incref(ret);
+        cvm_decref(vm, old);
+    }
+    t->callbacks[idx] = args[2];
+    cvm_incref(t->callbacks[idx]);
+    return ret;
+}
+
+static CvmValue mon_set_events(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 2, "set_events")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    uint32_t mask = 0;
+    if (!mon_event_mask(vm, args[1], &mask)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    if (!t->in_use) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "tool %d is not in use", id);
+        cvm_set_exception(vm, "ValueError", buf);
+        return CVM_UNBOUND;
+    }
+    t->events = mask;
+    return CVM_NONE;
+}
+
+static CvmValue mon_get_events(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 1, "get_events")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    return cvm_from_smi(t->in_use ? (int64_t)t->events : 0);
+}
+
+static bool mon_code_arg(CvmVM *vm, CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_CODE) return true;
+    cvm_set_exception(vm, "TypeError", "expected a code object");
+    return false;
+}
+
+static CvmValue mon_set_local_events(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 3, "set_local_events")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    if (!mon_code_arg(vm, args[1])) return CVM_UNBOUND;
+    uint32_t mask = 0;
+    if (!mon_event_mask(vm, args[2], &mask)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    if (!t->in_use) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "tool %d is not in use", id);
+        cvm_set_exception(vm, "ValueError", buf);
+        return CVM_UNBOUND;
+    }
+    uint32_t i = 0;
+    while (i < t->local_len && t->local_codes[i] != args[1]) i++;
+    if (mask == 0) {
+        if (i < t->local_len) {
+            mon_release_value(vm, &t->local_codes[i]);
+            t->local_codes[i] = t->local_codes[t->local_len - 1];
+            t->local_masks[i] = t->local_masks[t->local_len - 1];
+            t->local_len--;
+        }
+        return CVM_NONE;
+    }
+    if (i < t->local_len) {
+        t->local_masks[i] = mask;
+        return CVM_NONE;
+    }
+    if (t->local_len == t->local_cap) {
+        uint32_t ncap = t->local_cap ? t->local_cap * 2U : 4U;
+        CvmValue *nc = (CvmValue *)realloc(t->local_codes, (size_t)ncap * sizeof(CvmValue));
+        uint32_t *nm = (uint32_t *)realloc(t->local_masks, (size_t)ncap * sizeof(uint32_t));
+        if (nc == NULL || nm == NULL) abort();
+        t->local_codes = nc;
+        t->local_masks = nm;
+        t->local_cap = ncap;
+    }
+    t->local_codes[t->local_len] = args[1];
+    cvm_incref(args[1]);
+    t->local_masks[t->local_len] = mask;
+    t->local_len++;
+    return CVM_NONE;
+}
+
+static CvmValue mon_get_local_events(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (!mon_check_argc(vm, argc, 2, "get_local_events")) return CVM_UNBOUND;
+    int id = 0;
+    if (!mon_tool_id(vm, args[0], &id)) return CVM_UNBOUND;
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    CvmMonitoringTool *t = &st->tools[id];
+    if (!t->in_use) return cvm_from_smi(0);
+    for (uint32_t i = 0; i < t->local_len; i++) {
+        if (t->local_codes[i] == args[1]) return cvm_from_smi((int64_t)t->local_masks[i]);
+    }
     return cvm_from_smi(0);
+}
+
+static CvmValue mon_restart_events(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args;
+    (void)kw;
+    if (argc != 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "sys.monitoring.restart_events() takes no arguments (%u given)", (unsigned)argc);
+        cvm_set_exception(vm, "TypeError", buf);
+        return CVM_UNBOUND;
+    }
+    CvmMonitoringState *st = cvm_monitoring_state(vm);
+    st->generation++;
+    return CVM_NONE;
 }
 
 static CvmValue sys_intern(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -3650,18 +3982,23 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
             mod_set_cstr(vm, ev->dict, "BRANCH", cvm_from_smi(262144));
             mod_set_cstr(vm, mon->dict, "events", cvm_from_obj(ev));
             cvm_decref(vm, cvm_from_obj(ev));
+            CvmMonitoringState *mon_st = cvm_monitoring_state(vm);
             mod_set_cstr(vm, mon->dict, "DEBUGGER_ID", cvm_from_smi(0));
             mod_set_cstr(vm, mon->dict, "COVERAGE_ID", cvm_from_smi(1));
             mod_set_cstr(vm, mon->dict, "PROFILER_ID", cvm_from_smi(2));
-            mod_set_cstr(vm, mon->dict, "OPTIMIZER_ID", cvm_from_smi(3));
-            mod_set_fn(vm, mon->dict, "use_tool_id", mon_noop);
-            mod_set_fn(vm, mon->dict, "free_tool_id", mon_noop);
-            mod_set_fn(vm, mon->dict, "get_tool", mon_noop);
-            mod_set_fn(vm, mon->dict, "register_callback", mon_noop);
-            mod_set_fn(vm, mon->dict, "set_events", mon_noop);
-            mod_set_fn(vm, mon->dict, "get_events", mon_zero);
-            mod_set_fn(vm, mon->dict, "set_local_events", mon_noop);
-            mod_set_fn(vm, mon->dict, "get_local_events", mon_zero);
+            mod_set_cstr(vm, mon->dict, "OPTIMIZER_ID", cvm_from_smi(5));
+            mod_set_cstr(vm, mon->dict, "DISABLE", mon_st->disable);
+            mod_set_cstr(vm, mon->dict, "MISSING", mon_st->missing);
+            mod_set_fn(vm, mon->dict, "use_tool_id", mon_use_tool_id);
+            mod_set_fn(vm, mon->dict, "free_tool_id", mon_free_tool_id);
+            mod_set_fn(vm, mon->dict, "clear_tool_id", mon_clear_tool_id);
+            mod_set_fn(vm, mon->dict, "get_tool", mon_get_tool);
+            mod_set_fn(vm, mon->dict, "register_callback", mon_register_callback);
+            mod_set_fn(vm, mon->dict, "set_events", mon_set_events);
+            mod_set_fn(vm, mon->dict, "get_events", mon_get_events);
+            mod_set_fn(vm, mon->dict, "set_local_events", mon_set_local_events);
+            mod_set_fn(vm, mon->dict, "get_local_events", mon_get_local_events);
+            mod_set_fn(vm, mon->dict, "restart_events", mon_restart_events);
             mod_set_cstr(vm, m->dict, "monitoring", cvm_from_obj(mon));
             cvm_decref(vm, cvm_from_obj(mon));
         }

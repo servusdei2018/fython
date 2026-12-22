@@ -734,6 +734,21 @@ func initThreadModule() {
 			return val.NoneVal()
 		}))
 
+		threadTypeDict.Set(val.InternString("run"), val.NewBuiltinFuncVal("run", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "run() missing required argument 'self'"))
+				return val.NoneVal()
+			}
+			st, ok := getThreadState(ctx, args[0])
+			if !ok {
+				return val.NoneVal()
+			}
+			if !st.target.IsNone() {
+				return ctx.Call(st.target, st.args, st.kwnames)
+			}
+			return val.NoneVal()
+		}))
+
 		threadTypeDict.Set(val.InternString("start"), val.NewBuiltinFuncVal("start", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			val.SetMultiThreaded(true)
 			st, ok := getThreadState(ctx, args[0])
@@ -757,6 +772,7 @@ func initThreadModule() {
 			doneCh := st.done
 			readyCh := st.ready
 			ident := st.ident
+			self := args[0]
 
 			go func() {
 				// Signal bootstrap completion before running target, without
@@ -774,13 +790,15 @@ func initThreadModule() {
 					_ = recover()
 				}()
 
-				if !target.IsNone() {
-					threadCtx, release := val.AcquireExecContextHook()
-					defer release()
-					threadCtx.ThreadID = ident
-					if tpCall := target.Type().Slots.TpCall; tpCall != nil {
-						tpCall(threadCtx, target, callArgs, kwNames)
-					}
+				threadCtx, release := val.AcquireExecContextHook()
+				defer release()
+				threadCtx.ThreadID = ident
+				runName := val.InternString("run")
+				runAttr := val.GetAttrCtx(threadCtx, self, runName)
+				if !threadCtx.HasException() && !runAttr.IsNone() && !runAttr.IsUnbound() {
+					threadCtx.Invoke0(runAttr)
+				} else if !target.IsNone() && !threadCtx.HasException() {
+					threadCtx.Call(target, callArgs, kwNames)
 				}
 			}()
 

@@ -693,6 +693,22 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
         sb_append_char(sb, '}');
         return;
     }
+    case CVM_OBJ_MAPPINGPROXY: {
+        if (repr_is_ancestor(anc, nanc, v)) {
+            sb_append_cstr(sb, "mappingproxy(...)");
+            return;
+        }
+        const CvmMappingProxy *mp = (const CvmMappingProxy *)h;
+        if (nanc < 64) anc[nanc++] = v;
+        sb_append_cstr(sb, "mappingproxy(");
+        if (mp->mapping != CVM_UNBOUND) {
+            append_repr(vm, sb, mp->mapping, depth + 1, anc, nanc);
+        } else {
+            sb_append_cstr(sb, "{}");
+        }
+        sb_append_char(sb, ')');
+        return;
+    }
     case CVM_OBJ_SET:
     case CVM_OBJ_FROZENSET: {
         const CvmSet *s = (const CvmSet *)h;

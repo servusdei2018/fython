@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/unicodedata"
 	"github.com/servusdei2018/fython/pkg/val"
 	"github.com/servusdei2018/fython/pkg/vm"
 )
@@ -598,6 +599,21 @@ func (v *VM) Exec(co *vm.CodeObject) (*Handle, error) {
 		return nil, fmt.Errorf("%s: %s%s", excType, excMsg, tbStr)
 	}
 	return v.wrapOwnedHandle(res), nil
+}
+
+//export cvmGoNormalizeIdentifier
+func cvmGoNormalizeIdentifier(vmID C.uint64_t, s *C.char, n C.uint32_t, out *C.char, cap C.uint32_t) C.int {
+	_ = vmID
+	in := C.GoStringN(s, C.int(n))
+	res, ok := unicodedata.Normalize("NFKC", in)
+	if !ok || len(res) > int(cap) {
+		return -1
+	}
+	if cap > 0 {
+		dst := unsafe.Slice((*byte)(unsafe.Pointer(out)), int(cap))
+		copy(dst, res)
+	}
+	return C.int(len(res))
 }
 
 //export cvmInvokeGoHandle

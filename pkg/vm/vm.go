@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/unicodedata"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -879,6 +880,13 @@ func (vm *VM) callFromHook(ctx *val.ExecContext, callable val.Value, argBase int
 				if fn.IsBuiltinFunc() && fn.AsBuiltinFunc().NoBind {
 					return vm.callFromHook(ctx, fn, argBase, nargs, kwnames)
 				}
+				if fn.Kind() == val.KindMemberDescr {
+					bound := fn.Type().Slots.TpDescrGet(ctx, fn, callable, callable.Type())
+					if ctx.HasException() {
+						return val.NoneVal()
+					}
+					return vm.callFromHook(ctx, bound, argBase, nargs, kwnames)
+				}
 				if argBase+1+nargs >= len(ctx.Stack) {
 					if len(ctx.Stack) > 0 && len(vm.stack) > 0 && &ctx.Stack[0] == &vm.stack[0] {
 						vm.stack = ensureStack(vm.stack, argBase+1+nargs+256)
@@ -969,6 +977,58 @@ func (vm *VM) buildSplitOrCombinedKwDict(extraKeys, extraVals []val.Value, calle
 		d.Set(extraKeys[i], v)
 	}
 	return d
+}
+
+func identifierValuesEqual(a, b val.Value) bool {
+	if a == b || val.StringEquals(a, b) {
+		return true
+	}
+	if !a.IsAnyString() || !b.IsAnyString() {
+		return false
+	}
+	as := a.AsString()
+	bs := b.AsString()
+	if as == bs {
+		return true
+	}
+	na, ok := unicodedata.Normalize("NFKC", as)
+	if !ok {
+		return false
+	}
+	nb, ok := unicodedata.Normalize("NFKC", bs)
+	return ok && na == nb
+}
+
+func paramIsKeywordOnly(co *CodeObject, idx int, paramNames []val.Value) bool {
+	if idx < 0 || idx >= len(paramNames) || idx == co.VarArgsIdx || idx == co.VarKWIdx {
+		return false
+	}
+	pn := paramNames[idx]
+	if !pn.IsAnyString() {
+		return false
+	}
+	if pn.AsString() != "" && pn.AsString()[0] == '*' {
+		return false
+	}
+	count := 0
+	for p := range idx {
+		if p == co.VarArgsIdx || p == co.VarKWIdx || !paramNames[p].IsAnyString() {
+			continue
+		}
+		if s := paramNames[p].AsString(); s != "" && s[0] == '*' {
+			continue
+		}
+		count++
+	}
+	return count >= co.PosParamCount
+}
+
+func missingKeywordOnlyPanic(co *CodeObject, name val.Value) {
+	panic(fmt.Sprintf("vm: TypeError: %s() missing 1 required keyword-only argument: '%s'", co.Name, name.AsString()))
+}
+
+func unexpectedKeywordPanic(co *CodeObject, name string) {
+	panic(fmt.Sprintf("vm: TypeError: %s() got an unexpected keyword argument '%s'", co.Name, name))
 }
 
 func (vm *VM) bindFunctionArgsWithCache(co *CodeObject, defaults []val.Value, kwDefaults *val.PyDict, stack []val.Value, argBase int, nargs int, kwnames []val.Value, callerCache *VMCodeCache, callerIP int) int {
@@ -1084,7 +1144,7 @@ func (vm *VM) bindFunctionArgsWithCache(co *CodeObject, defaults []val.Value, kw
 				continue
 			}
 			pn := paramNames[p]
-			if (pn.HeaderPtr() == kwName.HeaderPtr() && pn == kwName) || val.StringEquals(pn, kwName) {
+			if (pn.HeaderPtr() == kwName.HeaderPtr() && pn == kwName) || val.StringEquals(pn, kwName) || identifierValuesEqual(pn, kwName) {
 				foundIdx = p
 				break
 			}
@@ -1124,7 +1184,7 @@ func (vm *VM) bindFunctionArgsWithCache(co *CodeObject, defaults []val.Value, kw
 				kwDict.Set(kwName, kwVal)
 			}
 		default:
-			panic("vm: TypeError: unexpected keyword argument '" + kwName.AsString() + "'")
+			unexpectedKeywordPanic(co, kwName.AsString())
 		}
 	}
 
@@ -1186,10 +1246,15 @@ func (vm *VM) bindFunctionArgsWithCache(co *CodeObject, defaults []val.Value, kw
 			case kwDefaults != nil && i < len(paramNames):
 				if v, ok := kwDefaults.Get(paramNames[i]); ok {
 					stack[argBase+i] = v
+				} else if paramIsKeywordOnly(co, i, paramNames) {
+					missingKeywordOnlyPanic(co, paramNames[i])
 				} else {
 					panic("vm: TypeError: missing required argument '" + paramNames[i].AsString() + "' in " + co.Name)
 				}
 			default:
+				if paramIsKeywordOnly(co, i, paramNames) {
+					missingKeywordOnlyPanic(co, paramNames[i])
+				}
 				panic("vm: TypeError: missing required argument '" + paramNames[i].AsString() + "' in " + co.Name)
 			}
 		}
@@ -1205,10 +1270,15 @@ func (vm *VM) bindFunctionArgsWithCache(co *CodeObject, defaults []val.Value, kw
 				case kwDefaults != nil && i < len(paramNames):
 					if v, ok := kwDefaults.Get(paramNames[i]); ok {
 						stack[argBase+i] = v
+					} else if paramIsKeywordOnly(co, i, paramNames) {
+						missingKeywordOnlyPanic(co, paramNames[i])
 					} else {
 						panic("vm: TypeError: missing required argument '" + paramNames[i].AsString() + "' in " + co.Name)
 					}
 				default:
+					if paramIsKeywordOnly(co, i, paramNames) {
+						missingKeywordOnlyPanic(co, paramNames[i])
+					}
 					panic("vm: TypeError: missing required argument '" + paramNames[i].AsString() + "' in " + co.Name)
 				}
 			}
@@ -2589,7 +2659,7 @@ func (vm *VM) bindFunctionArgsToSlice(co *CodeObject, defaults []val.Value, kwDe
 				continue
 			}
 			pn := paramNames[p]
-			if (pn.HeaderPtr() == kwName.HeaderPtr() && pn == kwName) || val.StringEquals(pn, kwName) {
+			if (pn.HeaderPtr() == kwName.HeaderPtr() && pn == kwName) || val.StringEquals(pn, kwName) || identifierValuesEqual(pn, kwName) {
 				foundIdx = p
 				break
 			}
@@ -2611,7 +2681,7 @@ func (vm *VM) bindFunctionArgsToSlice(co *CodeObject, defaults []val.Value, kwDe
 			}
 			kwDict.Set(kwName, kwVal)
 		default:
-			panic("vm: TypeError: unexpected keyword argument '" + kwName.AsString() + "'")
+			unexpectedKeywordPanic(co, kwName.AsString())
 		}
 	}
 
@@ -2651,10 +2721,15 @@ func (vm *VM) bindFunctionArgsToSlice(co *CodeObject, defaults []val.Value, kwDe
 			case kwDefaults != nil && i < len(paramNames):
 				if v, ok := kwDefaults.Get(paramNames[i]); ok {
 					dst[i] = v
+				} else if paramIsKeywordOnly(co, i, paramNames) {
+					missingKeywordOnlyPanic(co, paramNames[i])
 				} else {
 					panic("vm: TypeError: missing required argument")
 				}
 			default:
+				if paramIsKeywordOnly(co, i, paramNames) {
+					missingKeywordOnlyPanic(co, paramNames[i])
+				}
 				panic("vm: TypeError: missing required argument")
 			}
 		}

@@ -649,7 +649,59 @@ func (c *Compiler) extractDocstringFromSlice(stmts []StmtID) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return s, true
+	return cleanDocstring(s), true
+}
+
+func expandTabsForDoc(s string) string {
+	if !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	var b strings.Builder
+	col := 0
+	for _, r := range s {
+		switch r {
+		case '\t':
+			n := 8 - (col % 8)
+			for range n {
+				b.WriteByte(' ')
+			}
+			col += n
+		case '\n', '\r':
+			b.WriteRune(r)
+			col = 0
+		default:
+			b.WriteRune(r)
+			col++
+		}
+	}
+	return b.String()
+}
+
+func cleanDocstring(doc string) string {
+	lines := strings.Split(expandTabsForDoc(doc), "\n")
+	margin := -1
+	for _, line := range lines[1:] {
+		content := len(strings.TrimLeft(line, " "))
+		if content > 0 {
+			indent := len(line) - content
+			if margin < 0 || indent < margin {
+				margin = indent
+			}
+		}
+	}
+	if len(lines) > 0 {
+		lines[0] = strings.TrimLeft(lines[0], " ")
+	}
+	if margin >= 0 {
+		for i := 1; i < len(lines); i++ {
+			if len(lines[i]) >= margin {
+				lines[i] = lines[i][margin:]
+			} else {
+				lines[i] = ""
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (c *Compiler) emit(inst uint32) int {
@@ -2410,6 +2462,14 @@ func (c *Compiler) compileFuncDef(stmtID StmtID, stmt *ASTStmt) error {
 		}
 	}
 
+	fnDoc := val.NoneVal()
+	if fnDef.Body.Count > 0 {
+		bodySlice := c.arena.StmtIDs[fnDef.Body.Start : fnDef.Body.Start+fnDef.Body.Count]
+		if docStr, hasDoc := c.extractDocstringFromSlice(bodySlice); hasDoc {
+			fnDoc = val.NewStringVal(docStr)
+			subCompiler.constPool.Add(fnDoc)
+		}
+	}
 	for _, sID := range c.arena.StmtIDs[fnDef.Body.Start : fnDef.Body.Start+fnDef.Body.Count] {
 		if err := subCompiler.compileStmt(sID); err != nil {
 			return err
@@ -2483,14 +2543,6 @@ func (c *Compiler) compileFuncDef(stmtID StmtID, stmt *ASTStmt) error {
 		if !seenNames[fl] {
 			seenNames[fl] = true
 			varNames = append(varNames, val.InternString(fl))
-		}
-	}
-
-	fnDoc := val.NoneVal()
-	if fnDef.Body.Count > 0 {
-		bodySlice := c.arena.StmtIDs[fnDef.Body.Start : fnDef.Body.Start+fnDef.Body.Count]
-		if docStr, hasDoc := c.extractDocstringFromSlice(bodySlice); hasDoc {
-			fnDoc = val.NewStringVal(docStr)
 		}
 	}
 
@@ -3481,7 +3533,31 @@ func (c *Compiler) compileSequenceDisplay(elemIDs []ExprID, finish vm.Opcode) er
 	return nil
 }
 
+func (c *Compiler) callExprStart(exprID ExprID) uint32 {
+	for {
+		e := c.arena.GetExpr(exprID)
+		if e == nil {
+			return 0
+		}
+		switch e.Kind {
+		case ExprKindAttribute, ExprKindCall, ExprKindSubscript:
+			if e.Left != ExprNone {
+				exprID = e.Left
+				continue
+			}
+		}
+		return e.Start
+	}
+}
+
 func (c *Compiler) compileCall(expr *ASTExpr) error {
+	callLine, callCol := c.curLine, c.curCol
+	if start := c.callExprStart(expr.Left); start > 0 {
+		callLine, callCol = c.offsetToLineCol(start)
+	}
+	restoreCallPos := func() {
+		c.curLine, c.curCol = callLine, callCol
+	}
 	call := &c.arena.Calls[expr.Extra]
 	posArgs := c.arena.GetExprSlice(call.PosArgs)
 	kwNames := c.arena.GetIdentSlice(call.KWNames)
@@ -3511,6 +3587,7 @@ func (c *Compiler) compileCall(expr *ASTExpr) error {
 		}
 		attrName := mangleNameInScope(c.scope, string(c.src[calleeExpr.Start:calleeExpr.End]))
 		_, idx := c.constPool.InternName(attrName)
+		restoreCallPos()
 		c.emitOp(vm.OP_CALL_METHOD_PIC, uint8(len(posArgs)), idx)
 		return nil
 	}
@@ -3587,8 +3664,10 @@ func (c *Compiler) compileCall(expr *ASTExpr) error {
 				}
 				c.emitOp(vm.OP_BUILD_MAP, 0, uint16(len(kwArgs)))
 			}
+			restoreCallPos()
 			c.emitOp(vm.OP_CALL_FUNCTION_EX, 1, 0)
 		} else {
+			restoreCallPos()
 			c.emitOp(vm.OP_CALL_FUNCTION_EX, 0, 0)
 		}
 		return nil
@@ -3617,8 +3696,10 @@ func (c *Compiler) compileCall(expr *ASTExpr) error {
 		kwTupleVal := val.NewTupleVal(kwTupleItems...)
 		idx := c.constPool.Add(kwTupleVal)
 		totalArgs := len(posArgs) + len(kwArgs)
+		restoreCallPos()
 		c.emitOp(vm.OP_CALL_KW, uint8(totalArgs), idx)
 	} else {
+		restoreCallPos()
 		c.emitOp(vm.OP_CALL, uint8(len(posArgs)), vm.CallFromStack)
 	}
 

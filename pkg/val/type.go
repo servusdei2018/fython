@@ -976,6 +976,7 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 
 	// Process __slots__
 	slotsVal, hasSlots := dict.Get(DunderSlots)
+	hasWeakrefSlot := false
 	if hasSlots || len(inheritedAttrs) > 0 {
 		var cleanSlots []string
 		hasDict := !hasSlots
@@ -1039,6 +1040,7 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 				case "__dict__":
 					hasDict = true
 				case "__weakref__":
+					hasWeakrefSlot = true
 					continue
 				default:
 					if len(sn) >= 2 && sn[0] == '_' && sn[1] == '_' && (sn[len(sn)-1] != '_' || sn[len(sn)-2] != '_') {
@@ -1089,6 +1091,13 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 		}
 	}
 
+	if hasWeakrefSlot {
+		weakName := InternString("__weakref__")
+		if _, ok := t.Dict.Get(weakName); !ok {
+			t.Dict.Set(weakName, NewMemberDescr(t, weakName, -1))
+		}
+	}
+
 	if len(bases) > 0 && bases[0] != nil {
 		t.Slots = bases[0].Slots
 		t.Slots.TpCall = nil
@@ -1117,6 +1126,20 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 	t.syncDunderSlots()
 
 	return t, nil
+}
+
+// InstallHeapWeakrefDescriptor exposes __weakref__ on plain heap classes.
+func InstallHeapWeakrefDescriptor(t *PyType) {
+	if t == nil || t.Dict == nil || t.Flags&FlagHeapType == 0 {
+		return
+	}
+	if _, hasSlots := t.Dict.Get(DunderSlots); hasSlots {
+		return
+	}
+	weakName := InternString("__weakref__")
+	if _, ok := t.Dict.Get(weakName); !ok {
+		t.Dict.Set(weakName, NewMemberDescr(t, weakName, -1))
+	}
 }
 
 // RefreshInstanceFlags precomputes FlagHasCExtBase, FlagIsModuleSub, and
@@ -1509,6 +1532,13 @@ func dunderTpCallSlot(ctx *ExecContext, callable Value, args []Value, kwnames []
 			return ctx.Call(dunder, args, kwnames)
 		}
 		return NoneVal()
+	}
+	if dunder.Kind() == KindMemberDescr {
+		bound := dunder.Type().Slots.TpDescrGet(ctx, dunder, callable, callable.Type())
+		if ctx.HasException() {
+			return NoneVal()
+		}
+		return ctx.Call(bound, args, kwnames)
 	}
 	if ctx != nil && ctx.CallHook != nil && ctx.SP+1+len(args) <= len(ctx.Stack) {
 		base := ctx.SP
@@ -2030,7 +2060,14 @@ func (t *PyType) UsesDefaultTypeCall() bool {
 func objectGetAttr(ctx *ExecContext, obj, name Value) Value {
 	tp := obj.Type()
 	if tp.dunderGetAttribute.ptr != nil {
-		return ctx.Invoke2(tp.dunderGetAttribute, obj, name)
+		v := ctx.Invoke2(tp.dunderGetAttribute, obj, name)
+		if ctx != nil && ctx.HasException() && tp.dunderGetAttr.ptr != nil && IsInstance(ctx.ActiveException, AttributeErrorType) {
+			exc := ctx.ActiveException
+			ctx.ClearException()
+			ReleaseLazyAttributeErrorCtx(ctx, exc)
+			return ctx.Invoke2(tp.dunderGetAttr, obj, name)
+		}
+		return v
 	}
 	return defaultObjectGetAttr(ctx, obj, name)
 }
@@ -2198,6 +2235,22 @@ func HasAttrFast(ctx *ExecContext, obj, interned Value) bool {
 	return ok
 }
 
+func defaultObjectGetAttrRaw(ctx *ExecContext, obj, name Value) Value {
+	v, ok := defaultObjectGetAttrRawOptional(ctx, obj, name)
+	if !ok {
+		if ctx != nil {
+			if !ctx.HasException() {
+				ctx.Raise(NewLazyAttributeErrorCtx(ctx, obj.Type(), InternValue(name)))
+			}
+			return NoneVal()
+		}
+		interned := InternValue(name)
+		ctx.Raise(NewException(AttributeErrorType, "'"+obj.Type().Name+"' object has no attribute '"+interned.AsString()+"'"))
+		return NoneVal()
+	}
+	return v
+}
+
 func defaultObjectGetAttr(ctx *ExecContext, obj, name Value) Value {
 	v, ok := defaultObjectGetAttrOptional(ctx, obj, name)
 	if !ok {
@@ -2215,6 +2268,14 @@ func defaultObjectGetAttr(ctx *ExecContext, obj, name Value) Value {
 }
 
 func defaultObjectGetAttrOptional(ctx *ExecContext, obj, name Value) (Value, bool) {
+	return defaultObjectGetAttrCore(ctx, obj, name, true)
+}
+
+func defaultObjectGetAttrRawOptional(ctx *ExecContext, obj, name Value) (Value, bool) {
+	return defaultObjectGetAttrCore(ctx, obj, name, false)
+}
+
+func defaultObjectGetAttrCore(ctx *ExecContext, obj, name Value, allowGetattr bool) (Value, bool) {
 	interned := name
 	if !interned.IsInterned() {
 		interned = InternValue(name)
@@ -2384,7 +2445,7 @@ func defaultObjectGetAttrOptional(ctx *ExecContext, obj, name Value) (Value, boo
 		}
 	}
 
-	if tp.dunderGetAttr.ptr != nil {
+	if allowGetattr && tp.dunderGetAttr.ptr != nil {
 		return ctx.Invoke2(tp.dunderGetAttr, obj, interned), true
 	}
 
@@ -2404,7 +2465,7 @@ func defaultObjectGetAttrOptional(ctx *ExecContext, obj, name Value) (Value, boo
 			}
 			bm := obj.AsBoundMethod()
 			if bm.Func.HeaderPtr() != nil {
-				return defaultObjectGetAttrOptional(ctx, bm.Func, interned)
+				return defaultObjectGetAttrCore(ctx, bm.Func, interned, allowGetattr)
 			}
 		}
 	}
@@ -2474,10 +2535,14 @@ func defaultObjectGetAttrOptional(ctx *ExecContext, obj, name Value) (Value, boo
 // objectSetAttr implements the standard Python object.__setattr__ protocol,
 // enforcing data descriptor (__set__) precedence before transitioning instance Shape slots.
 func objectSetAttr(ctx *ExecContext, obj, name, value Value) Value {
+	return objectSetAttrCore(ctx, obj, name, value, true)
+}
+
+func objectSetAttrCore(ctx *ExecContext, obj, name, value Value, allowCustom bool) Value {
 	interned := InternValue(name)
 	tp := obj.Type()
 
-	if tp.dunderSetAttr.ptr != nil {
+	if allowCustom && tp.dunderSetAttr.ptr != nil {
 		ctx.Invoke3(tp.dunderSetAttr, obj, interned, value)
 		return NoneVal()
 	}
@@ -2894,6 +2959,10 @@ func typeSetAttr(ctx *ExecContext, typeObj, name, value Value) Value {
 // objectDelAttr implements the standard Python attribute deletion protocol,
 // dispatching through __delattr__ and data descriptor __delete__ before removing slots.
 func objectDelAttr(ctx *ExecContext, obj, name Value) {
+	objectDelAttrCore(ctx, obj, name, true)
+}
+
+func objectDelAttrCore(ctx *ExecContext, obj, name Value, allowCustom bool) {
 	interned := InternValue(name)
 	tp := obj.Type()
 
@@ -2903,7 +2972,7 @@ func objectDelAttr(ctx *ExecContext, obj, name Value) {
 		if meta == nil {
 			meta = TypeType
 		}
-		if meta != TypeType && meta.dunderDelAttr.ptr != nil {
+		if allowCustom && meta != TypeType && meta.dunderDelAttr.ptr != nil {
 			ctx.Invoke2(meta.dunderDelAttr, obj, interned)
 			return
 		}
@@ -2921,7 +2990,7 @@ func objectDelAttr(ctx *ExecContext, obj, name Value) {
 		return
 	}
 
-	if tp.dunderDelAttr.ptr != nil {
+	if allowCustom && tp.dunderDelAttr.ptr != nil {
 		ctx.Invoke2(tp.dunderDelAttr, obj, interned)
 		return
 	}

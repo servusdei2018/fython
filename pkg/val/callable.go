@@ -1737,6 +1737,7 @@ func callInitSubclass(ctx *ExecContext, t *PyType, kwArgs []Value, kwnames []Val
 }
 
 func initTypeDescriptorsAndSubclasses(ctx *ExecContext, t *PyType, kwArgs []Value, kwnames []Value) {
+	InstallHeapWeakrefDescriptor(t)
 	tVal := TypeVal(t)
 	// Descriptor Notification (__set_name__)
 	if t.Dict != nil {
@@ -4024,7 +4025,7 @@ func weakRefComputeHash64(ctx *ExecContext, v Value) (int64, Value, bool) {
 		return int64(h32), Value{}, true
 	}
 	if hdr := v.HeaderPtr(); hdr != nil && hdr.Kind != KindNone {
-		return int64(uintptr(unsafe.Pointer(hdr))), Value{}, true
+		return int64(ObjectIdentityHash(v)), Value{}, true
 	}
 	return 0, NewTypeError("unhashable type: '" + v.Kind().String() + "'"), false
 }
@@ -9203,6 +9204,33 @@ func initTypes() {
 	MemberDescrType = MustNewType("member_descriptor", []*PyType{ObjectType}, nil)
 	MemberDescrType.Slots.TpDescrGet = memberDescrTpDescrGet
 	MemberDescrType.Slots.TpDescrSet = memberDescrTpDescrSet
+	MemberDescrType.Dict.Set(DunderGet, NewBuiltinFuncVal("member_descriptor.__get__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__get__' of 'member_descriptor' object needs an argument"))
+			return NoneVal()
+		}
+		var owner *PyType
+		if len(args) > 2 && args[2].IsType() {
+			owner = args[2].AsType()
+		}
+		return memberDescrTpDescrGet(ctx, args[0], args[1], owner)
+	}))
+	MemberDescrType.Dict.Set(InternString("__set__"), NewBuiltinFuncVal("member_descriptor.__set__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 3 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__set__' of 'member_descriptor' object needs 3 arguments"))
+			return NoneVal()
+		}
+		memberDescrTpDescrSet(ctx, args[0], args[1], args[2])
+		return NoneVal()
+	}))
+	MemberDescrType.Dict.Set(InternString("__delete__"), NewBuiltinFuncVal("member_descriptor.__delete__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 2 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__delete__' of 'member_descriptor' object needs 2 arguments"))
+			return NoneVal()
+		}
+		memberDescrTpDescrSet(ctx, args[0], args[1], UnboundVal())
+		return NoneVal()
+	}))
 
 	ClassMethodType = MustNewType("classmethod", []*PyType{ObjectType}, nil)
 	ClassMethodType.Slots.TpDescrGet = classMethodDescrGet
@@ -12454,7 +12482,7 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "object.__getattribute__() takes 2 arguments"))
 			return NoneVal()
 		}
-		return defaultObjectGetAttr(ctx, args[0], args[1])
+		return defaultObjectGetAttrRaw(ctx, args[0], args[1])
 	})
 	ObjectType.Dict.Set(DunderGetAttribute, objectGetAttributeBuiltin)
 
@@ -12614,7 +12642,7 @@ func initTypes() {
 		if len(args) < 1 {
 			return Int64Val(0)
 		}
-		return Int64Val(int64(uintptr(unsafe.Pointer(args[0].HeaderPtr()))))
+		return Int64Val(int64(ObjectIdentityHash(args[0])))
 	}))
 	ObjectType.Dict.Set(InternString("__repr__"), NewBuiltinFuncVal("object.__repr__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {

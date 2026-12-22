@@ -9,6 +9,7 @@ extern int cvmGoImportModule(uint64_t vm_id, CvmValue name, uint8_t level,
                              uint8_t return_leaf, CvmDict *globals, CvmValue *out_mod);
 extern int cvmGoCompileSource(uint64_t vm_id, CvmValue source, CvmValue filename,
                               CvmValue mode, int64_t flags, CvmValue *out_code);
+extern int cvmGoNormalizeIdentifier(uint64_t vm_id, char *s, uint32_t n, char *out, uint32_t cap);
 
 static inline int cvm_go_import_bridge(uint64_t vm_id, CvmValue name, uint8_t level,
                                        uint8_t return_leaf, CvmDict *globals, CvmValue *out_mod) {
@@ -26,6 +27,14 @@ static inline CvmGoImportFn cvm_go_import_fn_ptr(void) {
 
 static inline CvmGoCompileFn cvm_go_compile_fn_ptr(void) {
     return cvm_go_compile_bridge;
+}
+
+static inline int cvm_go_norm_ident_bridge(uint64_t vm_id, const char *s, uint32_t n, char *out, uint32_t cap) {
+    return cvmGoNormalizeIdentifier(vm_id, (char *)s, n, out, cap);
+}
+
+static inline CvmGoNormIdentFn cvm_go_norm_ident_fn_ptr(void) {
+    return cvm_go_norm_ident_bridge;
 }
 
 static inline CvmValue cvm_dict_get_cstr(CvmVM *vm, CvmDict *d, const char *key, uint32_t klen, int *found) {
@@ -260,6 +269,7 @@ func stdlibFycPath(vfsPath string, optimize int) string {
 func (v *VM) initImportHooks() {
 	v.cvm.go_import = C.cvm_go_import_fn_ptr()
 	v.cvm.go_compile = C.cvm_go_compile_fn_ptr()
+	v.cvm.go_norm_ident = C.cvm_go_norm_ident_fn_ptr()
 	v.initSysModule()
 	v.installAsyncBuiltinHelpers()
 	// Register lazy 'open' builtin bridged to Go's builtins.open on first call (0 overhead on cold startup).

@@ -140,6 +140,8 @@ enum : uint8_t {
     CVM_FLAG_HAS_OBJ_ITEMS     = 1U << 3,
     CVM_FLAG_HAS_CP_INDEX      = 1U << 3,
     CVM_FLAG_DICT_INLINE_KEYS  = 1U << 3,
+    /* Bit 2 on CVM_OBJ_INSTANCE: instance has a lazy side-table identity hash. */
+    CVM_FLAG_HAS_ID_HASH       = 1U << 2,
     CVM_FLAG_MASK           = 0x0FU,
     CVM_CLS_SHIFT           = 4U,
     CVM_CLS_MALLOC          = 0x0FU,
@@ -286,6 +288,7 @@ typedef struct CvmSlice CvmSlice;
 typedef struct CvmIter CvmIter;
 typedef struct CvmTuple CvmTuple;
 typedef struct CvmCell CvmCell;
+typedef struct CvmMonitoringState CvmMonitoringState;
 typedef struct CvmException CvmException;
 typedef struct CvmTraceback CvmTraceback;
 typedef struct CvmGenerator CvmGenerator;
@@ -1266,6 +1269,7 @@ typedef int (*CvmGoImportFn)(uint64_t vm_id, CvmValue name, uint8_t level,
 
 typedef int (*CvmGoCompileFn)(uint64_t vm_id, CvmValue source, CvmValue filename,
                               CvmValue mode, int64_t flags, CvmValue *out_code);
+typedef int (*CvmGoNormIdentFn)(uint64_t vm_id, const char *s, uint32_t n, char *out, uint32_t cap);
 
 /* Proxy flags stored in CvmGoProxy.proxy_flags */
 enum : uint32_t {
@@ -1286,6 +1290,12 @@ typedef struct CvmExcStackEntry {
     uint32_t owner_fp;
     uint32_t pad;
 } CvmExcStackEntry;
+
+typedef struct CvmIdHashEntry {
+    CvmValue key;
+    uint32_t hash;
+    uint8_t  state; /* 0 empty, 1 used, 2 tombstone */
+} CvmIdHashEntry;
 
 struct CvmVM {
     CvmSlabAlloc       alloc;
@@ -1567,6 +1577,18 @@ struct CvmVM {
     CvmJitCallMethodPicFn jit_call_method_pic;
     /* Go bridge heap-string cache pins (appended at strict tail: no pre-existing offset shifts). */
     CvmValue str_bridge_pins[8];
+    /* Inert sys.monitoring state (appended at strict tail: no pre-existing offset shifts). */
+    CvmMonitoringState *monitoring_state;
+    /* super type (appended at strict tail: no pre-existing offset shifts). */
+    CvmType *type_super;
+    /* Stable identity-hash side table (appended at strict tail: no offset shifts). */
+    CvmIdHashEntry *id_hash_entries;
+    uint32_t id_hash_cap;
+    uint32_t id_hash_len;
+    uint32_t id_hash_tombs;
+    uint64_t id_hash_seq;
+    /* Optional Go-hosted NFKC identifier normalizer (NULL in standalone C builds). */
+    CvmGoNormIdentFn go_norm_ident;
 };
 
 /* Value tag helpers */
@@ -1903,6 +1925,7 @@ CVM_COLD_HELPER CvmValue cvm_resolve_lazy_import(CvmVM *vm, CvmValue lazy, CvmDi
                                                  CvmValue key);
 void         cvm_builtins_init(CvmVM *vm);
 void         cvm_builtins_destroy(CvmVM *vm);
+void         cvm_monitoring_destroy(CvmVM *vm);
 
 CvmFunc     *cvm_func_new(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmValue name);
 CvmFunc     *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, CvmValue name,
@@ -2004,6 +2027,9 @@ CvmValue         cvm_call_func_sync(CvmVM *vm, CvmFunc *fn, const CvmValue *args
 CvmValue         cvm_call_func_sync_ns(CvmVM *vm, CvmFunc *fn, CvmDict *locals_dict, CvmValue locals_mapping);
 
 uint32_t  cvm_val_hash(CvmValue v);
+uint32_t  cvm_identity_hash(CvmVM *vm, CvmValue key);
+void      cvm_id_hash_remove(CvmVM *vm, const CvmObjHeader *h);
+void      cvm_id_hash_destroy(CvmVM *vm);
 uint32_t  cvm_val_hash_vm(CvmVM *vm, CvmValue v);
 bool      cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b);
 bool      cvm_val_equal(CvmValue a, CvmValue b);

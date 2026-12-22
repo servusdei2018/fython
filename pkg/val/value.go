@@ -1162,6 +1162,34 @@ func mix64To32(x uint64) uint32 {
 // HashValue computes the 32-bit hash of v with 0 heap allocations.
 // Enforces Python numeric hash equivalence: for any int64 i, float64 f, and bool b
 // where float64(i) == f, HashValue(i) == HashValue(f) == HashValue(b).
+var objectIdentityHashSeq atomic.Uint64
+
+// ObjectIdentityHash lazily assigns and caches a process-unique identity hash
+// in ObjectHeader.Hash. The CAS loop is race-free for concurrent hashing.
+func ObjectIdentityHash(v Value) uint32 {
+	h := v.HeaderPtr()
+	if h == nil {
+		return 0
+	}
+	for {
+		if existing := atomic.LoadUint32(&h.Hash); existing != 0 {
+			return existing
+		}
+		seq := objectIdentityHashSeq.Add(1)
+		x := seq*0x9e3779b97f4a7c15 ^ uint64(uintptr(unsafe.Pointer(h)))*0xbf58476d1ce4e5b9
+		x ^= x >> 33
+		x *= 0xff51afd7ed558ccd
+		x ^= x >> 33
+		hv := uint32(x ^ (x >> 32))
+		if hv == 0 {
+			hv = 1
+		}
+		if atomic.CompareAndSwapUint32(&h.Hash, 0, hv) {
+			return hv
+		}
+	}
+}
+
 func HashValue(v Value) uint32 {
 	if v.ptr == &tagInt64 || v.ptr == &tagBool {
 		return mix64To32(uint64(HashInt64(int64(v.num))))
@@ -1439,7 +1467,7 @@ func hashValueSlowCtx(ctx *ExecContext, v Value) (uint32, Value, bool) {
 		}
 		return 0, NewTypeError("unhashable type: '" + typeName + "'"), false
 	}
-	return mix64To32(uint64(uintptr(unsafe.Pointer(v.ptr)))), Value{}, true
+	return ObjectIdentityHash(v), Value{}, true
 }
 
 // String returns the Python string representation of Value.

@@ -91,23 +91,11 @@ func bisectRightCore(ctx *val.ExecContext, a, x val.Value, lo, hi int, keyFn val
 			}
 		}
 	} else {
-		subcall := keyFn.Type().Slots.TpCall
-		var kx val.Value
-		if subcall != nil {
-			kx = subcall(ctx, keyFn, []val.Value{x}, nil)
-		} else {
-			kx = x
-		}
 		for lo < hi {
 			mid := (lo + hi) / 2
 			elem := getSeqItem(ctx, a, mid)
-			var kelem val.Value
-			if subcall != nil {
-				kelem = subcall(ctx, keyFn, []val.Value{elem}, nil)
-			} else {
-				kelem = elem
-			}
-			if val.RichCompare(ctx, kx, kelem, val.CmpLT).IsTruthy() {
+			kelem := ctx.Call(keyFn, []val.Value{elem}, nil)
+			if val.RichCompare(ctx, x, kelem, val.CmpLT).IsTruthy() {
 				hi = mid
 			} else {
 				lo = mid + 1
@@ -129,23 +117,11 @@ func bisectLeftCore(ctx *val.ExecContext, a, x val.Value, lo, hi int, keyFn val.
 			}
 		}
 	} else {
-		subcall := keyFn.Type().Slots.TpCall
-		var kx val.Value
-		if subcall != nil {
-			kx = subcall(ctx, keyFn, []val.Value{x}, nil)
-		} else {
-			kx = x
-		}
 		for lo < hi {
 			mid := (lo + hi) / 2
 			elem := getSeqItem(ctx, a, mid)
-			var kelem val.Value
-			if subcall != nil {
-				kelem = subcall(ctx, keyFn, []val.Value{elem}, nil)
-			} else {
-				kelem = elem
-			}
-			if val.RichCompare(ctx, kelem, kx, val.CmpLT).IsTruthy() {
+			kelem := ctx.Call(keyFn, []val.Value{elem}, nil)
+			if val.RichCompare(ctx, kelem, x, val.CmpLT).IsTruthy() {
 				lo = mid + 1
 			} else {
 				hi = mid
@@ -190,14 +166,22 @@ func (e *Engine) createBisectModule() val.Value {
 
 	mod.Dict.Set(val.InternString("insort_right"), val.NewBuiltinFuncVal("insort_right", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		a, x, lo, hi, keyFn := parseBisectArgs(ctx, args, kwnames, "insort_right")
-		idx := bisectRightCore(ctx, a, x, lo, hi, keyFn)
+		kx := x
+		if !keyFn.IsNone() {
+			kx = ctx.Call(keyFn, []val.Value{x}, nil)
+		}
+		idx := bisectRightCore(ctx, a, kx, lo, hi, keyFn)
 		seqInsert(ctx, a, x, idx)
 		return val.NoneVal()
 	}))
 
 	mod.Dict.Set(val.InternString("insort_left"), val.NewBuiltinFuncVal("insort_left", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		a, x, lo, hi, keyFn := parseBisectArgs(ctx, args, kwnames, "insort_left")
-		idx := bisectLeftCore(ctx, a, x, lo, hi, keyFn)
+		kx := x
+		if !keyFn.IsNone() {
+			kx = ctx.Call(keyFn, []val.Value{x}, nil)
+		}
+		idx := bisectLeftCore(ctx, a, kx, lo, hi, keyFn)
 		seqInsert(ctx, a, x, idx)
 		return val.NoneVal()
 	}))

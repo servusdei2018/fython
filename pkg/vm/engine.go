@@ -121,6 +121,7 @@ type Engine struct {
 	// that two VMs sharing a module namespace cannot create two copies of
 	// the same module.
 	builtinModuleMu sync.Mutex
+	monitoring      *monitoringState
 }
 
 // Close releases resources owned by this Engine.
@@ -207,6 +208,7 @@ func NewEngine() *Engine {
 		dynamicCompileHook:         defaultDynamicCompileHook,
 		dynamicCompileOptimizeHook: defaultDynamicCompileOptimizeHook,
 		incompleteHook:             defaultIncompleteHook,
+		monitoring:                 newMonitoringState(),
 	}
 	// Temporary bootstrap VM to populate e.builtins
 	bootVM := &VM{
@@ -632,62 +634,7 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	sysMod.Dict.Set(val.InternString("UnraisableHookArgs"), val.TypeVal(unraisableHookArgsType))
 
 	// sys.monitoring
-	monitoringModVal := val.NewModuleVal("monitoring", "")
-	monDict := monitoringModVal.AsModule().Dict
-
-	eventsModVal := val.NewModuleVal("events", "")
-	evDict := eventsModVal.AsModule().Dict
-	evDict.Set(val.InternString("NO_EVENTS"), val.Int64Val(0))
-	evDict.Set(val.InternString("PY_START"), val.Int64Val(1))
-	evDict.Set(val.InternString("PY_RESUME"), val.Int64Val(2))
-	evDict.Set(val.InternString("PY_RETURN"), val.Int64Val(4))
-	evDict.Set(val.InternString("PY_YIELD"), val.Int64Val(8))
-	evDict.Set(val.InternString("CALL"), val.Int64Val(16))
-	evDict.Set(val.InternString("LINE"), val.Int64Val(32))
-	evDict.Set(val.InternString("INSTRUCTION"), val.Int64Val(64))
-	evDict.Set(val.InternString("JUMP"), val.Int64Val(128))
-	evDict.Set(val.InternString("BRANCH_LEFT"), val.Int64Val(256))
-	evDict.Set(val.InternString("BRANCH_RIGHT"), val.Int64Val(512))
-	evDict.Set(val.InternString("STOP_ITERATION"), val.Int64Val(1024))
-	evDict.Set(val.InternString("RAISE"), val.Int64Val(2048))
-	evDict.Set(val.InternString("EXCEPTION_HANDLED"), val.Int64Val(4096))
-	evDict.Set(val.InternString("PY_UNWIND"), val.Int64Val(8192))
-	evDict.Set(val.InternString("PY_THROW"), val.Int64Val(16384))
-	evDict.Set(val.InternString("RERAISE"), val.Int64Val(32768))
-	evDict.Set(val.InternString("C_RETURN"), val.Int64Val(65536))
-	evDict.Set(val.InternString("C_RAISE"), val.Int64Val(131072))
-	evDict.Set(val.InternString("BRANCH"), val.Int64Val(262144))
-
-	monDict.Set(val.InternString("events"), eventsModVal)
-	monDict.Set(val.InternString("DEBUGGER_ID"), val.Int64Val(0))
-	monDict.Set(val.InternString("COVERAGE_ID"), val.Int64Val(1))
-	monDict.Set(val.InternString("PROFILER_ID"), val.Int64Val(2))
-	monDict.Set(val.InternString("OPTIMIZER_ID"), val.Int64Val(3))
-	monDict.Set(val.InternString("use_tool_id"), val.NewBuiltinFuncVal("use_tool_id", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.NoneVal()
-	}))
-	monDict.Set(val.InternString("free_tool_id"), val.NewBuiltinFuncVal("free_tool_id", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.NoneVal()
-	}))
-	monDict.Set(val.InternString("register_callback"), val.NewBuiltinFuncVal("register_callback", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.NoneVal()
-	}))
-	monDict.Set(val.InternString("set_events"), val.NewBuiltinFuncVal("set_events", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.NoneVal()
-	}))
-	monDict.Set(val.InternString("get_events"), val.NewBuiltinFuncVal("get_events", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.Int64Val(0)
-	}))
-	monDict.Set(val.InternString("set_local_events"), val.NewBuiltinFuncVal("set_local_events", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.NoneVal()
-	}))
-	monDict.Set(val.InternString("get_local_events"), val.NewBuiltinFuncVal("get_local_events", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.Int64Val(0)
-	}))
-	monDict.Set(val.InternString("get_tool"), val.NewBuiltinFuncVal("get_tool", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.NoneVal()
-	}))
-	sysMod.Dict.Set(val.InternString("monitoring"), monitoringModVal)
+	sysMod.Dict.Set(val.InternString("monitoring"), e.newMonitoringModule())
 
 	modules.Set(nameSys, sysModVal)
 
