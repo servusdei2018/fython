@@ -216,11 +216,14 @@ static void tp_traverse(CvmObjHeader *h, CvmVisitFn visit, void *ctx) {
         break;
     }
     case CVM_OBJ_WEAKREF: {
-        /* Borrowed referent is not a GC edge; the owned callback is. */
+        /* Borrowed referent is not a GC edge; the owned callback and
+         * optional subclass type/dict are. */
         CvmWeakRef *wr = (CvmWeakRef *)h;
         if (wr->callback != CVM_NONE && wr->callback != CVM_UNBOUND) {
             visit(wr->callback, ctx);
         }
+        if (wr->sub_type != NULL) visit(cvm_from_obj(wr->sub_type), ctx);
+        if (wr->sub_dict != NULL) visit(cvm_from_obj(wr->sub_dict), ctx);
         break;
     }
     case CVM_OBJ_GEN:
@@ -536,9 +539,15 @@ static void tp_clear(CvmVM *vm, CvmObjHeader *h) {
         CvmWeakRef *wr = (CvmWeakRef *)h;
         CvmValue cb = wr->callback;
         wr->callback = CVM_NONE;
+        CvmType *st = wr->sub_type;
+        CvmDict *sd = wr->sub_dict;
+        wr->sub_type = NULL;
+        wr->sub_dict = NULL;
         if (cb != CVM_NONE && cb != CVM_UNBOUND) {
             cvm_decref(vm, cb);
         }
+        if (st != NULL) cvm_decref(vm, cvm_from_obj(st));
+        if (sd != NULL) cvm_decref(vm, cvm_from_obj(sd));
         break;
     }
     case CVM_OBJ_GEN:

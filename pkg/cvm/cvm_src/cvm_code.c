@@ -282,6 +282,7 @@ void cvm_code_finalize_flags(CvmCodeObject *co) {
 }
 
 void cvm_code_dealloc(CvmVM *vm, CvmCodeObject *co) {
+    cvm_weakrefs_fire_for(vm, co);
     for (uint32_t i = 0; i < co->consts_len; i++) {
         cvm_decref(vm, co->consts[i]);
     }

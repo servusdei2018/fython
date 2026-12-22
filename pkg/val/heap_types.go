@@ -6911,6 +6911,7 @@ type PyWeakRef struct {
 	Header   ObjectHeader
 	WP       weak.Pointer[ObjectHeader]
 	Callback Value
+	Attrs    *PyDict
 	Hash     int64
 	HasHash  bool
 	IsDead   atomic.Bool
@@ -7095,9 +7096,24 @@ func NewLazyTracebackVal(code Value, globals *PyDict, lineno int, lasti int, nex
 }
 
 // NewWeakRefVal wraps a *PyWeakRef as a Value with KindWeakRef.
+// Header writes are skipped once initialized: canonical references are shared
+// across threads and rewriting identical header fields would still race with
+// concurrent readers.
 func NewWeakRefVal(ref *PyWeakRef) Value {
-	ref.Header.Kind = KindWeakRef
-	ref.Header.Type = WeakRefType
+	return NewWeakRefValOfType(ref, WeakRefType)
+}
+
+// NewWeakRefValOfType wraps a freshly constructed *PyWeakRef with the given
+// reference type (ReferenceType or a subclass). Already-initialized headers
+// are left untouched for race-free shared access.
+func NewWeakRefValOfType(ref *PyWeakRef, tp *PyType) Value {
+	if ref.Header.Kind != KindWeakRef {
+		if tp == nil {
+			tp = WeakRefType
+		}
+		ref.Header.Type = tp
+		ref.Header.Kind = KindWeakRef
+	}
 	return Value{ptr: &ref.Header}
 }
 

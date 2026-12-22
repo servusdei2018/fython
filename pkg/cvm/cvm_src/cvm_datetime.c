@@ -2419,8 +2419,13 @@ static CvmValue dt_dt_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         sep_ascii = (sl == 1 && (uint8_t)sp[0] < 0x80U);
     }
     char buf[96];
-    int pos = snprintf(buf, sizeof(buf), "%04d-%02d-%02d%.*s%02d:%02d:%02d",
-                       y, m, d, (int)sep_len, sep_ptr, h, mi, s);
+    int pos = snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
+    size_t sep_take = sep_len;
+    size_t sep_room = sizeof(buf) - 1U - (size_t)pos;
+    if (sep_take > sep_room) sep_take = sep_room;
+    memcpy(buf + pos, sep_ptr, sep_take);
+    pos += (int)sep_take;
+    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%02d:%02d:%02d", h, mi, s);
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ".%06d", us);
     int64_t off_us = 0; bool err = false;
     if (dt_get_utcoffset_us(vm, tz, args[0], &off_us, &err)) {

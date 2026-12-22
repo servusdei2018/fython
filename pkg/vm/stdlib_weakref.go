@@ -64,6 +64,7 @@ var (
 	weakReferents           = make(map[uintptr]*weakReferentEntry)
 	weakFinalBySelf         = make(map[uintptr]*weakFinalizerRec)
 	weakrefTypesOnce        sync.Once
+	weakrefNewOnce          sync.Once
 	WeakKeyDictionaryType   *val.PyType
 	WeakValueDictionaryType *val.PyType
 	WeakSetType             *val.PyType
@@ -114,6 +115,8 @@ func isWeakrefableValue(v val.Value) bool {
 		}
 	case val.KindType:
 		return true
+	case val.KindCode:
+		return true
 	case val.KindFunction, val.KindBuiltinFunc, val.KindBoundMethod, val.KindModule:
 		return true
 	case val.KindWeakRef, val.KindWeakProxy:
@@ -158,7 +161,7 @@ func isWeakrefableValue(v val.Value) bool {
 				}
 			}
 			for _, n := range names {
-				if n == "__weakref__" {
+				if n == "__weakref__" || n == "__dict__" {
 					hasWeakrefInMRO = true
 				}
 			}
@@ -557,72 +560,207 @@ func weakSetLiveList(ctx *val.ExecContext, self val.Value, dataKey val.Value) []
 	return out
 }
 
-func (e *Engine) createWeakrefCModule() val.Value {
-	modVal := val.NewModuleVal("_weakref", "")
-	mod := modVal.AsModule()
+func weakrefEngineForCtx(ctx *val.ExecContext, fallback *Engine) *Engine {
+	if ctx != nil && ctx.VM != nil {
+		if vm, ok := ctx.VM.(*VM); ok && vm != nil && vm.engine != nil {
+			return vm.engine
+		}
+	}
+	return fallback
+}
 
-	// _weakref.ref(ob, callback=None)
-	refFn := val.NewBuiltinFuncVal("ref", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(kwnames) > 0 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes no keyword arguments"))
+func createWeakRefFromArgs(ctx *val.ExecContext, fallback *Engine, cls *val.PyType,
+	args []val.Value, kwnames []val.Value) val.Value {
+	if len(kwnames) > 0 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes no keyword arguments"))
+		return val.NoneVal()
+	}
+	if len(args) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes at least 1 argument"))
+		return val.NoneVal()
+	}
+	if len(args) > 2 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes at most 2 arguments"))
+		return val.NoneVal()
+	}
+	ob := args[0]
+	if !isWeakrefableValue(ob) {
+		ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(ob)+"' object"))
+		return val.NoneVal()
+	}
+	callback := val.NoneVal()
+	if len(args) > 1 {
+		callback = args[1]
+		if !callback.IsNone() && !val.IsCallable(callback) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'"+weakrefTypeName(callback)+"' object is not callable"))
 			return val.NoneVal()
 		}
-		if len(args) < 1 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes at least 1 argument"))
-			return val.NoneVal()
-		}
-		if len(args) > 2 {
-			ctx.Raise(val.NewException(val.TypeErrorType, "ref() takes at most 2 arguments"))
-			return val.NoneVal()
-		}
-		ob := args[0]
-		if !isWeakrefableValue(ob) {
-			ctx.Raise(val.NewException(val.TypeErrorType, "cannot create weak reference to '"+weakrefTypeName(ob)+"' object"))
-			return val.NoneVal()
-		}
-		hdr := ob.HeaderPtr()
-		callback := val.NoneVal()
-		if len(args) > 1 {
-			callback = args[1]
-			if !callback.IsNone() && !val.IsCallable(callback) {
-				ctx.Raise(val.NewException(val.TypeErrorType, "'"+weakrefTypeName(callback)+"' object is not callable"))
-				return val.NoneVal()
-			}
-		}
-		en, _ := ensureReferentEntry(hdr, e)
-		weakReferentMu.Lock()
-		if callback.IsNone() {
-			if canon := en.canonical.Value(); canon != nil && !canon.IsDead.Load() && canon.WP.Value() == hdr {
-				rv := val.NewWeakRefVal(canon)
-				weakReferentMu.Unlock()
-				return rv
-			}
-			pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: callback}
-			rv := val.NewWeakRefVal(pyRef)
-			en.canonical = weak.Make(pyRef)
+	}
+	e := weakrefEngineForCtx(ctx, fallback)
+	hdr := ob.HeaderPtr()
+	en, _ := ensureReferentEntry(hdr, e)
+	if cls == nil {
+		cls = val.WeakRefType
+	}
+	weakReferentMu.Lock()
+	if cls == val.WeakRefType && callback.IsNone() {
+		if canon := en.canonical.Value(); canon != nil && !canon.IsDead.Load() && canon.WP.Value() == hdr {
+			rv := val.NewWeakRefVal(canon)
 			weakReferentMu.Unlock()
 			return rv
 		}
 		pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: callback}
 		rv := val.NewWeakRefVal(pyRef)
-		en.refs = append(en.refs, weak.Make(pyRef))
-		if len(en.refs) > 32 {
-			n := 0
-			for _, wp := range en.refs {
-				if wp.Value() != nil {
-					en.refs[n] = wp
-					n++
+		en.canonical = weak.Make(pyRef)
+		weakReferentMu.Unlock()
+		return rv
+	}
+	pyRef := &val.PyWeakRef{WP: weak.Make(hdr), Callback: callback}
+	rv := val.NewWeakRefValOfType(pyRef, cls)
+	en.refs = append(en.refs, weak.Make(pyRef))
+	if len(en.refs) > 32 {
+		n := 0
+		for _, wp := range en.refs {
+			if wp.Value() != nil {
+				en.refs[n] = wp
+				n++
+			}
+		}
+		en.refs = en.refs[:n]
+	}
+	weakReferentMu.Unlock()
+	if callback.IsFunction() && callback.AsFunction().Globals != nil {
+		callback.AsFunction().Globals.MarkShared()
+	}
+	return rv
+}
+
+func ensureWeakRefTypeNew(e *Engine) {
+	weakrefNewOnce.Do(func() {
+		newFn := val.NewBuiltinFuncVal("ReferenceType.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 || !args[0].IsType() {
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.TypeErrorType, "ReferenceType.__new__(X): X is not a type object"))
+				}
+				return val.NoneVal()
+			}
+			cls := args[0].AsType()
+			if cls != val.WeakRefType && !val.IsSubclass(cls, val.WeakRefType) {
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.TypeErrorType, "ReferenceType.__new__(X): X is not a subtype of ReferenceType"))
+				}
+				return val.NoneVal()
+			}
+			return createWeakRefFromArgs(ctx, e, cls, args[1:], kwnames)
+		})
+		val.WeakRefType.Dict.Set(val.DunderNew, newFn)
+		val.WeakRefType.Dict.Set(val.DunderGetAttr, val.NewBuiltinFuncVal("ReferenceType.__getattr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.TypeErrorType, "__getattr__ requires a weakref"))
+				}
+				return val.NoneVal()
+			}
+			self := args[0]
+			name := args[1]
+			if !self.IsWeakRef() {
+				if self.IsInstance() {
+					if ctx != nil {
+						ctx.Raise(val.NewException(val.AttributeErrorType, "'"+weakrefTypeName(self)+"' object has no attribute '"+name.AsString()+"'"))
+					}
+					return val.NoneVal()
+				}
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.TypeErrorType, "__getattr__ requires a weakref"))
+				}
+				return val.NoneVal()
+			}
+			ref := self.AsWeakRef()
+			if name.StringEquals("__callback__") {
+				return ref.Callback
+			}
+			tp := self.Type()
+			if tp != nil && tp != val.WeakRefType && tp.Flags&val.FlagForbidDynamicAttrs == 0 {
+				if name.StringEquals("__dict__") {
+					if ref.Attrs == nil {
+						ref.Attrs = val.NewDictVal(4).AsDict()
+					}
+					return val.DictVal(ref.Attrs)
+				}
+				if ref.Attrs != nil {
+					if v, ok := ref.Attrs.Get(val.InternValue(name)); ok {
+						return v
+					}
 				}
 			}
-			en.refs = en.refs[:n]
-		}
-		weakReferentMu.Unlock()
-		if callback.IsFunction() && callback.AsFunction().Globals != nil {
-			callback.AsFunction().Globals.MarkShared()
-		}
-		return rv
+			if ctx != nil {
+				ctx.Raise(val.NewException(val.AttributeErrorType, "'"+weakrefTypeName(self)+"' object has no attribute '"+name.AsString()+"'"))
+			}
+			return val.NoneVal()
+		}))
+		val.WeakRefType.Dict.Set(val.DunderSetAttr, val.NewBuiltinFuncVal("ReferenceType.__setattr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 3 {
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.TypeErrorType, "__setattr__ requires a weakref"))
+				}
+				return val.NoneVal()
+			}
+			self := args[0]
+			name := args[1]
+			value := args[2]
+			if !self.IsWeakRef() {
+				if inst := self.AsInstanceChecked(); inst != nil {
+					if name.StringEquals("__dict__") {
+						if !value.IsDict() {
+							if ctx != nil {
+								ctx.Raise(val.NewException(val.TypeErrorType, "__dict__ must be set to a dictionary"))
+							}
+							return val.NoneVal()
+						}
+					}
+					inst.SetAttr(val.InternValue(name), value)
+					return val.NoneVal()
+				}
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.TypeErrorType, "__setattr__ requires a weakref"))
+				}
+				return val.NoneVal()
+			}
+			ref := self.AsWeakRef()
+			tp := self.Type()
+			if tp == nil || tp == val.WeakRefType || tp.Flags&val.FlagForbidDynamicAttrs != 0 {
+				if ctx != nil {
+					ctx.Raise(val.NewException(val.AttributeErrorType, "'"+weakrefTypeName(self)+"' object has no attribute '"+name.AsString()+"' and no __dict__ for setting new attributes"))
+				}
+				return val.NoneVal()
+			}
+			if name.StringEquals("__dict__") {
+				if !value.IsDict() {
+					if ctx != nil {
+						ctx.Raise(val.NewException(val.TypeErrorType, "__dict__ must be set to a dictionary"))
+					}
+					return val.NoneVal()
+				}
+				ref.Attrs = value.AsDict()
+				return val.NoneVal()
+			}
+			if ref.Attrs == nil {
+				ref.Attrs = val.NewDictVal(4).AsDict()
+			}
+			ref.Attrs.Set(val.InternValue(name), value)
+			return val.NoneVal()
+		}))
+		val.WeakRefType.InvalidateVersion()
 	})
-	mod.Dict.Set(val.InternString("ref"), refFn)
+}
+
+func (e *Engine) createWeakrefCModule() val.Value {
+	modVal := val.NewModuleVal("_weakref", "")
+	mod := modVal.AsModule()
+
+	ensureWeakRefTypeNew(e)
+	// CPython exposes weakref.ref as the ReferenceType constructor.
+	mod.Dict.Set(val.InternString("ref"), val.TypeVal(val.WeakRefType))
 	mod.Dict.Set(val.InternString("ReferenceType"), val.TypeVal(val.WeakRefType))
 
 	// _weakref.proxy(ob, callback=None)
@@ -2316,6 +2454,7 @@ func initWeakrefTypes(e *Engine) {
 
 		// WeakMethod: subclass of ReferenceType holding weak refs to func and self
 		WeakMethodType = val.MustNewType("WeakMethod", []*val.PyType{val.WeakRefType}, nil)
+		WeakMethodType.Dict.Set(val.DunderNew, val.ObjectNewBuiltin)
 		weakMethodFuncKey := val.InternString("_func_ref")
 		weakMethodSelfKey := val.InternString("_self_ref")
 		weakMethodCbKey := val.InternString("_cb")

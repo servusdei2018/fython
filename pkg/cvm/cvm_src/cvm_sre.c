@@ -495,6 +495,36 @@ static bool sre_at_check(SreCtx *c, int32_t sp, uint32_t atc) {
 }
 
 #define SRE_SNAP_INLINE_WORDS 16U
+#define SRE_REPEAT_STACK_SNAPS 8U
+
+static __attribute__((noinline)) void sre_copy_marks_large(int32_t *dst, const int32_t *src,
+                                                           uint32_t words) {
+    memcpy(dst, src, (size_t)words * sizeof(int32_t));
+}
+
+/* Copy up to SRE_SNAP_INLINE_WORDS mark slots without a libc call. */
+static inline void sre_copy_marks_small(int32_t *dst, const int32_t *src, uint32_t words) {
+    if (words == SRE_SNAP_INLINE_WORDS) {
+        memcpy(dst, src, SRE_SNAP_INLINE_WORDS * sizeof(int32_t));
+        return;
+    }
+    uint32_t off = 0;
+    if (words >= 8) {
+        memcpy(dst, src, 8 * sizeof(int32_t));
+        off = 8;
+    }
+    if (words - off >= 4) {
+        memcpy(dst + off, src + off, 4 * sizeof(int32_t));
+        off += 4;
+    }
+    if (words - off >= 2) {
+        memcpy(dst + off, src + off, 2 * sizeof(int32_t));
+        off += 2;
+    }
+    if (words > off) {
+        dst[off] = src[off];
+    }
+}
 
 typedef struct {
     int32_t sp;
@@ -509,18 +539,21 @@ static inline SreSnap sre_snap_save(SreCtx *c, int32_t sp) {
     s.lastindex = c->lastindex;
     if (CVM_LIKELY(c->mark_words <= SRE_SNAP_INLINE_WORDS)) {
         s.heap_marks = NULL;
-        memcpy(s.inline_marks, c->marks, c->mark_words * sizeof(int32_t));
+        sre_copy_marks_small(s.inline_marks, c->marks, c->mark_words);
     } else {
         s.heap_marks = (int32_t *)malloc(c->mark_words * sizeof(int32_t));
         if (!s.heap_marks) abort();
-        memcpy(s.heap_marks, c->marks, c->mark_words * sizeof(int32_t));
+        sre_copy_marks_large(s.heap_marks, c->marks, c->mark_words);
     }
     return s;
 }
 
 static inline void sre_snap_restore(SreCtx *c, const SreSnap *s) {
-    const int32_t *src = (s->heap_marks != NULL) ? s->heap_marks : s->inline_marks;
-    memcpy(c->marks, src, c->mark_words * sizeof(int32_t));
+    if (CVM_LIKELY(s->heap_marks == NULL)) {
+        sre_copy_marks_small(c->marks, s->inline_marks, c->mark_words);
+    } else {
+        sre_copy_marks_large(c->marks, s->heap_marks, c->mark_words);
+    }
     c->lastindex = s->lastindex;
 }
 
@@ -529,6 +562,23 @@ static inline void sre_snap_free(SreSnap *s) {
         free(s->heap_marks);
         s->heap_marks = NULL;
     }
+}
+
+static __attribute__((noinline)) SreSnap *sre_repeat_snaps_grow(SreSnap *snaps, bool *on_heap,
+                                                                size_t *cap, size_t n) {
+    size_t new_cap = *cap * 2U;
+    if (*on_heap) {
+        SreSnap *grown = (SreSnap *)realloc(snaps, new_cap * sizeof(SreSnap));
+        if (!grown) abort();
+        *cap = new_cap;
+        return grown;
+    }
+    SreSnap *grown = (SreSnap *)malloc(new_cap * sizeof(SreSnap));
+    if (!grown) abort();
+    memcpy(grown, snaps, n * sizeof(SreSnap));
+    *on_heap = true;
+    *cap = new_cap;
+    return grown;
 }
 
 /* REPEAT_ONE family: body is a unit segment ending at a SUCCESS op.
@@ -681,14 +731,15 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
             return sre_exec(c, rest, stop, sp, out_sp);
         }
     }
-    /* Snapshot vector: index = rep count. */
-    size_t cap = 16, n = 0;
-    SreSnap *snaps = (SreSnap *)malloc(cap * sizeof(SreSnap));
-    if (!snaps) abort();
     int32_t cur = sp;
     uint32_t count = 0;
-    snaps[n++] = sre_snap_save(c, cur);
     if (!lazy) {
+        /* Snapshot vector: index = rep count. */
+        SreSnap stack_snaps[SRE_REPEAT_STACK_SNAPS];
+        SreSnap *snaps = stack_snaps;
+        size_t cap = SRE_REPEAT_STACK_SNAPS, n = 0;
+        bool snaps_on_heap = false;
+        snaps[n++] = sre_snap_save(c, cur);
         while (count < mx) {
             int32_t nsp = cur;
             SreSnap before = sre_snap_save(c, cur);
@@ -703,9 +754,7 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
                 /* empty match: count it once toward min (marks retained), then stop */
                 if (count < mn) {
                     if (n >= cap) {
-                        cap *= 2;
-                        snaps = (SreSnap *)realloc(snaps, cap * sizeof(SreSnap));
-                        if (!snaps) abort();
+                        snaps = sre_repeat_snaps_grow(snaps, &snaps_on_heap, &cap, n);
                     }
                     snaps[n++] = sre_snap_save(c, nsp);
                     count++;
@@ -713,9 +762,7 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
                 break;
             }
             if (n >= cap) {
-                cap *= 2;
-                snaps = (SreSnap *)realloc(snaps, cap * sizeof(SreSnap));
-                if (!snaps) abort();
+                snaps = sre_repeat_snaps_grow(snaps, &snaps_on_heap, &cap, n);
             }
             snaps[n++] = sre_snap_save(c, nsp);
             cur = nsp;
@@ -732,7 +779,7 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
             }
         }
         for (size_t i = 0; i < n; i++) sre_snap_free(&snaps[i]);
-        free(snaps);
+        if (snaps_on_heap) free(snaps);
         return done;
     }
     /* lazy */
@@ -773,9 +820,6 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
         count++;
         if (c->hard_fail) break;
     }
-    (void)snaps;
-    for (size_t i = 0; i < n; i++) sre_snap_free(&snaps[i]);
-    free(snaps);
     return done;
 }
 

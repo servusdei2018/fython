@@ -2955,9 +2955,7 @@ static CvmValue cvm_call_func_ex(CvmVM *vm, CvmFunc *fn, const CvmValue *args, u
                 base[i] = dv;
             }
         }
-        for (uint16_t i = target->num_params; i < target->num_locals; i++) {
-            base[i] = CVM_UNBOUND;
-        }
+        cvm_fill_unbound_range(base + target->num_params, base + target->num_locals);
     } else if (!cvm_bind_args(vm, fn, args, argc, kwargs, base)) {
         return CVM_UNBOUND;
     }
@@ -5261,12 +5259,7 @@ CVM_OP_CC CvmValue cvm_op_load_fast_attr_prop(CvmVM *vm, const uint32_t *ip, Cvm
                         locals = new_base;
                         ip = target->code;
                         consts = target->consts;
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                        for (CvmValue *p = new_base + 1; p < new_sp; p++) {
-                            *p = CVM_UNBOUND;
-                        }
+                        cvm_fill_unbound_range(new_base + 1, new_sp);
                         sp = new_sp;
                         vm->sp_cursor = new_sp;
                         vm->active_locals = new_base;
@@ -5762,12 +5755,7 @@ CVM_OP_CC CvmValue cvm_op_call_method_pic(CvmVM *vm, const uint32_t *ip, CvmValu
                     ip = target->code;
                     consts = target->consts;
                     CvmValue *new_sp = new_base + target->num_locals;
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                    for (CvmValue *p = sp; p < new_sp; p++) {
-                        *p = CVM_UNBOUND;
-                    }
+                    cvm_fill_unbound_range(sp, new_sp);
                     sp = new_sp;
                     vm->sp_cursor = new_sp;
                     vm->active_locals = new_base;
@@ -7776,12 +7764,7 @@ CVM_OP_CC CvmValue cvm_op_call(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                     }
                     *ret_slot = CVM_UNBOUND;
                 }
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) unroll(disable)
-#endif
-                for (uint16_t i = argc; i < target->num_locals; i++) {
-                    arg_base[i] = CVM_UNBOUND;
-                }
+                cvm_fill_unbound_range(arg_base + argc, arg_base + target->num_locals);
                 locals = arg_base;
                 sp = new_sp;
                 vm->sp_cursor = new_sp;

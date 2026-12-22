@@ -59,6 +59,16 @@ enum : int64_t {
     CVM_SMI_MIN = -(1LL << 60),
 };
 
+/* Fill a short local-frame slice with CVM_UNBOUND without emitting a libc
+ * memset_pattern16 call. The opaque pointer step keeps LoopIdiomRecognize
+ * from lowering the loop back to a call. */
+static inline void cvm_fill_unbound_range(CvmValue *p, CvmValue *end) {
+    while (p < end) {
+        *p++ = CVM_UNBOUND;
+        __asm__ volatile("");
+    }
+}
+
 enum : uint32_t {
     CVM_OBJ_IMMORTAL = 0x80000000U,
 };
@@ -619,6 +629,8 @@ struct CvmWeakRef {
     CvmWeakRef  *next;        /* vm->weakref_head all-live chain */
     CvmWeakRef  *prev;        /* all-live chain back-link */
     CvmWeakRef  *bucket_next; /* referent-pointer hash bucket chain */
+    CvmType     *sub_type;    /* owned subclass type; NULL for base ReferenceType */
+    CvmDict     *sub_dict;    /* owned lazy subclass __dict__; NULL when unset/absent */
     uint32_t     hash;     /* referent hash captured at creation */
     uint8_t      is_proxy;
 };
@@ -707,6 +719,7 @@ enum : uint32_t {
     CVM_TPFLAG_DEFAULT_NEW     = 1U << 8,
     CVM_TPFLAG_NO_DATA_DESCR   = 1U << 9,
     CVM_TPFLAG_TYPING_GENERIC  = 1U << 10,
+    CVM_TPFLAG_ABSTRACT        = 1U << 11,
 };
 
 enum : uint16_t {
@@ -1897,7 +1910,7 @@ CvmFunc     *cvm_func_new_ex(CvmVM *vm, CvmCodeObject *code, CvmDict *globals, C
                              CvmTuple *closure, CvmTuple *direct_captures);
 CvmCell     *cvm_cell_new(CvmVM *vm, CvmValue initial_val);
 CvmMappingProxy *cvm_mappingproxy_new(CvmVM *vm, CvmValue mapping);
-CvmWeakRef *cvm_weakref_new(CvmVM *vm, CvmValue referent, CvmValue callback, bool is_proxy);
+CvmWeakRef *cvm_weakref_new(CvmVM *vm, CvmValue referent, CvmValue callback, bool is_proxy, CvmType *sub_type);
 void        cvm_weakrefs_fire_for(CvmVM *vm, const void *referent);
 void        cvm_weakref_drain_pending(CvmVM *vm);
 void        cvm_weakref_dealloc(CvmVM *vm, CvmWeakRef *wr);
@@ -1994,7 +2007,10 @@ uint32_t  cvm_val_hash(CvmValue v);
 uint32_t  cvm_val_hash_vm(CvmVM *vm, CvmValue v);
 bool      cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b);
 bool      cvm_val_equal(CvmValue a, CvmValue b);
-[[clang::preserve_most]] bool      cvm_val_truthy(CvmValue v);
+#if defined(__clang__)
+[[clang::preserve_most]]
+#endif
+bool      cvm_val_truthy(CvmValue v);
 bool      cvm_val_truthy_full(CvmVM *vm, CvmValue v);
 bool      cvm_uni_is_xid_start(uint32_t cp);
 bool      cvm_uni_is_xid_continue(uint32_t cp);

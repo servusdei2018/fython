@@ -4786,3 +4786,126 @@ except TypeError:
     print("type-error")
 `)
 }
+
+func TestWeakrefSubclassCodeSlotsAndLeakParity(t *testing.T) {
+	src := `
+import weakref, gc
+
+class Obj:
+    pass
+
+class R(weakref.ref):
+    pass
+
+o = Obj()
+r = R(o)
+print(type(r) is R, isinstance(r, R), isinstance(r, weakref.ReferenceType), r() is o)
+r.x = 5
+print(r.x, r.__dict__ == {"x": 5})
+
+class RS(weakref.ref):
+    __slots__ = ()
+
+class S1:
+    __slots__ = ()
+
+class S2:
+    __slots__ = ("__weakref__",)
+
+class S3:
+    __slots__ = ("__dict__",)
+
+try:
+    weakref.ref(S1())
+    print("S1 allow")
+except TypeError:
+    print("S1 reject")
+for cls in (S2, S3):
+    try:
+        weakref.ref(cls())
+        print(cls.__name__, "allow")
+    except TypeError:
+        print(cls.__name__, "reject")
+
+rnew = weakref.ReferenceType.__new__(R, o)
+print(type(rnew) is R, rnew() is o, rnew is not r)
+
+fired = []
+def f():
+    pass
+c = f.__code__
+w = weakref.ref(c, lambda ref: fired.append(1))
+print("code", w() is c)
+del w
+gc.collect()
+
+fired_sub = []
+r3 = R(o, lambda ref: fired_sub.append("cb"))
+print("sub_cb", r3() is o)
+del r3
+o2 = Obj()
+fired_sub = []
+r4 = R(o2, lambda ref: fired_sub.append("cb"))
+del o2
+gc.collect()
+print("sub_fire", r4() is None, fired_sub == ["cb"])
+class CycleR(weakref.ref):
+    pass
+co = Obj()
+cr = CycleR(co)
+cr.self_ref = cr
+cr.obj_ref = co
+del co, cr
+gc.collect()
+print("done")
+`
+	want := "True True True True\n5 True\nS1 reject\nS2 allow\nS3 allow\nTrue True True\ncode True\nsub_cb True\nsub_fire True True\ndone"
+	got, v := runCVMWithPrint(t, src)
+	v.Close()
+	if got != want {
+		t.Fatalf("weakref parity mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", n)
+	}
+	if n := v.LiveGoHandles(); n != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+	}
+}
+
+func TestAbstractMessageAndSlotsDirParity(t *testing.T) {
+	runParityCase(t, `
+import abc, inspect
+class A(abc.ABC):
+    @abc.abstractmethod
+    def foo(self):
+        pass
+    @abc.abstractmethod
+    def bar(self):
+        pass
+class B(A):
+    pass
+print(inspect.isabstract(B))
+try:
+    B()
+except TypeError as exc:
+    print(str(exc))
+class S:
+    __slots__ = ("x",)
+    def __init__(self):
+        self.x = 1
+print("__dict__" in dir(S()), "__slots__" in dir(S()))
+class D:
+    pass
+print("__dict__" in dir(D()), "__slots__" in dir(D))
+`)
+}
+
+func TestDatetimeNulSeparatorParity(t *testing.T) {
+	runParityCase(t, `
+from datetime import datetime
+d = datetime(2024, 1, 2, 3, 4, 5)
+s = d.isoformat(sep="\x00")
+print(repr(s), len(s), s[10] == "\x00")
+`)
+}

@@ -2035,9 +2035,13 @@ static CvmValue bi_dir(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
         }
         if (obj_is_type) {
             CvmType *cls = (CvmType *)cvm_as_obj(args[0]);
-            const char *extra[] = { "__weakref__", "__dict__" };
-            for (size_t ei = 0; ei < sizeof(extra) / sizeof(extra[0]); ei++) {
-                CvmValue k = cvm_string_new(vm, extra[ei], (uint32_t)strlen(extra[ei]));
+            {
+                CvmValue k = cvm_string_new(vm, "__weakref__", 11);
+                cvm_set_add(vm, names, k);
+                cvm_decref(vm, k);
+            }
+            if ((cls->tp_flags & CVM_TPFLAG_HAS_SLOTS) == 0) {
+                CvmValue k = cvm_string_new(vm, "__dict__", 8);
                 cvm_set_add(vm, names, k);
                 cvm_decref(vm, k);
             }
@@ -2056,7 +2060,7 @@ static CvmValue bi_dir(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
                         cvm_set_add(vm, names, s->attr_name);
                     }
                 }
-                {
+                if ((inst->type->tp_flags & CVM_TPFLAG_HAS_SLOTS) == 0) {
                     CvmValue k = cvm_string_new(vm, "__dict__", 8);
                     cvm_set_add(vm, names, k);
                     cvm_decref(vm, k);

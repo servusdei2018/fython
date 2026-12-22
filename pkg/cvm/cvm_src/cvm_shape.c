@@ -209,18 +209,14 @@ CvmInstance *cvm_instance_new(CvmVM *vm, CvmType *type) {
     if (inline_cap > 0) {
         inst->slots = inst->inline_slots;
         inst->slot_cap = inline_cap;
-        for (uint16_t i = 0; i < inline_cap; i++) {
-            inst->inline_slots[i] = CVM_UNBOUND;
-        }
+        cvm_fill_unbound_range(inst->inline_slots, inst->inline_slots + inline_cap);
     } else if (heap_cap > 0) {
         inst->slots = (CvmValue *)malloc((size_t)heap_cap * sizeof(CvmValue));
         if (inst->slots == NULL) {
             abort();
         }
         inst->slot_cap = heap_cap;
-        for (uint16_t i = 0; i < heap_cap; i++) {
-            inst->slots[i] = CVM_UNBOUND;
-        }
+        cvm_fill_unbound_range(inst->slots, inst->slots + heap_cap);
     } else {
         inst->slots = NULL;
         inst->slot_cap = 0;

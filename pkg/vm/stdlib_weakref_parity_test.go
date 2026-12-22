@@ -548,3 +548,60 @@ func weakParityLogContains(logVal val.Value, want string) bool {
 	}
 	return false
 }
+
+func TestWeakRefSubclassTypeNewParity(t *testing.T) {
+	src := `
+import weakref, gc
+ok = True
+class O:
+    pass
+o = O()
+class R(weakref.ReferenceType):
+    pass
+r = R(o)
+if not (type(r) is R and isinstance(r, R) and isinstance(r, weakref.ReferenceType)): ok = False
+if not (weakref.ref is weakref.ReferenceType): ok = False
+if not (r() is o): ok = False
+r.x = 5
+if not (r.x == 5 and r.__dict__['x'] == 5): ok = False
+rnew = weakref.ReferenceType.__new__(R, o)
+if not (type(rnew) is R and rnew() is o and rnew is not r): ok = False
+class S1:
+    __slots__ = ()
+class S2:
+    __slots__ = ("__weakref__",)
+class S3:
+    __slots__ = ("__dict__",)
+try:
+    weakref.ref(S1())
+    ok = False
+except TypeError:
+    pass
+try:
+    weakref.ref(S2())
+    weakref.ref(S3())
+except TypeError:
+    ok = False
+def f():
+    pass
+c = f.__code__
+w = weakref.ref(c)
+if not (w() is c): ok = False
+class RO(weakref.ref):
+    pass
+oo = O()
+rr = RO(oo)
+del oo
+gc.collect()
+if not (rr() is None): ok = False
+done = True
+`
+	_, v := runIntrospectPy(t, src)
+	defer v.Engine().ReleaseVM(v)
+	if !weakParityGetBool(t, v, "ok") {
+		t.Fatalf("weakref subclass/type-new parity mismatch")
+	}
+	if !weakParityGetBool(t, v, "done") {
+		t.Fatalf("weakref subclass snippet did not complete")
+	}
+}
