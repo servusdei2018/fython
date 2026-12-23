@@ -28,6 +28,7 @@
 #include "cvm_src/cvm_operator.c"
 #include "cvm_src/cvm_datetime.c"
 #include "cvm_src/cvm_functools.c"
+#include "cvm_src/cvm_typing.c"
 #include "cvm_src/cvm_ast.c"
 #include "cvm_src/cvm_ffi.c"
 #include "cvm_src/cvm_io.c"

@@ -1594,6 +1594,16 @@ struct CvmVM {
     /* Optional lazy sys-extras initializer and module-file executor (appended at strict tail). */
     CvmGoSysExtrasFn go_sys_extras;
     CvmGoExecModuleFileFn go_exec_module_file;
+    /* Native _typing module types and NoDefault singleton (appended at strict tail). */
+    CvmType *type_typing_typevar;
+    CvmType *type_typing_paramspec;
+    CvmType *type_typing_paramspec_args;
+    CvmType *type_typing_paramspec_kwargs;
+    CvmType *type_typing_typevartuple;
+    CvmType *type_typing_typealias;
+    CvmType *type_typing_generic;
+    CvmType *type_typing_nodefault;
+    CvmValue typing_nodefault;
     uint8_t sys_extras_loaded;
 };
 
@@ -1888,6 +1898,7 @@ CvmValue       cvm_bytes_decode_val(CvmVM *vm, const uint8_t *data, uint32_t len
 CvmValue       cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_t len, const char *encoding, const char *errors);
 bool           cvm_bytearray_delitem(CvmVM *vm, CvmByteArray *ba, CvmValue key);
 void         cvm_codecs_install(CvmVM *vm, CvmValue module);
+void         cvm_codecs_install_builtin_errs(CvmVM *vm);
 bool           cvm_bytes_view(CvmValue v, const uint8_t **out_ptr, uint32_t *out_len);
 bool           cvm_shared_buffer_info(CvmValue v, const uint8_t **out_ptr, int64_t *out_len,
                                       int64_t *out_stride, int *out_readonly,
@@ -2244,6 +2255,10 @@ CvmValue cvm_ast_module_new(CvmVM *vm);
 int      cvm_ast_try_parse_literal_eval(CvmVM *vm, const char *src, uint32_t len, CvmValue *out_expr);
 CvmType *cvm_ast_get_type(CvmVM *vm, const char *name);
 void     cvm_ast_destroy(CvmVM *vm);
+
+/* Native _typing module (cvm_typing.c) */
+CvmValue cvm_typing_module_new(CvmVM *vm);
+void     cvm_typing_destroy(CvmVM *vm);
 
 /* VM lifecycle */
 void     cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke);

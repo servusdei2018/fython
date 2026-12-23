@@ -5359,3 +5359,108 @@ buf[1] = 0x42
 print(mv[0], mv[1])
 `)
 }
+
+// TestNativeHotStdlibParityNoLeak verifies CPython 3.15 parity, error
+// unwinding, subclassing, and zero-leak teardown (LiveObjects==0 and
+// LiveGoHandles==0) for eager stdlib constants, itertools.permutations,
+// threading.Lock / _thread.allocate_lock, _codecs built-in error handlers,
+// and the native _typing module.
+func TestNativeHotStdlibParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import _codecs, _thread, _typing, codecs, collections, errno, itertools, math, threading, types, typing
+
+# Eager primitive constants & native _collections preservation
+print(math.pi > 3.14, errno.ENOENT > 0, type(collections.deque([1])).__name__)
+
+# itertools.permutations edge cases & identity preservation
+sentinel = object()
+ps = list(itertools.permutations([sentinel, 1], 2))
+print(len(ps), ps[0][0] is sentinel, ps[1][1] is sentinel)
+print(repr(list(itertools.permutations("ABC", 2))))
+print(repr(list(itertools.permutations("AB", 0))))
+print(repr(list(itertools.permutations("AB", 5))))
+print(repr(list(itertools.permutations(iterable=[1, 2], r=None))))
+for bad_r, exc_name in [(-1, "ValueError"), ("x", "TypeError")]:
+    try:
+        itertools.permutations([1, 2], bad_r)
+    except Exception as e:
+        print(type(e).__name__ == exc_name)
+
+# threading.Lock / _thread.allocate_lock non-reentrant semantics & unwinding
+lk = threading.Lock()
+print(lk.locked(), lk.acquire(), lk.locked(), lk.acquire(blocking=False))
+lk.release()
+print(lk.locked())
+try:
+    lk.release()
+except RuntimeError:
+    print("unlocked_err_ok")
+for kw, exc_name in [({"blocking": False, "timeout": 1.0}, "ValueError"), ({"timeout": -2.0}, "ValueError")]:
+    try:
+        lk.acquire(**kw)
+    except Exception as e:
+        print(type(e).__name__ == exc_name)
+try:
+    with lk:
+        print(lk.locked())
+        raise KeyError("boom")
+except KeyError:
+    print(lk.locked())
+lk2 = _thread.allocate_lock()
+with lk2:
+    print(lk2.locked())
+print(lk2.locked())
+
+# _codecs built-in error handlers & custom override
+for hname in ("strict", "ignore", "replace", "xmlcharrefreplace", "backslashreplace", "namereplace", "surrogateescape", "surrogatepass"):
+    fn = _codecs.lookup_error(hname)
+    print(hname, callable(fn))
+enc_err = UnicodeEncodeError("ascii", "a\u00e9b", 1, 2, "ordinal not in range")
+print(repr(_codecs.lookup_error("ignore")(enc_err)))
+print(repr(_codecs.lookup_error("replace")(enc_err)))
+print(repr(_codecs.lookup_error("xmlcharrefreplace")(enc_err)))
+print(repr(_codecs.lookup_error("backslashreplace")(enc_err)))
+dec_err = UnicodeDecodeError("utf-8", b"a\xffb", 1, 2, "invalid start byte")
+print(repr(_codecs.lookup_error("replace")(dec_err)))
+print(repr(_codecs.lookup_error("backslashreplace")(dec_err)))
+try:
+    _codecs.lookup_error("strict")(enc_err)
+except UnicodeEncodeError as e:
+    print(e is enc_err)
+
+# Native _typing module: Union, TypeVar, ParamSpec, TypeVarTuple, TypeAliasType, Generic, NoDefault
+print(_typing.Union is types.UnionType)
+print(_typing.Union[int, str] == (str | int), hash(_typing.Union[int, str]) == hash(str | int))
+print(_typing.Union[int] is int, _typing.Union[int, None] == (int | None))
+try:
+    _typing.Union[()]
+except TypeError:
+    print("empty_union_ok")
+T = typing.TypeVar("T", default=int)
+print(T.__name__, T.has_default(), T.__default__ is int, repr(T))
+print((T | str)[bytes] == (bytes | str))
+U = typing.TypeVar("U", int, str)
+print(U.__constraints__ == (int, str), U.has_default())
+for bad_call in (
+    lambda: typing.TypeVar("B", int),
+    lambda: typing.TypeVar("B", int, str, bound=object),
+    lambda: typing.TypeVar("B", covariant=True, contravariant=True),
+):
+    try:
+        bad_call()
+    except (TypeError, ValueError):
+        print("tv_err_ok")
+P = typing.ParamSpec("P")
+print(repr(P), repr(P.args), repr(P.kwargs), P.args == P.args, P.args != P.kwargs)
+Ts = typing.TypeVarTuple("Ts")
+print(Ts.__name__, Ts.has_default())
+val_ref = tuple[T, T]
+Pair = _typing.TypeAliasType("Pair", val_ref, type_params=(T,))
+print(isinstance(Pair, _typing.TypeAliasType), Pair.__name__, Pair.__value__ is val_ref, Pair.__type_params__ == (T,))
+class Box(typing.Generic[T]):
+    def __init__(self, x):
+        self.x = x
+print(Box[int](42).x)
+print(repr(_typing.NoDefault))
+`)
+}

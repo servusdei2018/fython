@@ -570,6 +570,309 @@ static CvmValue cvm_codec_lookup_error(CvmVM *vm, const CvmValue *args,
     return CVM_UNBOUND;
 }
 
+/* --- Built-in _codecs error handlers --- */
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_reraise(CvmVM *vm, CvmValue exc) {
+    if (cvm_is_obj(exc) && cvm_as_obj(exc)->kind == CVM_OBJ_EXC) {
+        const CvmException *e = (const CvmException *)cvm_as_obj(exc);
+        const char *tn = "Exception";
+        char tbuf[8];
+        if (e->exc_type != NULL) {
+            const char *tp = NULL; uint32_t tl = 0;
+            if (cvm_str_view(e->exc_type->name, tbuf, &tp, &tl) && tp != NULL) tn = tp;
+        }
+        cvm_set_exception_val(vm, exc, tn, "");
+        return CVM_UNBOUND;
+    }
+    cvm_set_exception(vm, "TypeError", "exception must be a UnicodeError instance");
+    return CVM_UNBOUND;
+}
+
+__attribute__((noinline, cold))
+static bool cvm_codec_exc_bounds(CvmVM *vm, CvmValue exc, CvmValue *out_obj,
+                                 int64_t *out_start, int64_t *out_end, bool *is_decode) {
+    if (!cvm_is_obj(exc) || cvm_as_obj(exc)->kind != CVM_OBJ_EXC) {
+        cvm_set_exception(vm, "TypeError", "don't know how to handle non-exception in error callback");
+        return false;
+    }
+    const CvmException *e = (const CvmException *)cvm_as_obj(exc);
+    *is_decode = (e->exc_type != NULL && vm->type_unicode_decode_error != NULL &&
+                  cvm_type_is_subclass(e->exc_type, vm->type_unicode_decode_error));
+    CvmValue k_obj = cvm_string_new(vm, "object", 6);
+    CvmValue k_start = cvm_string_new(vm, "start", 5);
+    CvmValue k_end = cvm_string_new(vm, "end", 3);
+    CvmValue vo = cvm_getattr(vm, exc, k_obj);
+    CvmValue vs = (vo != CVM_UNBOUND) ? cvm_getattr(vm, exc, k_start) : CVM_UNBOUND;
+    CvmValue ve = (vs != CVM_UNBOUND) ? cvm_getattr(vm, exc, k_end) : CVM_UNBOUND;
+    cvm_decref(vm, k_obj);
+    cvm_decref(vm, k_start);
+    cvm_decref(vm, k_end);
+    if (vo == CVM_UNBOUND || vs == CVM_UNBOUND || ve == CVM_UNBOUND) {
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        if (vo != CVM_UNBOUND) { cvm_decref(vm, vo); vo = CVM_UNBOUND; }
+        if (vs != CVM_UNBOUND) { cvm_decref(vm, vs); vs = CVM_UNBOUND; }
+        if (ve != CVM_UNBOUND) { cvm_decref(vm, ve); ve = CVM_UNBOUND; }
+        if (e->args != NULL && e->args->len == 5) {
+            vo = e->args->items[1]; cvm_incref(vo);
+            vs = e->args->items[2]; cvm_incref(vs);
+            ve = e->args->items[3]; cvm_incref(ve);
+        } else {
+            cvm_set_exception(vm, "AttributeError", "UnicodeError missing object/start/end");
+            return false;
+        }
+    }
+    int64_t s = 0, en = 0;
+    bool ok = cvm_val_as_i64(vs, &s) && cvm_val_as_i64(ve, &en);
+    cvm_decref(vm, vs);
+    cvm_decref(vm, ve);
+    if (!ok) {
+        cvm_decref(vm, vo);
+        cvm_set_exception(vm, "TypeError", "start/end must be integers");
+        return false;
+    }
+    *out_obj = vo;
+    *out_start = s;
+    *out_end = en;
+    return true;
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_pair(CvmVM *vm, CvmValue repl, int64_t end) {
+    CvmTuple *t = cvm_tuple_new(vm, 2);
+    t->items[0] = repl; /* steals ref */
+    t->items[1] = cvm_from_smi(end);
+    cvm_tuple_finalize_gc(vm, t);
+    return cvm_from_obj(t);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_strict(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "strict_errors() takes exactly 1 argument");
+        return CVM_UNBOUND;
+    }
+    return cvm_codec_reraise(vm, args[0]);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_ignore(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "ignore_errors() takes exactly 1 argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue obj = CVM_UNBOUND;
+    int64_t start = 0, end = 0;
+    bool is_dec = false;
+    if (!cvm_codec_exc_bounds(vm, args[0], &obj, &start, &end, &is_dec)) return CVM_UNBOUND;
+    cvm_decref(vm, obj);
+    return cvm_codec_pair(vm, cvm_string_new(vm, "", 0), end);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_replace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "replace_errors() takes exactly 1 argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue obj = CVM_UNBOUND;
+    int64_t start = 0, end = 0;
+    bool is_dec = false;
+    if (!cvm_codec_exc_bounds(vm, args[0], &obj, &start, &end, &is_dec)) return CVM_UNBOUND;
+    cvm_decref(vm, obj);
+    if (is_dec) {
+        static const char fffd[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
+        return cvm_codec_pair(vm, cvm_string_new(vm, fffd, 3), end);
+    }
+    int64_t n = (end > start) ? (end - start) : 0;
+    if (n <= 0) return cvm_codec_pair(vm, cvm_string_new(vm, "", 0), end);
+    char *buf = (char *)malloc((size_t)n);
+    if (!buf) abort();
+    memset(buf, '?', (size_t)n);
+    CvmValue s = cvm_string_new(vm, buf, (uint32_t)n);
+    free(buf);
+    return cvm_codec_pair(vm, s, end);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_xmlcharrefreplace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "xmlcharrefreplace_errors() takes exactly 1 argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue obj = CVM_UNBOUND;
+    int64_t start = 0, end = 0;
+    bool is_dec = false;
+    if (!cvm_codec_exc_bounds(vm, args[0], &obj, &start, &end, &is_dec)) return CVM_UNBOUND;
+    if (is_dec) {
+        cvm_decref(vm, obj);
+        cvm_set_exception(vm, "TypeError", "don't know how to handle UnicodeDecodeError in error callback");
+        return CVM_UNBOUND;
+    }
+    char tmp[8]; const char *sp = NULL; uint32_t sl = 0;
+    if (!cvm_str_view(obj, tmp, &sp, &sl)) {
+        cvm_decref(vm, obj);
+        cvm_set_exception(vm, "TypeError", "object must be str");
+        return CVM_UNBOUND;
+    }
+    size_t cap = 64, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) abort();
+    uint32_t pos = 0;
+    int64_t cp_idx = 0;
+    while (pos < sl && cp_idx < end) {
+        uint32_t cp = 0;
+        bool valid = false;
+        uint32_t adv = cvm_utf8_decode_unit((const uint8_t *)sp, sl, pos, &cp, &valid, true);
+        if (adv == 0) { cp = (uint8_t)sp[pos]; adv = 1; }
+        if (cp_idx >= start) {
+            char ent[24];
+            int el = snprintf(ent, sizeof(ent), "&#%u;", cp);
+            if (len + (size_t)el + 1 > cap) {
+                cap = (len + (size_t)el + 1) * 2;
+                out = (char *)realloc(out, cap);
+                if (!out) abort();
+            }
+            memcpy(out + len, ent, (size_t)el);
+            len += (size_t)el;
+        }
+        pos += adv;
+        cp_idx++;
+    }
+    cvm_decref(vm, obj);
+    CvmValue s = cvm_string_new(vm, out, (uint32_t)len);
+    free(out);
+    return cvm_codec_pair(vm, s, end);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_backslashreplace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) {
+        cvm_set_exception(vm, "TypeError", "backslashreplace_errors() takes exactly 1 argument");
+        return CVM_UNBOUND;
+    }
+    CvmValue obj = CVM_UNBOUND;
+    int64_t start = 0, end = 0;
+    bool is_dec = false;
+    if (!cvm_codec_exc_bounds(vm, args[0], &obj, &start, &end, &is_dec)) return CVM_UNBOUND;
+    size_t cap = 64, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) abort();
+    if (is_dec) {
+        const uint8_t *bp = NULL; uint32_t bl = 0;
+        if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_BYTES) {
+            const CvmBytes *b = (const CvmBytes *)cvm_as_obj(obj);
+            bp = b->data; bl = b->len;
+        } else if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_BYTEARRAY) {
+            const CvmByteArray *b = (const CvmByteArray *)cvm_as_obj(obj);
+            bp = b->data; bl = b->len;
+        }
+        for (int64_t i = start; i < end && i >= 0 && (uint32_t)i < bl; i++) {
+            char esc[8];
+            int el = snprintf(esc, sizeof(esc), "\\x%02x", (unsigned)bp[i]);
+            if (len + (size_t)el + 1 > cap) {
+                cap = (len + (size_t)el + 1) * 2;
+                out = (char *)realloc(out, cap);
+                if (!out) abort();
+            }
+            memcpy(out + len, esc, (size_t)el);
+            len += (size_t)el;
+        }
+    } else {
+        char tmp[8]; const char *sp = NULL; uint32_t sl = 0;
+        if (cvm_str_view(obj, tmp, &sp, &sl)) {
+            uint32_t pos = 0;
+            int64_t cp_idx = 0;
+            while (pos < sl && cp_idx < end) {
+                uint32_t cp = 0;
+                bool valid = false;
+                uint32_t adv = cvm_utf8_decode_unit((const uint8_t *)sp, sl, pos, &cp, &valid, true);
+                if (adv == 0) { cp = (uint8_t)sp[pos]; adv = 1; }
+                if (cp_idx >= start) {
+                    char esc[16];
+                    int el = (cp < 0x100U) ? snprintf(esc, sizeof(esc), "\\x%02x", cp)
+                           : (cp < 0x10000U) ? snprintf(esc, sizeof(esc), "\\u%04x", cp)
+                           : snprintf(esc, sizeof(esc), "\\U%08x", cp);
+                    if (len + (size_t)el + 1 > cap) {
+                        cap = (len + (size_t)el + 1) * 2;
+                        out = (char *)realloc(out, cap);
+                        if (!out) abort();
+                    }
+                    memcpy(out + len, esc, (size_t)el);
+                    len += (size_t)el;
+                }
+                pos += adv;
+                cp_idx++;
+            }
+        }
+    }
+    cvm_decref(vm, obj);
+    CvmValue s = cvm_string_new(vm, out, (uint32_t)len);
+    free(out);
+    return cvm_codec_pair(vm, s, end);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_delegate(CvmVM *vm, const char *name, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (vm->codec_lookup_fallback != CVM_UNBOUND) {
+        CvmValue nv = cvm_string_new(vm, name, (uint32_t)strlen(name));
+        CvmValue fn = cvm_call_value(vm, vm->codec_lookup_fallback, &nv, 1, NULL);
+        cvm_decref(vm, nv);
+        if (fn == CVM_UNBOUND) return CVM_UNBOUND;
+        CvmValue res = cvm_call_value(vm, fn, args, argc, kw);
+        cvm_decref(vm, fn);
+        return res;
+    }
+    return cvm_codec_err_backslashreplace(vm, args, argc, kw);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_namereplace(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return cvm_codec_err_delegate(vm, "namereplace", args, argc, kw);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_surrogateescape(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return cvm_codec_err_delegate(vm, "surrogateescape", args, argc, kw);
+}
+
+__attribute__((noinline, cold))
+static CvmValue cvm_codec_err_surrogatepass(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return cvm_codec_err_delegate(vm, "surrogatepass", args, argc, kw);
+}
+
+__attribute__((noinline, cold))
+static void cvm_codecs_reg_builtin_err(CvmVM *vm, const char *name, CvmNativeFn fn) {
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmValue existing = CVM_UNBOUND;
+    if (!cvm_dict_get(vm->codec_error_handlers, k, &existing) || existing == CVM_UNBOUND) {
+        CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, fn, k);
+        cvm_dict_set(vm, vm->codec_error_handlers, k, cvm_from_obj(bf));
+        cvm_decref(vm, cvm_from_obj(bf));
+    }
+    cvm_decref(vm, k);
+}
+
+__attribute__((noinline, cold))
+void cvm_codecs_install_builtin_errs(CvmVM *vm) {
+    if (vm->codec_error_handlers == NULL) {
+        vm->codec_error_handlers = cvm_dict_new(vm, 16);
+    }
+    cvm_codecs_reg_builtin_err(vm, "strict", cvm_codec_err_strict);
+    cvm_codecs_reg_builtin_err(vm, "ignore", cvm_codec_err_ignore);
+    cvm_codecs_reg_builtin_err(vm, "replace", cvm_codec_err_replace);
+    cvm_codecs_reg_builtin_err(vm, "xmlcharrefreplace", cvm_codec_err_xmlcharrefreplace);
+    cvm_codecs_reg_builtin_err(vm, "backslashreplace", cvm_codec_err_backslashreplace);
+    cvm_codecs_reg_builtin_err(vm, "namereplace", cvm_codec_err_namereplace);
+    cvm_codecs_reg_builtin_err(vm, "surrogateescape", cvm_codec_err_surrogateescape);
+    cvm_codecs_reg_builtin_err(vm, "surrogatepass", cvm_codec_err_surrogatepass);
+}
+
 void cvm_codecs_install(CvmVM *vm, CvmValue module) {
     if (!cvm_is_obj(module) || cvm_as_obj(module)->kind != CVM_OBJ_MODULE) return;
     CvmDict *d = ((CvmModule *)cvm_as_obj(module))->dict;

@@ -1301,6 +1301,56 @@ func (v *VM) resolveNativeModuleAttr(modName, attrName string, goMod *val.PyModu
 	return 0, false, false
 }
 
+// eagerAllAttrsModules lists small/medium Go-backed stdlib modules whose
+// attributes are eagerly populated during the single import crossing so
+// subsequent attribute reads hit CVM module dicts directly with 0 CGO crossings.
+var eagerAllAttrsModules = map[string]bool{
+	"math":                       true,
+	"_hashlib":                   true,
+	"_frozen_importlib":          true,
+	"_frozen_importlib_external": true,
+	"select":                     true,
+	"_weakref":                   true,
+	"_thread":                    true,
+	"types":                      true,
+	"os.path":                    true,
+	"_collections":               true,
+	"errno":                      true,
+	"_bisect":                    true,
+	"_contextvars":               true,
+	"_struct":                    true,
+}
+
+// eagerHotAttrsByModule lists frequently accessed non-primitive attributes for
+// larger OS-facing Go-backed modules so import-time lookups avoid lazy
+// __getattr__ crossings without wrapping rarely used syscalls.
+var eagerHotAttrsByModule = map[string]map[string]bool{
+	"os": {
+		"path": true, "environ": true, "fspath": true, "fsencode": true, "fsdecode": true,
+		"getcwd": true, "listdir": true, "stat": true, "lstat": true, "scandir": true,
+		"access": true, "open": true, "close": true, "read": true, "write": true,
+		"unlink": true, "remove": true, "rename": true, "replace": true, "mkdir": true,
+		"makedirs": true, "rmdir": true, "chmod": true, "umask": true, "getpid": true,
+		"getppid": true, "getuid": true, "geteuid": true, "uname": true, "urandom": true,
+		"cpu_count": true, "isatty": true, "getenv": true, "putenv": true, "unsetenv": true,
+		"error": true, "PathLike": true, "stat_result": true, "DirEntry": true,
+		"supports_dir_fd": true, "supports_effective_ids": true, "supports_fd": true,
+		"supports_follow_symlinks": true, "supports_bytes_environ": true, "_exit": true,
+		"sysconf": true, "confstr": true, "strerror": true, "waitpid": true, "pipe": true,
+		"dup": true, "dup2": true, "kill": true, "fork": true, "execve": true,
+	},
+	"nt": {
+		"environ": true, "fspath": true, "fsencode": true, "fsdecode": true,
+		"getcwd": true, "listdir": true, "stat": true, "lstat": true, "scandir": true,
+		"access": true, "open": true, "close": true, "read": true, "write": true,
+		"unlink": true, "remove": true, "rename": true, "replace": true, "mkdir": true,
+		"rmdir": true, "chmod": true, "getpid": true, "urandom": true, "cpu_count": true,
+		"isatty": true, "error": true, "stat_result": true, "DirEntry": true,
+		"_getfullpathname": true, "_path_splitroot": true, "_path_normpath": true,
+		"_path_isdir": true, "_path_isfile": true, "_path_exists": true,
+	},
+}
+
 const cvmOSWalkSrc = `def walk(top, topdown=True, onerror=None, followlinks=False):
     import os
     try:
@@ -1499,6 +1549,7 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			C.cvm_decref(v.cvm, cv)
 		}
 		C.cvm_codecs_install(v.cvm, C.cvm_module_as_val(cMod))
+		C.cvm_codecs_install_builtin_errs(v.cvm)
 	}
 	skipAttr := func(attrName string) bool {
 		if attrName == "__builtins__" {
@@ -1523,6 +1574,82 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 			C.free(unsafe.Pointer(ck))
 			C.cvm_decref(v.cvm, cv)
 		}
+	}
+
+	// Eagerly pre-populate primitive constants (zero Go handles) across all
+	// Go-backed stdlib modules, plus native io/_io types and hot attributes on
+	// frequently imported modules to avoid per-attribute lazy __getattr__ CGO
+	// round-trips while keeping dynamic/unlisted attributes lazy.
+	prepopAll := eagerAllAttrsModules[name]
+	prepopHot := eagerHotAttrsByModule[name]
+	if name == "io" || name == "_io" {
+		for _, spec := range []struct {
+			attr  string
+			which C.int
+		}{
+			{"StringIO", 0}, {"BytesIO", 1}, {"TextIOBase", 2},
+			{"IOBase", 3}, {"BufferedIOBase", 4}, {"RawIOBase", 6},
+			{"UnsupportedOperation", 7},
+		} {
+			cv := C.cvm_native_io_type_val(v.cvm, spec.which)
+			if cv != C.cvm_val_unbound() {
+				ck := C.CString(spec.attr)
+				C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(spec.attr)), cv)
+				C.free(unsafe.Pointer(ck))
+				C.cvm_decref(v.cvm, cv)
+			}
+		}
+	}
+	for _, item := range goMod.Dict.Items() {
+		if !item.Key.IsAnyString() {
+			continue
+		}
+		attrName := item.Key.AsString()
+		if attrName == "__name__" || skipAttr(attrName) {
+			continue
+		}
+		// Preserve special intercepts that must not be stored in cDict eagerly.
+		if name == "_collections" && (attrName == "defaultdict" || attrName == "deque" || attrName == "_count_elements") {
+			continue
+		}
+		if name == "os" && attrName == "walk" {
+			continue
+		}
+		if name == "io" && attrName == "TextIOWrapper" {
+			continue
+		}
+		if name == "_codecs" && (attrName == "lookup_error" || attrName == "register_error") {
+			continue
+		}
+		gv := item.Value
+		k := gv.Kind()
+		isPrim := k == val.KindNone || k == val.KindBool || k == val.KindInt64 ||
+			k == val.KindBigInt || k == val.KindFloat64 ||
+			k == val.KindInlineStr || k == val.KindString || k == val.KindBytes
+		want := isPrim || prepopAll || (prepopHot != nil && prepopHot[attrName])
+		if !want {
+			continue
+		}
+		ck := C.CString(attrName)
+		var exists C.int
+		existing := C.cvm_dict_get_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), &exists)
+		if exists != 0 {
+			C.cvm_decref(v.cvm, existing)
+			C.free(unsafe.Pointer(ck))
+			continue
+		}
+		if cv, releaseOwned, handled := v.resolveNativeModuleAttr(name, attrName, goMod); handled {
+			C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+			C.free(unsafe.Pointer(ck))
+			if releaseOwned {
+				C.cvm_decref(v.cvm, cv)
+			}
+			continue
+		}
+		cv := v.goValToCvm(gv, name, attrName)
+		C.cvm_dict_set_cstr(v.cvm, cDict, ck, C.uint32_t(len(attrName)), cv)
+		C.free(unsafe.Pointer(ck))
+		C.cvm_decref(v.cvm, cv)
 	}
 
 	// PEP 562 __getattr__(attr): resolve from goMod.Dict, cache in cDict, and return.
@@ -3519,6 +3646,8 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			loaded = C.cvm_datetime_module_new(v.cvm)
 		} else if currName == "_functools" {
 			loaded = C.cvm_functools_module_new(v.cvm)
+		} else if currName == "_typing" {
+			loaded = C.cvm_typing_module_new(v.cvm)
 		} else if currName == "_ast" {
 			loaded = C.cvm_ast_module_new(v.cvm)
 		} else if currName == "itertools" {

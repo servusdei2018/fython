@@ -60,6 +60,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
     vm->weakref_go_ref = CVM_UNBOUND;
     vm->weakref_go_proxy = CVM_UNBOUND;
     vm->codec_lookup_fallback = CVM_UNBOUND;
+    vm->typing_nodefault = CVM_UNBOUND;
     cvm_slab_init(&vm->alloc);
     cvm_gc_init(vm);
     vm->vm_id = vm_id;
@@ -139,6 +140,7 @@ void cvm_vm_destroy(CvmVM *vm) {
         vm->codec_lookup_fallback = CVM_UNBOUND;
         cvm_decref(vm, v);
     }
+    cvm_typing_destroy(vm);
     cvm_exc_destroy(vm);
     if (vm->globals != NULL) {
         cvm_decref(vm, cvm_from_obj(vm->globals));
