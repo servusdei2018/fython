@@ -815,7 +815,7 @@ func (vm *VM) opBinarySlowMode(st *loopState, op Opcode, ip, sp int, inPlace boo
 	stack := st.stack
 	b := stack[sp-1]
 	a := stack[sp-2]
-	if (op == OP_BINARY_ADD || op == OP_BINARY_ADD_INT || op == OP_BINARY_ADD_FLOAT) && a.IsAnyString() && b.IsAnyString() {
+	if (op == OP_BINARY_ADD || op == OP_BINARY_ADD_INT || op == OP_BINARY_ADD_FLOAT) && a.IsAnyString() && b.IsAnyString() && a.Type() == val.StrType && b.Type() == val.StrType {
 		if a.IsString() {
 			if res, ok := val.TryConcatInPlace(a, b); ok {
 				stack[sp-2] = res

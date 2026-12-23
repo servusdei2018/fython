@@ -216,3 +216,119 @@ func TestTypeFromSlotsRelativeBasicsizeAndFreeze(t *testing.T) {
 	}
 	_Py_DecRef(tpStub)
 }
+
+func TestArgParseTupleSuffixAndTypeCheck(t *testing.T) {
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	// Pre-warm type shadows and exception singletons before measuring LiveCounts.
+	fmtStream := append([]byte("O!|d:Stream"), 0)
+	_ = val.ArenaShadowType(val.ListType)
+	_ = val.ArenaShadowType(val.TypeErrorType)
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+
+	// Format "UOIK:NativeEvent" must parse 4 units (stopping at ':'), not 9.
+	args := val.ArenaToStub(val.NewTupleVal(
+		val.NewStringVal("/tmp/test"),
+		val.Int64Val(1234),
+		val.Int64Val(0x100),
+		val.Int64Val(42),
+	))
+	var pathPtr, inodePtr unsafe.Pointer
+	var flags uint32
+	var id uint64
+	outArr := [maxVarArgs]unsafe.Pointer{
+		unsafe.Pointer(&pathPtr),
+		unsafe.Pointer(&inodePtr),
+		unsafe.Pointer(&flags),
+		unsafe.Pointer(&id),
+	}
+	fmtBytes := append([]byte("UOIK:NativeEvent"), 0)
+	if rc := PyArg_ParseTupleAndKeywords(args, nil, unsafe.Pointer(&fmtBytes[0]), nil, unsafe.Pointer(&outArr[0])); rc != 1 {
+		t.Fatalf("PyArg_ParseTupleAndKeywords(UOIK:NativeEvent) failed: rc=%d hasErr=%v", rc, HasError())
+	}
+	if val.ArenaFromStub(pathPtr).AsString() != "/tmp/test" || val.ArenaFromStub(inodePtr).AsInt64() != 1234 || flags != 0x100 || id != 42 {
+		t.Fatalf("parsed mismatch: flags=%#x id=%d", flags, id)
+	}
+	_Py_DecRef(pathPtr)
+	_Py_DecRef(inodePtr)
+	_Py_DecRef(args)
+
+	// Custom ';' error suffix must also terminate unit scanning.
+	fmtSemi := append([]byte("K;custom error message"), 0)
+	kArgs := val.ArenaToStub(val.NewTupleVal(val.Int64Val(99)))
+	var kVal uint64
+	outSemi := [maxVarArgs]unsafe.Pointer{unsafe.Pointer(&kVal)}
+	if rc := PyArg_ParseTuple(kArgs, unsafe.Pointer(&fmtSemi[0]), unsafe.Pointer(&outSemi[0])); rc != 1 || kVal != 99 {
+		t.Fatalf("PyArg_ParseTuple(K;...) failed: rc=%d kVal=%d", rc, kVal)
+	}
+	_Py_DecRef(kArgs)
+
+	// Format "O!|d:Stream" consumes 2 out-pointer slots for O! and allows optional d.
+	lstArgs := val.ArenaToStub(val.NewTupleVal(val.NewListVal(val.Int64Val(1))))
+	var gotList unsafe.Pointer
+	latency := 0.01
+	listTypeStub := val.ArenaShadowType(val.ListType)
+	outStream := [maxVarArgs]unsafe.Pointer{
+		listTypeStub,
+		unsafe.Pointer(&gotList),
+		unsafe.Pointer(&latency),
+	}
+	if rc := PyArg_ParseTupleAndKeywords(lstArgs, nil, unsafe.Pointer(&fmtStream[0]), nil, unsafe.Pointer(&outStream[0])); rc != 1 {
+		t.Fatalf("PyArg_ParseTupleAndKeywords(O!|d:Stream) failed: rc=%d hasErr=%v", rc, HasError())
+	}
+	if !val.ArenaFromStub(gotList).IsList() || latency != 0.01 {
+		t.Fatalf("O!|d:Stream mismatch")
+	}
+	_Py_DecRef(gotList)
+	_Py_DecRef(lstArgs)
+
+	// Type mismatch on O! must fail with TypeError.
+	badArgs := val.ArenaToStub(val.NewTupleVal(val.Int64Val(5)))
+	if rc := PyArg_ParseTuple(badArgs, unsafe.Pointer(&fmtStream[0]), unsafe.Pointer(&outStream[0])); rc != 0 || !HasError() {
+		t.Fatalf("expected O! type check failure: rc=%d hasErr=%v", rc, HasError())
+	}
+	ClearError()
+	_Py_DecRef(badArgs)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if c1 != c0 {
+		t.Fatalf("arg parse custom block leak detected: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+	_ = h1
+	_ = r1
+}
+
+func TestCffiBackendFallbackStubZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+
+	modStub := newCffiBackendFallbackStub()
+	if modStub == nil {
+		t.Fatal("newCffiBackendFallbackStub returned nil")
+	}
+	modVal := val.ArenaFromStub(modStub)
+	if !modVal.IsModule() || modVal.AsModule().Name != "_cffi_backend" {
+		t.Fatalf("unexpected fallback module: %v", modVal)
+	}
+	fn, ok := modVal.AsModule().Dict.Get(val.InternString("_init_cffi_1_0_external_module"))
+	if !ok || !val.IsCallable(fn) {
+		t.Fatal("missing _init_cffi_1_0_external_module callable")
+	}
+	ctx := &val.ExecContext{}
+	opensslMod := ctx.Invoke1(fn, val.NoneVal())
+	if !opensslMod.IsModule() || opensslMod.AsModule().Name != "_openssl" {
+		t.Fatalf("unexpected _openssl stub module: %v", opensslMod)
+	}
+	_Py_DecRef(modStub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("fallback stub leak detected: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

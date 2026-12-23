@@ -6492,6 +6492,33 @@ func initTypes() {
 		}
 		return Int64Val(0)
 	}))
+	StrType.Dict.Set(DunderAdd, NewBuiltinFuncVal("str.__add__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 2 {
+			return raiseTypeError(ctx, "str.__add__ takes 2 arguments")
+		}
+		return strNbAdd(ctx, args[0], args[1])
+	}))
+	StrType.Dict.Set(DunderMul, NewBuiltinFuncVal("str.__mul__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 2 {
+			return raiseTypeError(ctx, "str.__mul__ takes 2 arguments")
+		}
+		return strNbMul(ctx, args[0], args[1])
+	}))
+	StrType.Dict.Set(DunderRMul, NewBuiltinFuncVal("str.__rmul__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 2 {
+			return raiseTypeError(ctx, "str.__rmul__ takes 2 arguments")
+		}
+		return strNbMul(ctx, args[0], args[1])
+	}))
+	StrType.Dict.Set(strMod, NewBuiltinFuncVal("str.__mod__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 2 {
+			return raiseTypeError(ctx, "str.__mod__ takes 2 arguments")
+		}
+		if s, ok := unwrapStrVal(args[0]); ok {
+			return formatStringModCtx(ctx, s, args[1])
+		}
+		return NotImplementedVal()
+	}))
 
 	StrType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		npos := len(args) - len(kwnames)

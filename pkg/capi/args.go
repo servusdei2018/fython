@@ -16,28 +16,52 @@ import (
 
 const maxVarArgs = 16
 
+const formatUnitChars = "bBhHiIlLkKqQnNfdOsYzUtESc"
+
+type formatUnit struct {
+	conv      byte
+	checkType bool // true for O! (expects an extra PyTypeObject* slot before PyObject**)
+}
+
+func parseFormatUnits(format string) (units []formatUnit, reqCount int, hasOptional bool) {
+	seenOpt := false
+	for i := 0; i < len(format); i++ {
+		c := format[i]
+		if c == ':' || c == ';' {
+			break
+		}
+		if c == '|' {
+			hasOptional = true
+			seenOpt = true
+			continue
+		}
+		if c == ' ' {
+			continue
+		}
+		if c == 'O' && i+1 < len(format) && format[i+1] == '!' {
+			units = append(units, formatUnit{conv: 'O', checkType: true})
+			if !seenOpt {
+				reqCount++
+			}
+			i++
+			continue
+		}
+		if strings.ContainsRune(formatUnitChars, rune(c)) {
+			units = append(units, formatUnit{conv: c})
+			if !seenOpt {
+				reqCount++
+			}
+		}
+	}
+	return units, reqCount, hasOptional
+}
+
 func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) bool {
-	// format may contain: : | ! O p etc. Simplify: support units: b,B,h,H,i,I,l,L,q,Q,n,N,f,d,O,s,y,z,U,Y,t,e,E,c,h?, etc.
-	// Iterate over format, skipping : and separators.
 	items := []val.Value{}
 	if argsVal.IsTuple() {
 		items = argsVal.AsTuple().Items
 	}
-	// Count expected units (excluding :|!X and attributes)
-	type unit struct {
-		conv byte
-	}
-	var units []unit
-	for _, c := range []byte(format) {
-		if c == ':' || c == '|' || c == '!' || c == ' ' {
-			continue
-		}
-		if strings.ContainsRune("bBhHiIlLqQnNfdOsYzUtESc", rune(c)) {
-			units = append(units, unit{conv: c})
-		}
-	}
-	// Allow optional (: |) to mean any count? For simplicity require exact match unless optional marker present.
-	hasOptional := strings.Contains(format, "|")
+	units, reqCount, hasOptional := parseFormatUnits(format)
 	if !hasOptional && len(items) != len(units) {
 		pyErrSetTypeError("function takes exactly " + itoa(len(units)) + " argument(s) (" + itoa(len(items)) + " given)")
 		return false
@@ -46,18 +70,45 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 		pyErrSetTypeError("too many arguments")
 		return false
 	}
-	if hasOptional && len(items) < countRequiredBeforeOptional(format) {
+	if hasOptional && len(items) < reqCount {
 		pyErrSetTypeError("not enough arguments")
 		return false
 	}
+	outIdx := 0
 	for i, u := range units {
 		if i >= len(items) {
 			break
 		}
-		if i >= len(outPtrs) {
+		if u.checkType {
+			if outIdx+1 >= len(outPtrs) {
+				pyErrSetTypeError("missing output pointer for O!")
+				return false
+			}
+			typePtr := outPtrs[outIdx]
+			objOut := outPtrs[outIdx+1]
+			outIdx += 2
+			if typePtr == nil || objOut == nil {
+				pyErrSetTypeError("NULL output pointer for O!")
+				return false
+			}
+			expected := val.ArenaTypeFromShadow(typePtr)
+			if expected == nil {
+				if tv := val.ArenaFromStub(typePtr); tv.IsType() {
+					expected = tv.AsType()
+				}
+			}
+			if expected != nil && !val.IsInstance(items[i], expected) {
+				pyErrSetTypeError("argument must be " + expected.Name + ", not " + items[i].Type().Name)
+				return false
+			}
+			*((*unsafe.Pointer)(objOut)) = val.ArenaBorrowStub(items[i])
+			continue
+		}
+		if outIdx >= len(outPtrs) {
 			break
 		}
-		out := outPtrs[i]
+		out := outPtrs[outIdx]
+		outIdx++
 		if out == nil {
 			pyErrSetTypeError("NULL output pointer")
 			return false
@@ -67,19 +118,6 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 		}
 	}
 	return true
-}
-
-func countRequiredBeforeOptional(format string) int {
-	n := 0
-	for _, c := range []byte(format) {
-		if c == '|' {
-			break
-		}
-		if strings.ContainsRune("bBhHiIlLqQnNfdOsYzUtESc", rune(c)) {
-			n++
-		}
-	}
-	return n
 }
 
 func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
@@ -152,6 +190,8 @@ func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
 		}
 		pyErrSetTypeError("expected int")
 		return false
+	case 'k': // unsigned long
+		return convertOne(v, 'K', out)
 	case 'Q': // unsigned long long variant
 		return convertOne(v, 'K', out)
 	case 'q': // signed long long
@@ -268,53 +308,23 @@ func PyArg_ParseTupleAndKeywords(args unsafe.Pointer, kwargs unsafe.Pointer, for
 
 	// Handle keywords: build positional list + kw dict mapping
 	items := argsVal.AsTuple().Items
-	// Count units
-	var units []byte
-	for _, c := range []byte(formatStr) {
-		if strings.ContainsRune("bBhHiIlLqQnNfdOsYzUtESc", rune(c)) {
-			units = append(units, c)
-		}
-	}
+	units, _, hasOptional := parseFormatUnits(formatStr)
 	// If kwargs present and kwlist present, map by name
 	if kwargs != nil && kwlist != nil {
 		kwVal := val.ArenaFromStub(kwargs)
 		if kwVal.IsDict() {
 			// kwlist: array of char* until NULL
 			var names []string
-			// Need to read kwlist array up to MAX
 			for _, p := range readPtrArray(kwlist, maxVarArgs) {
 				if p == nil {
 					break
 				}
 				names = append(names, GoString(p))
 			}
-			// items extended by mapping
-			// For each name, find value in dict
-			// Positional items fill first len(items) units; keywords fill rest.
-			extended := make([]val.Value, 0, len(units))
-			extended = append(extended, items...)
-			// Build name->value map from dict
-			// Go dict iteration: use Items()
 			dmap := make(map[string]val.Value)
 			for _, it := range kwVal.AsDict().Items() {
 				if it.Key.IsAnyString() {
 					dmap[it.Key.AsString()] = it.Value
-				}
-			}
-			// Expect units count = len(items) + number of matched kwargs used (some may be optional)
-			// Simple: expected count = len(items) + len(dmap) but if some kwargs not in names, error.
-			// For each unit index beyond positional, find name.
-			for idx := len(items); idx < len(units); idx++ {
-				kwName := ""
-				if idx < len(names) {
-					kwName = names[idx]
-				}
-				if v, ok := dmap[kwName]; ok {
-					extended = append(extended, v)
-				} else {
-					// Optional arg missing: leave None placeholder? Caller expects default handling? For MVP, if missing and unit is optional (after |), skip.
-					// Convert placeholder: if format contains | and missing, we can skip conversion? But outPtrs must still be valid. Set zero.
-					extended = append(extended, val.NoneVal())
 				}
 			}
 			// Check unknown kwargs
@@ -324,8 +334,21 @@ func PyArg_ParseTupleAndKeywords(args unsafe.Pointer, kwargs unsafe.Pointer, for
 					return 0
 				}
 			}
-			// Check if any positional missing without kw default: rely on unpackTuple optional logic
-			// Build synthetic tuple
+			extended := make([]val.Value, 0, len(units))
+			extended = append(extended, items...)
+			for idx := len(items); idx < len(units); idx++ {
+				kwName := ""
+				if idx < len(names) {
+					kwName = names[idx]
+				}
+				if v, ok := dmap[kwName]; ok {
+					extended = append(extended, v)
+				} else if !hasOptional {
+					extended = append(extended, val.NoneVal())
+				} else {
+					break
+				}
+			}
 			argsVal = val.NewTupleVal(extended...)
 		}
 	}

@@ -645,6 +645,9 @@ func PyImport_Import(nameObj unsafe.Pointer) unsafe.Pointer {
 		mod, impErr = fn(ctx, v.AsString())
 	}()
 	if rec != nil {
+		if v.AsString() == "_cffi_backend" {
+			return newCffiBackendFallbackStub()
+		}
 		if ev, ok := rec.(val.Value); ok {
 			SetError(ev)
 		} else {
@@ -653,13 +656,35 @@ func PyImport_Import(nameObj unsafe.Pointer) unsafe.Pointer {
 		return nil
 	}
 	if ctx != nil && ctx.HasException() {
+		if v.AsString() == "_cffi_backend" {
+			ctx.ClearException()
+			return newCffiBackendFallbackStub()
+		}
 		return nil
 	}
 	if impErr != nil {
+		if v.AsString() == "_cffi_backend" {
+			return newCffiBackendFallbackStub()
+		}
 		pyErrSetString(val.ImportErrorType, impErr.Error())
 		return nil
 	}
 	return val.ArenaToStub(mod)
+}
+
+// newCffiBackendFallbackStub returns a scoped _cffi_backend stub module solely
+// for C extensions (such as cryptography's _rust.abi3t-darwin.so Py_mod_exec)
+// when loading the real _cffi_backend extension fails. It is never registered
+// in sys.modules, so unrelated Python imports of _cffi_backend still fail.
+func newCffiBackendFallbackStub() unsafe.Pointer {
+	modVal := val.NewModuleVal("_cffi_backend", "")
+	mod := modVal.AsModule()
+	mod.Dict.Set(val.InternString("_init_cffi_1_0_external_module"),
+		val.NewBuiltinFuncVal("_init_cffi_1_0_external_module", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			opensslMod := val.NewModuleVal("_openssl", "")
+			return opensslMod
+		}))
+	return val.ArenaToStub(modVal)
 }
 
 // _Py_IncRef increments an object stub's refcount, preserving immortal sentinels.

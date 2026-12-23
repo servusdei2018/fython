@@ -1896,6 +1896,15 @@ func checkIsInstance(ctx *val.ExecContext, obj, target val.Value) bool {
 				if spoofedCls, ok := obj.AsInstance().GetAttr(nameClass); ok && spoofedCls.IsType() {
 					return val.IsSubclass(spoofedCls.AsType(), tp)
 				}
+				if desc, _, ok := obj.Type().LookupMRO(nameClass); ok && desc.IsProperty() {
+					p := desc.AsProperty()
+					if val.IsCallable(p.FGet) {
+						spoofedCls := ctx.Invoke1(p.FGet, obj)
+						if spoofedCls.IsType() {
+							return val.IsSubclass(spoofedCls.AsType(), tp)
+						}
+					}
+				}
 			}
 			return false
 		}

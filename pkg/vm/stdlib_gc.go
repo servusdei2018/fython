@@ -61,6 +61,11 @@ func (e *Engine) createGCModule() val.Value {
 		return val.NewListVal()
 	}))
 
+	// gc.get_objects(generation=None) -> []
+	mod.Dict.Set(val.InternString("get_objects"), val.NewBuiltinFuncVal("get_objects", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return val.NewListVal()
+	}))
+
 	// gc.get_count() -> (0, 0, 0)
 	mod.Dict.Set(val.InternString("get_count"), val.NewBuiltinFuncVal("get_count", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NewTupleVal(val.Int64Val(0), val.Int64Val(0), val.Int64Val(0))

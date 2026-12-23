@@ -288,8 +288,7 @@ func numericNbAdd(ctx *ExecContext, a, b Value) Value {
 }
 
 func strNbAdd(ctx *ExecContext, a, b Value) Value {
-	if (a.ptr == &tagInlineStr || a.ptr.Kind == KindString) &&
-		(b.ptr == &tagInlineStr || b.ptr.Kind == KindString) {
+	if a.IsAnyString() && b.IsAnyString() {
 		return ConcatStrings(a, b)
 	}
 	return NotImplementedVal()
@@ -1586,7 +1585,7 @@ func Mod(a, b Value) Value {
 
 // ModCtx performs Python modulo operation (a % b) with VM execution context.
 func ModCtx(ctx *ExecContext, a, b Value) Value {
-	if a.IsAnyString() {
+	if a.IsAnyString() && a.Type() == StrType {
 		return formatStringModCtx(ctx, a.AsString(), b)
 	}
 	if a.IsBytes() {
@@ -1608,6 +1607,15 @@ func ModCtx(ctx *ExecContext, a, b Value) Value {
 				return res
 			}
 		}
+	}
+	if a.IsAnyString() {
+		if fn, _, ok := aType.LookupMRO(strMod); ok {
+			res := ctx.Invoke2(fn, a, b)
+			if !res.IsNotImplemented() {
+				return res
+			}
+		}
+		return formatStringModCtx(ctx, a.AsString(), b)
 	}
 	if (a.ptr == &tagInt64 || a.ptr == &tagBool) && (b.ptr == &tagInt64 || b.ptr == &tagBool) {
 		ai := int64(a.num)
@@ -3005,14 +3013,24 @@ func formatStringModCtx(ctx *ExecContext, fmtStr string, arg Value) Value {
 
 		var val Value
 		if hasMapKey {
-			if argDict == nil {
+			switch {
+			case argDict != nil:
+				var ok bool
+				val, ok = argDict.Get(InternString(mapKey))
+				if !ok {
+					ctx.Raise(NewKeyError(NewStringVal(mapKey)))
+					return NoneVal()
+				}
+			case arg.IsInstance():
+				if _, _, ok := arg.Type().LookupMRO(DunderGetItem); !ok {
+					return raiseTypeError(ctx, "format requires a mapping")
+				}
+				val = GetItemCtx(ctx, arg, NewStringVal(mapKey))
+				if ctx != nil && ctx.HasException() {
+					return NoneVal()
+				}
+			default:
 				return raiseTypeError(ctx, "format requires a mapping")
-			}
-			var ok bool
-			val, ok = argDict.Get(InternString(mapKey))
-			if !ok {
-				ctx.Raise(NewKeyError(NewStringVal(mapKey)))
-				return NoneVal()
 			}
 		} else {
 			if itemIdx >= len(items) {
