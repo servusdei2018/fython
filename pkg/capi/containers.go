@@ -158,6 +158,7 @@ func PyList_SetItem(o unsafe.Pointer, idx int64, item unsafe.Pointer) int32 {
 		CurrentContext().Raise(val.NewIndexError("list assignment index out of range"))
 		return -1
 	}
+	val.ArenaSetListStubItem(o, int(idx), item)
 	return 0
 }
 func PyList_Size(o unsafe.Pointer) int64 {

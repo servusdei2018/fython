@@ -1074,11 +1074,46 @@ func PyType_GetQualName(typePtr unsafe.Pointer) unsafe.Pointer {
 	return val.ArenaToStub(val.NewStringVal(t.Name))
 }
 
-// PyType_GetSlot returns a slot pointer for a heap type (nil when unavailable).
+// PyType_GetSlot returns a slot pointer for a type object.
 func PyType_GetSlot(typePtr unsafe.Pointer, slot int32) unsafe.Pointer {
-	_ = typePtr
-	_ = slot
-	return nil
+	if typePtr == nil {
+		return nil
+	}
+	ensureGenericTpCallbacks()
+	var off int
+	switch slot {
+	case slot_tp_dealloc:
+		off = 48
+	case slot_tp_init:
+		off = 296
+	case slot_tp_alloc:
+		off = 304
+	case slot_tp_new:
+		off = 312
+	case slot_tp_free:
+		off = 320
+	default:
+		return nil
+	}
+	if p := *(*unsafe.Pointer)(unsafe.Add(typePtr, off)); p != nil {
+		return p
+	}
+	var cb uintptr
+	switch slot {
+	case slot_tp_new:
+		cb = genericTpNewCb
+	case slot_tp_alloc:
+		cb = genericTpAllocCb
+	case slot_tp_free:
+		cb = genericTpFreeCb
+	case slot_tp_init:
+		cb = genericTpInitCb
+	case slot_tp_dealloc:
+		cb = genericTpDeallocCb
+	default:
+		return nil
+	}
+	return *(*unsafe.Pointer)(unsafe.Pointer(&cb))
 }
 
 // PyUnicode_AsEncodedString encodes a str object into bytes.

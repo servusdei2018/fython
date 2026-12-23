@@ -599,7 +599,20 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 		return nil
 	}
 	t.Flags |= val.FlagHeapType
-	if basicsize > 0 {
+	if basicsize < 0 {
+		// PEP 697 relative basicsize: inline type data follows base basicsize (aligned to 8).
+		baseSize := 16
+		for _, b := range baseTypes {
+			if b != nil && b.Basicsize > baseSize {
+				baseSize = b.Basicsize
+			}
+		}
+		alignedBase := (baseSize + 7) &^ 7
+		totalSize := alignedBase + (-basicsize)
+		t.Basicsize = totalSize
+		t.Flags |= val.FlagHasCExtBase
+		val.ArenaSetTypeDataOffset(t, alignedBase)
+	} else if basicsize > 0 {
 		t.Basicsize = basicsize
 		if basicsize > 16 {
 			t.Flags |= val.FlagHasCExtBase
@@ -968,12 +981,30 @@ func applySlotsToType(t *val.PyType, slots []struct {
 				t.Name = GoString(s.pfunc)
 			}
 		case slot_tp_basicsize:
-			t.Basicsize = int(*(*int64)(s.pfunc))
-			if t.Basicsize > 16 {
-				t.Flags |= val.FlagHasCExtBase
+			if s.pfunc != nil {
+				bs := int(int64(uintptr(s.pfunc)))
+				if bs < 0 {
+					baseSize := 16
+					for _, b := range t.Bases {
+						if b != nil && b.Basicsize > baseSize {
+							baseSize = b.Basicsize
+						}
+					}
+					alignedBase := (baseSize + 7) &^ 7
+					t.Basicsize = alignedBase + (-bs)
+					t.Flags |= val.FlagHasCExtBase
+					val.ArenaSetTypeDataOffset(t, alignedBase)
+				} else if bs > 0 {
+					t.Basicsize = bs
+					if bs > 16 {
+						t.Flags |= val.FlagHasCExtBase
+					}
+				}
 			}
 		case slot_tp_itemsize:
-			t.Itemsize = int(*(*int64)(s.pfunc))
+			if s.pfunc != nil {
+				t.Itemsize = int(int64(uintptr(s.pfunc)))
+			}
 		case slot_tp_flags:
 			_ = s.pfunc
 		case slot_nb_matrix_multiply:
@@ -1525,11 +1556,31 @@ func applyMappingMethods(gt *val.PyType, mp unsafe.Pointer) {
 	}
 }
 
+var (
+	genericTpCallbacksOnce sync.Once
+	genericTpAllocCb       uintptr
+	genericTpFreeCb        uintptr
+	genericTpNewCb         uintptr
+	genericTpInitCb        uintptr
+	genericTpDeallocCb     uintptr
+)
+
+func ensureGenericTpCallbacks() {
+	genericTpCallbacksOnce.Do(func() {
+		genericTpAllocCb = dynload.NewCallback(goTpAlloc)
+		genericTpFreeCb = dynload.NewCallback(goTpFree)
+		genericTpNewCb = dynload.NewCallback(goTpNew)
+		genericTpInitCb = dynload.NewCallback(goTpInit)
+		genericTpDeallocCb = dynload.NewCallback(goTpDealloc)
+	})
+}
+
 func populateShadowTypeCallbacks(t *val.PyType) {
 	blk := val.ArenaShadowType(t)
 	if blk == nil {
 		return
 	}
+	ensureGenericTpCallbacks()
 	// Ensure tp_alloc/tp_free/tp_new/tp_init/tp_dealloc in shadow block point at Go callbacks.
 	// Offsets: tp_alloc 304, tp_free 320, tp_new 312, tp_init 296, tp_dealloc 48.
 	// Only set if currently nil (preserve C-provided values).
@@ -1538,18 +1589,11 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			*(*uintptr)(unsafe.Add(blk, off)) = cb
 		}
 	}
-	// Generic alloc returns fresh zeroed instance pointer (arena payload). It is used by
-	// C tp_new implementations that call type->tp_alloc(type, 0).
-	allocCb := dynload.NewCallback(goTpAlloc)
-	freeCb := dynload.NewCallback(goTpFree)
-	newCb := dynload.NewCallback(goTpNew)
-	initCb := dynload.NewCallback(goTpInit)
-	deallocCb := dynload.NewCallback(goTpDealloc)
-	setIfNil(304, allocCb)
-	setIfNil(320, freeCb)
-	setIfNil(312, newCb)
-	setIfNil(296, initCb)
-	setIfNil(48, deallocCb)
+	setIfNil(304, genericTpAllocCb)
+	setIfNil(320, genericTpFreeCb)
+	setIfNil(312, genericTpNewCb)
+	setIfNil(296, genericTpInitCb)
+	setIfNil(48, genericTpDeallocCb)
 	// tp_basicsize/itemsize reflect Go type (effective incl. C bases for Python subclasses).
 	eff := t.Basicsize
 	for _, b := range t.MRO {

@@ -164,7 +164,11 @@ func PyModule_AddObject(m unsafe.Pointer, name unsafe.Pointer, obj unsafe.Pointe
 		return -1
 	}
 	key := GoString(name)
-	// Steals reference.
+	// Steals reference. Static PyTypeObject* pointers live in typeReverse, not handleTable.
+	if t := val.ArenaTypeFromShadow(obj); t != nil {
+		modVal.AsModule().Dict.Set(val.InternString(key), val.TypeVal(t))
+		return 0
+	}
 	modVal.AsModule().Dict.Set(val.InternString(key), val.ArenaFromStub(obj))
 	return 0
 }
@@ -187,6 +191,10 @@ func PyModule_AddObjectRef(m unsafe.Pointer, name unsafe.Pointer, obj unsafe.Poi
 		if rc < val.ImmortalRefcnt {
 			*(*int64)(obj) = rc + 1
 		}
+	}
+	if t := val.ArenaTypeFromShadow(obj); t != nil {
+		modVal.AsModule().Dict.Set(val.InternString(key), val.TypeVal(t))
+		return 0
 	}
 	modVal.AsModule().Dict.Set(val.InternString(key), val.ArenaFromStub(obj))
 	return 0

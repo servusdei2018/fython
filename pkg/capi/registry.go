@@ -228,6 +228,56 @@ func BuildDispatchTable() []uintptr {
 		cb(PyUnicode_InternInPlace),
 		cb(PyObject_Repr),
 		cb(PyObject_Str),
+		cb(PyException_GetCause),
+		cb(PyException_SetCause),
+		cb(PyException_SetTraceback),
+		cb(PyFrozenSet_New),
+		cb(PyImport_ImportModule),
+		cb(PyLong_FromUnsignedLong),
+		cb(PyLong_FromVoidPtr),
+		cb(PyNumber_And),
+		cb(PyNumber_FloorDivide),
+		cb(PyNumber_Multiply),
+		cb(PyNumber_Power),
+		cb(PyObject_DelItem),
+		cb(PyObject_GetItem),
+		cb(PyObject_GetIter),
+		cb(PyObject_Hash),
+		cb(PyObject_IsInstance),
+		cb(PyObject_IsSubclass),
+		cb(PyObject_IsTrue),
+		cb(PyObject_RichCompare),
+		cb(PyObject_Size),
+		cb(PySequence_Check),
+		cb(PySequence_Contains),
+		cb(PySequence_GetSlice),
+		cb(PySequence_Size),
+		cb(PySet_Add),
+		cb(PySlice_AdjustIndices),
+		cb(PySlice_Unpack),
+		cb(PyCallable_Check),
+		cb(PyErr_NoMemory),
+		cb(PyList_AsTuple),
+		cb(PyModule_Add),
+		cb(PyUnicode_AsUTF8String),
+		cb(PyUnicode_FromEncodedObject),
+		cb(PyByteArray_AsString),
+		cb(PyByteArray_Size),
+		cb(PyDict_GetItemRef),
+		cb(PyIter_NextItem),
+		cb(PyList_GetItemRef),
+		cb(PyMemoryView_FromObject),
+		cb(PyUnicode_New),
+		cb(PyObject_CallMethod),
+		cb(PyObject_CallMethodObjArgs),
+		cb(PyObject_CallFunction),
+		cb(PyObject_GenericGetDict),
+		cb(PyObject_GenericSetDict),
+		cb(PyObject_GetTypeData),
+		cb(PyObject_GetTypeData_DuringGC),
+		cb(PyType_Freeze),
+		cb(PyType_FromSlots),
+		cb(Py_GenericAlias),
 	}
 }
 
@@ -283,6 +333,8 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyExc_UnboundLocalError":   val.UnboundLocalErrorType,
 		"PyExc_ModuleNotFoundError": val.ModuleNotFoundErrorType,
 		"PyExc_UnicodeDecodeError":  val.UnicodeDecodeErrorType,
+		"PyExc_Warning":             val.WarningType,
+		"PyExc_UserWarning":         val.UserWarningType,
 	}
 	for name, t := range excMap {
 		if t == nil {
@@ -301,18 +353,21 @@ func BindToShim(shimHandle dynload.Handle) error {
 	// Alias builtin type objects: register shim data symbols as shadow types so TypeCheck via IsSubtype works for direct &PyModule_Type references.
 	// For each shim type data symbol, map it to Go type.
 	typeAlias := map[string]*val.PyType{
-		"PyModule_Type":    val.ModuleType,
-		"PyType_Type":      val.TypeType,
-		"PyLong_Type":      val.IntType,
-		"PyFloat_Type":     val.FloatType,
-		"PyUnicode_Type":   val.StrType,
-		"PyBytes_Type":     val.BytesType,
-		"PyTuple_Type":     val.TupleType,
-		"PyList_Type":      val.ListType,
-		"PyDict_Type":      val.DictType,
-		"PyCFunction_Type": val.BuiltinFuncType,
-		"PyComplex_Type":   val.ComplexType,
-		"PyBool_Type":      val.BoolType,
+		"PyModule_Type":     val.ModuleType,
+		"PyType_Type":       val.TypeType,
+		"PyLong_Type":       val.IntType,
+		"PyFloat_Type":      val.FloatType,
+		"PyUnicode_Type":    val.StrType,
+		"PyBytes_Type":      val.BytesType,
+		"PyTuple_Type":      val.TupleType,
+		"PyList_Type":       val.ListType,
+		"PyDict_Type":       val.DictType,
+		"PyCFunction_Type":  val.BuiltinFuncType,
+		"PyComplex_Type":    val.ComplexType,
+		"PyBool_Type":       val.BoolType,
+		"PyBaseObject_Type": val.ObjectType,
+		"PyByteArray_Type":  val.ByteArrayType,
+		"PySlice_Type":      val.SliceType,
 	}
 	for name, t := range typeAlias {
 		if t == nil {
@@ -377,6 +432,8 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 		cflags |= 1 << 28
 	case val.DictType:
 		cflags |= 1 << 29
+	case val.BaseExceptionType:
+		cflags |= 1 << 30
 	case val.TypeType:
 		cflags |= 1 << 31
 	}
@@ -416,6 +473,6 @@ func allBuiltinTypes() []*val.PyType {
 	return []*val.PyType{
 		val.ObjectType, val.TypeType, val.NoneType, val.BoolType, val.IntType, val.FloatType,
 		val.StrType, val.ListType, val.DictType, val.TupleType, val.ModuleType, val.BytesType,
-		val.ByteArrayType, val.ComplexType,
+		val.ByteArrayType, val.ComplexType, val.SliceType, val.WarningType, val.UserWarningType,
 	}
 }

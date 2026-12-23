@@ -53,6 +53,9 @@ struct { char dummy[512]; } PyDict_Type;
 struct { char dummy[512]; } PyCFunction_Type;
 struct { char dummy[512]; } PyComplex_Type;
 struct { char dummy[512]; } PyBool_Type;
+struct { char dummy[512]; } PyBaseObject_Type;
+struct { char dummy[512]; } PyByteArray_Type;
+struct { char dummy[512]; } PySlice_Type;
 struct { char dummy[512]; } _Py_NoneStruct;
 struct { char dummy[512]; } _Py_TrueStruct;
 struct { char dummy[512]; } _Py_FalseStruct;
@@ -90,6 +93,8 @@ void *PyExc_FloatingPointError;
 void *PyExc_UnboundLocalError;
 void *PyExc_ModuleNotFoundError;
 void *PyExc_UnicodeDecodeError;
+void *PyExc_Warning;
+void *PyExc_UserWarning;
 
 // Helper cast macros for handler types.
 #define CALL0(ret_ft, idx) (((ret_ft)dispatch[idx]))
@@ -693,7 +698,7 @@ void PyCriticalSection_End(void *c) {
 }
 
 // Additional stubs for robustness (not in dispatch table): return NULL with no crash.
-PyObject *PyUnicode_FromFormat(const char *fmt, ...) { return NULL; }
+PyObject *PyUnicode_FromFormat(const char *fmt, ...) { (void)fmt; return NULL; }
 PyObject *PyObject_Repr(PyObject *o) {
     if (!dispatch[119]) return NULL;
     return ((PyObject *(*)(PyObject *))dispatch[119])(o);
@@ -702,8 +707,302 @@ PyObject *PyObject_Str(PyObject *o) {
     if (!dispatch[120]) return NULL;
     return ((PyObject *(*)(PyObject *))dispatch[120])(o);
 }
-int PyErr_WarnEx(PyObject *c, PyObject *m, int s) { return 0; }
+int PyErr_WarnEx(PyObject *c, PyObject *m, int s) { (void)c; (void)m; (void)s; return 0; }
 void *PyMem_Malloc(size_t n) { return malloc(n); }
 void *PyMem_Realloc(void *p, size_t n) { return realloc(p, n); }
 void PyMem_Free(void *p) { free(p); }
-PyObject *PyEval_EvalCodeEx(void *c, void *g, void *l, PyObject *a, int na, PyObject *k, int nk) { return NULL; }
+void *PyObject_Malloc(size_t n) { return malloc(n); }
+void PyObject_Free(void *p) { free(p); }
+void PyObject_GC_UnTrack(void *op) { (void)op; }
+void PyMutex_Lock(uint8_t *m) {
+    if (!m) return;
+    while (__atomic_test_and_set(m, __ATOMIC_ACQUIRE)) {
+        /* single-interpreter cooperative lock spin */
+    }
+}
+void PyMutex_Unlock(uint8_t *m) {
+    if (!m) return;
+    __atomic_clear(m, __ATOMIC_RELEASE);
+}
+PyObject *PyEval_EvalCodeEx(void *c, void *g, void *l, PyObject *a, int na, PyObject *k, int nk) { (void)c; (void)g; (void)l; (void)a; (void)na; (void)k; (void)nk; return NULL; }
+
+static uint64_t fython_pack_build_args(const char *fmt, va_list ap, struct BuildArg *args, uint64_t max_args) {
+    uint64_t count = 0;
+    if (!fmt) return 0;
+    for (const char *p = fmt; *p && count < max_args; p++) {
+        switch (*p) {
+            case 'i': case 'l': {
+                long v = va_arg(ap, long);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'I': case 'L': case 'k': case 'n': case 'N': {
+                if (*p == 'N') {
+                    void *v = va_arg(ap, void *);
+                    args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                    break;
+                }
+                unsigned long long v = va_arg(ap, unsigned long long);
+                args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'f': case 'd': {
+                double v = va_arg(ap, double);
+                args[count].tag = BA_DOUBLE; args[count].bits = 0; args[count].ptr = NULL; args[count].d = v; count++; break;
+            }
+            case 'O': case 'S': case 'T': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+            }
+            case 's': case 'z': case 'y': case 'Y': {
+                char *v = va_arg(ap, char *);
+                args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+            }
+            case 'u': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+            }
+            default: break;
+        }
+    }
+    return count;
+}
+
+// --- Group 1: core C-API helpers (slots 121..153) ---
+PyObject *PyException_GetCause(PyObject *ex) {
+    if (!dispatch[121]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[121])(ex);
+}
+void PyException_SetCause(PyObject *ex, PyObject *cause) {
+    if (!dispatch[122]) return;
+    ((void (*)(PyObject *, PyObject *))dispatch[122])(ex, cause);
+}
+int PyException_SetTraceback(PyObject *ex, PyObject *tb) {
+    if (!dispatch[123]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[123])(ex, tb);
+}
+PyObject *PyFrozenSet_New(PyObject *iterable) {
+    if (!dispatch[124]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[124])(iterable);
+}
+PyObject *PyImport_ImportModule(const char *name) {
+    if (!dispatch[125]) return NULL;
+    return ((PyObject *(*)(const char *))dispatch[125])(name);
+}
+PyObject *PyLong_FromUnsignedLong(unsigned long v) {
+    if (!dispatch[126]) return NULL;
+    return ((PyObject *(*)(unsigned long))dispatch[126])(v);
+}
+PyObject *PyLong_FromVoidPtr(void *p) {
+    if (!dispatch[127]) return NULL;
+    return ((PyObject *(*)(void *))dispatch[127])(p);
+}
+PyObject *PyNumber_And(PyObject *a, PyObject *b) {
+    if (!dispatch[128]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[128])(a, b);
+}
+PyObject *PyNumber_FloorDivide(PyObject *a, PyObject *b) {
+    if (!dispatch[129]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[129])(a, b);
+}
+PyObject *PyNumber_Multiply(PyObject *a, PyObject *b) {
+    if (!dispatch[130]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[130])(a, b);
+}
+PyObject *PyNumber_Power(PyObject *a, PyObject *b, PyObject *c) {
+    if (!dispatch[131]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *, PyObject *))dispatch[131])(a, b, c);
+}
+int PyObject_DelItem(PyObject *o, PyObject *k) {
+    if (!dispatch[132]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[132])(o, k);
+}
+PyObject *PyObject_GetItem(PyObject *o, PyObject *k) {
+    if (!dispatch[133]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[133])(o, k);
+}
+PyObject *PyObject_GetIter(PyObject *o) {
+    if (!dispatch[134]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[134])(o);
+}
+Py_ssize_t PyObject_Hash(PyObject *o) {
+    if (!dispatch[135]) return -1;
+    return ((Py_ssize_t (*)(PyObject *))dispatch[135])(o);
+}
+int PyObject_IsInstance(PyObject *inst, PyObject *cls) {
+    if (!dispatch[136]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[136])(inst, cls);
+}
+int PyObject_IsSubclass(PyObject *derived, PyObject *cls) {
+    if (!dispatch[137]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[137])(derived, cls);
+}
+int PyObject_IsTrue(PyObject *o) {
+    if (!dispatch[138]) return -1;
+    return ((int (*)(PyObject *))dispatch[138])(o);
+}
+PyObject *PyObject_RichCompare(PyObject *a, PyObject *b, int op) {
+    if (!dispatch[139]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *, int))dispatch[139])(a, b, op);
+}
+Py_ssize_t PyObject_Size(PyObject *o) {
+    if (!dispatch[140]) return -1;
+    return ((Py_ssize_t (*)(PyObject *))dispatch[140])(o);
+}
+int PySequence_Check(PyObject *o) {
+    if (!dispatch[141]) return 0;
+    return ((int (*)(PyObject *))dispatch[141])(o);
+}
+int PySequence_Contains(PyObject *seq, PyObject *ob) {
+    if (!dispatch[142]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[142])(seq, ob);
+}
+PyObject *PySequence_GetSlice(PyObject *o, Py_ssize_t i1, Py_ssize_t i2) {
+    if (!dispatch[143]) return NULL;
+    return ((PyObject *(*)(PyObject *, Py_ssize_t, Py_ssize_t))dispatch[143])(o, i1, i2);
+}
+Py_ssize_t PySequence_Size(PyObject *o) {
+    if (!dispatch[144]) return -1;
+    return ((Py_ssize_t (*)(PyObject *))dispatch[144])(o);
+}
+int PySet_Add(PyObject *set, PyObject *key) {
+    if (!dispatch[145]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[145])(set, key);
+}
+Py_ssize_t PySlice_AdjustIndices(Py_ssize_t length, Py_ssize_t *start, Py_ssize_t *stop, Py_ssize_t step) {
+    if (!dispatch[146]) return 0;
+    return ((Py_ssize_t (*)(Py_ssize_t, Py_ssize_t *, Py_ssize_t *, Py_ssize_t))dispatch[146])(length, start, stop, step);
+}
+int PySlice_Unpack(PyObject *slice, Py_ssize_t *start, Py_ssize_t *stop, Py_ssize_t *step) {
+    if (!dispatch[147]) return -1;
+    return ((int (*)(PyObject *, Py_ssize_t *, Py_ssize_t *, Py_ssize_t *))dispatch[147])(slice, start, stop, step);
+}
+int PyCallable_Check(PyObject *o) {
+    if (!dispatch[148]) return 0;
+    return ((int (*)(PyObject *))dispatch[148])(o);
+}
+PyObject *PyErr_NoMemory(void) {
+    if (!dispatch[149]) return NULL;
+    return ((PyObject *(*)(void))dispatch[149])();
+}
+PyObject *PyList_AsTuple(PyObject *v) {
+    if (!dispatch[150]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[150])(v);
+}
+int PyModule_Add(PyObject *mod, const char *name, PyObject *value) {
+    if (!dispatch[151]) return -1;
+    return ((int (*)(PyObject *, const char *, PyObject *))dispatch[151])(mod, name, value);
+}
+PyObject *PyUnicode_AsUTF8String(PyObject *unicode) {
+    if (!dispatch[152]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[152])(unicode);
+}
+PyObject *PyUnicode_FromEncodedObject(PyObject *obj, const char *encoding, const char *errors) {
+    if (!dispatch[153]) return NULL;
+    return ((PyObject *(*)(PyObject *, const char *, const char *))dispatch[153])(obj, encoding, errors);
+}
+
+// --- Group 2: strong-ref, buffer/view, compact unicode, AArch64 variadic (slots 154..163) ---
+char *PyByteArray_AsString(PyObject *o) {
+    if (!dispatch[154]) return NULL;
+    return ((char *(*)(PyObject *))dispatch[154])(o);
+}
+Py_ssize_t PyByteArray_Size(PyObject *o) {
+    if (!dispatch[155]) return -1;
+    return ((Py_ssize_t (*)(PyObject *))dispatch[155])(o);
+}
+int PyDict_GetItemRef(PyObject *d, PyObject *k, PyObject **result) {
+    if (!dispatch[156]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject **))dispatch[156])(d, k, result);
+}
+int PyIter_NextItem(PyObject *iter, PyObject **item) {
+    if (!dispatch[157]) return -1;
+    return ((int (*)(PyObject *, PyObject **))dispatch[157])(iter, item);
+}
+int PyList_GetItemRef(PyObject *list, Py_ssize_t idx, PyObject **result) {
+    if (!dispatch[158]) return -1;
+    return ((int (*)(PyObject *, Py_ssize_t, PyObject **))dispatch[158])(list, idx, result);
+}
+PyObject *PyMemoryView_FromObject(PyObject *base) {
+    if (!dispatch[159]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[159])(base);
+}
+PyObject *PyUnicode_New(Py_ssize_t size, uint32_t maxchar) {
+    if (!dispatch[160]) return NULL;
+    return ((PyObject *(*)(Py_ssize_t, uint32_t))dispatch[160])(size, maxchar);
+}
+PyObject *PyObject_CallMethod(PyObject *obj, const char *name, const char *format, ...) {
+    if (!dispatch[161]) return NULL;
+    struct BuildArg args[32];
+    va_list ap;
+    va_start(ap, format);
+    uint64_t count = fython_pack_build_args(format, ap, args, 32);
+    va_end(ap);
+    return ((PyObject *(*)(PyObject *, const char *, const char *, struct BuildArg *, uint64_t))dispatch[161])(obj, name, format, args, count);
+}
+PyObject *PyObject_CallMethodObjArgs(PyObject *obj, PyObject *name, ...) {
+    if (!dispatch[162]) return NULL;
+    PyObject *stack[32];
+    PyObject **arr = stack;
+    size_t cap = 32, n = 0;
+    va_list ap;
+    va_start(ap, name);
+    for (;;) {
+        PyObject *arg = va_arg(ap, PyObject *);
+        if (!arg) break;
+        if (n == cap) {
+            size_t ncap = cap * 2;
+            PyObject **tmp = (PyObject **)(arr == stack ? malloc(ncap * sizeof(PyObject *)) : realloc(arr, ncap * sizeof(PyObject *)));
+            if (!tmp) {
+                va_end(ap);
+                if (arr != stack) free(arr);
+                return NULL;
+            }
+            if (arr == stack) memcpy(tmp, stack, n * sizeof(PyObject *));
+            arr = tmp;
+            cap = ncap;
+        }
+        arr[n++] = arg;
+    }
+    va_end(ap);
+    PyObject *res = ((PyObject *(*)(PyObject *, PyObject *, Py_ssize_t, PyObject **))dispatch[162])(obj, name, (Py_ssize_t)n, arr);
+    if (arr != stack) free(arr);
+    return res;
+}
+PyObject *PyObject_CallFunction(PyObject *callable, const char *format, ...) {
+    if (!dispatch[163]) return NULL;
+    struct BuildArg args[32];
+    va_list ap;
+    va_start(ap, format);
+    uint64_t count = fython_pack_build_args(format, ap, args, 32);
+    va_end(ap);
+    return ((PyObject *(*)(PyObject *, const char *, struct BuildArg *, uint64_t))dispatch[163])(callable, format, args, count);
+}
+
+// --- Group 3: heap types, inline type data, generic alias (slots 164..170) ---
+PyObject *PyObject_GenericGetDict(PyObject *obj, void *context) {
+    if (!dispatch[164]) return NULL;
+    return ((PyObject *(*)(PyObject *, void *))dispatch[164])(obj, context);
+}
+int PyObject_GenericSetDict(PyObject *obj, PyObject *value, void *context) {
+    if (!dispatch[165]) return -1;
+    return ((int (*)(PyObject *, PyObject *, void *))dispatch[165])(obj, value, context);
+}
+void *PyObject_GetTypeData(PyObject *obj, PyTypeObject *cls) {
+    if (!dispatch[166]) return NULL;
+    return ((void *(*)(PyObject *, PyTypeObject *))dispatch[166])(obj, cls);
+}
+void *PyObject_GetTypeData_DuringGC(PyObject *obj, PyTypeObject *cls) {
+    if (!dispatch[167]) return NULL;
+    return ((void *(*)(PyObject *, PyTypeObject *))dispatch[167])(obj, cls);
+}
+int PyType_Freeze(PyTypeObject *type) {
+    if (!dispatch[168]) return -1;
+    return ((int (*)(PyTypeObject *))dispatch[168])(type);
+}
+PyObject *PyType_FromSlots(const void *slots) {
+    if (!dispatch[169]) return NULL;
+    return ((PyObject *(*)(const void *))dispatch[169])(slots);
+}
+PyObject *Py_GenericAlias(PyObject *origin, PyObject *args) {
+    if (!dispatch[170]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[170])(origin, args);
+}
