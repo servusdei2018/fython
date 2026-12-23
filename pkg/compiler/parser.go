@@ -1151,8 +1151,19 @@ func (p *Parser) parseFromImportStmt(isLazyOpt ...bool) (StmtID, error) {
 	isLazy := len(isLazyOpt) > 0 && isLazyOpt[0]
 	startTok, _ := p.expect(TOKEN_FROM)
 	level := 0
-	for p.match(TOKEN_DOT) {
-		level++
+	for {
+		if p.match(TOKEN_DOT) {
+			level++
+			continue
+		}
+		// A run of three dots lexes as a single TOKEN_ELLIPSIS (see the
+		// lexer's '.' case), so `from ...pkg import x` and longer runs such
+		// as `from .... import x` must add three levels per ellipsis.
+		if p.match(TOKEN_ELLIPSIS) {
+			level += 3
+			continue
+		}
+		break
 	}
 
 	module := ""

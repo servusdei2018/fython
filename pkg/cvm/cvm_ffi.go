@@ -153,7 +153,10 @@ type VM struct {
 	cvmCallbacks      map[*val.PyBuiltinFunc]*Handle
 	cvmExcBackrefs    map[unsafe.Pointer]C.CvmValue
 	mirrorTypeCache   map[unsafe.Pointer]*val.PyType
+	mirrorTypeByGo    map[*val.PyType]unsafe.Pointer
 	mirrorBackrefs    map[unsafe.Pointer]C.CvmValue
+	extOwned          map[string]bool
+	hostImportRefs    []C.CvmValue
 	mirrorByCv        map[uintptr]val.Value
 	mirrorActive      atomic.Bool
 	ctxRefs           map[uintptr]cvmCtxRefEntry
@@ -264,7 +267,12 @@ func (v *VM) Close() {
 		C.cvm_decref(v.cvm, src)
 	}
 	v.cvmExcBackrefs = nil
+	hostRefs := v.hostImportRefs
+	v.hostImportRefs = nil
 	v.pendingMu.Unlock()
+	for _, src := range hostRefs {
+		C.cvm_decref(v.cvm, src)
+	}
 
 	// Drop Go references to cached strings so GC can reclaim them; the C
 	// side releases its matching pins in cvm_vm_destroy.

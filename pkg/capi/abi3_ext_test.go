@@ -439,3 +439,60 @@ func TestPyBytesLiveBufferWriteThroughZeroLeak(t *testing.T) {
 		t.Fatalf("PyBytes live-buffer leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+// TestPyErrSetObjectArgNormalization guards the _PyErr_CreateException
+// semantics: a tuple value is splatted as type(*value), a NULL/None value
+// calls type(), and any other value is passed as type(value). This keeps
+// exception args identical to CPython (e.g. a native extension raising
+// UnsupportedAlgorithm via PyErr_SetObject(type, (msg, reason)) runs the
+// Python __init__ that sets _reason, and an empty tuple yields args == ()).
+func TestPyErrSetObjectArgNormalization(t *testing.T) {
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	excArgs := func() val.Value {
+		exc := ErrOccurred()
+		if inst := exc.AsInstanceChecked(); inst != nil {
+			if av, ok := val.ExceptionArgs(inst); ok {
+				return av
+			}
+		}
+		return val.NoneVal()
+	}
+
+	// Tuple value is splatted: PyErr_SetObject(ValueError, (1, 2)) -> args == (1, 2).
+	PyErr_SetObject(val.ArenaToStub(val.TypeVal(val.ValueErrorType)),
+		val.ArenaToStub(val.NewTupleVal(val.Int64Val(1), val.Int64Val(2))))
+	got := excArgs()
+	if !got.IsTuple() || len(got.AsTuple().Items) != 2 ||
+		got.AsTuple().Items[0].AsInt64() != 1 || got.AsTuple().Items[1].AsInt64() != 2 {
+		t.Fatalf("tuple value args = %v, want (1, 2)", got)
+	}
+	ClearError()
+
+	// Empty tuple -> no args (not a 1-tuple containing ()).
+	PyErr_SetObject(val.ArenaToStub(val.TypeVal(val.ValueErrorType)), val.ArenaToStub(val.NewTupleVal()))
+	got = excArgs()
+	if !got.IsTuple() || len(got.AsTuple().Items) != 0 {
+		t.Fatalf("empty tuple value args = %v, want ()", got)
+	}
+	ClearError()
+
+	// None -> no args.
+	PyErr_SetObject(val.ArenaToStub(val.TypeVal(val.ValueErrorType)), val.ArenaToStub(val.NoneVal()))
+	got = excArgs()
+	if !got.IsTuple() || len(got.AsTuple().Items) != 0 {
+		t.Fatalf("None value args = %v, want ()", got)
+	}
+	ClearError()
+
+	// Non-tuple value -> single arg.
+	PyErr_SetObject(val.ArenaToStub(val.TypeVal(val.ValueErrorType)), val.ArenaToStub(val.Int64Val(7)))
+	got = excArgs()
+	if !got.IsTuple() || len(got.AsTuple().Items) != 1 || got.AsTuple().Items[0].AsInt64() != 7 {
+		t.Fatalf("scalar value args = %v, want (7,)", got)
+	}
+	ClearError()
+}

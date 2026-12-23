@@ -335,6 +335,7 @@ func (v *VM) ensureGoHost() (*vm.VM, *val.ExecContext) {
 			gvm.Engine().SetRuntimeConfig(v.runtimeCfg)
 		}
 		gvm.SetSysPathHook(func() []string { return v.liveSysPath() })
+		gvm.SetHostImportHook(func(name string) (val.Value, bool) { return v.hostImportModuleForGo(name) })
 		v.goCtx = ctx
 		v.goVM = gvm
 	})
@@ -549,6 +550,14 @@ func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
 				C.cvm_set_replace_item(v.cvm, cs, ck)
 				return true
 			})
+		case C.CVM_OBJ_BYTEARRAY:
+			gba := s.goVal.AsByteArray()
+			var ptr *C.uint8_t
+			var n C.uint32_t
+			if bool(C.cvm_bytes_view(s.cvmVal, &ptr, &n)) && n > 0 && ptr != nil && int(n) == len(gba.Data) {
+				dst := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
+				copy(dst, gba.Data)
+			}
 		}
 	}
 }
@@ -938,7 +947,18 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			C.cvm_bytes_extract(cv, unsafe.Pointer(&buf[0]), C.uint32_t(n))
 		}
 		if kind == C.CVM_OBJ_BYTEARRAY {
-			return val.NewByteArrayVal(buf)
+			ba := val.NewByteArrayVal(buf)
+			// Native bytearrays marshal by copy; register a write-back so
+			// in-place writes by Go consumers (e.g. a C extension writing into
+			// a caller-provided output buffer) reach the CVM bytearray.
+			if syncs != nil {
+				*syncs = append(*syncs, mutContainerSync{
+					kind:   C.CVM_OBJ_BYTEARRAY,
+					cvmVal: cv,
+					goVal:  ba,
+				})
+			}
+			return ba
 		}
 		return val.NewBytesVal(buf)
 	case C.CVM_OBJ_GO_PROXY:
@@ -1150,6 +1170,30 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				return mr
 			}
 		}
+		// Instances whose CVM class has a registered Go mirror type (created
+		// when the class crossed to the Go host, e.g. for a native
+		// extension's imports) cross as mirror instances so Go
+		// isinstance/issubclass checks against the mirrored hierarchy answer
+		// consistently.
+		if tp := C.cvm_instance_type_of(cv); tp != nil {
+			v.pendingMu.Lock()
+			_, hasMirror := v.mirrorTypeCache[unsafe.Pointer(tp)]
+			v.pendingMu.Unlock()
+			if hasMirror {
+				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+					return mr
+				}
+			}
+			// Classes owned by a loaded native extension's package cross as
+			// mirror instances even before the extension lazily imports the
+			// defining module, so its isinstance/issubclass checks against
+			// mirrored CVM classes (e.g. hashes.HashAlgorithm) succeed.
+			if v.cvmTypeOwnedByExt(tp) {
+				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+					return mr
+				}
+			}
+		}
 		if tp := C.cvm_instance_type_of(cv); tp != nil {
 			for _, dn := range []string{"__trunc__", "__floor__", "__ceil__"} {
 				kn := v.newCvmString(dn)
@@ -1300,7 +1344,13 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		n2 := C.cvm_type_name_copy((*C.CvmType)(ct), (*C.char)(unsafe.Pointer(&full[0])), C.uint32_t(len(full)))
 		name = string(full[:n2])
 	}
-	pt = val.MustNewType(name, []*val.PyType{val.ObjectType}, val.NewDictVal(4).AsDict())
+	pt = val.MustNewType(name, v.mirrorBasesForCvmType(ct), val.NewDictVal(4).AsDict())
+	if mod := v.cvmTypeModuleName((*C.CvmType)(ct)); mod != "" {
+		pt.Dict.Set(val.InternString("__module__"), val.NewStringVal(mod))
+	}
+	if qn := v.cvmTypeStrAttr((*C.CvmType)(ct), "__qualname__"); qn != "" {
+		pt.Dict.Set(val.InternString("__qualname__"), val.NewStringVal(qn))
+	}
 	selfType := pt
 	vmSelf := v
 	pt.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, nameVal val.Value) val.Value {
@@ -1450,10 +1500,179 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	if v.mirrorTypeCache == nil {
 		v.mirrorTypeCache = make(map[unsafe.Pointer]*val.PyType)
 	}
+	if v.mirrorTypeByGo == nil {
+		v.mirrorTypeByGo = make(map[*val.PyType]unsafe.Pointer)
+	}
 	v.mirrorTypeCache[ct] = pt
+	v.mirrorTypeByGo[pt] = ct
 	v.pendingMu.Unlock()
 	pt.InvalidateVersion()
 	return pt
+}
+
+// mirrorBasesForCvmType builds the Go base tuple for a CVM class's mirror
+// type from the class's own MRO, so Go isinstance/issubclass checks against
+// a mirrored CVM class (or its bases) answer consistently. Native CVM types
+// map to their Go counterparts; Go-proxy bases map to their Go types;
+// everything else recurses into another mirror type.
+func (v *VM) mirrorBasesForCvmType(ct unsafe.Pointer) []*val.PyType {
+	tp := (*C.CvmType)(ct)
+	if tp == nil || tp.mro == nil {
+		return []*val.PyType{val.ObjectType}
+	}
+	mroV := C.cvm_from_obj(unsafe.Pointer(tp.mro))
+	n := uint32(C.cvm_tuple_len(mroV))
+	var bases []*val.PyType
+	for i := uint32(1); i < n; i++ {
+		e := C.cvm_tuple_item(mroV, C.uint32_t(i))
+		switch int(C.cvm_val_kind_go(e)) {
+		case int(C.CVM_OBJ_TYPE):
+			if gt := goTypeForCvmType(v.cvm, e); gt != nil {
+				if gt == val.ObjectType {
+					continue
+				}
+				bases = append(bases, gt)
+				continue
+			}
+			bases = append(bases, v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(e))))
+		case int(C.CVM_OBJ_GO_PROXY):
+			if (C.cvm_go_proxy_flags(e) & C.CVM_PROXY_FLAG_VAL) != 0 {
+				hid := uint64(C.cvm_go_proxy_handle_id(e))
+				if pv, _, _, ok := v.lookupGoValHandle(hid); ok && pv.Kind() == val.KindType {
+					bases = append(bases, pv.AsType())
+				}
+			}
+		}
+	}
+	if len(bases) == 0 {
+		return []*val.PyType{val.ObjectType}
+	}
+	return bases
+}
+
+// mirrorGoTypeForCvmType returns the Go mirror type for a CVM class value,
+// building it on demand, or nil when the value is not a CVM class.
+func (v *VM) mirrorGoTypeForCvmType(cv C.CvmValue) *val.PyType {
+	if int(C.cvm_val_kind_go(cv)) != int(C.CVM_OBJ_TYPE) {
+		return nil
+	}
+	return v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(cv)))
+}
+
+// markExtOwned records the top-level package that owns a loaded native
+// extension so its classes and instances cross to the Go host as mirror
+// objects, keeping class/exception identity unified across the boundary.
+func (v *VM) markExtOwned(name string) {
+	top := name
+	if idx := strings.IndexByte(name, '.'); idx >= 0 {
+		top = name[:idx]
+	}
+	if top == "" {
+		return
+	}
+	v.pendingMu.Lock()
+	if v.extOwned == nil {
+		v.extOwned = make(map[string]bool)
+	}
+	v.extOwned[top] = true
+	v.pendingMu.Unlock()
+}
+
+// cvmClassPtrForMirrorGoType returns the CVM class pointer for a Go mirror
+// type created by mirroredGoTypeForCvm, or false when t is not a mirror.
+func (v *VM) cvmClassPtrForMirrorGoType(t *val.PyType) (unsafe.Pointer, bool) {
+	if t == nil {
+		return nil, false
+	}
+	v.pendingMu.Lock()
+	ct, ok := v.mirrorTypeByGo[t]
+	v.pendingMu.Unlock()
+	return ct, ok
+}
+
+// cvmTypeOwnedByExt reports whether tp, or any class in its MRO, is defined in
+// a package that owns a loaded native extension (or already has a Go mirror
+// type). Such classes cross to the Go host as mirror objects so class and
+// exception identity stays unified across the boundary — including user
+// subclasses defined outside the extension's package.
+func (v *VM) cvmTypeOwnedByExt(tp *C.CvmType) bool {
+	if tp == nil {
+		return false
+	}
+	if tp.mro == nil {
+		return v.cvmTypeInExtPackage(tp)
+	}
+	mroV := C.cvm_from_obj(unsafe.Pointer(tp.mro))
+	n := uint32(C.cvm_tuple_len(mroV))
+	for i := range n {
+		e := C.cvm_tuple_item(mroV, C.uint32_t(i))
+		if int(C.cvm_val_kind_go(e)) != int(C.CVM_OBJ_TYPE) {
+			continue
+		}
+		etp := (*C.CvmType)(unsafe.Pointer(uintptr(e)))
+		v.pendingMu.Lock()
+		_, hasMirror := v.mirrorTypeCache[unsafe.Pointer(etp)]
+		v.pendingMu.Unlock()
+		if hasMirror || v.cvmTypeInExtPackage(etp) {
+			return true
+		}
+	}
+	return false
+}
+
+// cvmTypeInExtPackage reports whether tp's defining module belongs to a
+// package that owns a loaded native extension.
+func (v *VM) cvmTypeInExtPackage(tp *C.CvmType) bool {
+	v.pendingMu.Lock()
+	owned := len(v.extOwned)
+	v.pendingMu.Unlock()
+	if owned == 0 {
+		return false
+	}
+	mod := v.cvmTypeModuleName(tp)
+	if mod == "" {
+		return false
+	}
+	top := mod
+	if idx := strings.IndexByte(mod, '.'); idx >= 0 {
+		top = mod[:idx]
+	}
+	v.pendingMu.Lock()
+	ok := v.extOwned[top]
+	v.pendingMu.Unlock()
+	return ok
+}
+
+// cvmTypeModuleName reads a CVM class's __module__ without converting the
+// class contents.
+func (v *VM) cvmTypeModuleName(tp *C.CvmType) string {
+	return v.cvmTypeStrAttr(tp, "__module__")
+}
+
+// cvmTypeStrAttr reads a string attribute from a CVM class value without
+// converting the class contents, returning "" when absent or non-string.
+func (v *VM) cvmTypeStrAttr(tp *C.CvmType, attr string) string {
+	if tp == nil {
+		return ""
+	}
+	tv := C.cvm_from_obj(unsafe.Pointer(tp))
+	kn := v.newCvmString(attr)
+	av := C.cvm_getattr(v.cvm, tv, kn)
+	C.cvm_decref(v.cvm, kn)
+	if av == C.cvm_val_unbound() {
+		if C.cvm_vm_has_exc(v.cvm) != 0 {
+			C.cvm_clear_exception(v.cvm)
+		}
+		return ""
+	}
+	defer C.cvm_decref(v.cvm, av)
+	switch int(C.cvm_val_kind_go(av)) {
+	case int(C.CVM_OBJ_STRING), 101:
+		if s, ok := v.cvmValToGo(av).(string); ok {
+			return s
+		}
+	}
+	return ""
 }
 
 func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (val.Value, bool) {
@@ -1958,6 +2177,43 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 		ctx.ClearException()
 	} else {
 		excMsg = exc.String()
+	}
+	// When the Go exception's type mirrors a CVM class (a native extension
+	// raising a CVM-defined exception through a Go mirror type), construct the
+	// CVM exception through the real class so its __init__ runs — preserving
+	// attributes such as UnsupportedAlgorithm._reason that the hollow mirror
+	// type cannot provide.
+	if ownerVM != nil && exc.IsInstance() {
+		if t := exc.Type(); t != nil {
+			if ctPtr, ok := ownerVM.cvmClassPtrForMirrorGoType(t); ok {
+				cvClass := C.cvm_from_obj(ctPtr)
+				var cArgs []C.CvmValue
+				if hasArgs {
+					for _, it := range argsVal.AsTuple().Items {
+						cArgs = append(cArgs, ownerVM.goValToCvm(it, "", ""))
+					}
+				}
+				var ptr *C.CvmValue
+				if len(cArgs) > 0 {
+					ptr = &cArgs[0]
+				}
+				res := C.cvm_call_value_from_go(cvm, cvClass, ptr, C.uint32_t(len(cArgs)), nil)
+				for _, ca := range cArgs {
+					C.cvm_decref(cvm, ca)
+				}
+				if res != C.cvm_val_unbound() && C.cvm_vm_has_exc(cvm) == 0 {
+					ct := C.CString(excType)
+					cm := C.CString(excMsg)
+					C.cvm_set_exception_val(cvm, res, ct, cm)
+					C.free(unsafe.Pointer(ct))
+					C.free(unsafe.Pointer(cm))
+					return
+				}
+				if C.cvm_vm_has_exc(cvm) != 0 {
+					C.cvm_clear_exception(cvm)
+				}
+			}
+		}
 	}
 	if useProxy && ownerVM != nil {
 		pv := ownerVM.WrapGoValue(exc, "", "")
@@ -2911,6 +3167,10 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			// pv is obj, arg1 is CvmType
 			if gt := goTypeForCvmType(v.cvm, arg1); gt != nil {
 				matched = val.IsInstance(pv, gt)
+			} else if mt := v.mirrorGoTypeForCvmType(arg1); mt != nil {
+				// The CVM class has a Go mirror type: a Go value whose type
+				// is that mirror (or a subclass of it) is an instance.
+				matched = val.IsInstance(pv, mt)
 			} else {
 				matched = goNativeIOMatch(v.cvm, pv, arg1)
 			}

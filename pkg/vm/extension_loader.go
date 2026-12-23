@@ -49,6 +49,11 @@ func ensureShim() (dynload.Handle, error) {
 			if !ok || v == nil {
 				return val.NoneVal(), errors.New("no active VM")
 			}
+			if v.hostImportHook != nil {
+				if hv, ok := v.hostImportHook(name); ok && !hv.IsNone() {
+					return hv, nil
+				}
+			}
 			return v.ImportModule(name, 0, false, nil)
 		})
 		candidates := shimCandidates()

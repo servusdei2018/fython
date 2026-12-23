@@ -34,30 +34,50 @@ func PyErr_SetObject(exctype unsafe.Pointer, value unsafe.Pointer) {
 		pyErrSetString(val.RuntimeErrorType, "PyErr_SetObject called with NULL type")
 		return
 	}
-	// exctype may be type object or already exception instance
-	// Try to interpret: if exctype is a type stub, create new instance; else if it's exception instance, use it.
-	// Actually if exctype points to shadow type, TypeFromShadow works.
 	t := val.ArenaTypeFromShadow(exctype)
 	if t != nil {
 		if value == nil {
 			SetError(val.NewException(t, ""))
-		} else {
-			v := val.ArenaFromStub(value)
-			// If value is exception instance, use it directly? CPython would create new exception with args=(value,)
-			// Simplify: if value already instance of t, use it; else create new with value as arg.
-			if v.IsInstance() && v.Type() == t {
-				SetError(v)
-			} else {
-				inst := val.NewException(t, "")
-				inst.AsInstance().SetAttr(val.InternString("args"), val.NewTupleVal(v))
-				SetError(inst)
-			}
+			return
 		}
+		v := val.ArenaFromStub(value)
+		// If value is already an instance of the type, raise it as-is;
+		// otherwise normalize exactly as CPython's _PyErr_CreateException.
+		if v.IsInstance() && v.Type() == t {
+			SetError(v)
+			return
+		}
+		SetError(createExceptionForValue(t, v))
 		return
 	}
 	// Fallback: exctype is exception instance Value stub
 	v := val.ArenaFromStub(exctype)
 	SetError(v)
+}
+
+// createExceptionForValue mirrors CPython's _PyErr_CreateException: a NULL/None
+// value calls type(); a tuple value is splatted as type(*value); any other
+// value is passed as type(value). This keeps exception args identical to
+// CPython (e.g. PyErr_SetObject(InvalidToken, ()) yields args == () rather
+// than ((),)).
+func createExceptionForValue(t *val.PyType, value val.Value) val.Value {
+	var callArgs []val.Value
+	switch {
+	case value.IsNone():
+	case value.IsTuple():
+		callArgs = value.AsTuple().Items
+	default:
+		callArgs = []val.Value{value}
+	}
+	if ctx := CurrentContext(); ctx != nil {
+		inst := ctx.Call(val.TypeVal(t), callArgs, nil)
+		if ctx.HasException() {
+			ctx.ClearException()
+		} else if inst.IsInstance() {
+			return inst
+		}
+	}
+	return val.NewException(t, "")
 }
 
 // PyErr_Occurred() -> PyObject* (exception type or NULL)

@@ -74,6 +74,76 @@ func TestCompileImportStatements(t *testing.T) {
 			},
 		},
 		{
+			name: "from ellipsis relative import",
+			src:  "from ... import helper",
+			validate: func(t *testing.T, co *vm.CodeObject) {
+				op0 := vm.DecodeOpcode(co.Code[0])
+				if op0 != vm.OP_IMPORT_NAME {
+					t.Errorf("op0 = %v, want OP_IMPORT_NAME", op0)
+				}
+				level := vm.DecodeArgA(co.Code[0]) & 0x7F
+				if level != 3 {
+					t.Errorf("expected relative level 3, got %d", level)
+				}
+			},
+		},
+		{
+			name: "from ellipsis dotted module import",
+			src:  "from ...doubles import helper",
+			validate: func(t *testing.T, co *vm.CodeObject) {
+				op0 := vm.DecodeOpcode(co.Code[0])
+				if op0 != vm.OP_IMPORT_NAME {
+					t.Errorf("op0 = %v, want OP_IMPORT_NAME", op0)
+				}
+				level := vm.DecodeArgA(co.Code[0]) & 0x7F
+				if level != 3 {
+					t.Errorf("expected relative level 3, got %d", level)
+				}
+			},
+		},
+		{
+			name: "from four dots relative import",
+			src:  "from .... import helper",
+			validate: func(t *testing.T, co *vm.CodeObject) {
+				op0 := vm.DecodeOpcode(co.Code[0])
+				if op0 != vm.OP_IMPORT_NAME {
+					t.Errorf("op0 = %v, want OP_IMPORT_NAME", op0)
+				}
+				level := vm.DecodeArgA(co.Code[0]) & 0x7F
+				if level != 4 {
+					t.Errorf("expected relative level 4, got %d", level)
+				}
+			},
+		},
+		{
+			name: "from five dots relative import",
+			src:  "from ..... import helper",
+			validate: func(t *testing.T, co *vm.CodeObject) {
+				op0 := vm.DecodeOpcode(co.Code[0])
+				if op0 != vm.OP_IMPORT_NAME {
+					t.Errorf("op0 = %v, want OP_IMPORT_NAME", op0)
+				}
+				level := vm.DecodeArgA(co.Code[0]) & 0x7F
+				if level != 5 {
+					t.Errorf("expected relative level 5, got %d", level)
+				}
+			},
+		},
+		{
+			name: "from four dots dotted module import",
+			src:  "from ....pkg.sub import helper",
+			validate: func(t *testing.T, co *vm.CodeObject) {
+				op0 := vm.DecodeOpcode(co.Code[0])
+				if op0 != vm.OP_IMPORT_NAME {
+					t.Errorf("op0 = %v, want OP_IMPORT_NAME", op0)
+				}
+				level := vm.DecodeArgA(co.Code[0]) & 0x7F
+				if level != 4 {
+					t.Errorf("expected relative level 4, got %d", level)
+				}
+			},
+		},
+		{
 			name: "from import star",
 			src:  "from math import *",
 			validate: func(t *testing.T, co *vm.CodeObject) {

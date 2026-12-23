@@ -92,6 +92,20 @@ func (vm *VM) SetSysPathHook(fn func() []string) {
 	vm.sysPathHook = fn
 }
 
+// SetHostImportHook installs a provider consulted before the VM's own
+// import machinery for C-extension PyImport_Import calls. Embedding hosts
+// (the CVM runtime) use it so a native extension's Python-level imports
+// resolve to the host's already-imported module objects, keeping class and
+// exception identity unified across the CVM <-> Go boundary. It returns the
+// host module (as a Go value) and true when the name is owned by the host.
+// Pass nil to disable.
+func (vm *VM) SetHostImportHook(fn func(name string) (val.Value, bool)) {
+	if vm == nil {
+		return
+	}
+	vm.hostImportHook = fn
+}
+
 // liveSysPath returns the current string entries of sys.path on the VM,
 // falling back to vm.engine.searchPaths if sys.path is unavailable.
 func (vm *VM) liveSysPath() []string {

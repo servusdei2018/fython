@@ -1339,8 +1339,65 @@ const cvmOSWalkSrc = `def walk(top, topdown=True, onerror=None, followlinks=Fals
         yield top, dirs, nondirs
 `
 
+// hostImportModuleForGo exposes a CVM module to the Go host for a native
+// extension's PyImport_Import call, so the extension observes the same
+// module/class/exception objects as CVM user code. The view is live: a PEP 562
+// __getattr__ resolves every attribute against the CVM module at access time,
+// so monkeypatching the CVM module (e.g. time.time) is seen by the extension,
+// and CVM classes surface as Go mirror types so isinstance/issubclass and
+// exception-type checks accept CVM objects. Returns false when the name is not
+// a CVM-owned module, so the Go host imports it normally.
+func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
+	if v.cvm == nil {
+		return val.NoneVal(), false
+	}
+	cv, ok := v.lookupCachedModule(name)
+	if !ok {
+		return val.NoneVal(), false
+	}
+	pm := C.cvm_val_as_module(cv)
+	if pm == nil {
+		C.cvm_decref(v.cvm, cv)
+		return val.NoneVal(), false
+	}
+	// Hold the CVM module for the lifetime of the live view; released at Close.
+	cvModule := cv
+	v.pendingMu.Lock()
+	v.hostImportRefs = append(v.hostImportRefs, cvModule)
+	v.pendingMu.Unlock()
+
+	goMod := val.NewModuleVal(name, "")
+	gd := goMod.AsModule().Dict
+	gd.Set(val.InternString("__name__"), val.NewStringVal(name))
+	gd.Set(val.InternString("__getattr__"), val.NewBuiltinFuncVal("__getattr__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) < 1 || v.cvm == nil {
+			return val.NoneVal()
+		}
+		attr := args[0].AsString()
+		kn := v.newCvmString(attr)
+		av := C.cvm_getattr(v.cvm, cvModule, kn)
+		C.cvm_decref(v.cvm, kn)
+		if av == C.cvm_val_unbound() {
+			if C.cvm_vm_has_exc(v.cvm) != 0 {
+				C.cvm_clear_exception(v.cvm)
+			}
+			if ctx != nil {
+				val.RaiseAttributeError(ctx, goMod.Type(), args[0])
+			}
+			return val.NoneVal()
+		}
+		defer C.cvm_decref(v.cvm, av)
+		if int(C.cvm_val_kind_go(av)) == int(C.CVM_OBJ_TYPE) {
+			return val.TypeVal(v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(av))))
+		}
+		return v.cvmValToGoVal(av, nil)
+	}))
+	return goMod, true
+}
+
 func (v *VM) materializeNativeExtensionDirect(name, filePath string) (C.CvmValue, error) {
 	v.ensureSysGoExtras()
+	v.markExtOwned(name)
 	goVM, _ := v.ensureGoHost()
 	goModVal, submods, err := goVM.ImportNativeExtensionDirect(name, filePath)
 	if err != nil {

@@ -305,3 +305,68 @@ record("")
 		t.Fatalf("LiveGoHandles = %d, want 0", n)
 	}
 }
+
+// TestHostImportLiveViewClassIdentityNoLeak guards the CVM <-> Go class
+// identity bridge: a native extension's PyImport_Import resolves to a live
+// view of the CVM module (so monkeypatching is observed), CVM classes surface
+// as Go mirror types whose MRO mirrors the CVM hierarchy (so the extension's
+// isinstance/issubclass checks accept CVM objects), and mirror types
+// round-trip back to their CVM class. Close must not leak objects or handles.
+func TestHostImportLiveViewClassIdentityNoLeak(t *testing.T) {
+	v := NewVM()
+	v.markExtOwned("probe_pkg.hazmat.bindings._ext")
+	execPy(t, v, `
+import sys, types
+mod = types.ModuleType("probe_pkg.exceptions")
+mod.__dict__["__name__"] = "probe_pkg.exceptions"
+class Base(Exception):
+    pass
+Base.__module__ = "probe_pkg.exceptions"
+class Sub(Base):
+    pass
+Sub.__module__ = "probe_pkg.exceptions"
+mod.Base = Base
+mod.Sub = Sub
+def dynamic():
+    return 1234
+mod.dynamic = dynamic
+sys.modules["probe_pkg.exceptions"] = mod
+`)
+
+	gv, ok := v.hostImportModuleForGo("probe_pkg.exceptions")
+	if !ok || !gv.IsModule() {
+		t.Fatalf("hostImportModuleForGo returned %v, ok=%v", gv, ok)
+	}
+	_, ctx := v.ensureGoHost()
+
+	base := val.GetAttrCtx(ctx, gv, val.InternString("Base"))
+	if !base.IsType() {
+		t.Fatalf("Base is not a Go type: kind=%v", base.Kind())
+	}
+	sub := val.GetAttrCtx(ctx, gv, val.InternString("Sub"))
+	if !sub.IsType() {
+		t.Fatalf("Sub is not a Go type: kind=%v", sub.Kind())
+	}
+	if !val.IsSubclass(sub.AsType(), base.AsType()) {
+		t.Fatal("mirror type MRO lost the CVM base: Sub is not a subclass of Base")
+	}
+	// The mirror type round-trips back to its CVM class.
+	if _, ok := v.cvmClassPtrForMirrorGoType(base.AsType()); !ok {
+		t.Fatal("mirror type has no CVM class backreference")
+	}
+	// Live view: a monkeypatched attribute is observed through the view.
+	if got := val.GetAttrCtx(ctx, gv, val.InternString("dynamic")); !got.IsBuiltinFunc() {
+		t.Fatalf("dynamic is not callable: kind=%v", got.Kind())
+	}
+	if _, ok := v.cvmClassPtrForMirrorGoType(base.AsType()); !ok {
+		t.Fatal("mirror type backreference lost after repeated access")
+	}
+
+	v.Close()
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", n)
+	}
+	if n := v.LiveGoHandles(); n != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+	}
+}

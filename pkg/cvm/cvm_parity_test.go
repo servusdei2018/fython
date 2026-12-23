@@ -5279,3 +5279,48 @@ w.y = 99
 print(base.y, w.y)
 `)
 }
+
+// TestExceptionClassHierarchyParityNoLeak guards that exception/class identity
+// and hierarchy stay exact (and leak-free) after the CVM <-> Go class-identity
+// unification: user subclasses, isinstance/issubclass, and except matching
+// across a module boundary must all agree with CPython 3.15.
+func TestExceptionClassHierarchyParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import types, sys
+m = types.ModuleType("m")
+m.__dict__["__name__"] = "m"
+class Base(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+class Mid(Base):
+    pass
+class Leaf(Mid):
+    pass
+m.Base = Base
+m.Leaf = Leaf
+sys.modules["m"] = m
+
+def classify(e):
+    if isinstance(e, Leaf):
+        return "leaf"
+    if isinstance(e, Mid):
+        return "mid"
+    if isinstance(e, Base):
+        return "base"
+    return "other"
+
+e = Leaf(7)
+print(type(e).__name__, isinstance(e, Base), issubclass(Leaf, Base), classify(e), e.code, e.args == (7,), len(e.args))
+for cls in (Base, Mid, Leaf):
+    try:
+        raise cls(1)
+    except Leaf:
+        print(cls.__name__, "leaf")
+    except Mid:
+        print(cls.__name__, "mid")
+    except Base:
+        print(cls.__name__, "base")
+print(Leaf.__mro__[:3] == (Leaf, Mid, Base))
+`)
+}

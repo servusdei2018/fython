@@ -1151,6 +1151,7 @@ type VM struct {
 	lastException        val.Value
 	unhandledException   val.Value
 	sysPathHook          func() []string
+	hostImportHook       func(name string) (val.Value, bool)
 	excStack             []val.Value
 	deferredTBExc        val.Value
 	deferredTBBound      bool
