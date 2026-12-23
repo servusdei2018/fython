@@ -29,9 +29,10 @@ type pyUnion struct {
 }
 
 type pyGenericAlias struct {
-	Header val.ObjectHeader
-	Origin val.Value
-	Args   []val.Value
+	Header   val.ObjectHeader
+	Origin   val.Value
+	Args     []val.Value
+	Unpacked bool
 }
 
 type pyParamSpecArgs struct {
@@ -1078,7 +1079,11 @@ func genericAliasRepr(ctx *val.ExecContext, ga *pyGenericAlias) string {
 	for i, a := range ga.Args {
 		parts[i] = unionArgRepr(ctx, a)
 	}
-	return origin + "[" + strings.Join(parts, ", ") + "]"
+	res := origin + "[" + strings.Join(parts, ", ") + "]"
+	if ga.Unpacked {
+		return "*" + res
+	}
+	return res
 }
 
 func installGenericAliasMethods() {
@@ -1199,11 +1204,33 @@ func installGenericAliasMethods() {
 		case "__parameters__":
 			return val.NewTupleVal(collectTypeParams(ctx, ga.Args)...)
 		case "__unpacked__":
-			return val.BoolVal(false)
+			return val.BoolVal(ga.Unpacked)
+		case "__typing_unpacked_tuple_args__":
+			if ga.Unpacked && ga.Origin.IsType() && ga.Origin.AsType() == val.TupleType {
+				return val.NewTupleVal(ga.Args...)
+			}
+			return val.NoneVal()
 		default:
 			return val.ObjectGetAttr(ctx, obj, name)
 		}
 	}
+	GenericAliasType.Slots.TpIter = func(ctx *val.ExecContext, obj val.Value) val.Value {
+		ga := asGenericAlias(obj)
+		unpacked := &pyGenericAlias{
+			Header:   val.ObjectHeader{Kind: val.KindNative, Type: obj.Type()},
+			Origin:   ga.Origin,
+			Args:     append([]val.Value(nil), ga.Args...),
+			Unpacked: true,
+		}
+		return val.NewIterVal(val.NewTupleVal(val.ObjectVal(&unpacked.Header)))
+	}
+	GenericAliasType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("GenericAlias.__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__iter__' requires an argument"))
+			return val.NoneVal()
+		}
+		return GenericAliasType.Slots.TpIter(ctx, args[0])
+	}))
 	GenericAliasType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("GenericAlias.__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__repr__' requires an argument"))
@@ -1228,7 +1255,7 @@ func installGenericAliasMethods() {
 		}
 		a := asGenericAlias(args[0])
 		b := asGenericAlias(args[1])
-		if !val.Equals(a.Origin, b.Origin) || len(a.Args) != len(b.Args) {
+		if a.Unpacked != b.Unpacked || !val.Equals(a.Origin, b.Origin) || len(a.Args) != len(b.Args) {
 			return val.BoolVal(false)
 		}
 		for i := range a.Args {

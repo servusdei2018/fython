@@ -316,6 +316,41 @@ static CvmValue typing_union_getitem(CvmVM *vm, const CvmValue *args, uint32_t a
             }
         }
         if (repl == CVM_UNBOUND) {
+            CvmValue subp = typing_get_attr_cstr(vm, item, "__parameters__");
+            if (subp == CVM_UNBOUND) {
+                if (vm->exc_pending) cvm_clear_exception(vm);
+            } else {
+                if (cvm_is_obj(subp) && cvm_as_obj(subp)->kind == CVM_OBJ_TUPLE &&
+                    ((CvmTuple *)cvm_as_obj(subp))->len > 0) {
+                    CvmTuple *st = (CvmTuple *)cvm_as_obj(subp);
+                    CvmTuple *sub_arg = cvm_tuple_new(vm, st->len);
+                    for (uint32_t k = 0; k < st->len; k++) {
+                        CvmValue sv = st->items[k];
+                        for (uint32_t j = 0; j < pt->len; j++) {
+                            if (st->items[k] == pt->items[j]) {
+                                sv = sub_vals[j];
+                                break;
+                            }
+                        }
+                        cvm_incref(sv);
+                        sub_arg->items[k] = sv;
+                    }
+                    cvm_tuple_finalize_gc(vm, sub_arg);
+                    CvmValue key_arg = (st->len == 1) ? sub_arg->items[0] : cvm_from_obj(sub_arg);
+                    CvmValue gi = typing_get_attr_cstr(vm, item, "__getitem__");
+                    if (gi != CVM_UNBOUND) {
+                        repl = cvm_call_value(vm, gi, &key_arg, 1, NULL);
+                        cvm_decref(vm, gi);
+                        if (repl == CVM_UNBOUND && vm->exc_pending) cvm_clear_exception(vm);
+                    } else if (vm->exc_pending) {
+                        cvm_clear_exception(vm);
+                    }
+                    cvm_decref(vm, cvm_from_obj(sub_arg));
+                }
+                cvm_decref(vm, subp);
+            }
+        }
+        if (repl == CVM_UNBOUND) {
             cvm_incref(item);
             repl = item;
         }
@@ -919,6 +954,9 @@ static CvmType *typing_make_type(CvmVM *vm, const char *name, const char *mod, u
 }
 
 __attribute__((noinline, cold))
+static void cvm_typing_patch_generic_alias(CvmVM *vm);
+
+__attribute__((noinline, cold))
 static void cvm_typing_init_types(CvmVM *vm) {
     if (vm->type_typing_typevar != NULL) return;
 
@@ -929,6 +967,7 @@ static void cvm_typing_init_types(CvmVM *vm) {
         typing_reg_method(vm, vm->type_union, "__getitem__", typing_union_getitem);
         cvm_type_modified(vm, vm->type_union);
     }
+    cvm_typing_patch_generic_alias(vm);
 
     /* NoDefaultType + NoDefault singleton */
     vm->type_typing_nodefault = typing_make_type(vm, "NoDefaultType", "typing", 0);
@@ -1063,6 +1102,216 @@ CvmValue cvm_typing_module_new(CvmVM *vm) {
     cvm_dict_set(vm, vm->modules, mname, mod);
     cvm_decref(vm, mname);
     return mod;
+}
+
+__attribute__((noinline, cold))
+static bool ga_slot_get(CvmVM *vm, CvmInstance *inst, const char *name, CvmValue *out) {
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    bool ok = cvm_instance_get_slot(inst, k, out, NULL);
+    cvm_decref(vm, k);
+    return ok;
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_item_repr(CvmVM *vm, CvmValue v) {
+    if (v == CVM_NONE || v == cvm_from_obj(vm->type_none)) {
+        return cvm_string_new(vm, "None", 4);
+    }
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_TYPE) {
+        CvmType *t = (CvmType *)cvm_as_obj(v);
+        if (t->name != CVM_UNBOUND && t->name != 0) {
+            cvm_incref(t->name);
+            return t->name;
+        }
+    }
+    return cvm_val_to_repr(vm, v);
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
+        return CVM_UNBOUND;
+    }
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
+    CvmValue orig = CVM_UNBOUND, av = CVM_UNBOUND, unpv = CVM_FALSE;
+    if (!ga_slot_get(vm, inst, "__origin__", &orig) || !ga_slot_get(vm, inst, "__args__", &av)) {
+        return cvm_string_new(vm, "GenericAlias", 12);
+    }
+    ga_slot_get(vm, inst, "__unpacked__", &unpv);
+    CvmValue head = ga_item_repr(vm, orig);
+    if (head == CVM_UNBOUND) return CVM_UNBOUND;
+    if (unpv == CVM_TRUE) {
+        CvmValue star = cvm_string_new(vm, "*", 1);
+        CvmValue tmp = cvm_string_concat(vm, star, head);
+        cvm_decref(vm, star);
+        cvm_decref(vm, head);
+        if (tmp == CVM_UNBOUND) return CVM_UNBOUND;
+        head = tmp;
+    }
+    CvmValue lb = cvm_string_new(vm, "[", 1);
+    CvmValue acc = cvm_string_concat(vm, head, lb);
+    cvm_decref(vm, lb);
+    cvm_decref(vm, head);
+    if (acc == CVM_UNBOUND) return CVM_UNBOUND;
+    if (cvm_is_obj(av) && cvm_as_obj(av)->kind == CVM_OBJ_TUPLE) {
+        const CvmTuple *ta = (const CvmTuple *)cvm_as_obj(av);
+        for (uint32_t i = 0; i < ta->len; i++) {
+            if (i > 0) {
+                CvmValue sep = cvm_string_new(vm, ", ", 2);
+                CvmValue mid = cvm_string_concat(vm, acc, sep);
+                cvm_decref(vm, sep);
+                cvm_decref(vm, acc);
+                if (mid == CVM_UNBOUND) return CVM_UNBOUND;
+                acc = mid;
+            }
+            CvmValue part = ga_item_repr(vm, ta->items[i]);
+            if (part == CVM_UNBOUND) { cvm_decref(vm, acc); return CVM_UNBOUND; }
+            CvmValue next = cvm_string_concat(vm, acc, part);
+            cvm_decref(vm, part);
+            cvm_decref(vm, acc);
+            if (next == CVM_UNBOUND) return CVM_UNBOUND;
+            acc = next;
+        }
+    }
+    CvmValue rb = cvm_string_new(vm, "]", 1);
+    CvmValue res = cvm_string_concat(vm, acc, rb);
+    cvm_decref(vm, rb);
+    cvm_decref(vm, acc);
+    return res;
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_eq(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 2 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE ||
+        !cvm_is_obj(args[1]) || cvm_as_obj(args[1])->kind != CVM_OBJ_INSTANCE) {
+        return CVM_NOT_IMPL;
+    }
+    CvmInstance *a = (CvmInstance *)cvm_as_obj(args[0]);
+    CvmInstance *b = (CvmInstance *)cvm_as_obj(args[1]);
+    if (b->type == NULL || !cvm_type_is_subclass(b->type, vm->type_generic_alias)) {
+        return CVM_NOT_IMPL;
+    }
+    CvmValue ao = CVM_UNBOUND, aa = CVM_UNBOUND, au = CVM_FALSE;
+    CvmValue bo = CVM_UNBOUND, ba = CVM_UNBOUND, bu = CVM_FALSE;
+    if (!ga_slot_get(vm, a, "__origin__", &ao) || !ga_slot_get(vm, a, "__args__", &aa) ||
+        !ga_slot_get(vm, b, "__origin__", &bo) || !ga_slot_get(vm, b, "__args__", &ba)) {
+        return CVM_FALSE;
+    }
+    ga_slot_get(vm, a, "__unpacked__", &au);
+    ga_slot_get(vm, b, "__unpacked__", &bu);
+    if ((au == CVM_TRUE) != (bu == CVM_TRUE)) return CVM_FALSE;
+    if (!cvm_val_equal_vm(vm, ao, bo)) return CVM_FALSE;
+    if (vm->exc_pending) return CVM_UNBOUND;
+    bool eq = cvm_val_equal_vm(vm, aa, ba);
+    if (vm->exc_pending) return CVM_UNBOUND;
+    return cvm_from_bool(eq);
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
+        return CVM_UNBOUND;
+    }
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
+    CvmValue orig = CVM_UNBOUND, av = CVM_UNBOUND, unpv = CVM_FALSE;
+    if (!ga_slot_get(vm, inst, "__origin__", &orig) || !ga_slot_get(vm, inst, "__args__", &av)) {
+        return cvm_from_smi(0);
+    }
+    ga_slot_get(vm, inst, "__unpacked__", &unpv);
+    int64_t h1 = (int64_t)cvm_val_hash_vm(vm, orig);
+    if (vm->exc_pending) return CVM_UNBOUND;
+    int64_t h2 = (int64_t)cvm_val_hash_vm(vm, av);
+    if (vm->exc_pending) return CVM_UNBOUND;
+    int64_t h = h1 ^ h2 ^ (unpv == CVM_TRUE ? 1 : 0);
+    if (h == -1) h = -2;
+    return cvm_int_from_i64(vm, h);
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
+        return CVM_UNBOUND;
+    }
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
+    CvmValue orig = CVM_UNBOUND, av = CVM_UNBOUND;
+    if (!ga_slot_get(vm, inst, "__origin__", &orig) || !ga_slot_get(vm, inst, "__args__", &av)) {
+        cvm_set_exception(vm, "TypeError", "'types.GenericAlias' object is not iterable");
+        return CVM_UNBOUND;
+    }
+    CvmValue ga_args[2] = { orig, av };
+    CvmValue copy = cvm_call_value(vm, cvm_from_obj(inst->type), ga_args, 2, NULL);
+    if (copy == CVM_UNBOUND) return CVM_UNBOUND;
+    CvmValue k_unp = cvm_string_new(vm, "__unpacked__", 12);
+    cvm_instance_set_slot(vm, (CvmInstance *)cvm_as_obj(copy), k_unp, CVM_TRUE, NULL, NULL);
+    cvm_decref(vm, k_unp);
+    CvmTuple *t = cvm_tuple_new(vm, 1);
+    t->items[0] = copy;
+    cvm_tuple_finalize_gc(vm, t);
+    CvmValue tv = cvm_from_obj(t);
+    CvmValue it = cvm_get_iter(vm, tv);
+    cvm_decref(vm, tv);
+    return it;
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_instancecheck(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw;
+    cvm_set_exception(vm, "TypeError", "isinstance() argument 2 cannot be a parameterized generic");
+    return CVM_UNBOUND;
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_subclasscheck(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw;
+    cvm_set_exception(vm, "TypeError", "issubclass() argument 2 cannot be a parameterized generic");
+    return CVM_UNBOUND;
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_unpacked(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
+        return CVM_FALSE;
+    }
+    CvmValue unpv = CVM_FALSE;
+    ga_slot_get(vm, (CvmInstance *)cvm_as_obj(args[0]), "__unpacked__", &unpv);
+    return (unpv == CVM_TRUE) ? CVM_TRUE : CVM_FALSE;
+}
+
+__attribute__((noinline, cold))
+static CvmValue ga_m_unpacked_tuple_args(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_INSTANCE) {
+        return CVM_NONE;
+    }
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
+    CvmValue orig = CVM_UNBOUND, av = CVM_UNBOUND, unpv = CVM_FALSE;
+    ga_slot_get(vm, inst, "__unpacked__", &unpv);
+    if (unpv != CVM_TRUE) return CVM_NONE;
+    if (!ga_slot_get(vm, inst, "__origin__", &orig) || orig != cvm_from_obj(vm->type_tuple)) {
+        return CVM_NONE;
+    }
+    if (!ga_slot_get(vm, inst, "__args__", &av)) return CVM_NONE;
+    cvm_incref(av);
+    return av;
+}
+
+__attribute__((noinline, cold))
+static void cvm_typing_patch_generic_alias(CvmVM *vm) {
+    if (vm->type_generic_alias == NULL) return;
+    typing_reg_method(vm, vm->type_generic_alias, "__repr__", ga_m_repr);
+    typing_reg_method(vm, vm->type_generic_alias, "__eq__", ga_m_eq);
+    typing_reg_method(vm, vm->type_generic_alias, "__hash__", ga_m_hash);
+    typing_reg_method(vm, vm->type_generic_alias, "__iter__", ga_m_iter);
+    typing_reg_method(vm, vm->type_generic_alias, "__instancecheck__", ga_m_instancecheck);
+    typing_reg_method(vm, vm->type_generic_alias, "__subclasscheck__", ga_m_subclasscheck);
+    typing_reg_property(vm, vm->type_generic_alias, "__unpacked__", ga_m_unpacked);
+    typing_reg_property(vm, vm->type_generic_alias, "__typing_unpacked_tuple_args__", ga_m_unpacked_tuple_args);
+    cvm_type_modified(vm, vm->type_generic_alias);
 }
 
 __attribute__((noinline, cold))

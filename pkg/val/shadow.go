@@ -405,6 +405,19 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 			}
 		case customKindList:
 			a.syncListFromStubLocked(p, v)
+		case customKindTuple:
+			if v.IsTuple() {
+				items := v.AsTuple().Items
+				n := min(int(*(*int64)(unsafe.Add(p, pyTupleSizeOff))), len(items))
+				for i := range n {
+					if items[i].IsNone() {
+						elPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8))
+						if elPtr != nil {
+							items[i] = a.fromStubLocked(elPtr)
+						}
+					}
+				}
+			}
 		}
 		return v
 	}

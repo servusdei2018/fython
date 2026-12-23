@@ -278,6 +278,39 @@ func BuildDispatchTable() []uintptr {
 		cb(PyType_Freeze),
 		cb(PyType_FromSlots),
 		cb(Py_GenericAlias),
+		cb(PyComplex_RealAsDoublePtr),
+		cb(PyComplex_ImagAsDoublePtr),
+		cb(PyDict_Clear),
+		cb(PyDict_Contains),
+		cb(PyDict_Copy),
+		cb(PyDict_DelItem),
+		cb(PyDict_Keys),
+		cb(PyDict_Update),
+		cb(PyFrozenDict_New),
+		cb(PyMapping_Items),
+		cb(PySet_New),
+		cb(PySet_Contains),
+		cb(PyList_GetSlice),
+		cb(PyIter_Check),
+		cb(PyNumber_Remainder),
+		cb(PyNumber_TrueDivide),
+		cb(PyLong_FromInt32),
+		cb(PyLong_FromUInt32),
+		cb(PyLong_AsNativeBytes),
+		cb(PyLong_FromNativeBytes),
+		cb(PyLong_ExportMeta),
+		cb(PyLong_ExportDigits),
+		cb(PyLong_FromBase30),
+		cb(PyObject_CallOneArg),
+		cb(PyObject_VectorcallDict),
+		cb(PyObject_Dir),
+		cb(PyObject_GenericSetAttr),
+		cb(PyObject_GetOptionalAttr),
+		cb(PyObject_HasAttrWithError),
+		cb(PyObject_LengthHint),
+		cb(PyObject_Init),
+		cb(PyType_GenericAlloc),
+		cb(Py_GetConstant),
 	}
 }
 
@@ -335,6 +368,8 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyExc_UnicodeDecodeError":  val.UnicodeDecodeErrorType,
 		"PyExc_Warning":             val.WarningType,
 		"PyExc_UserWarning":         val.UserWarningType,
+		"PyExc_DeprecationWarning":  val.DeprecationWarningType,
+		"PyExc_BaseExceptionGroup":  val.BaseExceptionGroupType,
 	}
 	for name, t := range excMap {
 		if t == nil {
@@ -345,6 +380,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 			continue
 		}
 		shadow := val.ArenaShadowType(t)
+		populateShadowTypeCallbacks(t)
 		// addr is a C data symbol address (uintptr from dlsym). Convert to unsafe.Pointer via memory reinterpret.
 		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
 		*(*unsafe.Pointer)(ptr) = shadow
@@ -368,6 +404,10 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyBaseObject_Type": val.ObjectType,
 		"PyByteArray_Type":  val.ByteArrayType,
 		"PySlice_Type":      val.SliceType,
+		"PySet_Type":        val.SetType,
+		"PyFrozenSet_Type":  val.FrozenSetType,
+		"PyFunction_Type":   val.FunctionType,
+		"PyFrozenDict_Type": val.FrozenDictType,
 	}
 	for name, t := range typeAlias {
 		if t == nil {
@@ -396,6 +436,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 			"_Py_FalseStruct":          val.BoolVal(false),
 			"_Py_NotImplementedStruct": val.NotImplementedVal(),
 			"_Py_EllipsisStruct":       val.EllipsisVal(),
+			"_Py_EllipsisObject":       val.EllipsisVal(),
 		}
 		for name, v := range singletons {
 			addr, err := dynload.Sym(shimHandle, name)
@@ -408,7 +449,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 	}
 	// Pre-create shadow types for all builtin types to populate typeMap.
 	for _, t := range allBuiltinTypes() {
-		_ = val.ArenaShadowType(t)
+		populateShadowTypeCallbacks(t)
 	}
 	bound = true
 	return nil
@@ -474,5 +515,7 @@ func allBuiltinTypes() []*val.PyType {
 		val.ObjectType, val.TypeType, val.NoneType, val.BoolType, val.IntType, val.FloatType,
 		val.StrType, val.ListType, val.DictType, val.TupleType, val.ModuleType, val.BytesType,
 		val.ByteArrayType, val.ComplexType, val.SliceType, val.WarningType, val.UserWarningType,
+		val.DeprecationWarningType, val.BaseExceptionGroupType, val.SetType, val.FrozenSetType,
+		val.FunctionType, val.FrozenDictType,
 	}
 }

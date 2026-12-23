@@ -873,3 +873,188 @@ func TestPyCapsuleImportReturnsInnerPointerZeroLeak(t *testing.T) {
 		t.Fatalf("PyCapsule_Import leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestCPython315ExtendedSymbolsZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	_ = Py_GetConstantBorrowed(0)
+	_ = val.ArenaBorrowStub(val.TypeVal(val.StrType))
+	_ = val.ArenaBorrowStub(val.TypeVal(val.IntType))
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	ctx := &val.ExecContext{}
+	rel := AcquireGIL(ctx)
+	defer rel()
+	ClearError()
+
+	z := PyComplex_FromDoubles(3.5, -2.25)
+	var re, im float64
+	PyComplex_RealAsDoublePtr(z, unsafe.Pointer(&re))
+	PyComplex_ImagAsDoublePtr(z, unsafe.Pointer(&im))
+	if re != 3.5 || im != -2.25 {
+		t.Fatalf("complex got (%v, %v), want (3.5, -2.25)", re, im)
+	}
+	_Py_DecRef(z)
+
+	d := PyDict_New()
+	k := val.ArenaToStub(val.NewStringVal("a"))
+	v := PyLong_FromInt32(42)
+	if PyDict_SetItem(d, k, v) != 0 || PyDict_Contains(d, k) != 1 {
+		t.Fatal("PyDict_Contains failed")
+	}
+	dc := PyDict_Copy(d)
+	if PyDict_Contains(dc, k) != 1 {
+		t.Fatal("PyDict_Copy missing key")
+	}
+	ks := PyDict_Keys(dc)
+	if PyList_Size(ks) != 1 {
+		t.Fatalf("PyDict_Keys len=%d", PyList_Size(ks))
+	}
+	_Py_DecRef(ks)
+	if PyDict_DelItem(dc, k) != 0 || PyDict_Contains(dc, k) != 0 {
+		t.Fatal("PyDict_DelItem failed")
+	}
+	if PyDict_Update(dc, d) != 0 || PyDict_Contains(dc, k) != 1 {
+		t.Fatal("PyDict_Update failed")
+	}
+	PyDict_Clear(dc)
+	if PyDict_Size(dc) != 0 {
+		t.Fatal("PyDict_Clear failed")
+	}
+	_Py_DecRef(dc)
+	_Py_DecRef(d)
+	_Py_DecRef(k)
+	_Py_DecRef(v)
+
+	s := PySet_New(nil)
+	sv := PyLong_FromUInt32(99)
+	if PySet_Add(s, sv) != 0 || PySet_Contains(s, sv) != 1 {
+		t.Fatal("PySet_New/Contains failed")
+	}
+	_Py_DecRef(s)
+	_Py_DecRef(sv)
+
+	lst := PyList_New(0)
+	var els [4]unsafe.Pointer
+	for i := range int32(4) {
+		els[i] = PyLong_FromInt32(i)
+		_ = PyList_Append(lst, els[i])
+	}
+	sl := PyList_GetSlice(lst, 1, 3)
+	if PyList_Size(sl) != 2 || PyObject_LengthHint(sl, -1) != 2 {
+		t.Fatalf("PyList_GetSlice/LengthHint failed: size=%d", PyList_Size(sl))
+	}
+	if PyIter_Check(sl) != 0 {
+		t.Fatal("list should not pass PyIter_Check")
+	}
+	it := PyObject_GetIter(sl)
+	if PyIter_Check(it) != 1 {
+		t.Fatal("list iterator should pass PyIter_Check")
+	}
+	_Py_DecRef(it)
+	_Py_DecRef(sl)
+	_Py_DecRef(lst)
+	for i := range els {
+		_Py_DecRef(els[i])
+	}
+
+	bigBytes := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a}
+	bigObj := PyLong_FromNativeBytes(unsafe.Pointer(&bigBytes[0]), uint64(len(bigBytes)), pyAsNativeBytesLittleEndian|pyAsNativeBytesUnsignedBuffer)
+	if bigObj == nil {
+		t.Fatal("PyLong_FromNativeBytes returned nil")
+	}
+	var outBuf [16]byte
+	needed := PyLong_AsNativeBytes(bigObj, unsafe.Pointer(&outBuf[0]), int64(len(outBuf)), pyAsNativeBytesLittleEndian|pyAsNativeBytesUnsignedBuffer)
+	if needed != 10 || outBuf[0] != 0x01 || outBuf[9] != 0x0a {
+		t.Fatalf("PyLong_AsNativeBytes needed=%d buf=%x", needed, outBuf[:10])
+	}
+	var i64 int64
+	var neg int32
+	var ndigits int64
+	if rc := PyLong_ExportMeta(bigObj, unsafe.Pointer(&i64), unsafe.Pointer(&neg), unsafe.Pointer(&ndigits)); rc != 1 || neg != 0 || ndigits <= 0 {
+		t.Fatalf("PyLong_ExportMeta rc=%d neg=%d ndigits=%d", rc, neg, ndigits)
+	}
+	digits := make([]uint32, ndigits)
+	if PyLong_ExportDigits(bigObj, unsafe.Pointer(&digits[0]), ndigits) != 0 {
+		t.Fatal("PyLong_ExportDigits failed")
+	}
+	rebuilt := PyLong_FromBase30(neg, unsafe.Pointer(&digits[0]), ndigits)
+	eqObj := PyObject_RichCompare(bigObj, rebuilt, pyEQ)
+	if eqObj == nil || PyObject_IsTrue(eqObj) != 1 {
+		t.Fatal("PyLong_FromBase30 round-trip mismatch")
+	}
+	_Py_DecRef(eqObj)
+	_Py_DecRef(rebuilt)
+	_Py_DecRef(bigObj)
+
+	mod := val.ArenaToStub(val.NewModuleVal("m", ""))
+	ak := val.ArenaToStub(val.NewStringVal("x"))
+	av := PyLong_FromInt32(7)
+	if PyObject_SetAttr(mod, ak, av) != 0 {
+		t.Fatal("PyObject_SetAttr failed")
+	}
+	var gotAttr unsafe.Pointer
+	if rc := PyObject_GetOptionalAttr(mod, ak, unsafe.Pointer(&gotAttr)); rc != 1 || gotAttr == nil {
+		t.Fatalf("PyObject_GetOptionalAttr found rc=%d", rc)
+	}
+	_Py_DecRef(gotAttr)
+	if PyObject_HasAttrWithError(mod, ak) != 1 {
+		t.Fatal("PyObject_HasAttrWithError found != 1")
+	}
+	mk := val.ArenaToStub(val.NewStringVal("missing"))
+	if rc := PyObject_GetOptionalAttr(mod, mk, unsafe.Pointer(&gotAttr)); rc != 0 || gotAttr != nil {
+		t.Fatalf("PyObject_GetOptionalAttr missing rc=%d", rc)
+	}
+	if PyObject_HasAttrWithError(mod, mk) != 0 {
+		t.Fatal("PyObject_HasAttrWithError missing != 0")
+	}
+	_Py_DecRef(mk)
+	_Py_DecRef(ak)
+	_Py_DecRef(av)
+	_Py_DecRef(mod)
+
+	iv := PyLong_FromInt32(5)
+	intT := val.ArenaShadowType(val.IntType)
+	strT := val.ArenaShadowType(val.StrType)
+	if PyObject_IsInstance(iv, intT) != 1 || PyObject_IsInstance(iv, strT) != 0 ||
+		PyObject_IsSubclass(intT, intT) != 1 || PyObject_IsSubclass(intT, strT) != 0 {
+		t.Fatal("PyObject_IsInstance/IsSubclass failed")
+	}
+	_Py_DecRef(iv)
+	cNone := Py_GetConstant(0)
+	if cNone == nil {
+		t.Fatal("Py_GetConstant(0) returned nil")
+	}
+	_Py_DecRef(cNone)
+
+	fn := val.ArenaToStub(val.NewBuiltinFuncVal("echo", func(_ *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 2 || len(kwnames) != 1 || kwnames[0].AsString() != "b" {
+			return val.Int64Val(-1)
+		}
+		return val.Int64Val(args[0].AsInt64() + args[1].AsInt64())
+	}))
+	a0 := PyLong_FromInt32(10)
+	a1 := PyLong_FromInt32(32)
+	callArgs := [2]unsafe.Pointer{a0, a1}
+	kwKeyVal := val.InternString("b")
+	kwKey := val.ArenaToStub(kwKeyVal)
+	kwTuple := val.ArenaToStub(val.NewTupleVal(kwKeyVal))
+	nargsfU := uint64(1) | pyVectorcallArgumentsOffset
+	nargsf := int64(nargsfU)
+	vres := PyObject_Vectorcall(fn, unsafe.Pointer(&callArgs[0]), nargsf, kwTuple)
+	if vres == nil || PyLong_AsLong(vres) != 42 {
+		t.Fatalf("PyObject_Vectorcall got %v", vres)
+	}
+	_Py_DecRef(vres)
+	_Py_DecRef(kwTuple)
+	_Py_DecRef(kwKey)
+	_Py_DecRef(a0)
+	_Py_DecRef(a1)
+	_Py_DecRef(fn)
+
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("CPython 3.15 extended symbols leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

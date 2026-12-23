@@ -56,11 +56,16 @@ struct { char dummy[512]; } PyBool_Type;
 struct { char dummy[512]; } PyBaseObject_Type;
 struct { char dummy[512]; } PyByteArray_Type;
 struct { char dummy[512]; } PySlice_Type;
+struct { char dummy[512]; } PySet_Type;
+struct { char dummy[512]; } PyFrozenSet_Type;
+struct { char dummy[512]; } PyFunction_Type;
+struct { char dummy[512]; } PyFrozenDict_Type;
 struct { char dummy[512]; } _Py_NoneStruct;
 struct { char dummy[512]; } _Py_TrueStruct;
 struct { char dummy[512]; } _Py_FalseStruct;
 struct { char dummy[512]; } _Py_NotImplementedStruct;
 struct { char dummy[512]; } _Py_EllipsisStruct;
+struct { char dummy[512]; } _Py_EllipsisObject;
 // Exception type variables (PyObject* variables holding exception type objects).
 // Go initializes these on BindToShim to point at shadow type objects.
 void *PyExc_BaseException;
@@ -95,6 +100,8 @@ void *PyExc_ModuleNotFoundError;
 void *PyExc_UnicodeDecodeError;
 void *PyExc_Warning;
 void *PyExc_UserWarning;
+void *PyExc_DeprecationWarning;
+void *PyExc_BaseExceptionGroup;
 
 // Helper cast macros for handler types.
 #define CALL0(ret_ft, idx) (((ret_ft)dispatch[idx]))
@@ -1136,4 +1143,345 @@ PyObject *PyType_FromSlots(const void *slots) {
 PyObject *Py_GenericAlias(PyObject *origin, PyObject *args) {
     if (!dispatch[170]) return NULL;
     return ((PyObject *(*)(PyObject *, PyObject *))dispatch[170])(origin, args);
+}
+
+// --- CPython 3.15 extended C-API (slots 171..203) ---
+double PyComplex_RealAsDouble(PyObject *op) {
+    if (!dispatch[171]) return -1.0;
+    double out = -1.0;
+    ((void (*)(PyObject *, double *))dispatch[171])(op, &out);
+    return out;
+}
+double PyComplex_ImagAsDouble(PyObject *op) {
+    if (!dispatch[172]) return -1.0;
+    double out = -1.0;
+    ((void (*)(PyObject *, double *))dispatch[172])(op, &out);
+    return out;
+}
+void PyDict_Clear(PyObject *mp) {
+    if (!dispatch[173]) return;
+    ((void (*)(PyObject *))dispatch[173])(mp);
+}
+int PyDict_Contains(PyObject *mp, PyObject *key) {
+    if (!dispatch[174]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[174])(mp, key);
+}
+PyObject *PyDict_Copy(PyObject *mp) {
+    if (!dispatch[175]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[175])(mp);
+}
+int PyDict_DelItem(PyObject *mp, PyObject *key) {
+    if (!dispatch[176]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[176])(mp, key);
+}
+PyObject *PyDict_Keys(PyObject *mp) {
+    if (!dispatch[177]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[177])(mp);
+}
+int PyDict_Update(PyObject *mp, PyObject *other) {
+    if (!dispatch[178]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[178])(mp, other);
+}
+PyObject *PyFrozenDict_New(PyObject *iterable) {
+    if (!dispatch[179]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[179])(iterable);
+}
+PyObject *PyMapping_Items(PyObject *o) {
+    if (!dispatch[180]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[180])(o);
+}
+PyObject *PySet_New(PyObject *iterable) {
+    if (!dispatch[181]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[181])(iterable);
+}
+int PySet_Contains(PyObject *anyset, PyObject *key) {
+    if (!dispatch[182]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[182])(anyset, key);
+}
+PyObject *PyList_GetSlice(PyObject *list, Py_ssize_t low, Py_ssize_t high) {
+    if (!dispatch[183]) return NULL;
+    return ((PyObject *(*)(PyObject *, Py_ssize_t, Py_ssize_t))dispatch[183])(list, low, high);
+}
+int PyIter_Check(PyObject *o) {
+    if (!dispatch[184]) return 0;
+    return ((int (*)(PyObject *))dispatch[184])(o);
+}
+PyObject *PyNumber_Remainder(PyObject *o1, PyObject *o2) {
+    if (!dispatch[185]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[185])(o1, o2);
+}
+PyObject *PyNumber_TrueDivide(PyObject *o1, PyObject *o2) {
+    if (!dispatch[186]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[186])(o1, o2);
+}
+PyObject *PyLong_FromInt32(int32_t value) {
+    if (!dispatch[187]) return NULL;
+    return ((PyObject *(*)(int32_t))dispatch[187])(value);
+}
+PyObject *PyLong_FromUInt32(uint32_t value) {
+    if (!dispatch[188]) return NULL;
+    return ((PyObject *(*)(uint32_t))dispatch[188])(value);
+}
+Py_ssize_t PyLong_AsNativeBytes(PyObject *v, void *buffer, Py_ssize_t n_bytes, int flags) {
+    if (!dispatch[189]) return -1;
+    return ((Py_ssize_t (*)(PyObject *, void *, Py_ssize_t, int))dispatch[189])(v, buffer, n_bytes, flags);
+}
+PyObject *PyLong_FromNativeBytes(const void *buffer, size_t n_bytes, int flags) {
+    if (!dispatch[190]) return NULL;
+    return ((PyObject *(*)(const void *, size_t, int))dispatch[190])(buffer, n_bytes, flags);
+}
+
+// --- PEP 757 PyLongLayout / PyLongExport / PyLongWriter ---
+typedef struct PyLongLayout {
+    uint8_t bits_per_digit;
+    uint8_t digit_size;
+    int8_t digits_order;
+    int8_t digit_endianness;
+} PyLongLayout;
+
+typedef struct PyLongExport {
+    int64_t value;
+    uint8_t negative;
+    Py_ssize_t ndigits;
+    const void *digits;
+    uintptr_t _reserved;
+} PyLongExport;
+
+typedef struct PyLongWriter {
+    int negative;
+    Py_ssize_t ndigits;
+    uint32_t *digits;
+} PyLongWriter;
+
+static const PyLongLayout fython_long_layout = {
+    .bits_per_digit = 30,
+    .digit_size = 4,
+    .digits_order = -1,
+    .digit_endianness = -1,
+};
+
+const PyLongLayout *PyLong_GetNativeLayout(void) {
+    return &fython_long_layout;
+}
+
+int PyLong_Export(PyObject *obj, PyLongExport *export_long) {
+    if (!export_long) return -1;
+    memset(export_long, 0, sizeof(*export_long));
+    if (!dispatch[191]) return -1;
+    int64_t i64 = 0;
+    int32_t neg = 0;
+    int64_t ndigits = 0;
+    int rc = ((int (*)(PyObject *, int64_t *, int32_t *, int64_t *))dispatch[191])(obj, &i64, &neg, &ndigits);
+    if (rc < 0) return -1;
+    if (rc == 0) {
+        export_long->value = i64;
+        export_long->digits = NULL;
+        return 0;
+    }
+    if (!dispatch[192] || ndigits <= 0) return -1;
+    uint32_t *buf = (uint32_t *)calloc((size_t)ndigits, sizeof(uint32_t));
+    if (!buf) return -1;
+    if (((int (*)(PyObject *, void *, int64_t))dispatch[192])(obj, buf, ndigits) != 0) {
+        free(buf);
+        return -1;
+    }
+    export_long->value = 0;
+    export_long->negative = (uint8_t)(neg != 0 ? 1 : 0);
+    export_long->ndigits = (Py_ssize_t)ndigits;
+    export_long->digits = buf;
+    export_long->_reserved = (uintptr_t)buf;
+    return 0;
+}
+
+void PyLong_FreeExport(PyLongExport *export_long) {
+    if (!export_long) return;
+    if (export_long->_reserved) {
+        free((void *)export_long->_reserved);
+        export_long->_reserved = 0;
+    }
+    export_long->digits = NULL;
+    export_long->ndigits = 0;
+}
+
+PyLongWriter *PyLongWriter_Create(int negative, Py_ssize_t ndigits, void **digits) {
+    if (ndigits < 0 || !digits) return NULL;
+    PyLongWriter *w = (PyLongWriter *)malloc(sizeof(PyLongWriter));
+    if (!w) return NULL;
+    size_t alloc_n = ndigits > 0 ? (size_t)ndigits : 1;
+    uint32_t *buf = (uint32_t *)calloc(alloc_n, sizeof(uint32_t));
+    if (!buf) {
+        free(w);
+        return NULL;
+    }
+    w->negative = negative != 0 ? 1 : 0;
+    w->ndigits = ndigits;
+    w->digits = buf;
+    *digits = buf;
+    return w;
+}
+
+PyObject *PyLongWriter_Finish(PyLongWriter *writer) {
+    if (!writer) return NULL;
+    PyObject *res = NULL;
+    if (dispatch[193]) {
+        res = ((PyObject *(*)(int32_t, const void *, int64_t))dispatch[193])(
+            (int32_t)writer->negative, writer->digits, (int64_t)writer->ndigits);
+    }
+    free(writer->digits);
+    free(writer);
+    return res;
+}
+
+void PyLongWriter_Discard(PyLongWriter *writer) {
+    if (!writer) return;
+    free(writer->digits);
+    free(writer);
+}
+
+// --- PyUnicodeWriter & PyUnicode_DATA ---
+typedef struct PyUnicodeWriter {
+    char *buf;
+    size_t len;
+    size_t cap;
+} PyUnicodeWriter;
+
+static int fython_uw_reserve(PyUnicodeWriter *w, size_t extra) {
+    if (w->len + extra <= w->cap) return 0;
+    size_t ncap = w->cap ? w->cap * 2 : 32;
+    while (ncap < w->len + extra) ncap *= 2;
+    char *nb = (char *)realloc(w->buf, ncap);
+    if (!nb) return -1;
+    w->buf = nb;
+    w->cap = ncap;
+    return 0;
+}
+
+PyUnicodeWriter *PyUnicodeWriter_Create(Py_ssize_t length) {
+    PyUnicodeWriter *w = (PyUnicodeWriter *)malloc(sizeof(PyUnicodeWriter));
+    if (!w) return NULL;
+    size_t cap = length > 16 ? (size_t)length : 16;
+    w->buf = (char *)malloc(cap);
+    if (!w->buf) {
+        free(w);
+        return NULL;
+    }
+    w->len = 0;
+    w->cap = cap;
+    return w;
+}
+
+void PyUnicodeWriter_Discard(PyUnicodeWriter *writer) {
+    if (!writer) return;
+    free(writer->buf);
+    free(writer);
+}
+
+int PyUnicodeWriter_WriteUTF8(PyUnicodeWriter *writer, const char *str, Py_ssize_t size) {
+    if (!writer || !str) return -1;
+    size_t n = size < 0 ? strlen(str) : (size_t)size;
+    if (n == 0) return 0;
+    if (fython_uw_reserve(writer, n) != 0) return -1;
+    memcpy(writer->buf + writer->len, str, n);
+    writer->len += n;
+    return 0;
+}
+
+int PyUnicodeWriter_WriteChar(PyUnicodeWriter *writer, uint32_t ch) {
+    if (!writer || ch > 0x10FFFFu) return -1;
+    char tmp[4];
+    size_t n = 0;
+    if (ch <= 0x7Fu) {
+        tmp[0] = (char)ch;
+        n = 1;
+    } else if (ch <= 0x7FFu) {
+        tmp[0] = (char)(0xC0u | (ch >> 6));
+        tmp[1] = (char)(0x80u | (ch & 0x3Fu));
+        n = 2;
+    } else if (ch <= 0xFFFFu) {
+        tmp[0] = (char)(0xE0u | (ch >> 12));
+        tmp[1] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+        tmp[2] = (char)(0x80u | (ch & 0x3Fu));
+        n = 3;
+    } else {
+        tmp[0] = (char)(0xF0u | (ch >> 18));
+        tmp[1] = (char)(0x80u | ((ch >> 12) & 0x3Fu));
+        tmp[2] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+        tmp[3] = (char)(0x80u | (ch & 0x3Fu));
+        n = 4;
+    }
+    if (fython_uw_reserve(writer, n) != 0) return -1;
+    memcpy(writer->buf + writer->len, tmp, n);
+    writer->len += n;
+    return 0;
+}
+
+PyObject *PyUnicodeWriter_Finish(PyUnicodeWriter *writer) {
+    if (!writer) return NULL;
+    PyObject *res = PyUnicode_FromStringAndSize(writer->buf, (Py_ssize_t)writer->len);
+    free(writer->buf);
+    free(writer);
+    return res;
+}
+
+void *PyUnicode_DATA(PyObject *op) {
+    if (!op) return NULL;
+    uint32_t state = 0;
+    memcpy(&state, (const char *)op + 0x20, sizeof(state));
+    if (!(state & (1u << 5))) {
+        void *data = NULL;
+        memcpy(&data, (const char *)op + 0x38, sizeof(data));
+        return data;
+    }
+    if (state & (1u << 6)) {
+        return (char *)op + 0x28;
+    }
+    return (char *)op + 0x38;
+}
+
+// --- Object / Call / Alloc / Constant (slots 194..203) ---
+PyObject *PyObject_CallOneArg(PyObject *func, PyObject *arg) {
+    if (!dispatch[194]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[194])(func, arg);
+}
+PyObject *PyObject_VectorcallDict(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwargs) {
+    if (!dispatch[195]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *const *, size_t, PyObject *))dispatch[195])(callable, args, nargsf, kwargs);
+}
+PyObject *PyObject_Dir(PyObject *o) {
+    if (!dispatch[196]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[196])(o);
+}
+int PyObject_GenericSetAttr(PyObject *o, PyObject *name, PyObject *value) {
+    if (!dispatch[197]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject *))dispatch[197])(o, name, value);
+}
+int PyObject_GetOptionalAttr(PyObject *o, PyObject *name, PyObject **result) {
+    if (!dispatch[198]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject **))dispatch[198])(o, name, result);
+}
+int PyObject_HasAttrWithError(PyObject *o, PyObject *name) {
+    if (!dispatch[199]) return -1;
+    return ((int (*)(PyObject *, PyObject *))dispatch[199])(o, name);
+}
+Py_ssize_t PyObject_LengthHint(PyObject *o, Py_ssize_t defaultvalue) {
+    if (!dispatch[200]) return defaultvalue;
+    return ((Py_ssize_t (*)(PyObject *, Py_ssize_t))dispatch[200])(o, defaultvalue);
+}
+PyObject *PyObject_Init(PyObject *op, PyTypeObject *tp) {
+    if (!dispatch[201]) return op;
+    return ((PyObject *(*)(PyObject *, PyTypeObject *))dispatch[201])(op, tp);
+}
+void PyObject_GC_Del(void *op) {
+    if (!op) return;
+    if (dispatch[62]) {
+        ((void (*)(PyObject *))dispatch[62])((PyObject *)op);
+    }
+}
+PyObject *PyType_GenericAlloc(PyTypeObject *type, Py_ssize_t nitems) {
+    if (!dispatch[202]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *, Py_ssize_t))dispatch[202])(type, nitems);
+}
+PyObject *Py_GetConstant(unsigned int constant_id) {
+    if (!dispatch[203]) return NULL;
+    return ((PyObject *(*)(unsigned int))dispatch[203])(constant_id);
 }

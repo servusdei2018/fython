@@ -355,70 +355,41 @@ func PyObject_Vectorcall(callable unsafe.Pointer, args unsafe.Pointer, nargsf in
 	}
 	ChargeNative(nil)
 	defer CheckLimitsContext(nil)
-	// Decode nargsf: low bits = nargs, high flag PY_VECTORCALL_ARGUMENTS_OFFSET (0x8000)
-	nargs := int(nargsf & 0x7FFF)
-	// Actually for 3.15, nargsf is size_t; high bit flag may differ. Use low 15 bits + ignore flag.
-	// If nargsf has flag, subtract? Simplify: if nargsf > 1000, mask.
-	// args is array of PyObject* of length nargs (+1 if kwnames dict slot? Vectorcall convention: if kwnames != NULL, args array has extra slot for tuple of kw names? In 3.15, kwnames is tuple of names, args contains positional + keyword values interleaved.
-	// For MVP, assume kwnames is NULL for positional-only calls (common in C extensions).
+	nargs := int(uint64(nargsf) &^ pyVectorcallArgumentsOffset)
+	var names []val.Value
+	if kwnames != nil {
+		kv := val.ArenaFromStub(kwnames)
+		if kv.IsTuple() {
+			names = kv.AsTuple().Items
+		}
+	}
+	total := nargs + len(names)
+	var stackBuf [8]val.Value
 	var argVals []val.Value
-	if args != nil && nargs > 0 {
-		argVals = make([]val.Value, nargs)
-		for i := range nargs {
+	if args != nil && total > 0 {
+		if total <= len(stackBuf) {
+			argVals = stackBuf[:total]
+		} else {
+			argVals = make([]val.Value, total)
+		}
+		for i := range total {
 			ptr := *(*unsafe.Pointer)(unsafe.Add(args, i*8))
 			argVals[i] = val.ArenaFromStub(ptr)
 		}
 	}
 	ctx := CurrentContext()
 	fn := val.ArenaFromStub(callable)
-	// If kwnames provided as tuple, handle: args after nargs are keyword values, kwnames tuple holds names.
-	if kwnames != nil {
-		kv := val.ArenaFromStub(kwnames)
-		if kv.IsTuple() {
-			names := kv.AsTuple().Items
-			// args length = nargs (positional) + len(names) (kw values) ??? Actually nargsf stacks differently.
-			// For full fidelity, if kwnames != NULL, total args array length = nargs + len(names)
-			// Our caller passed nargs = positional count only; need to fetch extra.
-			// Re-read: if kwnames != NULL, the array has positional + keyword values.
-			// We need total length. Approximate: read up to nargs+len(names)
-			// But we already read nargs. Read additional.
-			total := nargs + len(names)
-			if args != nil {
-				argVals = make([]val.Value, total)
-				for i := range total {
-					ptr := *(*unsafe.Pointer)(unsafe.Add(args, i*8))
-					argVals[i] = val.ArenaFromStub(ptr)
-				}
-			}
-			var result val.Value
-			var recovered any
-			func() {
-				defer func() { recovered = recover() }()
-				result = ctx.Call(fn, argVals, names)
-			}()
-			if recovered != nil {
-				if ev, ok := recovered.(val.Value); ok {
-					SetError(ev)
-				} else {
-					pyErrSetString(val.RuntimeErrorType, "Vectorcall failed")
-				}
-				return nil
-			}
-			if ctx != nil && ctx.HasException() {
-				return nil
-			}
-			return val.ArenaToStub(result)
-		}
-	}
 	var result val.Value
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		result = ctx.Call(fn, argVals, nil)
+		result = ctx.Call(fn, argVals, names)
 	}()
 	if recovered != nil {
 		if ev, ok := recovered.(val.Value); ok {
 			SetError(ev)
+		} else {
+			pyErrSetString(val.RuntimeErrorType, "Vectorcall failed")
 		}
 		return nil
 	}

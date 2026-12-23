@@ -1516,6 +1516,46 @@ func (e *Engine) createInspectModule() val.Value {
 		return val.BoolVal(hasSet || hasDel)
 	}))
 
+	// ismethoddescriptor(obj)
+	mod.Dict.Set(val.InternString("ismethoddescriptor"), val.NewBuiltinFuncVal("ismethoddescriptor", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.BoolVal(false)
+		}
+		obj := args[0]
+		if obj.IsType() || obj.IsFunction() || obj.IsBuiltinFunc() || obj.IsBoundMethod() {
+			return val.BoolVal(false)
+		}
+		objType := obj.Type()
+		if objType == nil {
+			return val.BoolVal(false)
+		}
+		if obj.IsDataDescriptor() || objType.Slots.TpDescrSet != nil {
+			return val.BoolVal(false)
+		}
+		if objType.Slots.TpDescrGet != nil {
+			return val.BoolVal(true)
+		}
+		_, hasGet := vmGetAttrSafe(ctx, val.TypeVal(objType), "__get__")
+		_, hasSet := vmGetAttrSafe(ctx, val.TypeVal(objType), "__set__")
+		return val.BoolVal(hasGet && !hasSet)
+	}))
+
+	// isgetsetdescriptor(obj) / ismemberdescriptor(obj)
+	mod.Dict.Set(val.InternString("isgetsetdescriptor"), val.NewBuiltinFuncVal("isgetsetdescriptor", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.BoolVal(false)
+		}
+		t := args[0].Type()
+		return val.BoolVal(t != nil && t.Name == "getset_descriptor")
+	}))
+	mod.Dict.Set(val.InternString("ismemberdescriptor"), val.NewBuiltinFuncVal("ismemberdescriptor", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			return val.BoolVal(false)
+		}
+		t := args[0].Type()
+		return val.BoolVal(t != nil && t.Name == "member_descriptor")
+	}))
+
 	// unwrap(func, stop=None)
 	mod.Dict.Set(val.InternString("unwrap"), val.NewBuiltinFuncVal("unwrap", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {

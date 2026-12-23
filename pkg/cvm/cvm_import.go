@@ -163,6 +163,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -1398,7 +1399,7 @@ const cvmOSWalkSrc = `def walk(top, topdown=True, onerror=None, followlinks=Fals
 // exception-type checks accept CVM objects. Returns false when the name is not
 // a CVM-owned module, so the Go host imports it normally.
 func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
-	if v.cvm == nil {
+	if v.cvm == nil || name == "sys" {
 		return val.NoneVal(), false
 	}
 	cv, ok := v.lookupCachedModule(name)
@@ -1454,22 +1455,30 @@ func (v *VM) materializeNativeExtensionDirect(name, filePath string) (C.CvmValue
 		return C.cvm_val_unbound(), err
 	}
 	modV := v.wrapGoModuleValue(name, goModVal)
-	for subName, subVal := range submods {
-		subModV := v.wrapGoModuleValue(subName, subVal)
-		// Also attach leaf attribute onto parent module if parent is already cached.
-		if idx := strings.LastIndex(subName, "."); idx >= 0 {
-			parentName := subName[:idx]
-			leaf := subName[idx+1:]
-			if pVal, ok := v.lookupCachedModule(parentName); ok {
-				if pm := C.cvm_val_as_module(pVal); pm != nil {
-					cl := C.CString(leaf)
-					C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), subModV)
-					C.free(unsafe.Pointer(cl))
-				}
-				C.cvm_decref(v.cvm, pVal)
-			}
+	if len(submods) > 0 {
+		subNames := make([]string, 0, len(submods))
+		for subName := range submods {
+			subNames = append(subNames, subName)
 		}
-		C.cvm_decref(v.cvm, subModV)
+		sort.Strings(subNames)
+		for _, subName := range subNames {
+			subVal := submods[subName]
+			subModV := v.wrapGoModuleValue(subName, subVal)
+			// Also attach leaf attribute onto parent module if parent is already cached.
+			if idx := strings.LastIndex(subName, "."); idx >= 0 {
+				parentName := subName[:idx]
+				leaf := subName[idx+1:]
+				if pVal, ok := v.lookupCachedModule(parentName); ok {
+					if pm := C.cvm_val_as_module(pVal); pm != nil {
+						cl := C.CString(leaf)
+						C.cvm_dict_set_cstr(v.cvm, C.cvm_mod_dict(pm), cl, C.uint32_t(len(leaf)), subModV)
+						C.free(unsafe.Pointer(cl))
+					}
+					C.cvm_decref(v.cvm, pVal)
+				}
+			}
+			C.cvm_decref(v.cvm, subModV)
+		}
 	}
 	return modV, nil
 }

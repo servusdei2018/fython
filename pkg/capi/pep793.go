@@ -1038,6 +1038,14 @@ func PyObject_Repr(o unsafe.Pointer) unsafe.Pointer {
 	var rec any
 	func() {
 		defer func() { rec = recover() }()
+		if ctx != nil && v.IsInstance() {
+			if t := v.Type(); t != nil {
+				if fn, _, ok := t.LookupMRO(val.InternString("__repr__")); ok {
+					res = ctx.Invoke1(fn, v)
+					return
+				}
+			}
+		}
 		res = val.FormatValueCtx(ctx, v, "", 'r')
 	}()
 	if rec != nil {

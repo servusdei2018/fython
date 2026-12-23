@@ -2224,7 +2224,7 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 			return
 		}
 	}
-	if exc.IsInstance() {
+	if exc.IsInstance() || (exc.Type() != nil && val.IsSubclass(exc.Type(), val.BaseExceptionType)) {
 		if t := exc.Type(); t != nil && t.Name != "" {
 			excType = t.Name
 			// Preserve exception semantics across the bridge: when the Go
@@ -3069,7 +3069,20 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 
 	case C.CVM_PROXY_GETITEM:
 		key := v.cvmValToGoVal(arg1, nil)
-		res := val.GetItemCtx(ctx, pv, key)
+		var res val.Value
+		if pv.IsType() {
+			if cg, _, ok := pv.AsType().LookupMRO(val.InternString("__class_getitem__")); ok {
+				if cg.Kind() == val.KindClassMethod {
+					res = ctx.Call(cg.AsClassMethod().Callable, []val.Value{pv, key}, nil)
+				} else {
+					res = ctx.Call(cg, []val.Value{pv, key}, nil)
+				}
+			} else {
+				res = val.GetItemCtx(ctx, pv, key)
+			}
+		} else {
+			res = val.GetItemCtx(ctx, pv, key)
+		}
 		if ctx.HasException() {
 			propagateGoCtxExcToCvm(v.cvm, ctx)
 			rc = -1

@@ -5464,3 +5464,31 @@ print(Box[int](42).x)
 print(repr(_typing.NoDefault))
 `)
 }
+
+// TestGenericAliasAndUnionParityNoLeak verifies GenericAlias (__repr__, __eq__,
+// __hash__, PEP 646 __iter__/__unpacked__/__typing_unpacked_tuple_args__,
+// __instancecheck__/__subclasscheck__ TypeError) and nested Union substitution
+// with zero live objects/handles on VM teardown.
+func TestGenericAliasAndUnionParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import types, typing
+from typing import TypeVar, get_origin, get_args
+
+T = TypeVar("T")
+print(repr(type[int]), get_origin(type[int]) is type, get_args(type[int]) == (int,))
+print(repr(list[int]), get_origin(list[int]) is list, get_args(list[int]) == (int,))
+print(list[int] == list[int], list[int] == list[str], type[int] == type[int])
+print(hash(list[int]) == hash(list[int]), hash(type[int]) == hash(type[int]))
+print(repr(list[T][int]), repr((list[T] | str)[int]))
+u = (*tuple[int, str],)[0]
+print(repr(u), u.__unpacked__, u.__typing_unpacked_tuple_args__ == (int, str))
+print(u == (*tuple[int, str],)[0], u == tuple[int, str])
+print(isinstance(1, int | str), isinstance(1.5, int | str))
+print(issubclass(int, int | str), issubclass(float, int | str))
+for fn in (lambda: isinstance([], list[int]), lambda: issubclass(list, list[int])):
+    try:
+        fn()
+    except TypeError:
+        print("ga_check_typeerror_ok")
+`)
+}

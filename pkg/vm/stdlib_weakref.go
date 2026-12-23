@@ -906,6 +906,19 @@ func initWeakrefTypes(e *Engine) {
 	weakrefTypesOnce.Do(func() {
 		// WeakKeyDictionary
 		WeakKeyDictionaryType = val.MustNewType("WeakKeyDictionary", []*val.PyType{val.ObjectType}, nil)
+		WeakKeyDictionaryType.Dict.Set(val.InternString("__class_getitem__"), val.NewClassMethodVal(val.NewBuiltinFuncVal("__class_getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			initTypingTypes()
+			if len(args) < 2 {
+				return val.NoneVal()
+			}
+			var gaArgs []val.Value
+			if args[1].IsTuple() {
+				gaArgs = args[1].AsTuple().Items
+			} else {
+				gaArgs = []val.Value{args[1]}
+			}
+			return newGenericAlias(args[0], gaArgs)
+		})))
 
 		dataKey := val.InternString("_data")
 
@@ -1088,6 +1101,19 @@ func initWeakrefTypes(e *Engine) {
 
 		// WeakValueDictionary
 		WeakValueDictionaryType = val.MustNewType("WeakValueDictionary", []*val.PyType{val.ObjectType}, nil)
+		WeakValueDictionaryType.Dict.Set(val.InternString("__class_getitem__"), val.NewClassMethodVal(val.NewBuiltinFuncVal("__class_getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			initTypingTypes()
+			if len(args) < 2 {
+				return val.NoneVal()
+			}
+			var gaArgs []val.Value
+			if args[1].IsTuple() {
+				gaArgs = args[1].AsTuple().Items
+			} else {
+				gaArgs = []val.Value{args[1]}
+			}
+			return newGenericAlias(args[0], gaArgs)
+		})))
 
 		WeakValueDictionaryType.Dict.Set(val.InternString("__init__"), val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) < 1 {

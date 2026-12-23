@@ -1,8 +1,12 @@
 package capi
 
 import (
+	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
+
+	"github.com/ebitengine/purego"
 
 	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
@@ -290,6 +294,11 @@ func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
 	}
 	_ = noInst
 	nameStr := GoString(name)
+	if nameStr == "datetime.datetime_CAPI" {
+		if ptr := ensureDateTimeCAPI(); ptr != nil {
+			return ptr
+		}
+	}
 	// Direct registry hit: a C extension registered the dotted name explicitly.
 	if stub, ok := capsuleByName[nameStr]; ok {
 		if ptr, _, ok := GetCapsule(stub); ok {
@@ -325,6 +334,266 @@ func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
 	}
 	pyErrSetString(val.ImportErrorType, "PyCapsule_Import could not import \""+nameStr+"\"")
 	return nil
+}
+
+// pyDateTimeCAPI matches CPython 3.15 Include/datetime.h PyDateTime_CAPI (15 pointers).
+type pyDateTimeCAPI struct {
+	DateType                      unsafe.Pointer
+	DateTimeType                  unsafe.Pointer
+	TimeType                      unsafe.Pointer
+	DeltaType                     unsafe.Pointer
+	TZInfoType                    unsafe.Pointer
+	TimeZoneUTC                   unsafe.Pointer
+	DateFromDate                  uintptr
+	DateTimeFromDateAndTime       uintptr
+	TimeFromTime                  uintptr
+	DeltaFromDelta                uintptr
+	TimeZoneFromTimeZone          uintptr
+	DateTimeFromTimestamp         uintptr
+	DateFromTimestamp             uintptr
+	DateTimeFromDateAndTimeAndFld uintptr
+	TimeFromTimeAndFold           uintptr
+}
+
+var (
+	dtCAPIMu     sync.Mutex
+	dtCAPIPtr    unsafe.Pointer
+	dtCAPIPinner runtime.Pinner
+	dtDateCls    val.Value
+	dtDTCls      val.Value
+	dtTimeCls    val.Value
+	dtDeltaCls   val.Value
+	dtTZCls      val.Value
+)
+
+func dtCallCtor(tpPtr unsafe.Pointer, fallback val.Value, args []val.Value, kwNames []val.Value) unsafe.Pointer {
+	ctx := CurrentContext()
+	if ctx == nil {
+		pyErrSetString(val.RuntimeErrorType, "datetime C-API called without context")
+		return nil
+	}
+	var cls val.Value
+	if t := resolveTypeArg(tpPtr); t != nil {
+		cls = val.TypeVal(t)
+	} else {
+		cls = fallback
+	}
+	var res val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		res = ctx.Call(cls, args, kwNames)
+	}()
+	if rec != nil {
+		if ev, ok := rec.(val.Value); ok {
+			SetError(ev)
+		} else {
+			pyErrSetString(val.RuntimeErrorType, "datetime constructor failed")
+		}
+		return nil
+	}
+	if ctx.HasException() {
+		return nil
+	}
+	return val.ArenaToStub(res)
+}
+
+func dtDateFromDate(y, m, d int32, tp unsafe.Pointer) unsafe.Pointer {
+	return dtCallCtor(tp, dtDateCls, []val.Value{val.Int64Val(int64(y)), val.Int64Val(int64(m)), val.Int64Val(int64(d))}, nil)
+}
+
+func dtDateTimeFromDateAndTime(y, m, d, hour, minute, sec, us int32, tz, tp unsafe.Pointer) unsafe.Pointer {
+	tzVal := val.NoneVal()
+	if tz != nil {
+		tzVal = val.ArenaFromStub(tz)
+	}
+	return dtCallCtor(tp, dtDTCls, []val.Value{
+		val.Int64Val(int64(y)), val.Int64Val(int64(m)), val.Int64Val(int64(d)),
+		val.Int64Val(int64(hour)), val.Int64Val(int64(minute)), val.Int64Val(int64(sec)),
+		val.Int64Val(int64(us)), tzVal,
+	}, nil)
+}
+
+func dtTimeFromTime(hour, minute, sec, us int32, tz, tp unsafe.Pointer) unsafe.Pointer {
+	tzVal := val.NoneVal()
+	if tz != nil {
+		tzVal = val.ArenaFromStub(tz)
+	}
+	return dtCallCtor(tp, dtTimeCls, []val.Value{
+		val.Int64Val(int64(hour)), val.Int64Val(int64(minute)), val.Int64Val(int64(sec)),
+		val.Int64Val(int64(us)), tzVal,
+	}, nil)
+}
+
+func dtDeltaFromDelta(days, secs, usecs, norm int32, tp unsafe.Pointer) unsafe.Pointer {
+	_ = norm
+	return dtCallCtor(tp, dtDeltaCls, []val.Value{
+		val.Int64Val(int64(days)), val.Int64Val(int64(secs)), val.Int64Val(int64(usecs)),
+	}, nil)
+}
+
+func dtTimeZoneFromTimeZone(offset, name unsafe.Pointer) unsafe.Pointer {
+	args := []val.Value{val.ArenaFromStub(offset)}
+	if name != nil {
+		args = append(args, val.ArenaFromStub(name))
+	}
+	return dtCallCtor(nil, dtTZCls, args, nil)
+}
+
+func dtDateTimeFromTimestamp(cls, args, kwds unsafe.Pointer) unsafe.Pointer {
+	ctx := CurrentContext()
+	if ctx == nil {
+		return nil
+	}
+	cVal := dtDTCls
+	if t := resolveTypeArg(cls); t != nil {
+		cVal = val.TypeVal(t)
+	}
+	fn := val.GetAttrCtx(ctx, cVal, val.InternString("fromtimestamp"))
+	if ctx.HasException() {
+		return nil
+	}
+	var callArgs []val.Value
+	if args != nil {
+		av := val.ArenaFromStub(args)
+		if av.IsTuple() {
+			callArgs = append(callArgs, av.AsTuple().Items...)
+		}
+	}
+	var kwNames []val.Value
+	if kwds != nil {
+		kv := val.ArenaFromStub(kwds)
+		if kv.IsDict() {
+			for _, it := range kv.AsDict().Items() {
+				kwNames = append(kwNames, it.Key)
+				callArgs = append(callArgs, it.Value)
+			}
+		}
+	}
+	res := ctx.Call(fn, callArgs, kwNames)
+	if ctx.HasException() {
+		return nil
+	}
+	return val.ArenaToStub(res)
+}
+
+func dtDateFromTimestamp(cls, args unsafe.Pointer) unsafe.Pointer {
+	ctx := CurrentContext()
+	if ctx == nil {
+		return nil
+	}
+	cVal := dtDateCls
+	if t := resolveTypeArg(cls); t != nil {
+		cVal = val.TypeVal(t)
+	}
+	fn := val.GetAttrCtx(ctx, cVal, val.InternString("fromtimestamp"))
+	if ctx.HasException() {
+		return nil
+	}
+	var callArgs []val.Value
+	if args != nil {
+		av := val.ArenaFromStub(args)
+		if av.IsTuple() {
+			callArgs = append(callArgs, av.AsTuple().Items...)
+		}
+	}
+	res := ctx.Call(fn, callArgs, nil)
+	if ctx.HasException() {
+		return nil
+	}
+	return val.ArenaToStub(res)
+}
+
+func dtDateTimeFromDateAndTimeAndFold(y, m, d, hour, minute, sec, us int32, tz unsafe.Pointer, fold int32, tp unsafe.Pointer) unsafe.Pointer {
+	tzVal := val.NoneVal()
+	if tz != nil {
+		tzVal = val.ArenaFromStub(tz)
+	}
+	return dtCallCtor(tp, dtDTCls, []val.Value{
+		val.Int64Val(int64(y)), val.Int64Val(int64(m)), val.Int64Val(int64(d)),
+		val.Int64Val(int64(hour)), val.Int64Val(int64(minute)), val.Int64Val(int64(sec)),
+		val.Int64Val(int64(us)), tzVal, val.Int64Val(int64(fold)),
+	}, []val.Value{val.InternString("fold")})
+}
+
+func dtTimeFromTimeAndFold(hour, minute, sec, us int32, tz unsafe.Pointer, fold int32, tp unsafe.Pointer) unsafe.Pointer {
+	tzVal := val.NoneVal()
+	if tz != nil {
+		tzVal = val.ArenaFromStub(tz)
+	}
+	return dtCallCtor(tp, dtTimeCls, []val.Value{
+		val.Int64Val(int64(hour)), val.Int64Val(int64(minute)), val.Int64Val(int64(sec)),
+		val.Int64Val(int64(us)), tzVal, val.Int64Val(int64(fold)),
+	}, []val.Value{val.InternString("fold")})
+}
+
+func ensureDateTimeCAPI() unsafe.Pointer {
+	dtCAPIMu.Lock()
+	defer dtCAPIMu.Unlock()
+	if dtCAPIPtr != nil {
+		return dtCAPIPtr
+	}
+	ctx := CurrentContext()
+	if ctx == nil {
+		return nil
+	}
+	modNameStub := val.ArenaToStub(val.NewStringVal("datetime"))
+	modStub := PyImport_Import(modNameStub)
+	_Py_DecRef(modNameStub)
+	if modStub == nil {
+		return nil
+	}
+	dtMod := val.ArenaFromStub(modStub)
+	_Py_DecRef(modStub)
+
+	getA := func(name string) val.Value {
+		v := val.GetAttrCtx(ctx, dtMod, val.InternString(name))
+		if ctx.HasException() {
+			ctx.ClearException()
+			return val.NoneVal()
+		}
+		return v
+	}
+	dtDateCls = getA("date")
+	dtDTCls = getA("datetime")
+	dtTimeCls = getA("time")
+	dtDeltaCls = getA("timedelta")
+	tzInfoCls := getA("tzinfo")
+	dtTZCls = getA("timezone")
+	var utcVal val.Value
+	if !dtTZCls.IsNone() {
+		utcVal = val.GetAttrCtx(ctx, dtTZCls, val.InternString("utc"))
+		if ctx.HasException() {
+			ctx.ClearException()
+			utcVal = val.NoneVal()
+		}
+	}
+	toTypePtr := func(v val.Value) unsafe.Pointer {
+		if v.IsType() {
+			return val.ArenaShadowType(v.AsType())
+		}
+		return val.ArenaBorrowStub(v)
+	}
+	c := &pyDateTimeCAPI{
+		DateType:                      toTypePtr(dtDateCls),
+		DateTimeType:                  toTypePtr(dtDTCls),
+		TimeType:                      toTypePtr(dtTimeCls),
+		DeltaType:                     toTypePtr(dtDeltaCls),
+		TZInfoType:                    toTypePtr(tzInfoCls),
+		TimeZoneUTC:                   val.ArenaBorrowStub(utcVal),
+		DateFromDate:                  purego.NewCallback(dtDateFromDate),
+		DateTimeFromDateAndTime:       purego.NewCallback(dtDateTimeFromDateAndTime),
+		TimeFromTime:                  purego.NewCallback(dtTimeFromTime),
+		DeltaFromDelta:                purego.NewCallback(dtDeltaFromDelta),
+		TimeZoneFromTimeZone:          purego.NewCallback(dtTimeZoneFromTimeZone),
+		DateTimeFromTimestamp:         purego.NewCallback(dtDateTimeFromTimestamp),
+		DateFromTimestamp:             purego.NewCallback(dtDateFromTimestamp),
+		DateTimeFromDateAndTimeAndFld: purego.NewCallback(dtDateTimeFromDateAndTimeAndFold),
+		TimeFromTimeAndFold:           purego.NewCallback(dtTimeFromTimeAndFold),
+	}
+	dtCAPIPinner.Pin(c)
+	dtCAPIPtr = unsafe.Pointer(c)
+	return dtCAPIPtr
 }
 
 // capsule name registry for Import

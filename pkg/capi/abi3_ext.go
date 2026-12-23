@@ -490,6 +490,162 @@ func resolveTypeArg(p unsafe.Pointer) *val.PyType {
 	return nil
 }
 
+func valTruthy(ctx *val.ExecContext, v val.Value) bool {
+	switch {
+	case v.IsBool():
+		return v.AsBool()
+	case v.IsNone():
+		return false
+	case v.IsInt64():
+		return v.AsInt64() != 0
+	case v.IsFloat64():
+		return v.AsFloat64() != 0
+	case v.IsAnyString():
+		return v.StringByteLen() > 0
+	case v.IsList():
+		return len(v.AsList().Items) > 0
+	case v.IsTuple():
+		return len(v.AsTuple().Items) > 0
+	case v.IsDict():
+		return v.AsDict().Len() > 0
+	case v.IsSet():
+		return v.AsSet().Len() > 0
+	default:
+		if ctx != nil {
+			if t := v.Type(); t != nil {
+				if fn, _, ok := t.LookupMRO(val.InternString("__bool__")); ok {
+					r := ctx.Invoke1(fn, v)
+					if !ctx.HasException() && r.IsBool() {
+						return r.AsBool()
+					}
+				} else if fn, _, ok := t.LookupMRO(val.InternString("__len__")); ok {
+					r := ctx.Invoke1(fn, v)
+					if !ctx.HasException() && r.IsInt64() {
+						return r.AsInt64() != 0
+					}
+				}
+			}
+		}
+		return true
+	}
+}
+
+func iterNextVal(ctx *val.ExecContext, it val.Value) (val.Value, bool) {
+	if it.Kind() == val.KindIter {
+		return it.AsIter().Next()
+	}
+	if ctx != nil {
+		if t := it.Type(); t != nil {
+			if fn, _, ok := t.LookupMRO(val.InternString("__next__")); ok {
+				next := ctx.Invoke1(fn, it)
+				if ctx.HasException() {
+					exc := ErrOccurred()
+					if exc.IsInstance() && val.IsSubclass(exc.Type(), val.StopIterationType) {
+						ctx.ClearException()
+						return val.NoneVal(), false
+					}
+					return val.NoneVal(), false
+				}
+				return next, true
+			}
+		}
+	}
+	return val.NoneVal(), false
+}
+
+func isInstanceRecursive(ctx *val.ExecContext, inst val.Value, instType *val.PyType, cls val.Value) int32 {
+	if cls.IsType() {
+		t := cls.AsType()
+		if instType != nil && val.IsSubclass(instType, t) {
+			return 1
+		}
+		if t.Header.Type != nil && t.Header.Type != val.TypeType && ctx != nil {
+			if fn, _, ok := t.Header.Type.LookupMRO(val.InternString("__instancecheck__")); ok {
+				var res val.Value
+				var rec any
+				func() {
+					defer func() { rec = recover() }()
+					res = ctx.Call(fn, []val.Value{cls, inst}, nil)
+				}()
+				if rec != nil {
+					if ev, ok := rec.(val.Value); ok {
+						SetError(ev)
+					} else {
+						pyErrSetTypeError("__instancecheck__ failed")
+					}
+					return -1
+				}
+				if ctx.HasException() {
+					return -1
+				}
+				if valTruthy(ctx, res) {
+					return 1
+				}
+				return 0
+			}
+		}
+		return 0
+	}
+	if cls.IsTuple() {
+		for _, el := range cls.AsTuple().Items {
+			r := isInstanceRecursive(ctx, inst, instType, el)
+			if r != 0 {
+				return r
+			}
+		}
+		return 0
+	}
+	if ct := cls.Type(); ct != nil {
+		if ct.Name == "UnionType" || ct.Name == "Union" {
+			if ctx != nil {
+				var args val.Value
+				var rec any
+				func() {
+					defer func() { rec = recover() }()
+					args = val.GetAttrCtx(ctx, cls, val.InternString("__args__"))
+				}()
+				if rec == nil && !ctx.HasException() && args.IsTuple() {
+					return isInstanceRecursive(ctx, inst, instType, args)
+				}
+				if ctx.HasException() {
+					ctx.ClearException()
+				}
+			}
+		}
+		if ct.Name == "GenericAlias" {
+			pyErrSetTypeError("isinstance() argument 2 cannot be a parameterized generic")
+			return -1
+		}
+		if ctx != nil {
+			if fn, _, ok := ct.LookupMRO(val.InternString("__instancecheck__")); ok {
+				var res val.Value
+				var rec any
+				func() {
+					defer func() { rec = recover() }()
+					res = ctx.Call(fn, []val.Value{cls, inst}, nil)
+				}()
+				if rec != nil {
+					if ev, ok := rec.(val.Value); ok {
+						SetError(ev)
+					} else {
+						pyErrSetTypeError("__instancecheck__ failed")
+					}
+					return -1
+				}
+				if ctx.HasException() {
+					return -1
+				}
+				if valTruthy(ctx, res) {
+					return 1
+				}
+				return 0
+			}
+		}
+	}
+	pyErrSetTypeError("isinstance() arg 2 must be a type, a tuple of types, or a union")
+	return -1
+}
+
 // PyObject_IsInstance implements isinstance(inst, cls).
 func PyObject_IsInstance(instPtr, clsPtr unsafe.Pointer) int32 {
 	if instPtr == nil || clsPtr == nil {
@@ -498,22 +654,103 @@ func PyObject_IsInstance(instPtr, clsPtr unsafe.Pointer) int32 {
 	}
 	inst := val.ArenaFromStub(instPtr)
 	instType := inst.Type()
+	ctx := CurrentContext()
 	if t := resolveTypeArg(clsPtr); t != nil {
-		if instType != nil && val.IsSubclass(instType, t) {
+		return isInstanceRecursive(ctx, inst, instType, val.TypeVal(t))
+	}
+	return isInstanceRecursive(ctx, inst, instType, val.ArenaFromStub(clsPtr))
+}
+
+func isSubclassRecursive(ctx *val.ExecContext, derived *val.PyType, cls val.Value) int32 {
+	if cls.IsType() {
+		t := cls.AsType()
+		if val.IsSubclass(derived, t) {
 			return 1
 		}
-		return 0
-	}
-	cv := val.ArenaFromStub(clsPtr)
-	if cv.IsTuple() {
-		for _, el := range cv.AsTuple().Items {
-			if el.IsType() && instType != nil && val.IsSubclass(instType, el.AsType()) {
-				return 1
+		if t.Header.Type != nil && t.Header.Type != val.TypeType && ctx != nil {
+			if fn, _, ok := t.Header.Type.LookupMRO(val.InternString("__subclasscheck__")); ok {
+				var res val.Value
+				var rec any
+				func() {
+					defer func() { rec = recover() }()
+					res = ctx.Call(fn, []val.Value{cls, val.TypeVal(derived)}, nil)
+				}()
+				if rec != nil {
+					if ev, ok := rec.(val.Value); ok {
+						SetError(ev)
+					} else {
+						pyErrSetTypeError("__subclasscheck__ failed")
+					}
+					return -1
+				}
+				if ctx.HasException() {
+					return -1
+				}
+				if valTruthy(ctx, res) {
+					return 1
+				}
+				return 0
 			}
 		}
 		return 0
 	}
-	pyErrSetTypeError("isinstance() arg 2 must be a type or tuple of types")
+	if cls.IsTuple() {
+		for _, el := range cls.AsTuple().Items {
+			r := isSubclassRecursive(ctx, derived, el)
+			if r != 0 {
+				return r
+			}
+		}
+		return 0
+	}
+	if ct := cls.Type(); ct != nil {
+		if ct.Name == "UnionType" || ct.Name == "Union" {
+			if ctx != nil {
+				var args val.Value
+				var rec any
+				func() {
+					defer func() { rec = recover() }()
+					args = val.GetAttrCtx(ctx, cls, val.InternString("__args__"))
+				}()
+				if rec == nil && !ctx.HasException() && args.IsTuple() {
+					return isSubclassRecursive(ctx, derived, args)
+				}
+				if ctx.HasException() {
+					ctx.ClearException()
+				}
+			}
+		}
+		if ct.Name == "GenericAlias" {
+			pyErrSetTypeError("issubclass() argument 2 cannot be a parameterized generic")
+			return -1
+		}
+		if ctx != nil {
+			if fn, _, ok := ct.LookupMRO(val.InternString("__subclasscheck__")); ok {
+				var res val.Value
+				var rec any
+				func() {
+					defer func() { rec = recover() }()
+					res = ctx.Call(fn, []val.Value{cls, val.TypeVal(derived)}, nil)
+				}()
+				if rec != nil {
+					if ev, ok := rec.(val.Value); ok {
+						SetError(ev)
+					} else {
+						pyErrSetTypeError("__subclasscheck__ failed")
+					}
+					return -1
+				}
+				if ctx.HasException() {
+					return -1
+				}
+				if valTruthy(ctx, res) {
+					return 1
+				}
+				return 0
+			}
+		}
+	}
+	pyErrSetTypeError("issubclass() arg 2 must be a class, a tuple of classes, or a union")
 	return -1
 }
 
@@ -528,23 +765,11 @@ func PyObject_IsSubclass(derivedPtr, clsPtr unsafe.Pointer) int32 {
 		pyErrSetTypeError("issubclass() arg 1 must be a class")
 		return -1
 	}
+	ctx := CurrentContext()
 	if t := resolveTypeArg(clsPtr); t != nil {
-		if val.IsSubclass(derived, t) {
-			return 1
-		}
-		return 0
+		return isSubclassRecursive(ctx, derived, val.TypeVal(t))
 	}
-	cv := val.ArenaFromStub(clsPtr)
-	if cv.IsTuple() {
-		for _, el := range cv.AsTuple().Items {
-			if el.IsType() && val.IsSubclass(derived, el.AsType()) {
-				return 1
-			}
-		}
-		return 0
-	}
-	pyErrSetTypeError("issubclass() arg 2 must be a class or tuple of classes")
-	return -1
+	return isSubclassRecursive(ctx, derived, val.ArenaFromStub(clsPtr))
 }
 
 // PyObject_IsTrue implements bool(o) returning 1, 0, or -1 on error.
@@ -1546,8 +1771,33 @@ func Py_GenericAlias(originPtr, argsPtr unsafe.Pointer) unsafe.Pointer {
 	}
 	origin := val.ArenaFromStub(originPtr)
 	args := val.ArenaFromStub(argsPtr)
-	// Return origin[args] via type __class_getitem__ when available, else a minimal GenericAlias dict/instance.
 	ctx := CurrentContext()
+	// Construct via types.GenericAlias(origin, args) when available so even
+	// custom C types that delegate __class_getitem__ -> Py_GenericAlias get a
+	// real GenericAlias without infinite recursion.
+	if ctx != nil {
+		var res val.Value
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			typesName := []byte("types\x00")
+			tmPtr := PyImport_ImportModule(unsafe.Pointer(&typesName[0]))
+			if tmPtr != nil {
+				typesMod := val.ArenaFromStub(tmPtr)
+				_Py_DecRef(tmPtr)
+				gaCls := val.GetAttrCtx(ctx, typesMod, val.InternString("GenericAlias"))
+				if !gaCls.IsNone() && !ctx.HasException() {
+					res = ctx.Call(gaCls, []val.Value{origin, args}, nil)
+				}
+			}
+		}()
+		if rec == nil && !ctx.HasException() && !res.IsNone() {
+			return val.ArenaToStub(res)
+		}
+		if ctx.HasException() {
+			ctx.ClearException()
+		}
+	}
 	var res val.Value
 	var rec any
 	func() {
@@ -1564,4 +1814,638 @@ func Py_GenericAlias(originPtr, argsPtr unsafe.Pointer) unsafe.Pointer {
 	ns.Set(val.InternString("__origin__"), origin)
 	ns.Set(val.InternString("__args__"), args)
 	return val.ArenaToStub(val.DictVal(ns))
+}
+
+// --- CPython 3.15 extended C-API handlers (slots 173..203) ---
+
+func PyDict_Clear(mpPtr unsafe.Pointer) {
+	if mpPtr == nil {
+		return
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if v.IsDict() {
+		v.AsDict().Clear()
+	}
+}
+
+func PyDict_Contains(mpPtr, keyPtr unsafe.Pointer) int32 {
+	if mpPtr == nil || keyPtr == nil {
+		pyErrSetTypeError("PyDict_Contains called with NULL")
+		return -1
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_Contains expects dict")
+		return -1
+	}
+	k := val.ArenaFromStub(keyPtr)
+	if _, ok := v.AsDict().Get(k); ok {
+		return 1
+	}
+	return 0
+}
+
+func PyDict_Copy(mpPtr unsafe.Pointer) unsafe.Pointer {
+	if mpPtr == nil {
+		pyErrSetTypeError("PyDict_Copy called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_Copy expects dict")
+		return nil
+	}
+	return val.ArenaToStub(val.DictVal(v.AsDict().Copy()))
+}
+
+func PyDict_DelItem(mpPtr, keyPtr unsafe.Pointer) int32 {
+	if mpPtr == nil || keyPtr == nil {
+		pyErrSetTypeError("PyDict_DelItem called with NULL")
+		return -1
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_DelItem expects dict")
+		return -1
+	}
+	k := val.ArenaFromStub(keyPtr)
+	if !v.AsDict().Delete(k) {
+		pyErrSetString(val.KeyErrorType, fmt.Sprintf("%v", k))
+		return -1
+	}
+	return 0
+}
+
+func PyDict_Keys(mpPtr unsafe.Pointer) unsafe.Pointer {
+	if mpPtr == nil {
+		pyErrSetTypeError("PyDict_Keys called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_Keys expects dict")
+		return nil
+	}
+	return val.ArenaToStub(val.NewListVal(v.AsDict().Keys()...))
+}
+
+func PyDict_Update(mpPtr, otherPtr unsafe.Pointer) int32 {
+	if mpPtr == nil || otherPtr == nil {
+		pyErrSetTypeError("PyDict_Update called with NULL")
+		return -1
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_Update expects dict")
+		return -1
+	}
+	d := v.AsDict()
+	other := val.ArenaFromStub(otherPtr)
+	if other.IsDict() {
+		for _, it := range other.AsDict().Items() {
+			d.Set(it.Key, it.Value)
+		}
+		return 0
+	}
+	ctx := CurrentContext()
+	if ctx != nil {
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			if keysFn, ok := getAttrNoErr(ctx, other, "keys"); ok {
+				ks := ctx.Call(keysFn, nil, nil)
+				if ctx.HasException() {
+					return
+				}
+				it := val.NewIterVal(ks)
+				for {
+					k, more := iterNextVal(ctx, it)
+					if ctx.HasException() || !more {
+						return
+					}
+					valItem := val.GetItemCtx(ctx, other, k)
+					if ctx.HasException() {
+						return
+					}
+					d.Set(k, valItem)
+				}
+			}
+			it := val.NewIterVal(other)
+			for {
+				pair, more := iterNextVal(ctx, it)
+				if ctx.HasException() || !more {
+					return
+				}
+				pit := val.NewIterVal(pair)
+				k, ok1 := iterNextVal(ctx, pit)
+				vItem, ok2 := iterNextVal(ctx, pit)
+				if ctx.HasException() || !ok1 || !ok2 {
+					pyErrSetValueError("dictionary update sequence element has wrong length")
+					return
+				}
+				d.Set(k, vItem)
+			}
+		}()
+		if rec != nil {
+			if ev, ok := rec.(val.Value); ok {
+				SetError(ev)
+			} else {
+				pyErrSetTypeError("PyDict_Update failed")
+			}
+			return -1
+		}
+		if ctx.HasException() || HasError() {
+			return -1
+		}
+		return 0
+	}
+	pyErrSetTypeError("PyDict_Update requires mapping or iterable")
+	return -1
+}
+
+func getAttrNoErr(ctx *val.ExecContext, obj val.Value, name string) (val.Value, bool) {
+	var res val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		res = val.GetAttrCtx(ctx, obj, val.InternString(name))
+	}()
+	if rec != nil {
+		return val.NoneVal(), false
+	}
+	if ctx != nil && ctx.HasException() {
+		ctx.ClearException()
+		return val.NoneVal(), false
+	}
+	return res, true
+}
+
+func PyFrozenDict_New(iterPtr unsafe.Pointer) unsafe.Pointer {
+	ctx := CurrentContext()
+	if iterPtr == nil {
+		var res val.Value
+		if ctx != nil {
+			res = ctx.Call(val.TypeVal(val.FrozenDictType), nil, nil)
+		} else {
+			res = val.NewDictVal(0)
+		}
+		return val.ArenaToStub(res)
+	}
+	arg := val.ArenaFromStub(iterPtr)
+	if ctx != nil {
+		var res val.Value
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			res = ctx.Call(val.TypeVal(val.FrozenDictType), []val.Value{arg}, nil)
+		}()
+		if rec != nil {
+			if ev, ok := rec.(val.Value); ok {
+				SetError(ev)
+			} else {
+				pyErrSetTypeError("frozendict() failed")
+			}
+			return nil
+		}
+		if ctx.HasException() {
+			return nil
+		}
+		return val.ArenaToStub(res)
+	}
+	if arg.IsDict() {
+		return val.ArenaToStub(val.DictVal(arg.AsDict().Copy()))
+	}
+	return val.ArenaToStub(val.NewDictVal(0))
+}
+
+func PyMapping_Items(oPtr unsafe.Pointer) unsafe.Pointer {
+	if oPtr == nil {
+		pyErrSetTypeError("PyMapping_Items called with NULL")
+		return nil
+	}
+	o := val.ArenaFromStub(oPtr)
+	if o.IsDict() {
+		items := o.AsDict().Items()
+		out := make([]val.Value, len(items))
+		for i, it := range items {
+			out[i] = val.NewTupleVal(it.Key, it.Value)
+		}
+		return val.ArenaToStub(val.NewListVal(out...))
+	}
+	ctx := CurrentContext()
+	if ctx != nil {
+		var res val.Value
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			itemsFn := val.GetAttrCtx(ctx, o, val.InternString("items"))
+			if ctx.HasException() {
+				return
+			}
+			iv := ctx.Call(itemsFn, nil, nil)
+			if ctx.HasException() {
+				return
+			}
+			res = ctx.Call(val.TypeVal(val.ListType), []val.Value{iv}, nil)
+		}()
+		if rec != nil {
+			if ev, ok := rec.(val.Value); ok {
+				SetError(ev)
+			} else {
+				pyErrSetTypeError("PyMapping_Items failed")
+			}
+			return nil
+		}
+		if ctx.HasException() {
+			return nil
+		}
+		return val.ArenaToStub(res)
+	}
+	pyErrSetTypeError("object is not a mapping")
+	return nil
+}
+
+func PySet_New(iterPtr unsafe.Pointer) unsafe.Pointer {
+	if iterPtr == nil {
+		return val.ArenaToStub(val.NewSetVal())
+	}
+	arg := val.ArenaFromStub(iterPtr)
+	ctx := CurrentContext()
+	var items []val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		switch {
+		case arg.IsList():
+			items = arg.AsList().Items
+		case arg.IsTuple():
+			items = arg.AsTuple().Items
+		case arg.IsSet():
+			items = arg.AsSet().Items()
+		default:
+			if ctx != nil {
+				it := val.NewIterVal(arg)
+				for {
+					el, more := iterNextVal(ctx, it)
+					if ctx.HasException() || !more {
+						return
+					}
+					items = append(items, el)
+				}
+			}
+		}
+	}()
+	if rec != nil {
+		if ev, ok := rec.(val.Value); ok {
+			SetError(ev)
+		} else {
+			pyErrSetTypeError("object is not iterable")
+		}
+		return nil
+	}
+	if ctx != nil && ctx.HasException() {
+		return nil
+	}
+	return val.ArenaToStub(val.NewSetVal(items...))
+}
+
+func PySet_Contains(setPtr, keyPtr unsafe.Pointer) int32 {
+	if setPtr == nil || keyPtr == nil {
+		pyErrSetTypeError("PySet_Contains called with NULL")
+		return -1
+	}
+	s := val.ArenaFromStub(setPtr)
+	if !s.IsSet() {
+		pyErrSetTypeError("PySet_Contains expects set or frozenset")
+		return -1
+	}
+	k := val.ArenaFromStub(keyPtr)
+	if s.AsSet().Contains(k) {
+		return 1
+	}
+	return 0
+}
+
+func PyList_GetSlice(listPtr unsafe.Pointer, low, high int64) unsafe.Pointer {
+	if listPtr == nil {
+		pyErrSetTypeError("PyList_GetSlice called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(listPtr)
+	if !v.IsList() {
+		pyErrSetTypeError("PyList_GetSlice expects list")
+		return nil
+	}
+	items := v.AsList().Items
+	n := int64(len(items))
+	if low < 0 {
+		low = 0
+	} else if low > n {
+		low = n
+	}
+	if high < low {
+		high = low
+	} else if high > n {
+		high = n
+	}
+	out := make([]val.Value, int(high-low))
+	copy(out, items[low:high])
+	return val.ArenaToStub(val.NewListVal(out...))
+}
+
+func PyIter_Check(oPtr unsafe.Pointer) int32 {
+	if oPtr == nil {
+		return 0
+	}
+	o := val.ArenaFromStub(oPtr)
+	if t := o.Type(); t != nil {
+		if t.Slots.TpIterNext != nil {
+			return 1
+		}
+		if _, _, ok := t.LookupMRO(val.InternString("__next__")); ok {
+			return 1
+		}
+	}
+	return 0
+}
+
+func PyNumber_Remainder(aPtr, bPtr unsafe.Pointer) unsafe.Pointer {
+	return runBinaryOp(aPtr, bPtr, "%")
+}
+
+func PyNumber_TrueDivide(aPtr, bPtr unsafe.Pointer) unsafe.Pointer {
+	return runBinaryOp(aPtr, bPtr, "/")
+}
+
+func PyObject_CallOneArg(funcPtr, argPtr unsafe.Pointer) unsafe.Pointer {
+	if funcPtr == nil || argPtr == nil {
+		pyErrSetTypeError("PyObject_CallOneArg called with NULL")
+		return nil
+	}
+	ChargeNative(nil)
+	defer CheckLimitsContext(nil)
+	ctx := CurrentContext()
+	fn := val.ArenaFromStub(funcPtr)
+	var argsBuf [1]val.Value
+	argsBuf[0] = val.ArenaFromStub(argPtr)
+	var res val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		res = ctx.Call(fn, argsBuf[:], nil)
+	}()
+	if rec != nil {
+		if ev, ok := rec.(val.Value); ok {
+			SetError(ev)
+		} else {
+			pyErrSetString(val.RuntimeErrorType, "CallOneArg failed")
+		}
+		return nil
+	}
+	if ctx != nil && ctx.HasException() {
+		return nil
+	}
+	return val.ArenaToStub(res)
+}
+
+func PyObject_VectorcallDict(callablePtr unsafe.Pointer, argsPtr unsafe.Pointer, nargsf uint64, kwargsPtr unsafe.Pointer) unsafe.Pointer {
+	if callablePtr == nil {
+		pyErrSetTypeError("PyObject_VectorcallDict called with NULL")
+		return nil
+	}
+	ChargeNative(nil)
+	defer CheckLimitsContext(nil)
+	nargs := int(nargsf &^ pyVectorcallArgumentsOffset)
+	var kwDict *val.PyDict
+	nkw := 0
+	if kwargsPtr != nil {
+		kv := val.ArenaFromStub(kwargsPtr)
+		if !kv.IsDict() {
+			pyErrSetTypeError("kwargs must be a dict")
+			return nil
+		}
+		kwDict = kv.AsDict()
+		nkw = kwDict.Len()
+	}
+	total := nargs + nkw
+	var stackArgs [8]val.Value
+	var argVals []val.Value
+	if total > 0 {
+		if total <= len(stackArgs) {
+			argVals = stackArgs[:total]
+		} else {
+			argVals = make([]val.Value, total)
+		}
+		if argsPtr != nil {
+			for i := range nargs {
+				ptr := *(*unsafe.Pointer)(unsafe.Add(argsPtr, i*8))
+				argVals[i] = val.ArenaFromStub(ptr)
+			}
+		}
+	}
+	var stackNames [8]val.Value
+	var kwNames []val.Value
+	if kwDict != nil && nkw > 0 {
+		if nkw <= len(stackNames) {
+			kwNames = stackNames[:0]
+		} else {
+			kwNames = make([]val.Value, 0, nkw)
+		}
+		idx := nargs
+		for _, it := range kwDict.Items() {
+			kwNames = append(kwNames, it.Key)
+			argVals[idx] = it.Value
+			idx++
+		}
+	}
+	ctx := CurrentContext()
+	fn := val.ArenaFromStub(callablePtr)
+	var res val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		res = ctx.Call(fn, argVals, kwNames)
+	}()
+	if rec != nil {
+		if ev, ok := rec.(val.Value); ok {
+			SetError(ev)
+		} else {
+			pyErrSetString(val.RuntimeErrorType, "VectorcallDict failed")
+		}
+		return nil
+	}
+	if ctx != nil && ctx.HasException() {
+		return nil
+	}
+	return val.ArenaToStub(res)
+}
+
+func PyObject_Dir(oPtr unsafe.Pointer) unsafe.Pointer {
+	if oPtr == nil {
+		return val.ArenaToStub(val.NewListVal())
+	}
+	o := val.ArenaFromStub(oPtr)
+	seen := make(map[string]struct{})
+	addDict := func(d *val.PyDict) {
+		if d == nil {
+			return
+		}
+		for _, it := range d.Items() {
+			if it.Key.IsAnyString() {
+				seen[it.Key.AsString()] = struct{}{}
+			}
+		}
+	}
+	switch {
+	case o.IsModule():
+		addDict(o.AsModule().Dict)
+	case o.IsType():
+		for _, base := range o.AsType().MRO {
+			addDict(base.Dict)
+		}
+	case o.IsInstance():
+		if dp := val.NewInstanceDictProxy(o.AsInstance()); dp.IsDict() {
+			addDict(dp.AsDict())
+		}
+		if t := o.Type(); t != nil {
+			for _, base := range t.MRO {
+				addDict(base.Dict)
+			}
+		}
+	default:
+		if t := o.Type(); t != nil {
+			for _, base := range t.MRO {
+				addDict(base.Dict)
+			}
+		}
+	}
+	out := make([]val.Value, 0, len(seen))
+	for k := range seen {
+		out = append(out, val.NewStringVal(k))
+	}
+	return val.ArenaToStub(val.NewListVal(out...))
+}
+
+func PyObject_GenericSetAttr(oPtr, namePtr, valPtr unsafe.Pointer) int32 {
+	return PyObject_SetAttr(oPtr, namePtr, valPtr)
+}
+
+// PyObject_GetOptionalAttr implements CPython 3.13+ PyObject_GetOptionalAttr:
+// returns 1 and sets *result (new ref) if found; 0 and *result = NULL if missing;
+// -1 and *result = NULL on non-AttributeError exception.
+func PyObject_GetOptionalAttr(oPtr, namePtr unsafe.Pointer, resultPtr unsafe.Pointer) int32 {
+	if resultPtr != nil {
+		*(*unsafe.Pointer)(resultPtr) = nil
+	}
+	if oPtr == nil || namePtr == nil {
+		pyErrSetTypeError("PyObject_GetOptionalAttr called with NULL")
+		return -1
+	}
+	o := val.ArenaFromStub(oPtr)
+	name := val.ArenaFromStub(namePtr)
+	if !name.IsAnyString() {
+		pyErrSetTypeError("attribute name must be string")
+		return -1
+	}
+	ctx := CurrentContext()
+	var res val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		res = val.GetAttrCtx(ctx, o, val.InternString(name.AsString()))
+	}()
+	if rec != nil {
+		if ev, ok := rec.(val.Value); ok {
+			if ev.IsInstance() && val.IsSubclass(ev.Type(), val.AttributeErrorType) {
+				return 0
+			}
+			SetError(ev)
+			return -1
+		}
+		return 0
+	}
+	if ctx != nil && ctx.HasException() {
+		exc := ErrOccurred()
+		if exc.IsInstance() && val.IsSubclass(exc.Type(), val.AttributeErrorType) {
+			ctx.ClearException()
+			return 0
+		}
+		return -1
+	}
+	if resultPtr != nil {
+		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(res)
+	}
+	return 1
+}
+
+// PyObject_HasAttrWithError returns 1 if attr exists, 0 if missing, -1 on error.
+func PyObject_HasAttrWithError(oPtr, namePtr unsafe.Pointer) int32 {
+	var out unsafe.Pointer
+	rc := PyObject_GetOptionalAttr(oPtr, namePtr, unsafe.Pointer(&out))
+	if rc == 1 && out != nil {
+		_Py_DecRef(out)
+	}
+	return rc
+}
+
+func PyObject_LengthHint(oPtr unsafe.Pointer, defaultVal int64) int64 {
+	if oPtr == nil {
+		return defaultVal
+	}
+	o := val.ArenaFromStub(oPtr)
+	switch {
+	case o.IsList():
+		return int64(len(o.AsList().Items))
+	case o.IsTuple():
+		return int64(len(o.AsTuple().Items))
+	case o.IsDict():
+		return int64(o.AsDict().Len())
+	case o.IsSet():
+		return int64(o.AsSet().Len())
+	case o.IsAnyString():
+		return int64(len([]rune(o.AsString())))
+	case o.IsBytes():
+		return int64(len(o.AsBytes().Data))
+	}
+	ctx := CurrentContext()
+	if ctx != nil {
+		if fn, ok := getAttrNoErr(ctx, o, "__length_hint__"); ok {
+			var res val.Value
+			var rec any
+			func() {
+				defer func() { rec = recover() }()
+				res = ctx.Call(fn, nil, nil)
+			}()
+			if rec == nil && !ctx.HasException() && res.IsInt64() && res.AsInt64() >= 0 {
+				return res.AsInt64()
+			}
+			if ctx.HasException() {
+				ctx.ClearException()
+			}
+		}
+	}
+	return defaultVal
+}
+
+func PyObject_Init(opPtr, tpPtr unsafe.Pointer) unsafe.Pointer {
+	if opPtr == nil {
+		return nil
+	}
+	*(*int64)(opPtr) = 1
+	if tpPtr != nil {
+		*(*unsafe.Pointer)(unsafe.Add(opPtr, 8)) = tpPtr
+	}
+	return opPtr
+}
+
+func PyType_GenericAlloc(tpPtr unsafe.Pointer, nitems int64) unsafe.Pointer {
+	return goTpAlloc(tpPtr, nitems)
+}
+
+func Py_GetConstant(constantID uint32) unsafe.Pointer {
+	p := Py_GetConstantBorrowed(constantID)
+	if p != nil {
+		_Py_IncRef(p)
+	}
+	return p
 }
