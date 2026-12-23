@@ -1,6 +1,9 @@
 package capi
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
@@ -93,13 +96,19 @@ func PyErr_Occurred() unsafe.Pointer {
 // PyErr_Clear()
 func PyErr_Clear() { ClearError() }
 
-// PyErr_Format via shim: shim formats message into string and calls PyErr_FormatFormatted(exc, formattedPtr)
-func PyErr_FormatFormatted(exc unsafe.Pointer, formatted unsafe.Pointer) {
-	if exc == nil || formatted == nil {
+// PyErr_Format implements CPython's
+//
+//	PyObject *PyErr_Format(PyObject *exception, const char *format, ...)
+//
+// The shim packs the varargs into a typed array (see fython_pack_format_args in
+// shim/fython_abi3_shim.c) so CPython object units (%S/%R/%A/%U/%V) are honoured
+// and the message is never truncated. It always returns NULL, matching CPython.
+func PyErr_Format(exc unsafe.Pointer, format unsafe.Pointer, argsArr unsafe.Pointer, count int64) unsafe.Pointer {
+	if exc == nil || format == nil {
 		pyErrSetString(val.RuntimeErrorType, "PyErr_Format called with NULL")
-		return
+		return nil
 	}
-	msg := GoString(formatted)
+	msg := formatPyErr(GoString(format), argsArr, count)
 	t := val.ArenaTypeFromShadow(exc)
 	if t == nil {
 		v := val.ArenaFromStub(exc)
@@ -110,6 +119,178 @@ func PyErr_FormatFormatted(exc unsafe.Pointer, formatted unsafe.Pointer) {
 		}
 	}
 	SetError(val.NewException(t, msg))
+	return nil
+}
+
+// formatPyErr renders a CPython printf-style format string against the typed
+// argument array produced by the shim. Each conversion consumes entries in the
+// same order the shim packed them (including the int consumed by a '*' width or
+// precision). Numeric rendering is delegated to fmt with a reconstructed verb so
+// flags/width/precision behave like the C library.
+func formatPyErr(format string, argsArr unsafe.Pointer, count int64) string {
+	var b strings.Builder
+	ai := int64(0)
+	next := func() (tag int32, bits uint64, ptr unsafe.Pointer, d float64) {
+		if argsArr == nil || ai >= count {
+			ai++
+			return 0, 0, nil, 0
+		}
+		base := unsafe.Add(argsArr, int(ai)*32) // 32 bytes per packed arg
+		tag = *(*int32)(base)
+		bits = *(*uint64)(unsafe.Add(base, 8))
+		ptr = *(*unsafe.Pointer)(unsafe.Add(base, 16))
+		d = *(*float64)(unsafe.Add(base, 24))
+		ai++
+		return
+	}
+	i := 0
+	for i < len(format) {
+		c := format[i]
+		if c != '%' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		i++
+		if i >= len(format) {
+			b.WriteByte('%')
+			break
+		}
+		if format[i] == '%' {
+			b.WriteByte('%')
+			i++
+			continue
+		}
+		flagStart := i
+		for i < len(format) && strings.IndexByte("-+ #0'", format[i]) >= 0 {
+			i++
+		}
+		flags := strings.ReplaceAll(format[flagStart:i], "'", "")
+		var width string
+		if i < len(format) && format[i] == '*' {
+			_, bits, _, _ := next()
+			width = strconv.FormatInt(int64(bits), 10)
+			i++
+		} else {
+			ws := i
+			for i < len(format) && format[i] >= '0' && format[i] <= '9' {
+				i++
+			}
+			width = format[ws:i]
+		}
+		hasPrec := false
+		var prec string
+		if i < len(format) && format[i] == '.' {
+			hasPrec = true
+			i++
+			if i < len(format) && format[i] == '*' {
+				_, bits, _, _ := next()
+				prec = strconv.FormatInt(int64(bits), 10)
+				i++
+			} else {
+				ps := i
+				for i < len(format) && format[i] >= '0' && format[i] <= '9' {
+					i++
+				}
+				prec = format[ps:i]
+			}
+		}
+		for i < len(format) && strings.IndexByte("lhLzjt", format[i]) >= 0 {
+			i++
+		}
+		if i >= len(format) {
+			b.WriteString(format[flagStart:])
+			break
+		}
+		conv := format[i]
+		i++
+		verb := "%" + flags + width
+		if hasPrec {
+			verb += "." + prec
+		}
+		switch conv {
+		case 'd', 'i':
+			_, bits, _, _ := next()
+			fmt.Fprintf(&b, verb+"d", int64(bits))
+		case 'u':
+			_, bits, _, _ := next()
+			fmt.Fprintf(&b, verb+"d", bits)
+		case 'o':
+			_, bits, _, _ := next()
+			fmt.Fprintf(&b, verb+"o", bits)
+		case 'x', 'X':
+			_, bits, _, _ := next()
+			fmt.Fprintf(&b, verb+string(conv), bits)
+		case 'c':
+			_, bits, _, _ := next()
+			fmt.Fprintf(&b, verb+"c", rune(bits))
+		case 'f', 'F', 'e', 'E', 'g', 'G', 'a':
+			_, _, _, d := next()
+			fmt.Fprintf(&b, verb+string(conv), d)
+		case 's':
+			_, _, ptr, _ := next()
+			sv := "(null)"
+			if ptr != nil {
+				sv = GoString(ptr)
+			}
+			fmt.Fprintf(&b, verb+"s", sv)
+		case 'p':
+			_, _, ptr, _ := next()
+			fmt.Fprintf(&b, verb+"s", "0x"+strconv.FormatUint(uint64(uintptr(ptr)), 16))
+		case 'n':
+			_, _, ptr, _ := next()
+			if ptr != nil {
+				*(*int32)(ptr) = int32(b.Len())
+			}
+		case 'S', 'R', 'A', 'U':
+			_, _, ptr, _ := next()
+			fmt.Fprintf(&b, verb+"s", pyFormatObject(ptr, conv))
+		case 'V':
+			_, _, ptr, _ := next()
+			_, _, fb, _ := next()
+			sv := ""
+			if ptr != nil {
+				sv = pyFormatObject(ptr, 'S')
+			} else if fb != nil {
+				sv = GoString(fb)
+			}
+			fmt.Fprintf(&b, verb+"s", sv)
+		default:
+			b.WriteString(verb)
+			b.WriteByte(conv)
+		}
+	}
+	return b.String()
+}
+
+// pyFormatObject renders a PyObject* for the %S (str), %R (repr), %A (ascii)
+// and %U (str) units of PyErr_Format.
+func pyFormatObject(ptr unsafe.Pointer, conv byte) string {
+	if ptr == nil {
+		return "(null)"
+	}
+	ctx := CurrentContext()
+	v := val.ArenaFromStub(ptr)
+	c := uint8('s')
+	switch conv {
+	case 'R':
+		c = 'r'
+	case 'A':
+		c = 'a'
+	}
+	var res val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		res = val.FormatValueCtx(ctx, v, "", c)
+	}()
+	if rec != nil || HasError() {
+		return "<exception>"
+	}
+	if res.IsAnyString() {
+		return res.AsString()
+	}
+	return res.String()
 }
 
 // PyErr_NormalizeException
@@ -164,18 +345,16 @@ func _Py_Dealloc(o unsafe.Pointer) {
 		return
 	}
 	// Handle capsule destructor if this is a capsule
-	if _, dtor, ok := GetCapsule(o); ok && dtor != nil {
-		// Call destructor via purego: void (*)(PyObject*)
-		// Note: destructor expects capsule object itself.
-		// Use dynload.RegisterFunc to call (needs import cycle? capi imports dynload, okay)
-		// Guard recover to avoid crashing on bad destructor.
-		func() {
-			defer func() { _ = recover() }()
-			// Import cycle avoid: use local var via reflection? Direct call via register.
-			// We need dynload import here — already imported in module.go, but errors.go also needs it.
-			// We'll do it via helper in module.go? For now, rely on module.go's helper.
-			CallCapsuleDestructor(dtor, o)
-		}()
+	if _, dtor, ok := GetCapsule(o); ok {
+		UnregisterCapsule(o)
+		if dtor != nil {
+			// Call the C destructor through purego, guarded so a bad
+			// destructor cannot take the process down.
+			func() {
+				defer func() { _ = recover() }()
+				CallCapsuleDestructor(dtor, o)
+			}()
+		}
 	}
 	val.ArenaDealloc(o)
 }

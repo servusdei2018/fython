@@ -1,6 +1,7 @@
 package capi
 
 import (
+	"strings"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/dynload"
@@ -254,7 +255,12 @@ func PyCapsule_New(ptr unsafe.Pointer, name unsafe.Pointer, dtor unsafe.Pointer)
 	SetCapsule(capsStub, ptr, dtor)
 	// Also store name as attr for debugging
 	capsVal.AsInstance().SetAttr(val.InternString("__capsule_name__"), val.NewStringVal(capsuleName))
-	_ = dtor
+	if capsuleName != "" {
+		// Register the capsule under its C name so PyCapsule_Import can resolve
+		// it without a module-attribute round-trip (which copies values across
+		// the CVM bridge and can lose mutations). Removed again on dealloc.
+		capsuleByName[capsuleName] = capsStub
+	}
 	return capsStub
 }
 func PyCapsule_GetPointer(caps unsafe.Pointer, name unsafe.Pointer) unsafe.Pointer {
@@ -270,26 +276,54 @@ func PyCapsule_GetPointer(caps unsafe.Pointer, name unsafe.Pointer) unsafe.Point
 	}
 	return ptr
 }
+
+// PyCapsule_Import implements CPython's
+//
+//	void *PyCapsule_Import(const char *name, int no_inherit)
+//
+// It resolves "module.attr", fetches the attribute (which must be a capsule) and
+// returns the capsule's inner pointer — not the capsule object.
 func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
-	// For now, handle "ffi" etc? In spec, PyCapsule_Import is for importing capsule by dotted name "module.attr".
-	// We search for module + attr: split name by '.'
 	if name == nil {
 		pyErrSetTypeError("PyCapsule_Import called with NULL")
 		return nil
 	}
+	_ = noInst
 	nameStr := GoString(name)
-	// Simple: try to find capsule by name in registry? We need global capsule name registry.
-	// For MVP, return NULL with NameError if not found, but tests that use PyCapsule_Import for specific names will fail.
-	// Alternative: if name is "fython.capsule" etc? Need spec-defined behavior: PyCapsule_Import("ffi.capsule") looks up capsule exported via PyCapsule_New in module.
-	// Since we don't have module registry for capsules, we can maintain capsuleByName map.
-	// This function is called with full name like "ffi" ??? Actually signature: PyCapsule_Import(const char *name, int no_inherit) — looks up capsule named `name` exported from sys.modules or imported?
-	// Simplify: check capsuleNameRegistry first.
+	// Direct registry hit: a C extension registered the dotted name explicitly.
 	if stub, ok := capsuleByName[nameStr]; ok {
-		return stub
+		if ptr, _, ok := GetCapsule(stub); ok {
+			return ptr
+		}
 	}
-	// Not found — set error (CPython would set PyExc_ImportError / AttributeError)
-	// But for tests, we can return None stub? Better to set error and return NULL.
-	pyErrSetString(val.ImportErrorType, "capsule import failed")
+	// CPython semantics: split into module + attribute, import the module, fetch
+	// the attribute capsule, and hand back its inner pointer. The module and
+	// attribute names are passed as object stubs so no C string has to be built.
+	if dot := strings.LastIndexByte(nameStr, '.'); dot > 0 {
+		modName := nameStr[:dot]
+		attr := nameStr[dot+1:]
+		modNameStub := val.ArenaToStub(val.NewStringVal(modName))
+		modStub := PyImport_Import(modNameStub)
+		_Py_DecRef(modNameStub)
+		if modStub != nil {
+			attrNameStub := val.ArenaToStub(val.NewStringVal(attr))
+			attrStub := PyObject_GetAttr(modStub, attrNameStub)
+			_Py_DecRef(attrNameStub)
+			_Py_DecRef(modStub)
+			if attrStub != nil {
+				if ptr, _, ok := GetCapsule(attrStub); ok {
+					return ptr
+				}
+				pyErrSetTypeError("PyCapsule_Import: \"" + nameStr + "\" is not a capsule")
+				return nil
+			}
+		}
+		if !HasError() {
+			pyErrSetString(val.ImportErrorType, "PyCapsule_Import could not import \""+nameStr+"\"")
+		}
+		return nil
+	}
+	pyErrSetString(val.ImportErrorType, "PyCapsule_Import could not import \""+nameStr+"\"")
 	return nil
 }
 
@@ -298,4 +332,14 @@ var capsuleByName = make(map[string]unsafe.Pointer)
 
 func RegisterCapsuleByName(name string, stub unsafe.Pointer) {
 	capsuleByName[name] = stub
+}
+
+// UnregisterCapsule drops every name that maps to the capsule being freed so
+// the registry cannot keep a dead stub alive.
+func UnregisterCapsule(stub unsafe.Pointer) {
+	for name, s := range capsuleByName {
+		if s == stub {
+			delete(capsuleByName, name)
+		}
+	}
 }

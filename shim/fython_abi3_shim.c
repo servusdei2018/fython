@@ -299,13 +299,22 @@ int PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kwargs, const char *fm
     va_end(ap);
     return ((int (*)(PyObject *, PyObject *, const char *, const char *const *, void *))dispatch[40])(args, kwargs, fmt, kwlist, outArr);
 }
-int PyArg_UnpackTuple(PyObject *args, const char *fmt, ...) {
+// CPython signature: int PyArg_UnpackTuple(PyObject *args, const char *name,
+//                                          Py_ssize_t min, Py_ssize_t max, ...)
+// The trailing varargs are PyObject** out-parameters (one per tuple item); the
+// tuple length must lie in [min, max]. The previous shim omitted min/max, so on
+// AArch64 va_start landed on `min` (an int) and the handler wrote through a
+// bogus out-pointer.
+int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min, Py_ssize_t max, ...) {
     if (!dispatch[41]) return 0;
     void *outArr[16] = {0};
-    va_list ap; va_start(ap, fmt);
-    for (int i = 0; i < 16; i++) outArr[i] = va_arg(ap, void *);
+    Py_ssize_t n = max;
+    if (n < 0) n = 0;
+    if (n > 16) n = 16;
+    va_list ap; va_start(ap, max);
+    for (Py_ssize_t i = 0; i < n; i++) outArr[i] = va_arg(ap, void *);
     va_end(ap);
-    return ((int (*)(PyObject *, const char *, void *))dispatch[41])(args, fmt, outArr);
+    return ((int (*)(PyObject *, const char *, Py_ssize_t, Py_ssize_t, void *))dispatch[41])(args, name, min, max, outArr);
 }
 
 // --- Py_BuildValue (variadic typed args) ---
@@ -314,7 +323,104 @@ int PyArg_UnpackTuple(PyObject *args, const char *fmt, ...) {
 //  O,N,S,T -> PyObject*, f,d -> double, s,z,y,Y -> char*, u -> PyObject*?
 // Shim parses format and extracts each arg with the correct va type, storing into BuildArg array.
 struct BuildArg { int tag; int _pad; uint64_t bits; void *ptr; double d; }; // 32 bytes
-enum { BA_INT, BA_UINT, BA_DOUBLE, BA_OBJ, BA_STR };
+enum { BA_INT, BA_UINT, BA_DOUBLE, BA_OBJ, BA_STR, BA_PTR };
+
+// Pack the arguments of a CPython printf-style format string (as used by
+// PyErr_Format) into a typed array so the Go side can format them without
+// relying on libc's vsnprintf, which has no notion of the CPython object
+// units (%S/%R/%A/%U/%V). Each conversion consumes the vararg with the width
+// that its length modifier and conversion require; the Go formatter re-walks
+// the same format and consumes the entries in the same order (including the
+// int consumed by a '*' width/precision).
+static uint64_t fython_pack_format_args(const char *fmt, va_list ap, struct BuildArg *args, uint64_t max_args) {
+    uint64_t count = 0;
+    if (!fmt) return 0;
+    const char *p = fmt;
+    while (*p && count < max_args) {
+        if (*p != '%') { p++; continue; }
+        p++;
+        if (*p == '%') { p++; continue; }
+        // flags
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' || *p == '\'') p++;
+        // width
+        if (*p == '*') {
+            int w = va_arg(ap, int);
+            args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)w; args[count].ptr = NULL; args[count].d = 0; count++;
+            p++;
+        } else {
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        // precision
+        if (*p == '.') {
+            p++;
+            if (*p == '*') {
+                int pr = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)pr; args[count].ptr = NULL; args[count].d = 0; count++;
+                p++;
+            } else {
+                while (*p >= '0' && *p <= '9') p++;
+            }
+        }
+        // length modifiers
+        int lcount = 0, wide = 0;
+        for (;;) {
+            if (*p == 'l') { lcount++; p++; continue; }
+            if (*p == 'h') { p++; continue; } // h/hh promote to int
+            if (*p == 'z' || *p == 'j' || *p == 't' || *p == 'L') { wide = 1; p++; continue; }
+            break;
+        }
+        char c = *p;
+        if (!c) break;
+        p++;
+        switch (c) {
+            case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': {
+                uint64_t bits;
+                if (lcount >= 2) bits = (uint64_t)va_arg(ap, long long);
+                else if (lcount == 1 || wide) bits = (uint64_t)va_arg(ap, long);
+                else bits = (uint64_t)(int64_t)va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = bits; args[count].ptr = NULL; args[count].d = 0; count++;
+                break;
+            }
+            case 'c': {
+                int v = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++;
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': {
+                double v = va_arg(ap, double);
+                args[count].tag = BA_DOUBLE; args[count].bits = 0; args[count].ptr = NULL; args[count].d = v; count++;
+                break;
+            }
+            case 's': {
+                char *v = va_arg(ap, char *);
+                args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                break;
+            }
+            case 'p': case 'n': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_PTR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                break;
+            }
+            case 'S': case 'R': case 'A': case 'U': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                break;
+            }
+            case 'V': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                if (count < max_args) {
+                    char *fb = va_arg(ap, char *);
+                    args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = fb; args[count].d = 0; count++;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return count;
+}
 
 PyObject *Py_BuildValue(const char *fmt, ...)
 {
@@ -404,9 +510,11 @@ void *PyCapsule_GetPointer(PyObject *caps, const char *name) {
     if (!dispatch[51]) return NULL;
     return ((void *(*)(PyObject *, const char *))dispatch[51])(caps, name);
 }
-PyObject *PyCapsule_Import(const char *name, int no_inherit) {
+// CPython signature: void *PyCapsule_Import(const char *name, int no_inherit)
+// Returns the capsule's inner pointer (not a PyObject*), matching CPython.
+void *PyCapsule_Import(const char *name, int no_inherit) {
     if (!dispatch[52]) return NULL;
-    return ((PyObject *(*)(const char *, int))dispatch[52])(name, no_inherit);
+    return ((void *(*)(const char *, int))dispatch[52])(name, no_inherit);
 }
 
 // --- Errors / GIL ---
@@ -426,13 +534,20 @@ void PyErr_Clear(void) {
     if (!dispatch[56]) return;
     ((void (*)(void))dispatch[56])();
 }
-void PyErr_Format(PyObject *exctype, const char *format, ...) {
-    if (!dispatch[57]) return;
-    char buf[1024];
-    va_list ap; va_start(ap, format);
-    vsnprintf(buf, sizeof(buf), format, ap);
-    va_end(ap);
-    ((void (*)(PyObject *, const char *))dispatch[57])(exctype, buf);
+// CPython signature: PyObject *PyErr_Format(PyObject *exception,
+//                                           const char *format, ...)
+// The formatter runs on the Go side so CPython object units (%S/%R/%A/%U/%V)
+// are honoured and no fixed-size buffer truncates the message. Returns NULL.
+PyObject *PyErr_Format(PyObject *exctype, const char *format, ...) {
+    if (!dispatch[57]) return NULL;
+    struct BuildArg args[32];
+    uint64_t count = 0;
+    if (format) {
+        va_list ap; va_start(ap, format);
+        count = fython_pack_format_args(format, ap, args, 32);
+        va_end(ap);
+    }
+    return ((PyObject *(*)(PyObject *, const char *, struct BuildArg *, uint64_t))dispatch[57])(exctype, format, args, count);
 }
 int PyGILState_Ensure(void) {
     if (!dispatch[58]) return 0;
@@ -707,7 +822,9 @@ PyObject *PyObject_Str(PyObject *o) {
     if (!dispatch[120]) return NULL;
     return ((PyObject *(*)(PyObject *))dispatch[120])(o);
 }
-int PyErr_WarnEx(PyObject *c, PyObject *m, int s) { (void)c; (void)m; (void)s; return 0; }
+// CPython signature: int PyErr_WarnEx(PyObject *category, const char *message,
+//                                      Py_ssize_t stacklevel)
+int PyErr_WarnEx(PyObject *c, const char *m, Py_ssize_t s) { (void)c; (void)m; (void)s; return 0; }
 void *PyMem_Malloc(size_t n) { return malloc(n); }
 void *PyMem_Realloc(void *p, size_t n) { return realloc(p, n); }
 void PyMem_Free(void *p) { free(p); }
@@ -724,7 +841,18 @@ void PyMutex_Unlock(uint8_t *m) {
     if (!m) return;
     __atomic_clear(m, __ATOMIC_RELEASE);
 }
-PyObject *PyEval_EvalCodeEx(void *c, void *g, void *l, PyObject *a, int na, PyObject *k, int nk) { (void)c; (void)g; (void)l; (void)a; (void)na; (void)k; (void)nk; return NULL; }
+// CPython 3.15 signature (11 params). The shim keeps a NULL-returning stub; the
+// declared arity/width now match CPython so a caller that passes all eleven
+// arguments is ABI-clean.
+PyObject *PyEval_EvalCodeEx(PyObject *co, PyObject *globals, PyObject *locals,
+                            PyObject *const *args, int argc,
+                            PyObject *const *kwds, int kwdc,
+                            PyObject *const *defs, int defc,
+                            PyObject *kwdefs, PyObject *closure) {
+    (void)co; (void)globals; (void)locals; (void)args; (void)argc;
+    (void)kwds; (void)kwdc; (void)defs; (void)defc; (void)kwdefs; (void)closure;
+    return NULL;
+}
 
 static uint64_t fython_pack_build_args(const char *fmt, va_list ap, struct BuildArg *args, uint64_t max_args) {
     uint64_t count = 0;

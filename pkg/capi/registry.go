@@ -81,7 +81,7 @@ func BuildDispatchTable() []uintptr {
 	// 54 PyErr_SetObject
 	// 55 PyErr_Occurred
 	// 56 PyErr_Clear
-	// 57 PyErr_FormatFormatted (internal, called by shim PyErr_Format)
+	// 57 PyErr_Format (internal: shim packs args, Go formats + raises)
 	// 58 PyGILState_Ensure
 	// 59 PyGILState_Release
 	// 60 PyEval_SaveThread
@@ -164,7 +164,7 @@ func BuildDispatchTable() []uintptr {
 		cb(PyErr_SetObject),
 		cb(PyErr_Occurred),
 		cb(PyErr_Clear),
-		cb(PyErr_FormatFormatted),
+		cb(PyErr_Format),
 		cb(PyGILState_Ensure),
 		cb(PyGILState_Release),
 		cb(PyEval_SaveThread),

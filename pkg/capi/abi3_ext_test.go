@@ -681,3 +681,195 @@ func TestNonContiguousMemoryViewBufferRejectedZeroLeak(t *testing.T) {
 		t.Fatalf("contiguity check leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+// testBuildArg mirrors struct BuildArg in shim/fython_abi3_shim.c (32 bytes):
+// {int tag; int _pad; uint64 bits; void *ptr; double d;}. Tags match the shim's
+// BA_INT/BA_UINT/BA_DOUBLE/BA_OBJ/BA_STR/BA_PTR enum.
+type testBuildArg struct {
+	Tag  int32
+	_    int32
+	Bits uint64
+	Ptr  unsafe.Pointer
+	D    float64
+}
+
+const (
+	testBAInt    = 0
+	testBAUint   = 1
+	testBADouble = 2
+	testBAObj    = 3
+	testBAStr    = 4
+	testBAPtr    = 5
+)
+
+// TestPyArgUnpackTupleCPython315SignatureZeroLeak covers the CPython signature
+// int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min,
+// Py_ssize_t max, ...). The shim used to omit min/max, so on AArch64 va_start
+// landed on the integer `min` and a short tuple wrote through a bogus pointer.
+func TestPyArgUnpackTupleCPython315SignatureZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	_ = val.ArenaShadowType(val.StrType)
+	_ = val.ArenaShadowType(val.IntType)
+	_ = val.ArenaShadowType(val.TupleType)
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	name := append([]byte("Event"), 0)
+
+	// A 2-tuple within [1,3] unpacks both items as borrowed references.
+	// The items are heap strings (longer than the arena's small-string cache)
+	// so their stubs are unique to this test.
+	first := val.NewStringVal("abcdefgh")
+	second := val.NewStringVal("ijklmnop")
+	args := val.ArenaToStub(val.NewTupleVal(first, second))
+	var a, b unsafe.Pointer
+	out := [maxVarArgs]unsafe.Pointer{unsafe.Pointer(&a), unsafe.Pointer(&b)}
+
+	// The tuple is longer than max: the unpack must fail and write nothing.
+	ClearError()
+	if rc := PyArg_UnpackTuple(args, unsafe.Pointer(&name[0]), 1, 1, unsafe.Pointer(&out[0])); rc != 0 || !HasError() {
+		t.Fatalf("too-many rc=%d hasErr=%v", rc, HasError())
+	}
+	ClearError()
+
+	if rc := PyArg_UnpackTuple(args, unsafe.Pointer(&name[0]), 1, 3, unsafe.Pointer(&out[0])); rc != 1 {
+		t.Fatalf("PyArg_UnpackTuple rc=%d hasErr=%v", rc, HasError())
+	}
+	if a == nil || b == nil {
+		t.Fatalf("PyArg_UnpackTuple did not fill out-params: a=%v b=%v", a, b)
+	}
+	if val.ArenaFromStub(a).AsString() != "abcdefgh" || val.ArenaFromStub(b).AsString() != "ijklmnop" {
+		t.Fatalf("unpacked values mismatch: a=%v b=%v", val.ArenaFromStub(a), val.ArenaFromStub(b))
+	}
+	_Py_DecRef(a)
+	_Py_DecRef(b)
+	_Py_DecRef(args)
+
+	// Too few items -> TypeError and no out-param writes (the pre-fix shim would
+	// have written through the integer `min`).
+	ClearError()
+	short := val.ArenaToStub(val.NewTupleVal())
+	var c unsafe.Pointer
+	out2 := [maxVarArgs]unsafe.Pointer{unsafe.Pointer(&c)}
+	if rc := PyArg_UnpackTuple(short, unsafe.Pointer(&name[0]), 2, 3, unsafe.Pointer(&out2[0])); rc != 0 || !HasError() {
+		t.Fatalf("too-few rc=%d hasErr=%v", rc, HasError())
+	}
+	ClearError()
+	_Py_DecRef(short)
+
+	// Non-tuple -> TypeError.
+	ClearError()
+	if rc := PyArg_UnpackTuple(val.ArenaToStub(val.NoneVal()), unsafe.Pointer(&name[0]), 0, 3, unsafe.Pointer(&out2[0])); rc != 0 || !HasError() {
+		t.Fatalf("non-tuple rc=%d hasErr=%v", rc, HasError())
+	}
+	ClearError()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyArg_UnpackTuple leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestPyErrFormatCPython315SignatureZeroLeak covers the CPython signature
+// PyObject *PyErr_Format(PyObject *exception, const char *format, ...) and the
+// Go-side formatter that honours the CPython object units (%R/%S/%U/%A) that
+// libc's vsnprintf cannot render. The shim used to return void and truncate.
+func TestPyErrFormatCPython315SignatureZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	_ = val.ArenaShadowType(val.ValueErrorType)
+	_ = val.ArenaShadowType(val.StrType)
+	_ = val.ArenaShadowType(val.IntType)
+	_ = val.ArenaShadowType(val.TupleType)
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	excType := val.ArenaShadowType(val.ValueErrorType)
+
+	cstr := append([]byte("cstr"), 0)
+	ostr := val.ArenaToStub(val.NewStringVal("objectstring"))
+	orepr := val.ArenaToStub(val.NewStringVal("reprstring"))
+	fmtBytes := append([]byte("%s/%S/%R"), 0)
+	packed := []testBuildArg{
+		{Tag: testBAStr, Ptr: unsafe.Pointer(&cstr[0])},
+		{Tag: testBAObj, Ptr: ostr},
+		{Tag: testBAObj, Ptr: orepr},
+	}
+	if ret := PyErr_Format(excType, unsafe.Pointer(&fmtBytes[0]), unsafe.Pointer(&packed[0]), int64(len(packed))); ret != nil {
+		t.Fatalf("PyErr_Format returned %#x, want nil", uintptr(ret))
+	}
+	if !HasError() {
+		t.Fatal("PyErr_Format did not set an error")
+	}
+	exc := ErrOccurred()
+	if !val.IsInstance(exc, val.ValueErrorType) {
+		t.Fatalf("PyErr_Format type = %s, want ValueError", exc.Type().Name)
+	}
+	msg := ""
+	if inst := exc.AsInstanceChecked(); inst != nil {
+		if av, ok := val.ExceptionArgs(inst); ok && av.IsTuple() && len(av.AsTuple().Items) > 0 {
+			msg = av.AsTuple().Items[0].AsString()
+		}
+	}
+	if msg != "cstr/objectstring/reprstring" {
+		t.Fatalf("PyErr_Format message = %q, want %q", msg, "cstr/objectstring/reprstring")
+	}
+	ClearError()
+	_Py_DecRef(ostr)
+	_Py_DecRef(orepr)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyErr_Format leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestPyCapsuleImportReturnsInnerPointerZeroLeak covers the CPython signature
+// void *PyCapsule_Import(const char *name, int no_inherit): the function must
+// hand back the capsule's inner pointer, not the capsule object itself.
+func TestPyCapsuleImportReturnsInnerPointerZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	var payload int
+	inner := unsafe.Pointer(&payload)
+	cname := append([]byte("mymod.mycapsule"), 0)
+	caps := PyCapsule_New(inner, unsafe.Pointer(&cname[0]), nil)
+	if caps == nil {
+		t.Fatal("PyCapsule_New returned nil")
+	}
+	// PyCapsule_New already registers the capsule under its C name.
+	got := PyCapsule_Import(unsafe.Pointer(&cname[0]), 0)
+	if got != inner {
+		t.Fatalf("PyCapsule_Import = %#x, want inner %#x (capsule object %#x)", uintptr(got), uintptr(inner), uintptr(caps))
+	}
+	_Py_DecRef(caps)
+
+	// An unknown, dot-less name -> ImportError and NULL.
+	ClearError()
+	missing := append([]byte("nope"), 0)
+	if got := PyCapsule_Import(unsafe.Pointer(&missing[0]), 0); got != nil {
+		t.Fatalf("PyCapsule_Import(unknown) = %#x, want nil", uintptr(got))
+	}
+	if !HasError() {
+		t.Fatal("PyCapsule_Import(unknown) did not set an error")
+	}
+	ClearError()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyCapsule_Import leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

@@ -358,8 +358,48 @@ func PyArg_ParseTupleAndKeywords(args unsafe.Pointer, kwargs unsafe.Pointer, for
 	return 0
 }
 
-func PyArg_UnpackTuple(args unsafe.Pointer, format unsafe.Pointer, outArr unsafe.Pointer) int32 {
-	return PyArg_ParseTuple(args, format, outArr)
+// PyArg_UnpackTuple implements the CPython signature
+//
+//	int PyArg_UnpackTuple(PyObject *args, const char *name,
+//	                      Py_ssize_t min, Py_ssize_t max, ...)
+//
+// where the varargs are PyObject** out-parameters. It validates the tuple length
+// against [min, max] and stores a borrowed reference for each item.
+func PyArg_UnpackTuple(args unsafe.Pointer, name unsafe.Pointer, min int64, max int64, outArr unsafe.Pointer) int32 {
+	if args == nil || outArr == nil {
+		pyErrSetTypeError("PyArg_UnpackTuple called with NULL")
+		return 0
+	}
+	argsVal := val.ArenaFromStub(args)
+	if !argsVal.IsTuple() {
+		pyErrSetTypeError("argument list must be a tuple")
+		return 0
+	}
+	items := argsVal.AsTuple().Items
+	n := int64(len(items))
+	if n < min || n > max {
+		nm := ""
+		if name != nil {
+			nm = GoString(name)
+		}
+		switch {
+		case min == max:
+			pyErrSetTypeError(nm + " expected " + itoa(int(min)) + ", got " + itoa(int(n)))
+		case n < min:
+			pyErrSetTypeError(nm + " expected at least " + itoa(int(min)) + ", got " + itoa(int(n)))
+		default:
+			pyErrSetTypeError(nm + " expected at most " + itoa(int(max)) + ", got " + itoa(int(n)))
+		}
+		return 0
+	}
+	for i := int64(0); i < n && i < maxVarArgs; i++ {
+		out := *(*unsafe.Pointer)(unsafe.Add(outArr, int(i)*8))
+		if out == nil {
+			continue
+		}
+		*(*unsafe.Pointer)(out) = val.ArenaBorrowStub(items[i])
+	}
+	return 1
 }
 
 // Py_BuildValue via shim: handler(formatPtr, argsArrPtr, count) computes result.
