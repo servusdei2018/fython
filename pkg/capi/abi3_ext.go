@@ -214,6 +214,9 @@ func runBinaryOp(aPtr, bPtr unsafe.Pointer, op string) unsafe.Pointer {
 	if ctx != nil && ctx.HasException() {
 		return nil
 	}
+	if HasError() {
+		return nil
+	}
 	return val.ArenaToStub(res)
 }
 
@@ -285,6 +288,9 @@ func PyNumber_Power(aPtr, bPtr, cPtr unsafe.Pointer) unsafe.Pointer {
 		return nil
 	}
 	if ctx != nil && ctx.HasException() {
+		return nil
+	}
+	if HasError() {
 		return nil
 	}
 	return val.ArenaToStub(res)
@@ -361,6 +367,9 @@ func PyObject_GetItem(oPtr, kPtr unsafe.Pointer) unsafe.Pointer {
 	if ctx != nil && ctx.HasException() {
 		return nil
 	}
+	if HasError() {
+		return nil
+	}
 	return val.ArenaToStub(res)
 }
 
@@ -381,6 +390,10 @@ func PyObject_GetIter(oPtr unsafe.Pointer) unsafe.Pointer {
 				res = ctx.Invoke1(fn, o)
 				return
 			}
+			if o.IsNone() || o.IsBool() || o.IsInt64() || o.IsBigInt() || o.IsFloat64() || o.IsComplex() {
+				pyErrSetTypeError("'" + t.Name + "' object is not iterable")
+				return
+			}
 		}
 		res = val.NewIterVal(o)
 	}()
@@ -393,6 +406,9 @@ func PyObject_GetIter(oPtr unsafe.Pointer) unsafe.Pointer {
 		return nil
 	}
 	if ctx != nil && ctx.HasException() {
+		return nil
+	}
+	if HasError() {
 		return nil
 	}
 	return val.ArenaToStub(res)
@@ -647,6 +663,9 @@ func PyObject_RichCompare(aPtr, bPtr unsafe.Pointer, op int32) unsafe.Pointer {
 	if ctx != nil && ctx.HasException() {
 		return nil
 	}
+	if HasError() {
+		return nil
+	}
 	return val.ArenaToStub(res)
 }
 
@@ -769,6 +788,9 @@ func PySequence_GetSlice(oPtr unsafe.Pointer, i1, i2 int64) unsafe.Pointer {
 		return nil
 	}
 	if ctx != nil && ctx.HasException() {
+		return nil
+	}
+	if HasError() {
 		return nil
 	}
 	return val.ArenaToStub(res)
@@ -1300,6 +1322,9 @@ func invokeCallableValues(callablePtr unsafe.Pointer, argVals []val.Value) unsaf
 	if ctx != nil && ctx.HasException() {
 		return nil
 	}
+	if HasError() {
+		return nil
+	}
 	return val.ArenaToStub(res)
 }
 
@@ -1407,27 +1432,38 @@ func PyType_Freeze(typePtr unsafe.Pointer) int32 {
 	return 0
 }
 
-// PyType_FromSlots creates a heap type from a PEP 793 / 3.15 PySlot array.
+// PyType_FromSlots creates a heap type from a PEP 820 / 3.15 PySlot array.
 func PyType_FromSlots(slotsPtr unsafe.Pointer) unsafe.Pointer {
 	if slotsPtr == nil {
 		pyErrSetTypeError("PyType_FromSlots called with NULL slots")
 		return nil
 	}
-	slots := readSlotArray(slotsPtr)
+	pySlots := readPySlots(slotsPtr)
 	name := "CType"
 	basicsize := 0
+	extraBasicsize := 0
 	itemsize := 0
 	var baseTypes []*val.PyType
-	for _, s := range slots {
+	slots := make([]struct {
+		id    int32
+		pfunc unsafe.Pointer
+	}, 0, len(pySlots))
+	for _, s := range pySlots {
+		slots = append(slots, struct {
+			id    int32
+			pfunc unsafe.Pointer
+		}{id: s.id, pfunc: s.pfunc})
 		switch s.id {
 		case slot_tp_name:
 			if s.pfunc != nil {
 				name = GoString(s.pfunc)
 			}
 		case slot_tp_basicsize:
-			basicsize = int(uintptr(s.pfunc))
+			basicsize = int(int64(uintptr(s.pfunc)))
+		case slot_tp_extra_basicsize:
+			extraBasicsize = int(int64(uintptr(s.pfunc)))
 		case slot_tp_itemsize:
-			itemsize = int(uintptr(s.pfunc))
+			itemsize = int(int64(uintptr(s.pfunc)))
 		case slot_tp_base:
 			if bt := resolveTypeArg(s.pfunc); bt != nil {
 				baseTypes = []*val.PyType{bt}
@@ -1455,7 +1491,19 @@ func PyType_FromSlots(slotsPtr unsafe.Pointer) unsafe.Pointer {
 		return nil
 	}
 	t.Flags |= val.FlagHeapType
-	if basicsize < 0 {
+	switch {
+	case extraBasicsize > 0:
+		baseSize := 16
+		for _, b := range baseTypes {
+			if b != nil && b.Basicsize > baseSize {
+				baseSize = b.Basicsize
+			}
+		}
+		alignedBase := (baseSize + 7) &^ 7
+		t.Basicsize = alignedBase + extraBasicsize
+		t.Flags |= val.FlagHasCExtBase
+		val.ArenaSetTypeDataOffset(t, alignedBase)
+	case basicsize < 0:
 		baseSize := 16
 		for _, b := range baseTypes {
 			if b != nil && b.Basicsize > baseSize {
@@ -1466,7 +1514,7 @@ func PyType_FromSlots(slotsPtr unsafe.Pointer) unsafe.Pointer {
 		t.Basicsize = alignedBase + (-basicsize)
 		t.Flags |= val.FlagHasCExtBase
 		val.ArenaSetTypeDataOffset(t, alignedBase)
-	} else if basicsize > 0 {
+	case basicsize > 0:
 		t.Basicsize = basicsize
 		if basicsize > 16 {
 			t.Flags |= val.FlagHasCExtBase

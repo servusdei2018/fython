@@ -68,7 +68,7 @@ func PyBytes_FromStringAndSize(p unsafe.Pointer, size int64) unsafe.Pointer {
 			pyErrSetTypeError("PyBytes_FromStringAndSize called with NULL and negative size")
 			return nil
 		}
-		b := make([]byte, size)
+		b := make([]byte, size, size+1)
 		return val.ArenaToStub(val.NewBytesVal(b))
 	}
 	if size < 0 {

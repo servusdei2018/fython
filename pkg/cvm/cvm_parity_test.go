@@ -5256,3 +5256,26 @@ with tempfile.TemporaryDirectory() as d:
     sys.path.remove(d)
 `)
 }
+
+func TestModuleTypeSubclassInitNoSetattrRecursion(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import types
+
+class WrappedMod(types.ModuleType):
+    def __init__(self, mod):
+        super().__init__(mod.__name__, "wrapped doc")
+        self.__dict__["_module"] = mod
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+    def __setattr__(self, attr, value):
+        self.__dict__[attr] = value
+        setattr(self._module, attr, value)
+
+base = types.ModuleType("base_mod")
+base.x = 42
+w = WrappedMod(base)
+print(w.__name__, w.__doc__, w.__package__, w.__loader__, w.__spec__, w.x)
+w.y = 99
+print(base.y, w.y)
+`)
+}

@@ -9235,13 +9235,28 @@ static CvmValue module_m_init(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         cvm_set_exception(vm, "TypeError", "module() argument 'name' must be str, not int");
         return CVM_UNBOUND;
     }
+    CvmDict *md = NULL;
+    if (cvm_is_obj(self)) {
+        CvmObjHeader *h = cvm_as_obj(self);
+        if (h->kind == CVM_OBJ_MODULE) {
+            md = ((CvmModule *)h)->dict;
+        } else if (h->kind == CVM_OBJ_INSTANCE) {
+            CvmInstance *inst = (CvmInstance *)h;
+            if (inst->dict == NULL) inst->dict = cvm_dict_new(vm, 8);
+            md = inst->dict;
+        }
+    }
     const char *seed_keys[] = { "__name__", "__doc__", "__package__", "__loader__", "__spec__" };
     for (size_t i = 0; i < 5; i++) {
         CvmValue kk = make_cstr(vm, seed_keys[i]);
         CvmValue vv = CVM_NONE;
         if (i == 0) vv = name;
         else if (i == 1 && argc > 2) vv = args[2];
-        cvm_setattr(vm, self, kk, vv);
+        if (md != NULL) {
+            cvm_dict_set(vm, md, kk, vv);
+        } else {
+            cvm_setattr(vm, self, kk, vv);
+        }
         cvm_decref(vm, kk);
         if (vm->exc_pending) return CVM_UNBOUND;
     }

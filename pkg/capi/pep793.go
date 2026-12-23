@@ -669,6 +669,33 @@ func PyImport_Import(nameObj unsafe.Pointer) unsafe.Pointer {
 		pyErrSetString(val.ImportErrorType, impErr.Error())
 		return nil
 	}
+	nameStr := v.AsString()
+	// CPython's PyImport_Import("a.b.c") returns the leaf submodule, whereas
+	// __import__("a.b.c") with empty fromlist returns the top-level package.
+	if strings.ContainsRune(nameStr, '.') && mod.IsModule() && mod.AsModule().Name != nameStr {
+		cur := mod
+		parts := strings.Split(nameStr, ".")
+		okSub := true
+		for _, part := range parts[1:] {
+			var next val.Value
+			var subRec any
+			func() {
+				defer func() { subRec = recover() }()
+				next = val.GetAttrCtx(ctx, cur, val.NewStringVal(part))
+			}()
+			if subRec != nil || (ctx != nil && ctx.HasException()) {
+				if ctx != nil && ctx.HasException() {
+					ctx.ClearException()
+				}
+				okSub = false
+				break
+			}
+			cur = next
+		}
+		if okSub {
+			mod = cur
+		}
+	}
 	return val.ArenaToStub(mod)
 }
 

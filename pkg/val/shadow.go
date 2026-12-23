@@ -972,8 +972,21 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 		s := v.AsString()
 		b = append([]byte(s), 0)
 	case v.IsBytes():
-		b = append([]byte{}, v.AsBytes().Data...)
-		b = append(b, 0)
+		bs := v.AsBytes()
+		if n := len(bs.Data); n > 0 {
+			// Share the live backing array so C extensions following the
+			// PyBytes_FromStringAndSize(NULL, n) + PyBytes_AsString write
+			// pattern populate bs.Data directly (zero-copy, CPython parity).
+			if cap(bs.Data) <= n {
+				nb := make([]byte, n, n+1)
+				copy(nb, bs.Data)
+				bs.Data = nb
+			}
+			b = bs.Data[:n+1]
+			b[n] = 0
+		} else {
+			b = []byte{0}
+		}
 	case v.IsByteArray():
 		ba := v.AsByteArray()
 		// lock to copy

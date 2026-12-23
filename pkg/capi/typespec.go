@@ -86,12 +86,60 @@ const (
 	slot_bf_releasebuffer           = 89
 	slot_mp_ass_subscript           = 90
 	slot_mp_length                  = 91
+	slot_slot_subslots              = 92
 	slot_tp_slots                   = 93
 	slot_tp_name                    = 95
 	slot_tp_basicsize               = 96
+	slot_tp_extra_basicsize         = 97
 	slot_tp_itemsize                = 98
 	slot_tp_flags                   = 99
 )
+
+// PEP 820 / CPython 3.15 PySlot flags (slots.h).
+const (
+	pySlotFlagOptional uint16 = 0x0001
+	pySlotFlagStatic   uint16 = 0x0002
+	pySlotFlagIntptr   uint16 = 0x0004
+)
+
+type typeSlotEntry = struct {
+	id    int32
+	pfunc unsafe.Pointer
+}
+
+// readPySlots reads a PEP 820 PySlot array ({uint16 sl_id, uint16 sl_flags,
+// uint32 sl_reserved, void *sl_ptr}), terminating on sl_id == 0 and recursing
+// into Py_slot_subslots (92, allowing NULL sl_ptr) and Py_tp_slots (93).
+func readPySlots(p unsafe.Pointer) []typeSlotEntry {
+	var out []typeSlotEntry
+	appendPySlots(p, 0, &out)
+	return out
+}
+
+func appendPySlots(p unsafe.Pointer, depth int, out *[]typeSlotEntry) {
+	if p == nil || depth > 8 {
+		return
+	}
+	for i := range 512 {
+		addr := unsafe.Add(p, i*16)
+		id := *(*uint16)(addr)
+		if id == 0 {
+			return
+		}
+		flags := *(*uint16)(unsafe.Add(addr, 2))
+		pfunc := *(*unsafe.Pointer)(unsafe.Add(addr, 8))
+		switch int32(id) {
+		case slot_slot_subslots, slot_tp_slots:
+			// Py_slot_subslots allows NULL sl_ptr (no-op); recurse otherwise.
+			if pfunc != nil {
+				appendPySlots(pfunc, depth+1, out)
+			}
+		default:
+			_ = flags & (pySlotFlagOptional | pySlotFlagStatic | pySlotFlagIntptr)
+			*out = append(*out, typeSlotEntry{id: int32(id), pfunc: pfunc})
+		}
+	}
+}
 
 // PyType_Spec layout: name@0, basicsize int32 @8, itemsize int32 @12, flags u32 @16, slots@24.
 func readTypeSpec(spec unsafe.Pointer) (name string, basicsize, itemsize int, flags uint32, slotsPtr unsafe.Pointer) {
@@ -258,15 +306,22 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 	}
 	cAddr := cfn
 	wrapper := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) == 0 {
-			if ctx != nil && ctx.HasException() {
+		var selfVal val.Value
+		var callArgs []val.Value
+		var selfStub unsafe.Pointer
+		if flags&METH_STATIC != 0 {
+			callArgs = args
+		} else {
+			if len(args) == 0 {
+				if ctx != nil && ctx.HasException() {
+					return val.NoneVal()
+				}
 				return val.NoneVal()
 			}
-			return val.NoneVal()
+			selfVal = args[0]
+			callArgs = args[1:]
+			selfStub = val.ArenaBorrowStub(selfVal)
 		}
-		selfVal := args[0]
-		callArgs := args[1:]
-		selfStub := val.ArenaBorrowStub(selfVal)
 		rel := AcquireGIL(ctx)
 		defer rel()
 		var resultStub unsafe.Pointer
@@ -971,9 +1026,14 @@ func applySlotsToType(t *val.PyType, slots []struct {
 		case slot_bf_releasebuffer:
 			// stored; actual release is called via bufferPin path in PyObject_GetBuffer.
 			// For Go-side TpAsBuffer, Release is embedded in PyBuffer.
+		case slot_slot_subslots:
+			if s.pfunc != nil {
+				nested := readPySlots(s.pfunc)
+				applySlotsToType(t, nested)
+			}
 		case slot_tp_slots:
 			if s.pfunc != nil {
-				nested := readSlotArray(s.pfunc)
+				nested := readPySlots(s.pfunc)
 				applySlotsToType(t, nested)
 			}
 		case slot_tp_name:
@@ -999,6 +1059,22 @@ func applySlotsToType(t *val.PyType, slots []struct {
 					if bs > 16 {
 						t.Flags |= val.FlagHasCExtBase
 					}
+				}
+			}
+		case slot_tp_extra_basicsize:
+			if s.pfunc != nil {
+				extra := int(int64(uintptr(s.pfunc)))
+				if extra > 0 {
+					baseSize := 16
+					for _, b := range t.Bases {
+						if b != nil && b.Basicsize > baseSize {
+							baseSize = b.Basicsize
+						}
+					}
+					alignedBase := (baseSize + 7) &^ 7
+					t.Basicsize = alignedBase + extra
+					t.Flags |= val.FlagHasCExtBase
+					val.ArenaSetTypeDataOffset(t, alignedBase)
 				}
 			}
 		case slot_tp_itemsize:
@@ -1161,6 +1237,11 @@ func addMethodsToType(t *val.PyType, methodsPtr unsafe.Pointer) {
 			continue
 		}
 		fn := WrapPyCMethod(meth, flags, val.NoneVal(), namePtr)
+		if flags&METH_STATIC != 0 {
+			fn = val.NewStaticMethodVal(fn)
+		} else if flags&METH_CLASS != 0 {
+			fn = val.NewClassMethodVal(fn)
+		}
 		t.Dict.Set(val.InternString(name), fn)
 	}
 }

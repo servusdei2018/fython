@@ -332,3 +332,110 @@ func TestCffiBackendFallbackStubZeroLeak(t *testing.T) {
 		t.Fatalf("fallback stub leak detected: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestPySlotsFlagsSubslotsAndExtraBasicsizeZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+
+	type pySlot struct {
+		id       uint16
+		flags    uint16
+		reserved uint32
+		ptr      uintptr
+	}
+
+	typeName := []byte("slotmod.Sample\x00")
+	typeDoc := []byte("sample doc\x00")
+
+	nestedSub := []pySlot{
+		{id: uint16(slot_tp_doc), flags: pySlotFlagOptional | pySlotFlagStatic, ptr: uintptr(unsafe.Pointer(&typeDoc[0]))},
+		{id: 0},
+	}
+	legacySub := []pySlot{
+		{id: uint16(slot_tp_extra_basicsize), flags: pySlotFlagIntptr, ptr: 32},
+		{id: 0},
+	}
+	topSlots := []pySlot{
+		{id: uint16(slot_tp_name), flags: pySlotFlagStatic, ptr: uintptr(unsafe.Pointer(&typeName[0]))},
+		{id: uint16(slot_slot_subslots), ptr: 0}, // NULL subslots must be accepted as no-op
+		{id: uint16(slot_slot_subslots), ptr: uintptr(unsafe.Pointer(&nestedSub[0]))},
+		{id: uint16(slot_tp_slots), ptr: uintptr(unsafe.Pointer(&legacySub[0]))},
+		{id: 0},
+	}
+
+	tpStub := PyType_FromSlots(unsafe.Pointer(&topSlots[0]))
+	if tpStub == nil {
+		t.Fatalf("PyType_FromSlots returned nil (hasErr=%v)", HasError())
+	}
+	tpVal := val.ArenaFromStub(tpStub)
+	if !tpVal.IsType() {
+		t.Fatalf("expected type, got %v", tpVal)
+	}
+	tp := tpVal.AsType()
+	if tp.Name != "slotmod.Sample" {
+		t.Fatalf("expected name slotmod.Sample, got %q", tp.Name)
+	}
+	if doc, ok := tp.Dict.Get(val.InternString("__doc__")); !ok || !doc.IsAnyString() || doc.AsString() != "sample doc" {
+		t.Fatalf("expected __doc__='sample doc', got %v (ok=%v)", doc, ok)
+	}
+	if tp.Flags&val.FlagHasCExtBase == 0 || tp.Basicsize <= 32 {
+		t.Fatalf("expected extra basicsize applied, got flags=%x basicsize=%d", tp.Flags, tp.Basicsize)
+	}
+	_Py_DecRef(tpStub)
+
+	// Negative relative basicsize via Py_tp_basicsize.
+	relName := []byte("slotmod.RelSample\x00")
+	neg := int64(-24)
+	relSlots := []pySlot{
+		{id: uint16(slot_tp_name), flags: pySlotFlagStatic, ptr: uintptr(unsafe.Pointer(&relName[0]))},
+		{id: uint16(slot_tp_basicsize), flags: pySlotFlagIntptr, ptr: uintptr(neg)},
+		{id: 0},
+	}
+	relStub := PyType_FromSlots(unsafe.Pointer(&relSlots[0]))
+	if relStub == nil {
+		t.Fatalf("PyType_FromSlots(rel) returned nil (hasErr=%v)", HasError())
+	}
+	relTp := val.ArenaFromStub(relStub).AsType()
+	if relTp.Name != "slotmod.RelSample" || relTp.Flags&val.FlagHasCExtBase == 0 || relTp.Basicsize < 24 {
+		t.Fatalf("unexpected rel type: name=%q flags=%x basicsize=%d", relTp.Name, relTp.Flags, relTp.Basicsize)
+	}
+	_Py_DecRef(relStub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if c1 != c0 {
+		t.Fatalf("PyType_FromSlots custom block leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+	_ = h1
+	_ = r1
+}
+
+func TestPyBytesLiveBufferWriteThroughZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+
+	bStub := PyBytes_FromStringAndSize(nil, 4)
+	if bStub == nil {
+		t.Fatal("PyBytes_FromStringAndSize(nil, 4) returned nil")
+	}
+	p := PyBytes_AsString(bStub)
+	if p == nil {
+		t.Fatal("PyBytes_AsString returned nil")
+	}
+	buf := unsafe.Slice((*byte)(p), 5)
+	copy(buf[:4], []byte{0xde, 0xad, 0xbe, 0xef})
+	if buf[4] != 0 {
+		t.Fatalf("expected trailing NUL byte, got %d", buf[4])
+	}
+	got := val.ArenaFromStub(bStub).AsBytes().Data
+	if len(got) != 4 || got[0] != 0xde || got[1] != 0xad || got[2] != 0xbe || got[3] != 0xef {
+		t.Fatalf("expected live write-through bytes [de ad be ef], got %x", got)
+	}
+	_Py_DecRef(bStub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyBytes live-buffer leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
