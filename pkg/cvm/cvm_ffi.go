@@ -147,23 +147,29 @@ type VM struct {
 	// no pointer into the buffer).
 	flatScratch []byte
 
-	pendingMu         sync.Mutex
-	pendingDecref     []C.CvmValue
-	callbackHandles   []*Handle
-	cvmCallbacks      map[*val.PyBuiltinFunc]*Handle
-	cvmExcBackrefs    map[unsafe.Pointer]C.CvmValue
-	mirrorTypeCache   map[unsafe.Pointer]*val.PyType
-	mirrorTypeByGo    map[*val.PyType]unsafe.Pointer
-	mirrorBackrefs    map[unsafe.Pointer]C.CvmValue
-	extOwned          map[string]bool
-	hostImportRefs    []C.CvmValue
-	mirrorByCv        map[uintptr]val.Value
-	mirrorActive      atomic.Bool
-	ctxRefs           map[uintptr]cvmCtxRefEntry
-	closed            bool
-	lastLiveObjects   uint64
-	lastJitLiveArenas uint64
-	ownerTID          atomic.Uint64
+	pendingMu     sync.Mutex
+	pendingDecref []C.CvmValue
+	// pendingSharedBuffers holds the release hooks of borrowed CVM buffers
+	// that a native extension has not released yet. Each hook drops the
+	// reference that keeps the owner's backing storage alive. Close releases
+	// whatever is left.
+	pendingSharedBuffers map[uint64]func()
+	sharedBufferSeq      uint64
+	callbackHandles      []*Handle
+	cvmCallbacks         map[*val.PyBuiltinFunc]*Handle
+	cvmExcBackrefs       map[unsafe.Pointer]C.CvmValue
+	mirrorTypeCache      map[unsafe.Pointer]*val.PyType
+	mirrorTypeByGo       map[*val.PyType]unsafe.Pointer
+	mirrorBackrefs       map[unsafe.Pointer]C.CvmValue
+	extOwned             map[string]bool
+	hostImportRefs       []C.CvmValue
+	mirrorByCv           map[uintptr]val.Value
+	mirrorActive         atomic.Bool
+	ctxRefs              map[uintptr]cvmCtxRefEntry
+	closed               bool
+	lastLiveObjects      uint64
+	lastJitLiveArenas    uint64
+	ownerTID             atomic.Uint64
 }
 
 var (
@@ -193,6 +199,8 @@ func newVMInternal(cfg vm.RuntimeConfig, hasCfg bool) *VM {
 		freeHead:      -1,
 		runtimeCfg:    cfg,
 		hasRuntimeCfg: hasCfg,
+
+		pendingSharedBuffers: make(map[uint64]func()),
 	}
 	v.initBridgeHooks()
 	if cgoStatsEnabled {
@@ -221,6 +229,8 @@ func (v *VM) Close() {
 	v.pendingDecref = nil
 	ctxRefs := v.ctxRefs
 	v.ctxRefs = nil
+	sharedReleases := v.pendingSharedBuffers
+	v.pendingSharedBuffers = nil
 	cbHandles := v.callbackHandles
 	v.callbackHandles = nil
 	v.cvmCallbacks = nil
@@ -235,6 +245,12 @@ func (v *VM) Close() {
 		if h != nil && h.released.CompareAndSwap(false, true) {
 			h.cleanup.Stop()
 			C.cvm_decref(v.cvm, h.val)
+		}
+	}
+	// Release any borrowed buffer whose owner reference is still outstanding.
+	for _, release := range sharedReleases {
+		if release != nil {
+			release()
 		}
 	}
 	for _, cv := range pending {

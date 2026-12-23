@@ -5324,3 +5324,38 @@ for cls in (Base, Mid, Leaf):
 print(Leaf.__mro__[:3] == (Leaf, Mid, Base))
 `)
 }
+
+// TestCvmSharedBackingBufferParityNoLeak covers the shared-backing buffer
+// bridge: a CVM bytearray and the memoryviews taken from it keep their real
+// storage, their real stride and their real mutability when they cross into
+// the Go host. The strided views are exactly the ones the buffer protocol has
+// to reject, so they must survive the crossing unchanged.
+func TestCvmSharedBackingBufferParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+buf = bytearray(range(10))
+mv = memoryview(buf)
+print(list(mv))
+print(list(mv[::-1]))
+print(list(mv[::2]))
+print(list(mv[2:8:3]))
+print(mv.readonly, mv.nbytes, mv.itemsize)
+rev = mv[::-1]
+print(len(rev))
+step = mv[::2]
+print(len(step))
+`)
+}
+
+// TestCvmBytearrayMutationVisibleAcrossBridgeNoLeak checks that a write into
+// a bytearray that crossed into the Go host is visible in the CVM afterwards:
+// the crossing borrows the storage instead of copying it.
+func TestCvmBytearrayMutationVisibleAcrossBridgeNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+buf = bytearray(b"abcdef")
+mv = memoryview(buf)
+mv[0] = 0x41
+print(buf[0], buf[1])
+buf[1] = 0x42
+print(mv[0], mv[1])
+`)
+}

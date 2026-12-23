@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -208,6 +209,13 @@ type PyByteArray struct {
 	Header ObjectHeader
 	Data   []byte
 	mu     sync.RWMutex
+	// Foreign marks a bytearray whose Data aliases storage outside the Go
+	// heap, for example a bytearray owned by the CVM. Such a bytearray is
+	// exported without pinning and its lifetime is tied to Release.
+	Foreign bool
+	// Release drops the reference that keeps the owner of a foreign bytearray
+	// alive. It must be safe to run more than once.
+	Release func()
 }
 
 // The access modes of the mmap module.
@@ -258,6 +266,14 @@ type PyMemoryView struct {
 	// the slot that owns it may be overwritten while the other reference is
 	// still live.
 	Escaped bool
+	// Foreign marks a view whose Buf aliases storage outside the Go heap. The
+	// Go runtime refuses to pin a non-Go pointer, so such a view is exported
+	// without pinning and its lifetime is tied to Release.
+	Foreign bool
+	// Release drops the reference that keeps the owner of a foreign view
+	// alive. It runs when the last buffer exported from this view is
+	// released, and must be safe to run more than once.
+	Release func()
 	// OwnerKey identifies the frame slot that owns the view: the frame index
 	// shifted left by 16 bits plus the slot index. Zero means that no slot
 	// owns the view yet.
@@ -1295,6 +1311,71 @@ func NewByteArrayVal(data []byte) Value {
 	return Value{num: 0, ptr: &obj.Header}
 }
 
+// NewStridedMemoryViewVal constructs a memoryview over data with an explicit
+// element count and stride. A stride other than the item size makes the view
+// non-contiguous, which the buffer protocol has to reject.
+func NewStridedMemoryViewVal(data []byte, length, stride int, readOnly bool) Value {
+	obj := &PyMemoryView{
+		Header:   ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
+		Buf:      data,
+		ReadOnly: readOnly,
+		ItemSize: 1,
+		Format:   "B",
+		NDim:     1,
+		Dim0:     length,
+		Stride0:  stride,
+	}
+	return Value{num: 0, ptr: &obj.Header}
+}
+
+// NewForeignByteArrayVal constructs a bytearray that aliases storage outside
+// the Go heap. release drops the reference that keeps the owner of that
+// storage alive; it runs when the bytearray becomes unreachable and must be
+// safe to run more than once.
+func NewForeignByteArrayVal(data []byte, release func()) Value {
+	obj := &PyByteArray{
+		Header: ObjectHeader{
+			Kind: KindByteArray,
+			Type: ByteArrayType,
+		},
+		Data:    data,
+		Foreign: true,
+		Release: release,
+	}
+	if release != nil {
+		// The owner has to outlive every reference to this bytearray, so the
+		// reference is dropped when the bytearray becomes unreachable rather
+		// than when a buffer view is released: a holder may keep using the
+		// bytes after the view is gone.
+		runtime.AddCleanup(obj, func(r func()) { r() }, release)
+	}
+	return Value{num: 0, ptr: &obj.Header}
+}
+
+// NewForeignMemoryViewVal constructs a memoryview that aliases storage outside
+// the Go heap. release drops the reference that keeps the owner of that
+// storage alive; it runs when the view becomes unreachable and must be safe
+// to run more than once.
+func NewForeignMemoryViewVal(data []byte, length, stride int, readOnly bool, release func()) Value {
+	format := "B"
+	obj := &PyMemoryView{
+		Header:   ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
+		Buf:      data,
+		ReadOnly: readOnly,
+		ItemSize: 1,
+		Format:   format,
+		NDim:     1,
+		Dim0:     length,
+		Stride0:  stride,
+		Foreign:  true,
+		Release:  release,
+	}
+	if release != nil {
+		runtime.AddCleanup(obj, func(r func()) { r() }, release)
+	}
+	return Value{num: 0, ptr: &obj.Header}
+}
+
 // LargeBufferThreshold is the size from which a byte buffer is mapped outside
 // the Go heap instead of being allocated on it.
 //
@@ -1669,6 +1750,7 @@ func (ba *PyByteArray) GetBuffer(ctx *ExecContext, view *PyBuffer, flags int) er
 	view.NDim = 1
 	view.Shape = []int{len(ba.Data)}
 	view.Strides = []int{1}
+	view.Foreign = ba.Foreign
 	return nil
 }
 
@@ -1717,6 +1799,15 @@ func (mv *PyMemoryView) GetBuffer(ctx *ExecContext, view *PyBuffer, flags int) e
 		}
 	}
 	view.Suboffsets = mv.Suboffsets
+	view.Foreign = mv.Foreign
+	// CPython rejects a view whose storage is not C-contiguous unless the
+	// request explicitly asks for strides. A plain PyBUF_SIMPLE request must
+	// see contiguous memory.
+	if (flags & PyBUF_STRIDES) != PyBUF_STRIDES {
+		if !memoryViewIsCContiguous(view.Shape, view.Strides, view.ItemSize) {
+			return errors.New("memoryview: underlying buffer is not C-contiguous")
+		}
+	}
 	// Contiguity checks: if C_CONTIGUOUS requested but view isn't, error.
 	if (flags&PyBUF_C_CONTIGUOUS) != 0 && (flags&PyBUF_C_CONTIGUOUS) == PyBUF_C_CONTIGUOUS {
 		// PyBUF_C_CONTIGUOUS includes STRIDES bits; check actual contiguity.

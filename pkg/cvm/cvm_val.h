@@ -1889,6 +1889,10 @@ CvmValue       cvm_bytes_decode_val_errs(CvmVM *vm, const uint8_t *data, uint32_
 bool           cvm_bytearray_delitem(CvmVM *vm, CvmByteArray *ba, CvmValue key);
 void         cvm_codecs_install(CvmVM *vm, CvmValue module);
 bool           cvm_bytes_view(CvmValue v, const uint8_t **out_ptr, uint32_t *out_len);
+bool           cvm_shared_buffer_info(CvmValue v, const uint8_t **out_ptr, int64_t *out_len,
+                                      int64_t *out_stride, int *out_readonly,
+                                      int64_t *out_avail, CvmValue *out_owner);
+void           cvm_shared_buffer_release(CvmVM *vm, CvmValue owner);
 uint32_t       cvm_bytes_hash(CvmBytes *b);
 int            cvm_bytes_cmp(const uint8_t *a, uint32_t alen, const uint8_t *b, uint32_t blen);
 void           cvm_bytes_dealloc(CvmVM *vm, CvmObjHeader *h);

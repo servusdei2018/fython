@@ -906,6 +906,75 @@ func (v *VM) cvmCodeObjectToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.
 }
 
 // cvmValToGoVal converts a borrowed CvmValue into a Go val.Value.
+// newSharedBufferRelease returns a hook that drops the reference that keeps
+// the owner of a borrowed CVM buffer alive. The hook is idempotent and is
+// also invoked by Close when a native extension never released the view.
+func (v *VM) newSharedBufferRelease(owner C.CvmValue) func() {
+	var once sync.Once
+	var id uint64
+	release := func() {
+		once.Do(func() {
+			v.pendingMu.Lock()
+			delete(v.pendingSharedBuffers, id)
+			v.pendingMu.Unlock()
+			C.cvm_decref(v.cvm, owner)
+		})
+	}
+	v.pendingMu.Lock()
+	if v.pendingSharedBuffers == nil {
+		v.pendingSharedBuffers = make(map[uint64]func())
+	}
+	v.sharedBufferSeq++
+	id = v.sharedBufferSeq
+	v.pendingSharedBuffers[id] = release
+	v.pendingMu.Unlock()
+	return release
+}
+
+// cvmSharedBufferVal borrows the backing storage of a CVM bytearray or
+// memoryview and returns a Go object that aliases it. Borrowing keeps the
+// real pointer, the real stride and the real mutability, so a native
+// extension can see overlapping views and strided views for what they are.
+// It reports false when the storage cannot be borrowed safely.
+func (v *VM) cvmSharedBufferVal(cv C.CvmValue) (val.Value, bool) {
+	var ptr *C.uint8_t
+	var length C.int64_t
+	var stride C.int64_t
+	var readonly C.int
+	var avail C.int64_t
+	var owner C.CvmValue
+	if !bool(C.cvm_shared_buffer_info(cv, &ptr, &length, &stride, &readonly, &avail, &owner)) {
+		return val.Value{}, false
+	}
+	if length < 0 {
+		length = 0
+	}
+	// The addressable range is bounded by the root owner of the storage.
+	extent := length
+	if stride != 0 {
+		step := stride
+		if step < 0 {
+			step = -step
+		}
+		extent = (length-1)*step + 1
+	}
+	if extent < 0 {
+		extent = 0
+	}
+	if int64(extent) > int64(avail) {
+		extent = C.int64_t(avail)
+	}
+	var data []byte
+	if ptr != nil && extent > 0 {
+		data = unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(extent))
+	}
+	release := v.newSharedBufferRelease(owner)
+	if C.cvm_val_kind_go(cv) == C.CVM_OBJ_BYTEARRAY {
+		return val.NewForeignByteArrayVal(data, release), true
+	}
+	return val.NewForeignMemoryViewVal(data, int(length), int(stride), readonly != 0, release), true
+}
+
 // Mutable containers are recorded in syncs so in-place mutations in Go propagate back to C.
 func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	kind := int(C.cvm_val_kind_go(cv))
@@ -941,6 +1010,15 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	case C.CVM_OBJ_FLOAT:
 		return val.Float64Val(float64(C.cvm_float_val(cv)))
 	case C.CVM_OBJ_BYTES, C.CVM_OBJ_BYTEARRAY, C.CVM_OBJ_MEMORYVIEW:
+		// A bytearray or a memoryview is borrowed instead of copied: the
+		// extension then sees the real pointer, the real stride and the real
+		// mutability, so overlapping views stay detectable and a strided view
+		// is still rejected as non-contiguous.
+		if kind == C.CVM_OBJ_BYTEARRAY || kind == C.CVM_OBJ_MEMORYVIEW {
+			if shared, ok := v.cvmSharedBufferVal(cv); ok {
+				return shared
+			}
+		}
 		n := uint32(C.cvm_bytes_extract(cv, nil, 0))
 		buf := make([]byte, n)
 		if n > 0 {
@@ -1118,6 +1196,19 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 					}
 				} else {
 					C.cvm_decref(v.cvm, argsT)
+				}
+			}
+		}
+		// A class may define __buffer__ (PEP 688). Such an instance must not
+		// be unwrapped to its base value: the hook, not the base storage, is
+		// what the buffer protocol has to honour.
+		if tp := C.cvm_instance_type_of(cv); tp != nil {
+			kn := v.newCvmString("__buffer__")
+			hasBufferHook := C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound()
+			C.cvm_decref(v.cvm, kn)
+			if hasBufferHook {
+				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+					return mr
 				}
 			}
 		}

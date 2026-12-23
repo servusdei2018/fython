@@ -917,9 +917,12 @@ int PyIter_NextItem(PyObject *iter, PyObject **item) {
     if (!dispatch[157]) return -1;
     return ((int (*)(PyObject *, PyObject **))dispatch[157])(iter, item);
 }
-int PyList_GetItemRef(PyObject *list, Py_ssize_t idx, PyObject **result) {
-    if (!dispatch[158]) return -1;
-    return ((int (*)(PyObject *, Py_ssize_t, PyObject **))dispatch[158])(list, idx, result);
+/* CPython 3.14+ returns the item directly and hands back a strong reference.
+   The pre-3.14 out-parameter form truncated the returned pointer to 32 bits
+   when an extension called it through this shim. */
+PyObject *PyList_GetItemRef(PyObject *list, Py_ssize_t idx) {
+    if (!dispatch[158]) return NULL;
+    return ((PyObject *(*)(PyObject *, Py_ssize_t))dispatch[158])(list, idx);
 }
 PyObject *PyMemoryView_FromObject(PyObject *base) {
     if (!dispatch[159]) return NULL;

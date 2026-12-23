@@ -381,6 +381,11 @@ type PyBuffer struct {
 	Release    func()
 	// Pinner pins Buf backing array for zero-copy C access; nil when off-heap.
 	Pinner *PinnerState
+	// Foreign marks Buf as aliasing storage that lives outside the Go heap,
+	// for example a bytearray owned by the CVM. The Go runtime refuses to pin
+	// a non-Go pointer, so such a buffer is never pinned; its lifetime is
+	// tied to the owner reference that Release drops instead.
+	Foreign bool
 }
 
 // BufferProvider interface for Go types that can export a zero-copy byte buffer.

@@ -126,6 +126,98 @@ CvmMemoryView *cvm_memoryview_slice(CvmVM *vm, CvmMemoryView *mv,
     return sub;
 }
 
+/* Shared-buffer accessor (cold path).
+ *
+ * Reports the backing storage of a bytearray or a memoryview so that a native
+ * extension can borrow it without copying. The stride is reported verbatim,
+ * so a strided view stays strided and the buffer protocol can reject it.
+ *
+ * out_avail reports how many bytes are safely addressable starting at the
+ * reported pointer, measured against the root owner of the storage. A caller
+ * must never read past that bound.
+ *
+ * The owner reference is returned in out_owner with one extra reference held;
+ * it must be handed back to cvm_shared_buffer_release once the borrowed view
+ * is done. This keeps the backing storage alive for as long as the borrow
+ * lasts. */
+static bool cvm_shared_root_owner(const CvmObjHeader *h, const uint8_t **root_data,
+                                  int64_t *root_len) {
+    if (h->kind == CVM_OBJ_BYTES) {
+        const CvmBytes *b = (const CvmBytes *)h;
+        *root_data = b->data;
+        *root_len = (int64_t)b->len;
+        return true;
+    }
+    if (h->kind == CVM_OBJ_BYTEARRAY) {
+        const CvmByteArray *ba = (const CvmByteArray *)h;
+        *root_data = ba->data;
+        *root_len = (int64_t)ba->len;
+        return true;
+    }
+    if (h->kind == CVM_OBJ_MEMORYVIEW) {
+        const CvmMemoryView *mv = (const CvmMemoryView *)h;
+        if (mv->released) return false;
+        if (!cvm_is_obj(mv->owner)) return false;
+        return cvm_shared_root_owner(cvm_as_obj(mv->owner), root_data, root_len);
+    }
+    return false;
+}
+
+bool cvm_shared_buffer_info(CvmValue v, const uint8_t **out_ptr, int64_t *out_len,
+                             int64_t *out_stride, int *out_readonly,
+                             int64_t *out_avail, CvmValue *out_owner) {
+    if (!cvm_is_obj(v)) return false;
+    const CvmObjHeader *h = cvm_as_obj(v);
+    const uint8_t *ptr = NULL;
+    int64_t len = 0;
+    int64_t stride = 1;
+    int readonly = 0;
+    CvmValue owner = v;
+
+    if (h->kind == CVM_OBJ_BYTEARRAY) {
+        const CvmByteArray *ba = (const CvmByteArray *)h;
+        ptr = ba->data;
+        len = (int64_t)ba->len;
+    } else if (h->kind == CVM_OBJ_MEMORYVIEW) {
+        const CvmMemoryView *mv = (const CvmMemoryView *)h;
+        if (mv->released) return false;
+        ptr = mv->ptr;
+        len = mv->len;
+        stride = mv->stride;
+        readonly = mv->readonly ? 1 : 0;
+        if (!cvm_is_obj(mv->owner)) return false;
+        owner = mv->owner;
+    } else {
+        return false;
+    }
+
+    /* Measure the addressable range against the root owner so that a caller
+     * never reads past the storage. */
+    const uint8_t *root_data = NULL;
+    int64_t root_len = 0;
+    int64_t avail = 0;
+    if (cvm_shared_root_owner(cvm_as_obj(owner), &root_data, &root_len) &&
+        root_data != NULL && ptr >= root_data) {
+        avail = root_len - (int64_t)(ptr - root_data);
+        if (avail < 0) avail = 0;
+    }
+
+    *out_ptr = ptr;
+    *out_len = len;
+    *out_stride = stride;
+    *out_readonly = readonly;
+    *out_avail = avail;
+    cvm_incref(owner);
+    *out_owner = owner;
+    return true;
+}
+
+/* Releases a reference taken by cvm_shared_buffer_info. */
+void cvm_shared_buffer_release(CvmVM *vm, CvmValue owner) {
+    if (vm == NULL) return;
+    cvm_decref(vm, owner);
+}
+
 bool cvm_bytes_view(CvmValue v, const uint8_t **out_ptr, uint32_t *out_len) {
     if (!cvm_is_obj(v)) return false;
     const CvmObjHeader *h = cvm_as_obj(v);

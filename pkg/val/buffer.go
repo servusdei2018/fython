@@ -196,6 +196,30 @@ func IsFContiguous(shape, strides []int, itemSize int) bool {
 	return true
 }
 
+// memoryViewIsCContiguous reports whether the described storage is laid out
+// contiguously in C order. A stride of zero means "one element per step" and
+// is normalised to the item size, matching how a one-dimensional view without
+// explicit strides is laid out. The inputs are not modified.
+func memoryViewIsCContiguous(shape, strides []int, itemSize int) bool {
+	if len(shape) == 0 {
+		return true
+	}
+	if len(strides) != len(shape) {
+		return false
+	}
+	if itemSize <= 0 {
+		itemSize = 1
+	}
+	norm := make([]int, len(strides))
+	for i, s := range strides {
+		if s == 0 {
+			s = itemSize
+		}
+		norm[i] = s
+	}
+	return IsCContiguous(shape, norm, itemSize)
+}
+
 // decode helpers for tolist
 func decodeValue(buf []byte, offset int, format string, itemSize int) Value {
 	if offset < 0 || offset+itemSize > len(buf) {

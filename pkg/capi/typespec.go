@@ -102,9 +102,15 @@ const (
 	pySlotFlagIntptr   uint16 = 0x0004
 )
 
+// typeSlotEntry describes one PEP 820 slot.
+//
+// pfunc holds a real pointer. A slot flagged PySlot_INTPTR carries an integer
+// instead, and that integer is kept in ival: storing a small integer in a
+// pointer field would make the garbage collector reject the frame.
 type typeSlotEntry = struct {
 	id    int32
 	pfunc unsafe.Pointer
+	ival  uintptr
 }
 
 // readPySlots reads a PEP 820 PySlot array ({uint16 sl_id, uint16 sl_flags,
@@ -127,6 +133,18 @@ func appendPySlots(p unsafe.Pointer, depth int, out *[]typeSlotEntry) {
 			return
 		}
 		flags := *(*uint16)(unsafe.Add(addr, 2))
+		if flags&pySlotFlagIntptr != 0 {
+			// PySlot_INTPTR means the slot value lives in the data field
+			// rather than in the function field. For the size slots that
+			// value is an integer, and an integer must never be turned into
+			// a pointer: the collector would then reject the frame.
+			switch int32(id) {
+			case slot_tp_basicsize, slot_tp_itemsize, slot_tp_extra_basicsize, slot_tp_flags:
+				ival := *(*uintptr)(unsafe.Add(addr, 8))
+				*out = append(*out, typeSlotEntry{id: int32(id), ival: ival})
+				continue
+			}
+		}
 		pfunc := *(*unsafe.Pointer)(unsafe.Add(addr, 8))
 		switch int32(id) {
 		case slot_slot_subslots, slot_tp_slots:
@@ -135,7 +153,7 @@ func appendPySlots(p unsafe.Pointer, depth int, out *[]typeSlotEntry) {
 				appendPySlots(pfunc, depth+1, out)
 			}
 		default:
-			_ = flags & (pySlotFlagOptional | pySlotFlagStatic | pySlotFlagIntptr)
+			_ = flags & (pySlotFlagOptional | pySlotFlagStatic)
 			*out = append(*out, typeSlotEntry{id: int32(id), pfunc: pfunc})
 		}
 	}
@@ -157,25 +175,25 @@ func readTypeSpec(spec unsafe.Pointer) (name string, basicsize, itemsize int, fl
 	return
 }
 
-func readSlotArray(p unsafe.Pointer) []struct {
-	id    int32
-	pfunc unsafe.Pointer
-} {
-	var out []struct {
-		id    int32
-		pfunc unsafe.Pointer
-	}
+func readSlotArray(p unsafe.Pointer) []typeSlotEntry {
+	var out []typeSlotEntry
 	for i := range 256 {
 		addr := unsafe.Add(p, i*16)
 		id := *(*int32)(addr)
 		if id == 0 {
 			break
 		}
+		switch id {
+		case slot_tp_basicsize, slot_tp_itemsize, slot_tp_extra_basicsize, slot_tp_flags:
+			// These slots carry an integer, not a pointer. Reading the
+			// field as an integer keeps the collector from rejecting the
+			// frame.
+			ival := *(*uintptr)(unsafe.Add(addr, 8))
+			out = append(out, typeSlotEntry{id: id, ival: ival})
+			continue
+		}
 		pfunc := *(*unsafe.Pointer)(unsafe.Add(addr, 8))
-		out = append(out, struct {
-			id    int32
-			pfunc unsafe.Pointer
-		}{id: id, pfunc: pfunc})
+		out = append(out, typeSlotEntry{id: id, pfunc: pfunc})
 	}
 	return out
 }
@@ -729,10 +747,7 @@ func PyType_FromModuleAndSpec(module unsafe.Pointer, spec unsafe.Pointer, dict u
 	return val.ArenaToStub(val.TypeVal(t))
 }
 
-func applySlotsToType(t *val.PyType, slots []struct {
-	id    int32
-	pfunc unsafe.Pointer
-}) {
+func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 	for _, s := range slots {
 		switch s.id {
 		case slot_tp_methods:
@@ -1041,8 +1056,11 @@ func applySlotsToType(t *val.PyType, slots []struct {
 				t.Name = GoString(s.pfunc)
 			}
 		case slot_tp_basicsize:
-			if s.pfunc != nil {
-				bs := int(int64(uintptr(s.pfunc)))
+			if s.ival != 0 || s.pfunc != nil {
+				bs := int(int64(s.ival))
+				if bs == 0 && s.pfunc != nil {
+					bs = int(int64(uintptr(s.pfunc)))
+				}
 				if bs < 0 {
 					baseSize := 16
 					for _, b := range t.Bases {
@@ -1062,8 +1080,11 @@ func applySlotsToType(t *val.PyType, slots []struct {
 				}
 			}
 		case slot_tp_extra_basicsize:
-			if s.pfunc != nil {
-				extra := int(int64(uintptr(s.pfunc)))
+			if s.ival != 0 || s.pfunc != nil {
+				extra := int(int64(s.ival))
+				if extra == 0 && s.pfunc != nil {
+					extra = int(int64(uintptr(s.pfunc)))
+				}
 				if extra > 0 {
 					baseSize := 16
 					for _, b := range t.Bases {
@@ -1078,8 +1099,12 @@ func applySlotsToType(t *val.PyType, slots []struct {
 				}
 			}
 		case slot_tp_itemsize:
-			if s.pfunc != nil {
-				t.Itemsize = int(int64(uintptr(s.pfunc)))
+			if s.ival != 0 || s.pfunc != nil {
+				is := int(int64(s.ival))
+				if is == 0 && s.pfunc != nil {
+					is = int(int64(uintptr(s.pfunc)))
+				}
+				t.Itemsize = is
 			}
 		case slot_tp_flags:
 			_ = s.pfunc
@@ -1762,6 +1787,12 @@ type bufferPin struct {
 	cView    []byte
 	cViewPtr unsafe.Pointer
 	objStub  unsafe.Pointer
+	// keepAlive holds a Go value that owns the exported storage, for example
+	// the memoryview returned by a PEP 688 __buffer__ hook. It is dropped when
+	// the view is released.
+	keepAlive val.Value
+	// release runs the provider's release hook when the view is released.
+	release func()
 }
 
 var (
@@ -1777,12 +1808,18 @@ func PyObject_GetBuffer(obj unsafe.Pointer, view unsafe.Pointer, flags int32) in
 	}
 	v := val.ArenaFromStub(obj)
 	tp := v.Type()
-	if tp == nil || tp.Slots.TpAsBuffer == nil {
-		if tp != nil {
-			pyErrSetString(val.TypeErrorType, "object does not support buffer protocol: "+tp.Name)
-		} else {
-			pyErrSetString(val.TypeErrorType, "object does not support buffer protocol")
-		}
+	if tp == nil {
+		pyErrSetString(val.TypeErrorType, "object does not support buffer protocol")
+		return -1
+	}
+	// PEP 688: a type may define __buffer__ to expose a buffer that differs
+	// from the object's own storage. CPython consults the hook before the
+	// buffer protocol slots.
+	if handled, rc := getBufferViaBufferHook(v, view, int(flags)); handled {
+		return rc
+	}
+	if tp.Slots.TpAsBuffer == nil {
+		pyErrSetString(val.TypeErrorType, "object does not support buffer protocol: "+tp.Name)
 		return -1
 	}
 	var pybuf val.PyBuffer
@@ -1790,14 +1827,88 @@ func PyObject_GetBuffer(obj unsafe.Pointer, view unsafe.Pointer, flags int32) in
 		pyErrSetString(val.BufferErrorType, err.Error())
 		return -1
 	}
-	// Pin backing bytes for zero-copy.
+	return publishBuffer(v, val.Value{}, &pybuf, view)
+}
+
+// getBufferViaBufferHook implements the PEP 688 __buffer__ protocol. It
+// reports whether the hook was consulted and used.
+func getBufferViaBufferHook(obj val.Value, view unsafe.Pointer, flags int) (bool, int32) {
+	ctx := CurrentContext()
+	if ctx == nil {
+		return false, 0
+	}
+	tp := obj.Type()
+	if tp == nil {
+		return false, 0
+	}
+	name := val.InternString("__buffer__")
+	// Special lookup: only a type may define __buffer__, so an instance
+	// attribute of the same name must not shadow it.
+	hook, ok := val.LookupAttrOptional(ctx, val.TypeVal(tp), name)
+	if !ok || hook.IsNone() {
+		// The class may live on the far side of a bridge, where the type is
+		// only a mirror and the type-level lookup cannot see the hook. Fall
+		// back to the instance, whose attribute lookup is forwarded.
+		hook, ok = val.LookupAttrOptional(ctx, obj, name)
+		if !ok || hook.IsNone() {
+			return false, 0
+		}
+	}
+	// Call through the instance so the method is bound exactly the way a
+	// Python-level call would bind it.
+	bound, ok := val.LookupAttrOptional(ctx, obj, name)
+	if !ok || bound.IsNone() {
+		bound = hook
+	}
+	var result val.Value
+	var rec any
+	func() {
+		defer func() { rec = recover() }()
+		result = ctx.Call(bound, []val.Value{val.Int64Val(int64(flags))}, nil)
+	}()
+	if rec != nil {
+		if ev, ok := rec.(val.Value); ok {
+			SetError(ev)
+		} else {
+			pyErrSetString(val.RuntimeErrorType, "__buffer__ call failed")
+		}
+		return true, -1
+	}
+	if ctx.HasException() {
+		return true, -1
+	}
+	if !result.IsMemoryView() {
+		pyErrSetString(val.TypeErrorType, "__buffer__ returned non-memoryview object")
+		return true, -1
+	}
+	var pybuf val.PyBuffer
+	if err := result.AsMemoryView().GetBuffer(ctx, &pybuf, flags); err != nil {
+		pyErrSetString(val.BufferErrorType, err.Error())
+		return true, -1
+	}
+	// The memoryview produced by __buffer__ owns the exported storage, so it
+	// has to stay alive until the C side releases the view.
+	return true, publishBuffer(obj, result, &pybuf, view)
+}
+
+// publishBuffer writes a Go buffer view into the C Py_buffer and registers the
+// view so that PyBuffer_Release can undo it. keepAlive, when it is not the
+// zero value, owns the exported storage and is dropped on release.
+func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, view unsafe.Pointer) int32 {
 	pin := &bufferPin{
-		pinner:  &val.PinnerState{},
-		bufPtr:  nil,
-		objStub: val.ArenaToStub(v), // owned ref; released on PyBuffer_Release
+		pinner:    &val.PinnerState{},
+		bufPtr:    nil,
+		objStub:   val.ArenaToStub(owner), // owned ref; released on PyBuffer_Release
+		keepAlive: keepAlive,
+		release:   pybuf.Release,
 	}
 	if len(pybuf.Buf) > 0 {
-		pin.pinner.Pin(pybuf.Buf)
+		// A foreign buffer aliases storage outside the Go heap. The Go
+		// runtime refuses to pin a non-Go pointer, so such a buffer is left
+		// unpinned and kept alive by its owner reference instead.
+		if !pybuf.Foreign {
+			pin.pinner.Pin(pybuf.Buf)
+		}
 		pin.bufPtr = unsafe.Pointer(&pybuf.Buf[0])
 	}
 	// Prepare format C string.
@@ -1898,6 +2009,15 @@ func PyBuffer_Release(view unsafe.Pointer) {
 	bufMu.Unlock()
 	if ok && pin != nil {
 		pin.pinner.Unpin()
+		// Run the provider's release hook. It drops the reference that keeps
+		// a foreign buffer's owner alive and is safe to run more than once.
+		if pin.release != nil {
+			pin.release()
+			pin.release = nil
+		}
+		// Drop the keep-alive reference so the exported storage can be
+		// collected once the view is gone.
+		pin.keepAlive = val.Value{}
 	}
 	// DECREF obj (balances the ToStub new ref in GetBuffer).
 	if objStub != nil {

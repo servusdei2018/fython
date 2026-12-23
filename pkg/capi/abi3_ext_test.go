@@ -496,3 +496,188 @@ func TestPyErrSetObjectArgNormalization(t *testing.T) {
 	}
 	ClearError()
 }
+
+// TestPyListGetItemRefCPython315SignatureZeroLeak covers the CPython 3.14+
+// signature of PyList_GetItemRef, which returns the item directly instead of
+// filling an out-parameter. The shim used to expose the pre-3.14 form, which
+// truncated the returned pointer to 32 bits and made an extension dereference
+// a bogus Py_TYPE pointer.
+func TestPyListGetItemRefCPython315SignatureZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+
+	list := PyList_New(2)
+	if list == nil {
+		t.Fatal("PyList_New returned nil")
+	}
+	first := PyBytes_FromStringAndSize(nil, 3)
+	if first == nil {
+		t.Fatal("PyBytes_FromStringAndSize returned nil")
+	}
+	if rc := PyList_SetItem(list, 0, first); rc != 0 {
+		t.Fatalf("PyList_SetItem rc=%d", rc)
+	}
+
+	// The item comes back as a usable pointer with the full 64 bits intact.
+	item := PyList_GetItemRef(list, 0)
+	if item == nil {
+		t.Fatal("PyList_GetItemRef returned nil")
+	}
+	if uintptr(item)>>32 == 0 {
+		t.Fatalf("PyList_GetItemRef returned a 32-bit truncated pointer: %#x", uintptr(item))
+	}
+	got := val.ArenaFromStub(item).AsBytes().Data
+	if len(got) != 3 {
+		t.Fatalf("item bytes length = %d, want 3", len(got))
+	}
+	_Py_DecRef(item)
+	_Py_DecRef(first)
+	_Py_DecRef(list)
+
+	// An out-of-range index reports NULL with an IndexError set.
+	ClearError()
+	list2 := PyList_New(0)
+	if list2 == nil {
+		t.Fatal("PyList_New returned nil")
+	}
+	if got := PyList_GetItemRef(list2, 3); got != nil {
+		t.Fatalf("out-of-range PyList_GetItemRef = %#x, want nil", uintptr(got))
+	}
+	if !HasError() {
+		t.Fatal("out-of-range PyList_GetItemRef did not set an error")
+	}
+	exc := ErrOccurred()
+	if !val.IsInstance(exc, val.IndexErrorType) {
+		t.Fatalf("out-of-range error type = %s, want IndexError", exc.Type().Name)
+	}
+	ClearError()
+	_Py_DecRef(list2)
+
+	// A non-list argument reports NULL with a TypeError set.
+	ClearError()
+	if got := PyList_GetItemRef(val.ArenaToStub(val.NoneVal()), 0); got != nil {
+		t.Fatalf("non-list PyList_GetItemRef = %#x, want nil", uintptr(got))
+	}
+	if !HasError() {
+		t.Fatal("non-list PyList_GetItemRef did not set an error")
+	}
+	ClearError()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyList_GetItemRef leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestBufferProtocolPEP688BufferHookZeroLeak covers the PEP 688 __buffer__
+// hook: a type may expose a buffer that differs from its own storage, and the
+// buffer protocol has to honour the hook instead of reading the raw bytes.
+func TestBufferProtocolPEP688BufferHookZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	payload := []byte("abc")
+	hookType := val.MustNewType("HookBytes", []*val.PyType{val.BytesType}, nil)
+	hookType.Dict.Set(val.InternString("__buffer__"), val.NewBuiltinFuncVal("__buffer__",
+		func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			return val.NewMemoryViewVal(val.NewBytesVal(payload))
+		}))
+	inst := val.NewInstanceOfType(hookType)
+	stub := val.ArenaToStub(inst)
+
+	// The Py_buffer has the layout of the C struct, so it has to be aligned
+	// like one.
+	view := new([10]uint64)
+	viewPtr := unsafe.Pointer(&view[0])
+	if rc := PyObject_GetBuffer(stub, viewPtr, 0); rc != 0 {
+		t.Fatalf("PyObject_GetBuffer rc=%d", rc)
+	}
+	bufPtr := *(*unsafe.Pointer)(unsafe.Add(viewPtr, 0))
+	length := *(*int64)(unsafe.Add(viewPtr, 16))
+	if length != int64(len(payload)) {
+		t.Fatalf("hook buffer length = %d, want %d", length, len(payload))
+	}
+	if bufPtr == nil {
+		t.Fatal("hook buffer pointer is nil")
+	}
+	got := unsafe.Slice((*byte)(bufPtr), int(length))
+	if string(got) != string(payload) {
+		t.Fatalf("hook buffer = %q, want %q", got, payload)
+	}
+	PyBuffer_Release(viewPtr)
+	ClearError()
+	_Py_DecRef(stub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("__buffer__ hook leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestNonContiguousMemoryViewBufferRejectedZeroLeak covers the CPython
+// contiguity rule: a request that does not ask for strides must not be
+// served from a view whose storage is not C-contiguous.
+func TestNonContiguousMemoryViewBufferRejectedZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	// A strided view: five elements, two bytes apart.
+	mv := val.NewStridedMemoryViewVal(make([]byte, 10), 5, 2, true)
+	stub := val.ArenaToStub(mv)
+
+	view := new([10]uint64)
+	viewPtr := unsafe.Pointer(&view[0])
+	if rc := PyObject_GetBuffer(stub, viewPtr, 0); rc == 0 {
+		PyBuffer_Release(viewPtr)
+		t.Fatal("non-contiguous view was accepted for a PyBUF_SIMPLE request")
+	}
+	if !HasError() {
+		t.Fatal("non-contiguous view did not set an error")
+	}
+	exc := ErrOccurred()
+	if !val.IsInstance(exc, val.BufferErrorType) {
+		t.Fatalf("non-contiguous error type = %s, want BufferError", exc.Type().Name)
+	}
+	ClearError()
+
+	// A request that asks for strides is served, and reports the stride.
+	ClearError()
+	view2 := new([10]uint64)
+	view2Ptr := unsafe.Pointer(&view2[0])
+	if rc := PyObject_GetBuffer(stub, view2Ptr, val.PyBUF_STRIDES); rc != 0 {
+		t.Fatalf("strided request rc=%d", rc)
+	}
+	ndim := *(*int32)(unsafe.Add(view2Ptr, 36))
+	strides := *(*unsafe.Pointer)(unsafe.Add(view2Ptr, 56))
+	if ndim != 1 {
+		t.Fatalf("ndim = %d, want 1", ndim)
+	}
+	if strides == nil {
+		t.Fatal("strides pointer is nil")
+	}
+	if got := *(*int64)(strides); got != 2 {
+		t.Fatalf("stride = %d, want 2", got)
+	}
+	PyBuffer_Release(view2Ptr)
+	ClearError()
+	_Py_DecRef(stub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("contiguity check leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

@@ -1152,7 +1152,12 @@ func PyIter_NextItem(iterPtr, itemPtr unsafe.Pointer) int32 {
 	return 1
 }
 
-// PyList_GetItemRef returns a strong reference to list[idx], or NULL on error.
+// PyList_GetItemRef returns a strong reference to list[idx], or NULL with an
+// exception set when idx is out of range or the argument is not a list.
+//
+// The return type matches CPython 3.14+ (PyObject *PyList_GetItemRef(PyObject
+// *, Py_ssize_t)). The pre-3.14 out-parameter form is not compatible with
+// extensions built against 3.14/3.15 headers.
 func PyList_GetItemRef(listPtr unsafe.Pointer, idx int64) unsafe.Pointer {
 	if listPtr == nil {
 		pyErrSetTypeError("PyList_GetItemRef called with NULL")
@@ -1444,26 +1449,29 @@ func PyType_FromSlots(slotsPtr unsafe.Pointer) unsafe.Pointer {
 	extraBasicsize := 0
 	itemsize := 0
 	var baseTypes []*val.PyType
-	slots := make([]struct {
-		id    int32
-		pfunc unsafe.Pointer
-	}, 0, len(pySlots))
+	slots := make([]typeSlotEntry, 0, len(pySlots))
 	for _, s := range pySlots {
-		slots = append(slots, struct {
-			id    int32
-			pfunc unsafe.Pointer
-		}{id: s.id, pfunc: s.pfunc})
+		slots = append(slots, s)
 		switch s.id {
 		case slot_tp_name:
 			if s.pfunc != nil {
 				name = GoString(s.pfunc)
 			}
 		case slot_tp_basicsize:
-			basicsize = int(int64(uintptr(s.pfunc)))
+			basicsize = int(int64(s.ival))
+			if basicsize == 0 && s.pfunc != nil {
+				basicsize = int(int64(uintptr(s.pfunc)))
+			}
 		case slot_tp_extra_basicsize:
-			extraBasicsize = int(int64(uintptr(s.pfunc)))
+			extraBasicsize = int(int64(s.ival))
+			if extraBasicsize == 0 && s.pfunc != nil {
+				extraBasicsize = int(int64(uintptr(s.pfunc)))
+			}
 		case slot_tp_itemsize:
-			itemsize = int(int64(uintptr(s.pfunc)))
+			itemsize = int(int64(s.ival))
+			if itemsize == 0 && s.pfunc != nil {
+				itemsize = int(int64(uintptr(s.pfunc)))
+			}
 		case slot_tp_base:
 			if bt := resolveTypeArg(s.pfunc); bt != nil {
 				baseTypes = []*val.PyType{bt}
