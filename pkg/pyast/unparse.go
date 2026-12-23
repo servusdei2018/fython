@@ -41,8 +41,8 @@ type UnparseOptions struct {
 }
 
 const (
-	SynthAtPrefix = "__fy_synth_at_"
-	SynthIdPrefix = "__fy_synth_id_"
+	SynthAtPrefix = "_fy_synth_at_"
+	SynthIdPrefix = "_fy_synth_id_"
 )
 
 // encodeSynthIdent rewrites a name that is not a legal identifier into a

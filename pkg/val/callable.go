@@ -5881,6 +5881,21 @@ func initTypes() {
 		v, _ := intExactSelf(ctx, "conjugate", args)
 		return v
 	}))
+	IntType.Dict.Set(InternString("__float__"), NewBuiltinFuncVal("int.__float__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		v, ok := intExactSelf(ctx, "__float__", args)
+		if !ok {
+			return NoneVal()
+		}
+		if v.IsInt64() {
+			return Float64Val(float64(v.AsInt64()))
+		}
+		if v.Kind() == KindBigInt {
+			f, _ := v.AsBigInt().Val.Float64()
+			return Float64Val(f)
+		}
+		ctx.Raise(NewException(TypeErrorType, "descriptor '__float__' requires an 'int' object"))
+		return NoneVal()
+	}))
 
 	BoolType = MustNewType("bool", []*PyType{IntType}, nil)
 	BoolType.Slots.NbAdd = numericNbAdd
@@ -6055,6 +6070,43 @@ func initTypes() {
 			return NoneVal()
 		}
 		return NewStringVal(FormatFloatSpecCtx(ctx, f, args[1].AsString()))
+	}))
+	FloatType.Dict.Set(InternString("__float__"), NewBuiltinFuncVal("float.__float__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__float__' of 'float' object needs an argument"))
+			return NoneVal()
+		}
+		if args[0].IsFloat64() {
+			return args[0]
+		}
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__float__' requires a 'float' object"))
+			return NoneVal()
+		}
+		return Float64Val(f)
+	}))
+	FloatType.Dict.Set(InternString("__int__"), NewBuiltinFuncVal("float.__int__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__int__' of 'float' object needs an argument"))
+			return NoneVal()
+		}
+		f, ok := unwrapFloatVal(args[0])
+		if !ok {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__int__' requires a 'float' object"))
+			return NoneVal()
+		}
+		if math.IsNaN(f) {
+			ctx.Raise(NewException(ValueErrorType, "cannot convert float NaN to integer"))
+			return NoneVal()
+		}
+		if math.IsInf(f, 0) {
+			ctx.Raise(NewException(OverflowErrorType, "cannot convert float infinity to integer"))
+			return NoneVal()
+		}
+		bf := new(big.Float).SetFloat64(f)
+		bi, _ := bf.Int(nil)
+		return normBig(bi)
 	}))
 	FloatType.Dict.Set(DunderNew, floatNewBuiltin)
 	FloatType.dunderNew = floatNewBuiltin
@@ -10480,6 +10532,88 @@ func initTypes() {
 	TabErrorType = MustNewType("TabError", []*PyType{IndentationErrorType}, nil)
 
 	OSErrorType = MustNewType("OSError", []*PyType{ExceptionType}, nil)
+	for _, attr := range []string{"errno", "strerror", "filename", "filename2"} {
+		OSErrorType.Dict.Set(InternString(attr), NoneVal())
+	}
+	OSErrorType.Dict.Set(DunderInit, NewBuiltinFuncVal("OSError.__init__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) == 0 {
+			return NoneVal()
+		}
+		if len(kwnames) > 0 {
+			ctx.Raise(NewException(TypeErrorType, "OSError() takes no keyword arguments"))
+			return NoneVal()
+		}
+		self := args[0]
+		if !self.IsInstance() {
+			return NoneVal()
+		}
+		inst := self.AsInstance()
+		rest := args[1:]
+		var argsVal Value
+		errnoVal, strerrorVal := NoneVal(), NoneVal()
+		filenameVal, filename2Val := NoneVal(), NoneVal()
+		if len(rest) >= 2 && len(rest) <= 5 {
+			errnoVal, strerrorVal = rest[0], rest[1]
+			if len(rest) >= 3 {
+				filenameVal = rest[2]
+			}
+			if len(rest) >= 5 {
+				filename2Val = rest[4]
+			}
+			normalize := len(rest) == 2 ||
+				(rest[2].ptr != nil && !rest[2].IsNone()) ||
+				(len(rest) >= 5 && rest[4].ptr != nil && !rest[4].IsNone())
+			if normalize {
+				argsVal = NewTupleVal(rest[0], rest[1])
+			} else {
+				argsVal = NewTupleVal(rest...)
+			}
+		} else {
+			argsVal = NewTupleVal(rest...)
+		}
+		inst.SetAttr(strArgs, argsVal)
+		inst.SetAttr(InternString("errno"), errnoVal)
+		inst.SetAttr(InternString("strerror"), strerrorVal)
+		inst.SetAttr(InternString("filename"), filenameVal)
+		inst.SetAttr(InternString("filename2"), filename2Val)
+		inst.SetAttr(strTraceback, NoneVal())
+		inst.SetAttr(strCause, NoneVal())
+		inst.SetAttr(strContext, NoneVal())
+		inst.SetAttr(strSuppressContext, BoolVal(false))
+		return NoneVal()
+	}))
+	OSErrorType.Dict.Set(InternString("__str__"), NewBuiltinFuncVal("OSError.__str__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 || !args[0].IsInstance() {
+			return NewStringVal("")
+		}
+		inst := args[0].AsInstance()
+		errnoVal, hasErrno := inst.GetAttr(InternString("errno"))
+		if !hasErrno || errnoVal.IsNone() {
+			if argsVal, ok := ExceptionArgs(inst); ok && argsVal.IsTuple() {
+				items := argsVal.AsTuple().Items
+				if len(items) == 1 {
+					return StrType.Slots.TpCall(ctx, TypeVal(StrType), []Value{items[0]}, nil)
+				}
+				if len(items) > 1 {
+					return StrType.Slots.TpCall(ctx, TypeVal(StrType), []Value{argsVal}, nil)
+				}
+			}
+			return NewStringVal("")
+		}
+		res := "[Errno " + PyStr(ctx, errnoVal) + "] "
+		if se, ok := inst.GetAttr(InternString("strerror")); ok {
+			res += PyStr(ctx, se)
+		} else {
+			res += "None"
+		}
+		if fn, ok := inst.GetAttr(InternString("filename")); ok && !fn.IsNone() {
+			res += ": " + PyRepr(ctx, fn)
+		}
+		if fn2, ok := inst.GetAttr(InternString("filename2")); ok && !fn2.IsNone() {
+			res += " -> " + PyRepr(ctx, fn2)
+		}
+		return NewStringVal(res)
+	}))
 	IOErrorType = OSErrorType
 	EnvironmentErrorType = OSErrorType
 	FileNotFoundErrorType = MustNewType("FileNotFoundError", []*PyType{OSErrorType}, nil)
@@ -12384,6 +12518,26 @@ func initTypes() {
 	})
 	typeNewBuiltin.AsBuiltinFunc().NoBind = true
 	TypeType.Dict.Set(DunderNew, typeNewBuiltin)
+	TypeType.Dict.Set(InternString("__flags__"), NewPropertyVal(
+		NewBuiltinFuncVal("type.__flags__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 1 || !args[0].IsType() {
+				ctx.Raise(NewException(TypeErrorType, "descriptor '__flags__' for 'type' objects doesn't apply to a non-type object"))
+				return NoneVal()
+			}
+			t := args[0].AsType()
+			var flags int64
+			if t.Flags&FlagHeapType != 0 {
+				flags |= 1 << 9  // Py_TPFLAGS_HEAPTYPE
+				flags |= 1 << 14 // Py_TPFLAGS_HAVE_GC
+			}
+			flags |= 1 << 10 // Py_TPFLAGS_BASETYPE
+			if t.Dict != nil {
+				if absVal, ok := t.Dict.Get(InternString("__abstractmethods__")); ok && absVal.IsTruthy() {
+					flags |= 1 << 20 // Py_TPFLAGS_IS_ABSTRACT
+				}
+			}
+			return Int64Val(flags)
+		}), NoneVal(), NoneVal()))
 	TypeType.dunderNew = typeNewBuiltin
 	TypeType.Dict.Set(DunderSetAttr, NewBuiltinFuncVal("type.__setattr__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 3 || !args[0].IsType() {

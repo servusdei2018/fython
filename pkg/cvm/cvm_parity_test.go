@@ -5173,3 +5173,86 @@ assert json.dumps({"x": [1, 2]}, indent=2) == '{\n  "x": [\n    1,\n    2\n  ]\n
 print("ok")
 `)
 }
+
+// TestSharedSemanticsNumericOSErrorBoundMethodInitSubclassNoLeak covers the
+// shared low-risk semantics bucket: numeric protocol dunders, IntEnum hashing,
+// deque generic alias, bound-method equality, dynamic OSError formatting, and
+// cooperative multiple-inheritance __init_subclass__.
+func TestSharedSemanticsNumericOSErrorBoundMethodInitSubclassNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import collections, typing
+from http import HTTPStatus
+print(int.__hash__(404), hash(HTTPStatus.NOT_FOUND), int.__hash__(True))
+print(int.__int__(5), repr(int.__float__(5)), float.__int__(2.9), repr(float.__float__(2.5)))
+print(isinstance(5, typing.SupportsFloat), isinstance(5, typing.SupportsInt), isinstance(5, typing.SupportsIndex))
+print(isinstance(5.0, typing.SupportsIndex), isinstance(5.0, typing.SupportsInt), isinstance(5.0, typing.SupportsFloat))
+print(list(collections.deque[int]([1, 2])))
+class M:
+    def f(self):
+        return 1
+m = M()
+print(m.f == m.f, m.f is m.f, m.f != m.f)
+e = OSError(2, "orig", "fname")
+print(type(e).__name__, str(e), e.errno, e.strerror, e.filename)
+e.strerror = "mutated"
+print(str(e))
+e2 = OSError(13, "denied")
+print(type(e2).__name__, str(e2), e2.filename)
+order = []
+class B:
+    def __init_subclass__(cls, **kw):
+        order.append("B")
+        super().__init_subclass__(**kw)
+class MX:
+    def __init_subclass__(cls, **kw):
+        order.append("M")
+        super().__init_subclass__(**kw)
+class A(MX, B):
+    pass
+print(order)
+print(A.__mro__[1].__name__)
+`)
+}
+
+// TestImportMachineryCustomFinderAndSpecsNoLeak covers CVM import parity:
+// runtime sys.path visibility for find_spec, custom meta_path finders backed by
+// spec_from_file_location, fromlist submodule loading, namespace package specs,
+// and module __spec__ package search locations.
+func TestImportMachineryCustomFinderAndSpecsNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import importlib, importlib.util, pathlib, sys, tempfile
+with tempfile.TemporaryDirectory() as d:
+    p = pathlib.Path(d)
+    (p / "pkg_a").mkdir()
+    (p / "pkg_a" / "__init__.py").write_text("")
+    (p / "pkg_a" / "sub.py").write_text("V = 7\n")
+    (p / "mod_b.py").write_text("W = 8\n")
+    (p / "dyn.py").write_text("Z = 9\n")
+    (p / "nsx").mkdir()
+    sys.path.insert(0, d)
+    print(importlib.util.find_spec("pkg_a").submodule_search_locations == [str(p / "pkg_a")])
+    print(importlib.util.find_spec("mod_b").origin == str(p / "mod_b.py"))
+    importlib.import_module("pkg_a")
+    spec = importlib.util.find_spec("pkg_a")
+    print(spec.submodule_search_locations == [str(p / "pkg_a")], spec.has_location)
+    print("sub" in __import__("pkg_a", fromlist=["sub"]).__dict__)
+    import pkg_a.sub
+    print(pkg_a.sub.V)
+    ns = importlib.util.find_spec("nsx")
+    print(list(ns.submodule_search_locations) == [str(p / "nsx")])
+    class F:
+        def find_spec(self, name, path=None, target=None):
+            if name == "dyn_mod":
+                return importlib.util.spec_from_file_location(name, str(p / "dyn.py"))
+            return None
+    f = F()
+    sys.meta_path.insert(0, f)
+    try:
+        import dyn_mod
+        print(dyn_mod.Z)
+        print(importlib.import_module("dyn_mod") is dyn_mod)
+    finally:
+        sys.meta_path.remove(f)
+    sys.path.remove(d)
+`)
+}

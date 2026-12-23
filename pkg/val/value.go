@@ -1080,6 +1080,11 @@ func equalsStructural(a, b Value) bool {
 		}
 		return true
 	}
+	if a.ptr.Kind == KindBoundMethod && b.ptr.Kind == KindBoundMethod {
+		bma := a.AsBoundMethod()
+		bmb := b.AsBoundMethod()
+		return Equals(bma.Self, bmb.Self) && Equals(bma.Func, bmb.Func)
+	}
 	if a.ptr.Kind == KindMappingProxy && b.ptr.Kind == KindMappingProxy {
 		return equalsStructural(a.AsMappingProxy().Mapping, b.AsMappingProxy().Mapping)
 	}

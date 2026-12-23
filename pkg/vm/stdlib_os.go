@@ -17,6 +17,15 @@ var (
 	fdMutex sync.Mutex
 )
 
+// physicalGetwd returns the kernel cwd rather than a logical $PWD spelling,
+// matching CPython os.getcwd() on platforms where /tmp is a symlink.
+func physicalGetwd() (string, error) {
+	if syscall.ImplementsGetwd {
+		return syscall.Getwd()
+	}
+	return os.Getwd()
+}
+
 //go:noinline
 func pyFileForFD(fd int) (*os.File, bool) {
 	if fd == 0 {
@@ -372,9 +381,9 @@ func (e *Engine) createOSModule() val.Value {
 		return val.NoneVal()
 	}))
 
-	// getcwd()
+	// getcwd() — physical path like CPython (Go os.Getwd prefers logical $PWD).
 	osMod.Dict.Set(val.InternString("getcwd"), val.NewBuiltinFuncVal("getcwd", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		wd, err := os.Getwd()
+		wd, err := physicalGetwd()
 		if err != nil {
 			return raiseOSError(ctx, err, "")
 		}

@@ -4640,6 +4640,81 @@ static CvmValue num_unwrap_base(CvmValue self) {
     return self;
 }
 
+static CvmValue num_m_int(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) { cvm_set_exception(vm, "TypeError", "descriptor '__int__' needs an argument"); return CVM_UNBOUND; }
+    CvmValue self = num_unwrap_base(args[0]);
+    if (self == CVM_TRUE) return cvm_from_smi(1);
+    if (self == CVM_FALSE) return cvm_from_smi(0);
+    if (cvm_is_int_like(self)) {
+        cvm_incref(self);
+        return self;
+    }
+    cvm_set_exception(vm, "TypeError", "descriptor '__int__' requires an 'int' object");
+    return CVM_UNBOUND;
+}
+
+static CvmValue num_m_index(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) { cvm_set_exception(vm, "TypeError", "descriptor '__index__' needs an argument"); return CVM_UNBOUND; }
+    CvmValue self = num_unwrap_base(args[0]);
+    if (self == CVM_TRUE) return cvm_from_smi(1);
+    if (self == CVM_FALSE) return cvm_from_smi(0);
+    if (cvm_is_int_like(self)) {
+        cvm_incref(self);
+        return self;
+    }
+    cvm_set_exception(vm, "TypeError", "descriptor '__index__' requires an 'int' object");
+    return CVM_UNBOUND;
+}
+
+static CvmValue int_m_float(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) { cvm_set_exception(vm, "TypeError", "descriptor '__float__' needs an argument"); return CVM_UNBOUND; }
+    CvmValue self = num_unwrap_base(args[0]);
+    if (self == CVM_TRUE) return cvm_float_new(vm, 1.0);
+    if (self == CVM_FALSE) return cvm_float_new(vm, 0.0);
+    if (cvm_is_int_like(self)) return cvm_float_new(vm, cvm_int_to_double(self));
+    cvm_set_exception(vm, "TypeError", "descriptor '__float__' requires an 'int' object");
+    return CVM_UNBOUND;
+}
+
+static CvmValue float_m_float(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) { cvm_set_exception(vm, "TypeError", "descriptor '__float__' needs an argument"); return CVM_UNBOUND; }
+    CvmValue self = num_unwrap_base(args[0]);
+    if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_FLOAT) {
+        if (self == args[0]) { cvm_incref(self); return self; }
+        return cvm_float_new(vm, ((const CvmFloat *)cvm_as_obj(self))->val);
+    }
+    cvm_set_exception(vm, "TypeError", "descriptor '__float__' requires a 'float' object");
+    return CVM_UNBOUND;
+}
+
+static CvmValue float_m_int(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) { cvm_set_exception(vm, "TypeError", "descriptor '__int__' needs an argument"); return CVM_UNBOUND; }
+    CvmValue self = num_unwrap_base(args[0]);
+    if (!(cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_FLOAT)) {
+        cvm_set_exception(vm, "TypeError", "descriptor '__int__' requires a 'float' object");
+        return CVM_UNBOUND;
+    }
+    return ctor_int(vm, cvm_from_obj(vm->type_int), &self, 1, NULL);
+}
+
+static CvmValue int_m_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc != 1) { cvm_set_exception(vm, "TypeError", "descriptor '__hash__' needs an argument"); return CVM_UNBOUND; }
+    CvmValue self = num_unwrap_base(args[0]);
+    if (self == CVM_TRUE) self = cvm_from_smi(1);
+    else if (self == CVM_FALSE) self = cvm_from_smi(0);
+    if (!cvm_is_int_like(self)) {
+        cvm_set_exception(vm, "TypeError", "descriptor '__hash__' requires an 'int' object");
+        return CVM_UNBOUND;
+    }
+    return cvm_from_smi((int64_t)(int32_t)cvm_val_hash_vm(vm, self));
+}
+
 static CvmValue num_m_conjugate(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc != 1) { cvm_set_exception(vm, "TypeError", "conjugate() takes no arguments"); return CVM_UNBOUND; }
@@ -4886,11 +4961,17 @@ void cvm_builtins_init(CvmVM *vm) {
     reg_num_method(vm, vm->type_int, "conjugate", 9, num_m_conjugate);
     reg_num_method(vm, vm->type_int, "is_integer", 10, num_m_is_integer);
     reg_num_method(vm, vm->type_int, "as_integer_ratio", 16, num_m_as_integer_ratio);
+    reg_num_method(vm, vm->type_int, "__int__", 7, num_m_int);
+    reg_num_method(vm, vm->type_int, "__index__", 9, num_m_index);
+    reg_num_method(vm, vm->type_int, "__float__", 9, int_m_float);
+    reg_num_method(vm, vm->type_int, "__hash__", 8, int_m_hash);
     reg_num_property(vm, vm->type_float, "real", 4, num_get_real);
     reg_num_property(vm, vm->type_float, "imag", 4, num_get_imag);
     reg_num_method(vm, vm->type_float, "conjugate", 9, num_m_conjugate);
     reg_num_method(vm, vm->type_float, "is_integer", 10, num_m_is_integer);
     reg_num_method(vm, vm->type_float, "as_integer_ratio", 16, num_m_as_integer_ratio);
+    reg_num_method(vm, vm->type_float, "__float__", 9, float_m_float);
+    reg_num_method(vm, vm->type_float, "__int__", 7, float_m_int);
     /* Builtin type docstrings (CPython 3.15 parity; rich.inspect renders
      * type __doc__ and inspect.getdoc falls back to it). */
     reg_type_doc(vm, vm->type_int, "int([x]) -> integer\nint(x, base=10) -> integer\n\nConvert a number or string to an integer, or return 0 if no arguments\nare given.  If x is a number, return x.__int__().  For floating-point\nnumbers, this truncates towards zero.\n\nIf x is not a number or if base is given, then x must be a string,\nbytes, or bytearray instance representing an integer literal in the\ngiven base.  The literal can be preceded by '+' or '-' and be surrounded\nby whitespace.  The base defaults to 10.  Valid bases are 0 and 2-36.\nBase 0 means to interpret the base from the string as an integer\niteral.\n>>> int('0b100', base=0)\n4");

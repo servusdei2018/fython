@@ -4189,7 +4189,8 @@ CVM_COLD_HELPER static CvmValue cvm_call_method_pic_slow(CvmVM *vm, CvmValue *sp
     /* Fast path: super().method(...) (instance-bound AND class-bound) cached in method_pic */
     if (cvm_is_obj(receiver) && cvm_as_obj(receiver)->kind == CVM_OBJ_SUPER) {
         CvmSuper *sup = (CvmSuper *)cvm_as_obj(receiver);
-        if (sup->obj_type != NULL && sup->this_class != NULL && sup->obj_type->mro != NULL) {
+        if (sup->obj_type != NULL && sup->this_class != NULL && sup->obj_type->mro != NULL &&
+            sup->obj != cvm_from_obj(sup->obj_type)) {
             const CvmTuple *mro = sup->obj_type->mro;
             uint32_t mro_len = mro->len;
             uint32_t start = mro_len;

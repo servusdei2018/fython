@@ -334,6 +334,7 @@ func (v *VM) ensureGoHost() (*vm.VM, *val.ExecContext) {
 		if v.hasRuntimeCfg {
 			gvm.Engine().SetRuntimeConfig(v.runtimeCfg)
 		}
+		gvm.SetSysPathHook(func() []string { return v.liveSysPath() })
 		v.goCtx = ctx
 		v.goVM = gvm
 	})

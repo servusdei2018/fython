@@ -196,3 +196,36 @@ if len(sub_tup) != 3:
 `
 	runPython(t, src)
 }
+
+// TestSharedSemanticsOSErrorBoundMethodInitSubclass covers low-risk shared
+// semantics on the Go engine: bound-method equality, structured OSError
+// attributes with dynamic __str__, and cooperative __init_subclass__.
+func TestSharedSemanticsOSErrorBoundMethodInitSubclass(t *testing.T) {
+	runPython(t, `
+class M:
+    def f(self):
+        return 1
+m = M()
+assert m.f == m.f
+assert not (m.f is m.f)
+assert not (m.f != m.f)
+e = OSError(2, "orig", "fname")
+assert e.errno == 2 and e.strerror == "orig" and e.filename == "fname", (e.errno, e.strerror, e.filename)
+assert str(e) == "[Errno 2] orig: 'fname'", str(e)
+e.strerror = "mutated"
+assert str(e) == "[Errno 2] mutated: 'fname'", str(e)
+assert OSError(13, "denied").filename is None
+order = []
+class B:
+    def __init_subclass__(cls, **kw):
+        order.append("B")
+        super().__init_subclass__(**kw)
+class MX:
+    def __init_subclass__(cls, **kw):
+        order.append("M")
+        super().__init_subclass__(**kw)
+class A(MX, B):
+    pass
+assert order == ["M", "B"], order
+`)
+}

@@ -82,9 +82,24 @@ func (vm *VM) GetModule(name string) (val.Value, bool) {
 // SysPath returns the current sys.path entries (see liveSysPath).
 func (vm *VM) SysPath() []string { return vm.liveSysPath() }
 
+// SetSysPathHook installs a sys.path provider for this VM. Embedding
+// hosts (the CVM runtime) use it so Go-host finders observe the host's
+// live sys.path. Pass nil to restore the default VM-internal lookup.
+func (vm *VM) SetSysPathHook(fn func() []string) {
+	if vm == nil {
+		return
+	}
+	vm.sysPathHook = fn
+}
+
 // liveSysPath returns the current string entries of sys.path on the VM,
 // falling back to vm.engine.searchPaths if sys.path is unavailable.
 func (vm *VM) liveSysPath() []string {
+	if vm != nil && vm.sysPathHook != nil {
+		if paths := vm.sysPathHook(); paths != nil {
+			return paths
+		}
+	}
 	if vm != nil && vm.modules != nil {
 		if sysVal, ok := vm.modules.Get(nameSys); ok && sysVal.IsModule() {
 			if pathVal, ok := sysVal.AsModule().Dict.Get(nameAttrPath); ok && pathVal.IsList() {

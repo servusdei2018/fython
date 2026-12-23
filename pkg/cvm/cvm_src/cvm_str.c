@@ -1241,6 +1241,11 @@ CvmValue cvm_val_to_str(CvmVM *vm, CvmValue v) {
             CvmValue us = cvm_unicode_encode_error_str(vm, v);
             if (us != CVM_UNBOUND) return us;
         }
+        if (exc->exc_type != NULL && vm->type_os_error != NULL &&
+            cvm_type_is_subclass(exc->exc_type, vm->type_os_error)) {
+            CvmValue os = cvm_oserror_format_str(vm, v);
+            if (os != CVM_UNBOUND) return os;
+        }
         if (exc->args == NULL || exc->args->len == 0) {
             return cvm_string_new(vm, "", 0);
         }

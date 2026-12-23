@@ -10,6 +10,8 @@ extern int cvmGoImportModule(uint64_t vm_id, CvmValue name, uint8_t level,
 extern int cvmGoCompileSource(uint64_t vm_id, CvmValue source, CvmValue filename,
                               CvmValue mode, int64_t flags, CvmValue *out_code);
 extern int cvmGoNormalizeIdentifier(uint64_t vm_id, char *s, uint32_t n, char *out, uint32_t cap);
+extern void cvmGoSysExtras(uint64_t vm_id);
+extern int cvmGoExecModuleFile(uint64_t vm_id, CvmValue mod, CvmValue origin, CvmValue loader);
 
 static inline int cvm_go_import_bridge(uint64_t vm_id, CvmValue name, uint8_t level,
                                        uint8_t return_leaf, CvmDict *globals, CvmValue *out_mod) {
@@ -35,6 +37,22 @@ static inline int cvm_go_norm_ident_bridge(uint64_t vm_id, const char *s, uint32
 
 static inline CvmGoNormIdentFn cvm_go_norm_ident_fn_ptr(void) {
     return cvm_go_norm_ident_bridge;
+}
+
+static inline void cvm_go_sys_extras_bridge(uint64_t vm_id) {
+    cvmGoSysExtras(vm_id);
+}
+
+static inline int cvm_go_exec_module_file_bridge(uint64_t vm_id, CvmValue mod, CvmValue origin, CvmValue loader) {
+    return cvmGoExecModuleFile(vm_id, mod, origin, loader);
+}
+
+static inline CvmGoSysExtrasFn cvm_go_sys_extras_fn_ptr(void) {
+    return cvm_go_sys_extras_bridge;
+}
+
+static inline CvmGoExecModuleFileFn cvm_go_exec_module_file_fn_ptr(void) {
+    return cvm_go_exec_module_file_bridge;
 }
 
 static inline CvmValue cvm_dict_get_cstr(CvmVM *vm, CvmDict *d, const char *key, uint32_t klen, int *found) {
@@ -270,6 +288,8 @@ func (v *VM) initImportHooks() {
 	v.cvm.go_import = C.cvm_go_import_fn_ptr()
 	v.cvm.go_compile = C.cvm_go_compile_fn_ptr()
 	v.cvm.go_norm_ident = C.cvm_go_norm_ident_fn_ptr()
+	v.cvm.go_sys_extras = C.cvm_go_sys_extras_fn_ptr()
+	v.cvm.go_exec_module_file = C.cvm_go_exec_module_file_fn_ptr()
 	v.initSysModule()
 	v.installAsyncBuiltinHelpers()
 	// Register lazy 'open' builtin bridged to Go's builtins.open on first call (0 overhead on cold startup).
@@ -1404,6 +1424,15 @@ func (v *VM) materializeGoExtensionModule(name string) (C.CvmValue, error) {
 	C.cvm_decref(v.cvm, cName)
 
 	goMod := goModVal.AsModule()
+	if name == "_frozen_importlib" {
+		// Route importlib._bootstrap._find_spec through the C-native
+		// meta_path walk so pure-Python finders see CVM modules and paths.
+		fn := C.cvm_importlib_find_spec_fn(v.cvm)
+		k := C.CString("_find_spec")
+		C.cvm_dict_set_cstr(v.cvm, cDict, k, 10, fn)
+		C.free(unsafe.Pointer(k))
+		C.cvm_decref(v.cvm, fn)
+	}
 	if name == "_codecs" {
 		if lv, ok := goMod.Dict.Get(val.InternString("lookup_error")); ok {
 			cv := v.goValToCvm(lv, name, "lookup_error")
@@ -4179,3 +4208,74 @@ class Random:
         self._mt = list(state[:624])
         self._idx = state[624]
 `
+
+//export cvmGoSysExtras
+func cvmGoSysExtras(vmID C.uint64_t) {
+	vmRegMu.RLock()
+	v := vmReg[uint64(vmID)]
+	vmRegMu.RUnlock()
+	if v == nil {
+		return
+	}
+	v.ensureSysGoExtras()
+}
+
+//export cvmGoExecModuleFile
+func cvmGoExecModuleFile(vmID C.uint64_t, mod C.CvmValue, origin C.CvmValue, loader C.CvmValue) C.int {
+	vmRegMu.RLock()
+	v := vmReg[uint64(vmID)]
+	vmRegMu.RUnlock()
+	if v == nil {
+		return -1
+	}
+	loaderGo := v.cvmValToGoVal(loader, nil)
+	if loaderGo.HeaderPtr() == nil || !loaderGo.IsInstance() || loaderGo.Type() != vm.SourceFileLoaderType {
+		return 0
+	}
+	originVal := v.cvmValToGoVal(origin, nil)
+	if !originVal.IsAnyString() {
+		return 0
+	}
+	originStr := originVal.AsString()
+	if originStr == "" {
+		return 0
+	}
+	var (
+		co  *C.CvmCodeObject
+		err error
+	)
+	if vfsPath, ok := strings.CutPrefix(originStr, "<stdlib>/"); ok {
+		co, err = v.loadOrCompileStdlibPyC(vfsPath)
+	} else if strings.HasPrefix(originStr, "stdlib:") {
+		co, err = v.loadOrCompileStdlibPyC(strings.TrimPrefix(originStr, "stdlib:"))
+	} else {
+		co, err = v.loadOrCompileDiskPyC(originStr)
+	}
+	if err != nil || co == nil {
+		msg := "cannot load module file"
+		if err != nil {
+			msg = err.Error()
+		}
+		setCvmException(v.cvm, "ImportError", msg)
+		return -1
+	}
+	cMod := C.cvm_val_as_module(mod)
+	var dict *C.CvmDict
+	if cMod != nil {
+		dict = C.cvm_mod_dict(cMod)
+	}
+	if dict == nil {
+		C.cvm_decref(v.cvm, C.cvm_code_as_val(co))
+		setCvmException(v.cvm, "ImportError", "module file execution requires a module")
+		return -1
+	}
+	res := C.cvm_exec_with_globals(v.cvm, co, dict, nil)
+	C.cvm_decref(v.cvm, C.cvm_code_as_val(co))
+	if C.cvm_vm_has_exc(v.cvm) != 0 {
+		return -1
+	}
+	if res != C.cvm_val_unbound() {
+		C.cvm_decref(v.cvm, res)
+	}
+	return 1
+}

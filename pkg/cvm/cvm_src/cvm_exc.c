@@ -3,6 +3,7 @@
 #include "../cvm_opcodes.h"
 #include "../cvm_val.h"
 
+#include <errno.h>
 #include <stdlib.h>
 
 static void copy_cstr_trunc(char *dst, size_t dst_cap, const char *src) {
@@ -1402,4 +1403,223 @@ void cvm_exc_destroy(CvmVM *vm) {
         vm->exc_stack_cap = 0;
         vm->exc_top_fp = 0;
     }
+}
+
+/* --- OSError structured args / attributes / __str__ ------------------- */
+
+static bool oserror_get_attr(CvmVM *vm, CvmValue self, const char *name, CvmValue *out) {
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmValue v = cvm_getattr(vm, self, k);
+    cvm_decref(vm, k);
+    if (v == CVM_UNBOUND) {
+        if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") == 0) {
+            cvm_clear_exception(vm);
+        }
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool oserror_set_attr(CvmVM *vm, CvmValue self, const char *name, CvmValue val) {
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    bool ok = cvm_setattr(vm, self, k, val);
+    cvm_decref(vm, k);
+    return ok;
+}
+
+static CvmTuple *oserror_build_args(CvmVM *vm, const CvmValue *args, uint32_t argc,
+                                    bool *special, CvmValue *errno_v, CvmValue *strerror_v,
+                                    CvmValue *filename_v, CvmValue *filename2_v) {
+    *errno_v = CVM_NONE;
+    *strerror_v = CVM_NONE;
+    *filename_v = CVM_NONE;
+    *filename2_v = CVM_NONE;
+    *special = (argc >= 2 && argc <= 5);
+    uint32_t tlen = argc;
+    if (*special) {
+        *errno_v = args[0];
+        *strerror_v = args[1];
+        if (argc >= 3) *filename_v = args[2];
+        if (argc >= 5) *filename2_v = args[4];
+        bool norm2 = (argc == 2) ||
+                     (argc >= 3 && args[2] != CVM_NONE) ||
+                     (argc >= 5 && args[4] != CVM_NONE);
+        if (norm2) tlen = 2;
+    }
+    CvmTuple *t = cvm_tuple_new(vm, tlen);
+    for (uint32_t i = 0; i < tlen; i++) {
+        cvm_incref(args[i]);
+        t->items[i] = args[i];
+    }
+    return t;
+}
+
+static const char *oserror_type_name_for_errno(int64_t en) {
+    switch ((int)en) {
+    case ENOENT: return "FileNotFoundError";
+    case EACCES:
+    case EPERM: return "PermissionError";
+    case EEXIST: return "FileExistsError";
+    case EISDIR: return "IsADirectoryError";
+    case ENOTDIR: return "NotADirectoryError";
+    case EINTR: return "InterruptedError";
+    case ESRCH: return "ProcessLookupError";
+    case ETIMEDOUT: return "TimeoutError";
+    case EPIPE: return "BrokenPipeError";
+    case ECONNABORTED: return "ConnectionAbortedError";
+    case ECONNREFUSED: return "ConnectionRefusedError";
+    case ECONNRESET: return "ConnectionResetError";
+    case ECHILD: return "ChildProcessError";
+    case EAGAIN: return "BlockingIOError";
+    default: return NULL;
+    }
+}
+
+static CvmType *oserror_lookup_type(CvmVM *vm, const char *name) {
+    CvmValue k = cvm_string_new(vm, name, (uint32_t)strlen(name));
+    CvmValue v = CVM_UNBOUND;
+    CvmType *t = NULL;
+    if (cvm_dict_get(vm->builtins, k, &v) && cvm_is_obj(v) &&
+        cvm_as_obj(v)->kind == CVM_OBJ_TYPE) {
+        t = (CvmType *)cvm_as_obj(v);
+    }
+    cvm_decref(vm, k);
+    return t;
+}
+
+CvmValue cvm_oserror_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (kw != NULL && kw->count > 0) {
+        cvm_set_exception(vm, "TypeError", "OSError() takes no keyword arguments");
+        return CVM_UNBOUND;
+    }
+    bool special = false;
+    CvmValue en_v, se_v, fn_v, fn2_v;
+    CvmTuple *tup = oserror_build_args(vm, args, argc, &special, &en_v, &se_v, &fn_v, &fn2_v);
+    CvmType *target = t;
+    if (t == vm->type_os_error && special) {
+        int64_t en = 0;
+        if (cvm_val_as_i64(en_v, &en)) {
+            const char *nm = oserror_type_name_for_errno(en);
+            if (nm != NULL) {
+                CvmType *sub = oserror_lookup_type(vm, nm);
+                if (sub != NULL) target = sub;
+            }
+        }
+    }
+    CvmException *exc = cvm_exception_new(vm, target, tup);
+    cvm_decref(vm, cvm_from_obj(tup));
+    CvmValue self = cvm_from_obj(exc);
+    if (!oserror_set_attr(vm, self, "errno", en_v)) {
+        if (!vm->exc_pending) cvm_set_exception(vm, "TypeError", "OSError() attribute setup failed");
+        cvm_decref(vm, self);
+        return CVM_UNBOUND;
+    }
+    if (!oserror_set_attr(vm, self, "strerror", se_v) ||
+        !oserror_set_attr(vm, self, "filename", fn_v) ||
+        !oserror_set_attr(vm, self, "filename2", fn2_v)) {
+        cvm_decref(vm, self);
+        return CVM_UNBOUND;
+    }
+    return self;
+}
+
+bool cvm_oserror_apply_args(CvmVM *vm, CvmValue self, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (kw != NULL && kw->count > 0) {
+        cvm_set_exception(vm, "TypeError", "OSError() takes no keyword arguments");
+        return false;
+    }
+    bool special = false;
+    CvmValue en_v, se_v, fn_v, fn2_v;
+    CvmTuple *tup = oserror_build_args(vm, args, argc, &special, &en_v, &se_v, &fn_v, &fn2_v);
+    CvmValue tupv = cvm_from_obj(tup);
+    bool ok = oserror_set_attr(vm, self, "args", tupv);
+    cvm_decref(vm, tupv);
+    if (!ok) return false;
+    if (!oserror_set_attr(vm, self, "errno", en_v)) return false;
+    if (!oserror_set_attr(vm, self, "strerror", se_v)) return false;
+    if (!oserror_set_attr(vm, self, "filename", fn_v)) return false;
+    if (!oserror_set_attr(vm, self, "filename2", fn2_v)) return false;
+    return true;
+}
+
+static CvmValue oserror_cat(CvmVM *vm, CvmValue a, CvmValue b) {
+    if (a == CVM_UNBOUND) return a;
+    CvmValue r = cvm_string_concat(vm, a, b);
+    cvm_decref(vm, a);
+    return r;
+}
+
+static CvmValue oserror_cat_cstr(CvmVM *vm, CvmValue a, const char *s, uint32_t n) {
+    if (a == CVM_UNBOUND) return a;
+    CvmValue b = cvm_string_new(vm, s, n);
+    CvmValue r = oserror_cat(vm, a, b);
+    cvm_decref(vm, b);
+    return r;
+}
+
+CvmValue cvm_oserror_format_str(CvmVM *vm, CvmValue self) {
+    CvmValue en_v = CVM_UNBOUND;
+    bool has_en = oserror_get_attr(vm, self, "errno", &en_v);
+    if (!has_en || en_v == CVM_NONE) {
+        if (has_en) cvm_decref(vm, en_v);
+        CvmValue av = CVM_UNBOUND;
+        if (!oserror_get_attr(vm, self, "args", &av) || !cvm_is_obj(av) ||
+            cvm_as_obj(av)->kind != CVM_OBJ_TUPLE) {
+            if (av != CVM_UNBOUND) cvm_decref(vm, av);
+            return cvm_string_new(vm, "", 0);
+        }
+        CvmTuple *t = (CvmTuple *)cvm_as_obj(av);
+        if (t->len == 0) {
+            cvm_decref(vm, av);
+            return cvm_string_new(vm, "", 0);
+        }
+        if (t->len == 1) {
+            CvmValue r = cvm_val_to_str(vm, t->items[0]);
+            cvm_decref(vm, av);
+            return r;
+        }
+        CvmValue r = cvm_val_to_repr(vm, av);
+        cvm_decref(vm, av);
+        return r;
+    }
+
+    CvmValue se_v = CVM_UNBOUND, fn_v = CVM_UNBOUND, fn2_v = CVM_UNBOUND;
+    bool has_se = oserror_get_attr(vm, self, "strerror", &se_v);
+    bool has_fn = oserror_get_attr(vm, self, "filename", &fn_v);
+    bool has_fn2 = oserror_get_attr(vm, self, "filename2", &fn2_v);
+
+    CvmValue res = cvm_string_new(vm, "[Errno ", 7);
+    CvmValue es = cvm_val_to_str(vm, en_v);
+    cvm_decref(vm, en_v);
+    res = oserror_cat(vm, res, es);
+    cvm_decref(vm, es);
+    res = oserror_cat_cstr(vm, res, "] ", 2);
+    if (has_se) {
+        CvmValue ss = cvm_val_to_str(vm, se_v);
+        cvm_decref(vm, se_v);
+        res = oserror_cat(vm, res, ss);
+        cvm_decref(vm, ss);
+    } else {
+        res = oserror_cat_cstr(vm, res, "None", 4);
+    }
+    if (has_fn) {
+        if (fn_v != CVM_NONE) {
+            res = oserror_cat_cstr(vm, res, ": ", 2);
+            CvmValue rs = cvm_val_to_repr(vm, fn_v);
+            res = oserror_cat(vm, res, rs);
+            cvm_decref(vm, rs);
+        }
+        cvm_decref(vm, fn_v);
+    }
+    if (has_fn2) {
+        if (fn2_v != CVM_NONE) {
+            res = oserror_cat_cstr(vm, res, " -> ", 4);
+            CvmValue rs2 = cvm_val_to_repr(vm, fn2_v);
+            res = oserror_cat(vm, res, rs2);
+            cvm_decref(vm, rs2);
+        }
+        cvm_decref(vm, fn2_v);
+    }
+    return res;
 }

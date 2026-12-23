@@ -1270,6 +1270,8 @@ typedef int (*CvmGoImportFn)(uint64_t vm_id, CvmValue name, uint8_t level,
 typedef int (*CvmGoCompileFn)(uint64_t vm_id, CvmValue source, CvmValue filename,
                               CvmValue mode, int64_t flags, CvmValue *out_code);
 typedef int (*CvmGoNormIdentFn)(uint64_t vm_id, const char *s, uint32_t n, char *out, uint32_t cap);
+typedef void (*CvmGoSysExtrasFn)(uint64_t vm_id);
+typedef int (*CvmGoExecModuleFileFn)(uint64_t vm_id, CvmValue mod, CvmValue origin, CvmValue loader);
 
 /* Proxy flags stored in CvmGoProxy.proxy_flags */
 enum : uint32_t {
@@ -1589,6 +1591,10 @@ struct CvmVM {
     uint64_t id_hash_seq;
     /* Optional Go-hosted NFKC identifier normalizer (NULL in standalone C builds). */
     CvmGoNormIdentFn go_norm_ident;
+    /* Optional lazy sys-extras initializer and module-file executor (appended at strict tail). */
+    CvmGoSysExtrasFn go_sys_extras;
+    CvmGoExecModuleFileFn go_exec_module_file;
+    uint8_t sys_extras_loaded;
 };
 
 /* Value tag helpers */
@@ -1906,6 +1912,11 @@ int64_t      cvm_val_len(CvmVM *vm, CvmValue obj);
 bool         cvm_val_contains(CvmVM *vm, CvmValue container, CvmValue item, bool *err);
 CvmValue     cvm_import_name(CvmVM *vm, CvmValue name);
 CvmValue     cvm_importlib_import_module_fn(CvmVM *vm);
+CvmValue     cvm_importlib_find_spec_fn(CvmVM *vm);
+void         cvm_module_attach_loader_reader(CvmVM *vm, CvmValue loader);
+CvmValue     cvm_oserror_format_str(CvmVM *vm, CvmValue self);
+CvmValue     cvm_oserror_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kw);
+bool         cvm_oserror_apply_args(CvmVM *vm, CvmValue self, const CvmValue *args, uint32_t argc, CvmDict *kw);
 void         cvm_sys_install_encoding_fns(CvmVM *vm, CvmDict *sys_dict);
 void         cvm_sys_install_displayhook(CvmVM *vm, CvmDict *sys_dict);
 CvmValue     cvm_pathfinder_find_distributions_bound(CvmVM *vm, CvmValue name, CvmValue proxy);

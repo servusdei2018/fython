@@ -1528,6 +1528,11 @@ bool cvm_val_equal(CvmValue a, CvmValue b) {
         if (ha->kind == CVM_OBJ_FLOAT && hb->kind == CVM_OBJ_FLOAT) {
             return ((const CvmFloat *)ha)->val == ((const CvmFloat *)hb)->val;
         }
+        if (ha->kind == CVM_OBJ_BOUND_METHOD && hb->kind == CVM_OBJ_BOUND_METHOD) {
+            const CvmBoundMethod *ma = (const CvmBoundMethod *)ha;
+            const CvmBoundMethod *mb = (const CvmBoundMethod *)hb;
+            return cvm_val_equal(ma->self, mb->self) && cvm_val_equal(ma->func, mb->func);
+        }
         const uint8_t *ba = NULL, *bb = NULL;
         uint32_t bla = 0, blb = 0;
         if (cvm_bytes_view(a, &ba, &bla) && cvm_bytes_view(b, &bb, &blb)) {

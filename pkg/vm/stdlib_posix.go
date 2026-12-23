@@ -888,7 +888,7 @@ func installPosix(osMod *val.PyModule) {
 		return val.NewStringVal(strerrorOf(int(args[0].AsInt64())))
 	})
 	set("getcwdb", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		wd, err := os.Getwd()
+		wd, err := physicalGetwd()
 		if err != nil {
 			return raiseOSError(ctx, err, "")
 		}

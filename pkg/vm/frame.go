@@ -1150,6 +1150,7 @@ type VM struct {
 	modules              *val.PyDict
 	lastException        val.Value
 	unhandledException   val.Value
+	sysPathHook          func() []string
 	excStack             []val.Value
 	deferredTBExc        val.Value
 	deferredTBBound      bool

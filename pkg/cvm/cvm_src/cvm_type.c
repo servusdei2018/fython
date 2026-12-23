@@ -2426,6 +2426,14 @@ bool cvm_val_equal_vm(CvmVM *vm, CvmValue a, CvmValue b) {
         (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_WEAKREF)) {
         return cvm_weakref_equal_vm(vm, a, b);
     }
+    if (cvm_is_obj(a) && cvm_is_obj(b) &&
+        cvm_as_obj(a)->kind == CVM_OBJ_BOUND_METHOD &&
+        cvm_as_obj(b)->kind == CVM_OBJ_BOUND_METHOD) {
+        const CvmBoundMethod *ma = (const CvmBoundMethod *)cvm_as_obj(a);
+        const CvmBoundMethod *mb = (const CvmBoundMethod *)cvm_as_obj(b);
+        return cvm_val_equal_vm(vm, ma->self, mb->self) &&
+               cvm_val_equal_vm(vm, ma->func, mb->func);
+    }
     if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
         (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
         CvmType *ta = cvm_val_type(vm, a);
@@ -3128,6 +3136,26 @@ CVM_PRESERVE_MOST static CvmValue cvm_module_getattr_all(CvmVM *vm, CvmValue obj
                 if (cvm_dict_get_str(m->dict, name, &v)) {
                     cvm_incref(v);
                     return v;
+                }
+                /* sys.meta_path and other Go-host sys extras: fill lazily on
+                 * first access so Cold Startup stays pure-C. */
+                {
+                    char nmt[8];
+                    const char *nmp = NULL;
+                    uint32_t nml = 0;
+                    if (vm->go_sys_extras != NULL && !vm->sys_extras_loaded &&
+                        cvm_str_view(m->name, nmt, &nmp, &nml) && nml == 3 &&
+                        memcmp(nmp, "sys", 3) == 0) {
+                        vm->sys_extras_loaded = 1;
+                        vm->go_sys_extras(vm->vm_id);
+                        if (cvm_dict_get_str(m->dict, name, &v)) {
+                            cvm_incref(v);
+                            return v;
+                        }
+                        if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") == 0) {
+                            cvm_clear_exception(vm);
+                        }
+                    }
                 }
                 /* Lazy __spec__/__loader__/__cached__ construction. */
                 if (val_eq_cstr(name, "__spec__") || val_eq_cstr(name, "__loader__") ||
@@ -5430,6 +5458,9 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     }
 
     if ((t->tp_flags & CVM_TPFLAG_IS_EXC) != 0 && (t->tp_flags & CVM_TPFLAG_HEAPTYPE) == 0) {
+        if (vm->type_os_error != NULL && cvm_type_is_subclass(t, vm->type_os_error)) {
+            return cvm_oserror_call(vm, t, args, argc, kwargs);
+        }
         CvmTuple *arg_tup = cvm_tuple_new(vm, argc);
         for (uint32_t i = 0; i < argc; i++) {
             cvm_incref(args[i]);
@@ -5870,6 +5901,25 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
         CvmValue kob = make_cstr(vm, "__orig_bases__");
         cvm_dict_set(vm, ns_dict, kob, orig_bases_val);
         cvm_decref(vm, kob);
+    }
+
+    /* PEP 487: __init_subclass__ and __class_getitem__ defined in a class
+     * body are implicit classmethods (matching the Go engine). */
+    if (ns_dict != NULL) {
+        const char *implicit_cms[] = { "__init_subclass__", "__class_getitem__" };
+        for (size_t ii = 0; ii < sizeof(implicit_cms) / sizeof(implicit_cms[0]); ii++) {
+            CvmValue kk = make_cstr(vm, implicit_cms[ii]);
+            CvmValue fv = CVM_UNBOUND;
+            if (cvm_dict_get(ns_dict, kk, &fv) && fv != CVM_UNBOUND && cvm_is_obj(fv)) {
+                uint8_t fk = cvm_as_obj(fv)->kind;
+                if (fk == CVM_OBJ_FUNC || fk == CVM_OBJ_BUILTIN_FN) {
+                    CvmClassMethod *cm = cvm_classmethod_new(vm, fv);
+                    cvm_dict_set(vm, ns_dict, kk, cvm_from_obj(cm));
+                    cvm_decref(vm, cvm_from_obj(cm));
+                }
+            }
+            cvm_decref(vm, kk);
+        }
     }
 
     /* Build type object (or invoke custom metaclass) */
@@ -9073,6 +9123,18 @@ static CvmValue baseexc_m_str(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
     return r;
 }
 
+static CvmValue oserror_m_init(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (argc < 1) return CVM_NONE;
+    if (!cvm_oserror_apply_args(vm, args[0], args + 1, argc - 1, kw)) return CVM_UNBOUND;
+    return CVM_NONE;
+}
+
+static CvmValue oserror_m_str(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) return cvm_string_new(vm, "", 0);
+    return cvm_oserror_format_str(vm, args[0]);
+}
+
 static CvmValue baseexc_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 1) return cvm_string_new(vm, "BaseException()", 15);
@@ -10358,6 +10420,10 @@ void cvm_types_init(CvmVM *vm) {
     vm->type_not_implemented_error = make_builtin_type(vm, "NotImplementedError", vm->type_runtime_error, exc_flags);
     vm->type_assertion_error      = make_builtin_type(vm, "AssertionError", vm->type_exception, exc_flags);
     vm->type_os_error             = make_builtin_type(vm, "OSError", vm->type_exception, exc_flags);
+    dict_set_cstr(vm, vm->type_os_error->dict, "errno", CVM_NONE);
+    dict_set_cstr(vm, vm->type_os_error->dict, "strerror", CVM_NONE);
+    dict_set_cstr(vm, vm->type_os_error->dict, "filename", CVM_NONE);
+    dict_set_cstr(vm, vm->type_os_error->dict, "filename2", CVM_NONE);
     vm->type_generator_exit       = make_builtin_type(vm, "GeneratorExit", vm->type_base_exception, exc_flags);
     vm->type_traceback            = make_builtin_type(vm, "traceback", vm->type_object, 0);
     vm->type_frame                = make_builtin_type(vm, "frame", vm->type_object, 0);
@@ -10543,6 +10609,8 @@ void cvm_types_init(CvmVM *vm) {
     reg_obj_meth(vm, vm->type_base_exception, "__repr__", baseexc_m_repr);
     reg_obj_meth(vm, vm->type_base_exception, "__str__", baseexc_m_str);
     reg_obj_meth(vm, vm->type_base_exception, "__init__", baseexc_m_init);
+    reg_obj_meth(vm, vm->type_os_error, "__init__", oserror_m_init);
+    reg_obj_meth(vm, vm->type_os_error, "__str__", oserror_m_str);
     reg_obj_meth(vm, vm->type_base_exception, "__reduce__", baseexc_m_reduce);
     reg_obj_meth(vm, vm->type_base_exception, "with_traceback", cvm_exc_with_traceback);
     reg_obj_meth(vm, vm->type_base_exception, "add_note", cvm_exc_add_note);
@@ -10773,6 +10841,7 @@ void cvm_types_init(CvmVM *vm) {
     reg_obj_meth(vm, vm->type_template, "__repr__", template_m_repr);
     reg_obj_meth(vm, vm->type_template, "__iter__", template_m_iter);
     reg_obj_meth(vm, vm->type_interpolation, "__repr__", interpolation_m_repr);
+    reg_class_getitem(vm, vm->type_deque);
     reg_class_getitem(vm, vm->type_list);
     reg_class_getitem(vm, vm->type_dict);
     reg_class_getitem(vm, vm->type_tuple);

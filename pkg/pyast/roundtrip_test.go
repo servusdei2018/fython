@@ -51,3 +51,25 @@ func TestUnparseRoundTrip(t *testing.T) {
 		t.Errorf("round-trip mismatches (of %d files):\n%s", n, strings.Join(lines, "\n"))
 	}
 }
+
+// TestSynthIdentNotMangleable guards that synthesized identifiers never start
+// with a double underscore: class-scope private-name mangling would otherwise
+// rewrite them (_ClassName__fy_synth_...) while the matching module-level
+// alias stays unmangled.
+func TestSynthIdentNotMangleable(t *testing.T) {
+	for _, name := range []string{"@pytest_ar", "some name", "x.y"} {
+		enc := encodeSynthIdent(name)
+		if strings.HasPrefix(enc, "__") || strings.HasSuffix(enc, "__") {
+			t.Fatalf("encodeSynthIdent(%q) = %q is subject to private-name mangling", name, enc)
+		}
+		if !IsSynthIdent(enc) {
+			t.Fatalf("IsSynthIdent(%q) = false", enc)
+		}
+		if got := DecodeSynthIdent(enc); got != name {
+			t.Fatalf("DecodeSynthIdent(%q) = %q, want %q", enc, got, name)
+		}
+	}
+	if enc := encodeSynthIdent("pytest_ar"); enc != "pytest_ar" {
+		t.Fatalf("legal identifier encoded to %q", enc)
+	}
+}
