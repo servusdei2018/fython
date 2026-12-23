@@ -804,48 +804,8 @@ static CvmValue json_parse_value(JScan *js) {
 /* ---------------- module-level string codecs ---------------- */
 
 /* Emit a JSON string literal (with quotes and escapes) into b. */
-static void jb_put_json_string(JBuf *b, const char *p, uint32_t len, bool ascii_only) {
-    /* Clean-ASCII fast path: when no byte needs escaping, emit the
-     * whole string with one bulk copy instead of per-codepoint
-     * decode/append steps. Bytes >= 0x80 (and 0x7F under ascii_only)
-     * disqualify, matching the escape rules of the loop below. */
-    {
-        bool clean = true;
-        uint32_t ci = 0;
-        const uint8_t *pu = (const uint8_t *)p;
-        while (ci + 8U <= len) {
-            uint64_t w;
-            memcpy(&w, pu + ci, 8);
-            if ((w & 0x8080808080808080ULL) != 0) { clean = false; break; }
-            if ((((w - 0x2020202020202020ULL) & ~w) & 0x8080808080808080ULL) != 0) { clean = false; break; }
-            {
-                uint64_t x = w ^ 0x2222222222222222ULL;
-                if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
-                x = w ^ 0x5C5C5C5C5C5C5C5CULL;
-                if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
-                if (ascii_only) {
-                    x = w ^ 0x7F7F7F7F7F7F7F7FULL;
-                    if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
-                }
-            }
-            ci += 8U;
-        }
-        if (clean) {
-            for (; ci < len; ci++) {
-                unsigned char c = pu[ci];
-                if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80 || (ascii_only && c == 0x7F)) {
-                    clean = false;
-                    break;
-                }
-            }
-        }
-        if (clean) {
-            jb_putc(b, '"');
-            jb_putn(b, p, len);
-            jb_putc(b, '"');
-            return;
-        }
-    }
+CVM_COLD_HELPER static void jb_put_json_string_slow(JBuf *b, const char *p, uint32_t len,
+                                                   bool ascii_only) {
     jb_putc(b, '"');
     uint32_t i = 0;
     while (i < len) {
@@ -880,6 +840,49 @@ static void jb_put_json_string(JBuf *b, const char *p, uint32_t len, bool ascii_
         i += adv;
     }
     jb_putc(b, '"');
+}
+
+static void jb_put_json_string(JBuf *b, const char *p, uint32_t len, bool ascii_only) {
+    /* Clean-ASCII fast path: when no byte needs escaping, emit the
+     * whole string with one bulk copy instead of per-codepoint
+     * decode/append steps. Bytes >= 0x80 (and 0x7F under ascii_only)
+     * disqualify, matching the escape rules of the slow path. */
+    bool clean = true;
+    uint32_t ci = 0;
+    const uint8_t *pu = (const uint8_t *)p;
+    while (ci + 8U <= len) {
+        uint64_t w;
+        memcpy(&w, pu + ci, 8);
+        if ((w & 0x8080808080808080ULL) != 0) { clean = false; break; }
+        if ((((w - 0x2020202020202020ULL) & ~w) & 0x8080808080808080ULL) != 0) { clean = false; break; }
+        {
+            uint64_t x = w ^ 0x2222222222222222ULL;
+            if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
+            x = w ^ 0x5C5C5C5C5C5C5C5CULL;
+            if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
+            if (ascii_only) {
+                x = w ^ 0x7F7F7F7F7F7F7F7FULL;
+                if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) { clean = false; break; }
+            }
+        }
+        ci += 8U;
+    }
+    if (clean) {
+        for (; ci < len; ci++) {
+            unsigned char c = pu[ci];
+            if (c < 0x20 || c == '"' || c == '\\' || c >= 0x80 || (ascii_only && c == 0x7F)) {
+                clean = false;
+                break;
+            }
+        }
+    }
+    if (clean) {
+        jb_putc(b, '"');
+        jb_putn(b, p, len);
+        jb_putc(b, '"');
+        return;
+    }
+    jb_put_json_string_slow(b, p, len, ascii_only);
 }
 
 static CvmValue json_encode_basestring_impl(CvmVM *vm, const CvmValue *args, uint32_t argc, bool ascii_only) {
@@ -1120,6 +1123,12 @@ typedef struct {
     size_t active_len;
     size_t active_cap;
     int depth;
+    char item_sep_tmp[8];
+    char key_sep_tmp[8];
+    const char *item_sep_ptr;
+    const char *key_sep_ptr;
+    uint32_t item_sep_len;
+    uint32_t key_sep_len;
 } EncCtx;
 
 static bool enc_active_contains(EncCtx *c, const void *p) {
@@ -1205,11 +1214,8 @@ static bool enc_encode_seq(EncCtx *c, JBuf *b, CvmValue v, int level, const CvmV
     jb_putc(b, '[');
     bool indented = (c->enc->indent != CVM_NONE);
     for (uint32_t i = 0; i < n; i++) {
-        if (i > 0) {
-            char stmp[8];
-            const char *sp = NULL;
-            uint32_t sl = 0;
-            if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+        if (i > 0 && c->item_sep_ptr != NULL) {
+            jb_putn(b, c->item_sep_ptr, c->item_sep_len);
         }
         if (indented) {
             jb_putc(b, '\n');
@@ -1332,22 +1338,14 @@ static bool enc_encode_dict(EncCtx *c, JBuf *b, CvmValue v, int level) {
         bool indented = (c->enc->indent != CVM_NONE);
         for (uint32_t i = 0; i < m; i++) {
             if (i > 0) {
-                char stmp[8];
-                const char *sp = NULL;
-                uint32_t sl = 0;
-                if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                if (c->item_sep_ptr != NULL) jb_putn(b, c->item_sep_ptr, c->item_sep_len);
                 if (indented) jb_putc(b, '\n');
             } else if (indented) {
                 jb_putc(b, '\n');
             }
             if (indented && !enc_append_indent(c, b, level + 1)) { ok = false; break; }
             if (!enc_append_strval(c, b, entries[i].display)) { ok = false; break; }
-            {
-                char stmp[8];
-                const char *sp = NULL;
-                uint32_t sl = 0;
-                if (cvm_str_view(c->enc->key_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
-            }
+            if (c->key_sep_ptr != NULL) jb_putn(b, c->key_sep_ptr, c->key_sep_len);
             if (!enc_encode(c, b, entries[i].val, level + 1)) { ok = false; break; }
         }
         if (ok && indented) {
@@ -1575,11 +1573,8 @@ static bool enc_flat_encode(EncCtx *c, JBuf *b, CvmValue v, int level, bool asci
             jb_putc(b, '[');
             bool ok = true;
             for (uint32_t i = 0; i < n; i++) {
-                if (i > 0) {
-                    char stmp[8];
-                    const char *sp = NULL;
-                    uint32_t sl = 0;
-                    if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                if (i > 0 && c->item_sep_ptr != NULL) {
+                    jb_putn(b, c->item_sep_ptr, c->item_sep_len);
                 }
                 cvm_incref(items[i]);
                 ok = enc_flat_encode(c, b, items[i], level + 1, ascii_only);
@@ -1635,11 +1630,8 @@ static bool enc_flat_encode(EncCtx *c, JBuf *b, CvmValue v, int level, bool asci
             jb_putc(b, '{');
             bool ok = true;
             for (uint32_t i = 0; i < m; i++) {
-                if (i > 0) {
-                    char stmp[8];
-                    const char *sp = NULL;
-                    uint32_t sl = 0;
-                    if (cvm_str_view(c->enc->item_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                if (i > 0 && c->item_sep_ptr != NULL) {
+                    jb_putn(b, c->item_sep_ptr, c->item_sep_len);
                 }
                 {
                     char tmp[8];
@@ -1648,11 +1640,8 @@ static bool enc_flat_encode(EncCtx *c, JBuf *b, CvmValue v, int level, bool asci
                     enc_exact_str_view(snap_k[i], tmp, &p, &len);
                     jb_put_json_string(b, p, len, ascii_only);
                 }
-                {
-                    char stmp[8];
-                    const char *sp = NULL;
-                    uint32_t sl = 0;
-                    if (cvm_str_view(c->enc->key_sep, stmp, &sp, &sl)) jb_putn(b, sp, sl);
+                if (c->key_sep_ptr != NULL) {
+                    jb_putn(b, c->key_sep_ptr, c->key_sep_len);
                 }
                 ok = enc_flat_encode(c, b, snap_v[i], level + 1, ascii_only);
                 if (!ok) break;
@@ -1683,6 +1672,18 @@ CvmValue cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *a
     ctx.active_len = 0;
     ctx.active_cap = 0;
     ctx.depth = 0;
+    ctx.item_sep_ptr = NULL;
+    ctx.item_sep_len = 0;
+    ctx.key_sep_ptr = NULL;
+    ctx.key_sep_len = 0;
+    if (!cvm_str_view(enc->item_sep, ctx.item_sep_tmp, &ctx.item_sep_ptr, &ctx.item_sep_len)) {
+        ctx.item_sep_ptr = NULL;
+        ctx.item_sep_len = 0;
+    }
+    if (!cvm_str_view(enc->key_sep, ctx.key_sep_tmp, &ctx.key_sep_ptr, &ctx.key_sep_len)) {
+        ctx.key_sep_ptr = NULL;
+        ctx.key_sep_len = 0;
+    }
     JBuf b;
     jb_init(&b);
     bool flat_ok = false;

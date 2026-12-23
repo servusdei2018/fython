@@ -5157,3 +5157,19 @@ assert res == ["override"], res
 print("ok")
 `)
 }
+
+// TestJSONEncoderCachedSeparatorsAndEscapingNoLeak covers flat and generic
+// JSON encoder paths with cached separator views, ensure_ascii escaping, and
+// non-default separators.
+func TestJSONEncoderCachedSeparatorsAndEscapingNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import json
+obj = {"alpha": [1, 2, {"beta": "caf\u00e9", "gamma": "quote\"slash\\line\n\t\x01"}], "emoji": "\U0001f600", "none": None, "ok": True}
+assert json.dumps(obj) == '{"alpha": [1, 2, {"beta": "caf\\u00e9", "gamma": "quote\\"slash\\\\line\\n\\t\\u0001"}], "emoji": "\\ud83d\\ude00", "none": null, "ok": true}'
+assert json.dumps(obj, ensure_ascii=False) == '{"alpha": [1, 2, {"beta": "caf\u00e9", "gamma": "quote\\"slash\\\\line\\n\\t\\u0001"}], "emoji": "\U0001f600", "none": null, "ok": true}'
+assert json.dumps({"a": [1, "x"], "b": "y"}, separators=(" itemsep ", " keysep ")) == '{"a" keysep [1 itemsep "x"] itemsep "b" keysep "y"}'
+assert json.dumps({"b": [2, 1], "a": {"z": 1}}, sort_keys=True, separators=(" | ", ": ")) == '{"a": {"z": 1} | "b": [2 | 1]}'
+assert json.dumps({"x": [1, 2]}, indent=2) == '{\n  "x": [\n    1,\n    2\n  ]\n}'
+print("ok")
+`)
+}
