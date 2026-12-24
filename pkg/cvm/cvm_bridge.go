@@ -1004,6 +1004,18 @@ func (v *VM) goValToCvmWithSyncs(pv val.Value, modName, symName string, syncs []
 		// the mapping is invisible to CVM subscript/len/iter, which
 		// empties inspect.Signature.parameters.
 		mp := pv.AsMappingProxy()
+		if tp := pv.Type(); tp != nil && val.FrozenDictType != nil &&
+			(tp == val.FrozenDictType || val.IsSubclass(tp, val.FrozenDictType)) {
+			// A Python 3.15 frozendict reaches the bridge as a
+			// mappingproxy-kind value tagged with the frozendict type.
+			// The CVM exposes `frozendict` as `dict` (cvm_type.c), so
+			// hand the backing mapping over as a plain dict instead of
+			// a read-only mappingproxy. Otherwise native extensions that
+			// assemble model payloads from frozendicts (pydantic-core)
+			// leave dict-typed fields holding read-only proxies, which
+			// serialize as null and reject item assignment.
+			return v.goValToCvmWithSyncs(mp.Mapping, modName, symName, syncs)
+		}
 		target := v.goValToCvm(mp.Mapping, modName, symName)
 		native := C.cvm_mappingproxy_new(v.cvm, target)
 		C.cvm_decref(v.cvm, target)
@@ -1795,6 +1807,18 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 			return val.NewTupleVal()
 		}
 		if attr == "__dict__" {
+			vmSelf.pendingMu.Lock()
+			src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+			vmSelf.pendingMu.Unlock()
+			if hasSrc {
+				// The CVM instance owns the authoritative dictionary; the
+				// mirrored shape is only the snapshot taken when the
+				// instance crossed over, so it goes stale as soon as the
+				// instance is populated.
+				if dv := C.cvm_instance_dict_val(vmSelf.cvm, src); dv != C.cvm_val_unbound() {
+					return vmSelf.cvmValToGoVal(dv, nil)
+				}
+			}
 			d := val.NewDictVal(4)
 			if inst := obj.AsInstanceChecked(); inst != nil {
 				for _, a := range inst.Shape.Attrs {
@@ -1846,6 +1870,46 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		inst := obj.AsInstanceChecked()
 		if inst == nil {
 			return val.NoneVal()
+		}
+		// A mirrored instance is a Go-side view of a CVM object, so an
+		// attribute write has to reach the CVM source: the CVM keeps the
+		// authoritative state. A native extension that populates a model in
+		// place (pydantic-core assigning __dict__ plus the model's slot
+		// attributes) would otherwise lose every field it assigns.
+		vmSelf.pendingMu.Lock()
+		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+		vmSelf.pendingMu.Unlock()
+		if hasSrc {
+			attr := nameVal.AsString()
+			if attr == "__dict__" && !value.IsDict() {
+				return val.RaiseTypeError(ctx, "__dict__ must be set to a dictionary")
+			}
+			cn := vmSelf.newCvmString(attr)
+			cv := vmSelf.goValToCvm(value, "", "")
+			C.cvm_setattr(vmSelf.cvm, src, cn, cv)
+			C.cvm_decref(vmSelf.cvm, cn)
+			C.cvm_decref(vmSelf.cvm, cv)
+			if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
+				excType := C.GoString(&vmSelf.cvm.exc_type[0])
+				excMsg := C.GoString(&vmSelf.cvm.exc_msg[0])
+				cvmExc := C.cvm_take_exc_val(vmSelf.cvm)
+				if cvmExc != C.cvm_val_unbound() {
+					var goExc val.Value
+					if int(C.cvm_val_kind_go(cvmExc)) == int(C.CVM_OBJ_GO_PROXY) {
+						goExc = vmSelf.cvmValToGoVal(cvmExc, nil)
+					}
+					if goExc.HeaderPtr() == nil || goExc.Type() == nil || !val.IsSubclass(goExc.Type(), val.BaseExceptionType) {
+						goExc = vmSelf.cvmExcToGoExc(cvmExc, excType, excMsg)
+					}
+					C.cvm_decref(vmSelf.cvm, cvmExc)
+					ctx.Raise(goExc)
+					return val.NoneVal()
+				}
+				C.cvm_clear_exception(vmSelf.cvm)
+			}
+			if attr == "__dict__" {
+				return val.NoneVal()
+			}
 		}
 		if idx, ok := inst.Shape.Lookup(nameVal); ok && idx < len(inst.Slots) {
 			inst.Slots[idx] = value

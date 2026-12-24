@@ -617,12 +617,70 @@ static int sre_exec_repeat_one(SreCtx *c, const uint32_t *body, const uint32_t *
             count++;
         }
     }
-    /* Mark-free single-unit greedy/possessive fast paths (exact ops only;
-     * all *_IGNORE variants stay on the general sre_exec path). */
+    /* Mark-free single-unit greedy/possessive fast paths (ASCII byte-indexed
+     * kernel when c->text.cps == NULL; wide subjects keep general path). */
     bool fast_unit = false;
     if (body < seg_success) {
         uint32_t bop = body[0];
-        if (bop == SRE_LITERAL && body + 2 == seg_success) {
+        if (c->text.cps == NULL) {
+            const uint8_t *bs = (const uint8_t *)c->text.bytes;
+            int32_t avail = c->endpos - cur;
+            int32_t lim = (avail > 0)
+                              ? (cur + (((uint32_t)avail < mx) ? avail : (int32_t)mx))
+                              : cur;
+            if (bop == SRE_LITERAL && body + 2 == seg_success) {
+                uint32_t lit = body[1];
+                if (lit < 256U) {
+                    uint8_t lb = (uint8_t)lit;
+                    while (cur < lim && bs[cur] == lb) cur++;
+                }
+                count = (uint32_t)(cur - sp);
+                fast_unit = true;
+            } else if (bop == SRE_NOT_LITERAL && body + 2 == seg_success) {
+                uint32_t lit = body[1];
+                if (lit < 256U) {
+                    uint8_t lb = (uint8_t)lit;
+                    while (cur < lim && bs[cur] != lb) cur++;
+                } else {
+                    cur = lim;
+                }
+                count = (uint32_t)(cur - sp);
+                fast_unit = true;
+            } else if (bop == SRE_ANY && body + 1 == seg_success) {
+                while (cur < lim && bs[cur] != '\n') cur++;
+                count = (uint32_t)(cur - sp);
+                fast_unit = true;
+            } else if (bop == SRE_ANY_ALL && body + 1 == seg_success) {
+                cur = lim;
+                count = (uint32_t)(cur - sp);
+                fast_unit = true;
+            } else if (bop == SRE_CATEGORY && body + 2 == seg_success) {
+                uint32_t cat = body[1];
+                while (cur < lim && sre_match_category(bs[cur], cat)) cur++;
+                count = (uint32_t)(cur - sp);
+                fast_unit = true;
+            } else if ((bop == SRE_IN || bop == SRE_IN_IGNORE ||
+                        bop == SRE_IN_LOC_IGNORE || bop == SRE_IN_UNI_IGNORE) &&
+                       body + 1 + body[1] == seg_success) {
+                int32_t mi = (c->pat->branch_lut != NULL)
+                                 ? c->pat->branch_lut[(body + 1) - c->pat->code]
+                                 : -1;
+                if (mi >= 0) {
+                    const uint64_t *m = c->pat->branch_masks[mi].bits;
+                    while (cur < lim) {
+                        uint8_t b = bs[cur];
+                        if (((m[b >> 6] >> (b & 63U)) & 1ULL) == 0) break;
+                        cur++;
+                    }
+                } else {
+                    const uint32_t *cs = body + 2;
+                    int imode = (bop == SRE_IN_UNI_IGNORE) ? 2 : (bop == SRE_IN) ? 0 : 1;
+                    while (cur < lim && sre_charset_match(cs, bs[cur], imode)) cur++;
+                }
+                count = (uint32_t)(cur - sp);
+                fast_unit = true;
+            }
+        } else if (bop == SRE_LITERAL && body + 2 == seg_success) {
             uint32_t lit = body[1];
             while (count < mx && cur < c->endpos && sre_cp_at(c, cur) == lit) {
                 cur++;
@@ -823,6 +881,317 @@ static int sre_exec_repeat_gen(SreCtx *c, const uint32_t *body, const uint32_t *
     return done;
 }
 
+/* ---------------- compile-time SRE_BRANCH 256-bit ASCII masks ---------------- */
+
+static __attribute__((noinline)) int sre_branch_mask_test(const CvmSrePattern *pat,
+                                                          const char *bytes,
+                                                          int32_t endpos, int32_t sp,
+                                                          uint32_t skip_off) {
+    int32_t mi = pat->branch_lut[skip_off];
+    if (mi < 0) return -1;
+    if (sp >= endpos) return 0;
+    uint8_t b = (uint8_t)bytes[sp];
+    return (int)(((pat->branch_masks[mi].bits[b >> 6] >> (b & 63U)) & 1ULL) != 0);
+}
+
+static inline void sre_mask_set(uint64_t m[4], uint32_t b) {
+    m[b >> 6] |= 1ULL << (b & 63U);
+}
+
+static __attribute__((noinline)) bool sre_arm_first_mask(const uint32_t *ip, const uint32_t *end,
+                                                         uint64_t out[4], int depth) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    while (ip + 2 <= end && *ip == SRE_MARK) {
+        ip += 2;
+    }
+    if (ip >= end) return false;
+    uint32_t op = *ip++;
+    switch (op) {
+    case SRE_LITERAL: {
+        if (ip >= end) return false;
+        uint32_t lit = *ip;
+        if (lit < 256U) sre_mask_set(out, lit);
+        return true;
+    }
+    case SRE_LITERAL_IGNORE:
+    case SRE_LITERAL_LOC_IGNORE: {
+        if (ip >= end) return false;
+        uint32_t lit = *ip;
+        for (uint32_t b = 0; b < 256U; b++) {
+            if (sre_ascii_lower(b) == lit) sre_mask_set(out, b);
+        }
+        return true;
+    }
+    case SRE_LITERAL_UNI_IGNORE: {
+        if (ip >= end) return false;
+        uint32_t lit = *ip;
+        for (uint32_t b = 0; b < 256U; b++) {
+            if (sre_uni_lower(b) == lit) sre_mask_set(out, b);
+        }
+        /* Conservative ASCII fold equivalents for wide fold chars. */
+        if (lit == 0x212AU) {
+            sre_mask_set(out, 'k');
+            sre_mask_set(out, 'K');
+        } else if (lit == 0x017FU) {
+            sre_mask_set(out, 's');
+            sre_mask_set(out, 'S');
+        }
+        return true;
+    }
+    case SRE_IN:
+    case SRE_IN_IGNORE:
+    case SRE_IN_LOC_IGNORE:
+    case SRE_IN_UNI_IGNORE: {
+        if (ip >= end) return false;
+        uint32_t skip = *ip;
+        if (skip < 2 || ip + skip > end) return false;
+        const uint32_t *cs = ip + 1;
+        int mode = (op == SRE_IN_UNI_IGNORE) ? 2 : (op == SRE_IN) ? 0 : 1;
+        for (uint32_t b = 0; b < 256U; b++) {
+            if (sre_charset_match(cs, b, mode)) sre_mask_set(out, b);
+        }
+        return true;
+    }
+    case SRE_RANGE:
+    case SRE_RANGE_UNI_IGNORE: {
+        if (ip + 2 > end) return false;
+        uint32_t lo = ip[0], hi = ip[1];
+        for (uint32_t b = 0; b < 256U; b++) {
+            if (b >= lo && b <= hi) {
+                sre_mask_set(out, b);
+            } else if (op == SRE_RANGE_UNI_IGNORE) {
+                uint32_t bl = sre_uni_lower(b);
+                if (bl >= lo && bl <= hi) sre_mask_set(out, b);
+            }
+        }
+        return true;
+    }
+    case SRE_CATEGORY: {
+        if (ip >= end) return false;
+        uint32_t cat = *ip;
+        for (uint32_t b = 0; b < 256U; b++) {
+            if (sre_match_category(b, cat)) sre_mask_set(out, b);
+        }
+        return true;
+    }
+    case SRE_ANY:
+        out[0] = ~0ULL;
+        out[1] = ~0ULL;
+        out[2] = ~0ULL;
+        out[3] = ~0ULL;
+        out[0] &= ~(1ULL << (uint32_t)'\n');
+        return true;
+    case SRE_ANY_ALL:
+        out[0] = out[1] = out[2] = out[3] = ~0ULL;
+        return true;
+    case SRE_BRANCH: {
+        if (depth <= 0) return false;
+        const uint32_t *skip_ptr = ip;
+        for (;;) {
+            if (skip_ptr >= end) return false;
+            uint32_t alt_skip = *skip_ptr;
+            if (alt_skip == 0 || skip_ptr + alt_skip >= end) return false;
+            const uint32_t *alt_ip = skip_ptr + 1;
+            const uint32_t *next_skip_ptr = skip_ptr + alt_skip;
+            const uint32_t *jptr = next_skip_ptr - 2;
+            if (jptr < alt_ip || *jptr != SRE_JUMP) return false;
+            uint64_t sub[4];
+            if (!sre_arm_first_mask(alt_ip, jptr, sub, depth - 1)) return false;
+            out[0] |= sub[0];
+            out[1] |= sub[1];
+            out[2] |= sub[2];
+            out[3] |= sub[3];
+            if (*next_skip_ptr == SRE_FAILURE) return true;
+            skip_ptr = next_skip_ptr;
+        }
+    }
+    case SRE_REPEAT_ONE:
+    case SRE_MIN_REPEAT_ONE:
+    case SRE_POSSESSIVE_REPEAT_ONE: {
+        if (depth <= 0 || ip + 3 > end) return false;
+        uint32_t skipv = ip[0];
+        uint32_t mn = ip[1];
+        if (mn == 0 || skipv < 4 || ip + skipv > end) return false;
+        const uint32_t *body = ip + 3;
+        const uint32_t *succ = ip + skipv - 1;
+        return sre_arm_first_mask(body, succ, out, depth - 1);
+    }
+    default:
+        return false;
+    }
+}
+
+static __attribute__((noinline, cold)) void sre_branch_mask_push(CvmSreBranchMask **arr,
+                                                                 int32_t *lut,
+                                                                 uint32_t *count, uint32_t *cap,
+                                                                 uint32_t skip_off,
+                                                                 const uint64_t bits[4]) {
+    if (*count == *cap) {
+        uint32_t ncap = (*cap == 0) ? 16U : (*cap * 2U);
+        CvmSreBranchMask *na = (CvmSreBranchMask *)realloc(*arr, ncap * sizeof(CvmSreBranchMask));
+        if (!na) return;
+        *arr = na;
+        *cap = ncap;
+    }
+    uint32_t idx = (*count)++;
+    CvmSreBranchMask *e = &(*arr)[idx];
+    e->bits[0] = bits[0];
+    e->bits[1] = bits[1];
+    e->bits[2] = bits[2];
+    e->bits[3] = bits[3];
+    lut[skip_off] = (int32_t)idx;
+}
+
+static __attribute__((noinline)) void sre_scan_branches(const uint32_t *code, const uint32_t *ip,
+                                                        const uint32_t *end,
+                                                        CvmSreBranchMask **arr, int32_t *lut,
+                                                        uint32_t *count, uint32_t *cap,
+                                                        int depth) {
+    if (depth <= 0) return;
+    while (ip < end) {
+        uint32_t op = *ip++;
+        switch (op) {
+        case SRE_FAILURE:
+        case SRE_SUCCESS:
+        case SRE_ANY:
+        case SRE_ANY_ALL:
+        case SRE_MAX_UNTIL:
+        case SRE_MIN_UNTIL:
+            break;
+        case SRE_INFO: {
+            if (ip >= end || *ip == 0) return;
+            ip += *ip;
+            break;
+        }
+        case SRE_IN:
+        case SRE_IN_IGNORE:
+        case SRE_IN_LOC_IGNORE:
+        case SRE_IN_UNI_IGNORE: {
+            if (ip >= end || *ip == 0) return;
+            uint32_t skip = *ip;
+            if (skip >= 2 && ip + skip <= end) {
+                uint64_t bits[4] = {0, 0, 0, 0};
+                const uint32_t *cs = ip + 1;
+                int mode = (op == SRE_IN_UNI_IGNORE) ? 2 : (op == SRE_IN) ? 0 : 1;
+                for (uint32_t b = 0; b < 256U; b++) {
+                    if (sre_charset_match(cs, b, mode)) sre_mask_set(bits, b);
+                }
+                sre_branch_mask_push(arr, lut, count, cap,
+                                     (uint32_t)(ip - code), bits);
+            }
+            ip += skip;
+            break;
+        }
+        case SRE_LITERAL:
+        case SRE_LITERAL_IGNORE:
+        case SRE_LITERAL_LOC_IGNORE:
+        case SRE_LITERAL_UNI_IGNORE:
+        case SRE_NOT_LITERAL:
+        case SRE_NOT_LITERAL_IGNORE:
+        case SRE_NOT_LITERAL_LOC_IGNORE:
+        case SRE_NOT_LITERAL_UNI_IGNORE:
+        case SRE_CATEGORY:
+        case SRE_AT:
+        case SRE_MARK:
+        case SRE_JUMP:
+        case SRE_GROUPREF:
+        case SRE_GROUPREF_IGNORE:
+        case SRE_GROUPREF_LOC_IGNORE:
+        case SRE_GROUPREF_UNI_IGNORE:
+            if (ip >= end) return;
+            ip += 1;
+            break;
+        case SRE_GROUPREF_EXISTS:
+            if (ip + 2 > end) return;
+            ip += 2;
+            break;
+        case SRE_BRANCH: {
+            const uint32_t *skip_ptr = ip;
+            const uint32_t *after_branch = NULL;
+            for (;;) {
+                if (skip_ptr >= end) return;
+                uint32_t alt_skip = *skip_ptr;
+                if (alt_skip == 0 || skip_ptr + alt_skip >= end) return;
+                const uint32_t *alt_ip = skip_ptr + 1;
+                const uint32_t *next_skip_ptr = skip_ptr + alt_skip;
+                const uint32_t *jptr = next_skip_ptr - 2;
+                if (jptr >= alt_ip && *jptr == SRE_JUMP) {
+                    uint64_t bits[4] = {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+                    bool exact = sre_arm_first_mask(alt_ip, jptr, bits, 16);
+                    if (exact && (bits[0] & bits[1] & bits[2] & bits[3]) != ~0ULL) {
+                        sre_branch_mask_push(arr, lut, count, cap,
+                                             (uint32_t)(skip_ptr - code), bits);
+                    }
+                    sre_scan_branches(code, alt_ip, jptr, arr, lut, count, cap, depth - 1);
+                    const uint32_t *jarg = jptr + 1;
+                    const uint32_t *cand_end = jarg + *jarg;
+                    if (cand_end > after_branch && cand_end <= end) after_branch = cand_end;
+                }
+                if (*next_skip_ptr == SRE_FAILURE) {
+                    ip = (after_branch != NULL) ? after_branch : (next_skip_ptr + 1);
+                    break;
+                }
+                skip_ptr = next_skip_ptr;
+            }
+            break;
+        }
+        case SRE_ASSERT:
+        case SRE_ASSERT_NOT: {
+            if (ip + 2 > end || ip[0] < 3 || ip + ip[0] > end) return;
+            const uint32_t *rest = ip + ip[0];
+            sre_scan_branches(code, ip + 2, rest - 1, arr, lut, count, cap, depth - 1);
+            ip = rest;
+            break;
+        }
+        case SRE_ATOMIC_GROUP: {
+            if (ip >= end || ip[0] < 2 || ip + ip[0] > end) return;
+            const uint32_t *rest = ip + ip[0];
+            sre_scan_branches(code, ip + 1, rest - 1, arr, lut, count, cap, depth - 1);
+            ip = rest;
+            break;
+        }
+        case SRE_REPEAT_ONE:
+        case SRE_MIN_REPEAT_ONE:
+        case SRE_POSSESSIVE_REPEAT_ONE: {
+            if (ip + 3 > end || ip[0] < 4 || ip + ip[0] > end) return;
+            const uint32_t *rest = ip + ip[0];
+            sre_scan_branches(code, ip + 3, rest - 1, arr, lut, count, cap, depth - 1);
+            ip = rest;
+            break;
+        }
+        case SRE_REPEAT:
+        case SRE_POSSESSIVE_REPEAT: {
+            if (ip + 3 > end || ip[0] < 4 || ip + ip[0] >= end) return;
+            const uint32_t *until_ptr = ip + ip[0];
+            sre_scan_branches(code, ip + 3, until_ptr, arr, lut, count, cap, depth - 1);
+            ip = until_ptr + 1;
+            break;
+        }
+        default:
+            return;
+        }
+    }
+}
+
+static __attribute__((noinline)) void sre_compile_branch_masks(CvmSrePattern *pat) {
+    if (!pat || !pat->code || pat->code_len == 0) return;
+    int32_t *lut = (int32_t *)malloc(pat->code_len * sizeof(int32_t));
+    if (!lut) return;
+    for (uint32_t i = 0; i < pat->code_len; i++) lut[i] = -1;
+    CvmSreBranchMask *arr = NULL;
+    uint32_t count = 0, cap = 0;
+    sre_scan_branches(pat->code, pat->code, pat->code + pat->code_len,
+                      &arr, lut, &count, &cap, 24);
+    if (count == 0) {
+        free(lut);
+        free(arr);
+        return;
+    }
+    pat->branch_lut = lut;
+    pat->branch_masks = arr;
+    pat->branch_mask_count = count;
+}
+
 static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t sp, int32_t *out_sp) {
     const uint32_t *code_end = c->pat->code + c->pat->code_len;
     for (;;) {
@@ -895,8 +1264,18 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
             const uint32_t *skip_ptr = ip;
             uint32_t skip = *ip++;
             if (sp >= c->endpos) return 0;
-            int mode = (op == SRE_IN_UNI_IGNORE) ? 2 : (op == SRE_IN) ? 0 : 1;
-            if (!sre_charset_match(ip, sre_cp_at(c, sp), mode)) return 0;
+            if (c->text.cps == NULL && c->pat->branch_lut != NULL) {
+                int mr = sre_branch_mask_test(c->pat, c->text.bytes, c->endpos, sp,
+                                              (uint32_t)(skip_ptr - c->pat->code));
+                if (mr == 0) return 0;
+                if (mr < 0) {
+                    int mode = (op == SRE_IN_UNI_IGNORE) ? 2 : (op == SRE_IN) ? 0 : 1;
+                    if (!sre_charset_match(ip, sre_cp_at(c, sp), mode)) return 0;
+                }
+            } else {
+                int mode = (op == SRE_IN_UNI_IGNORE) ? 2 : (op == SRE_IN) ? 0 : 1;
+                if (!sre_charset_match(ip, sre_cp_at(c, sp), mode)) return 0;
+            }
             sp++;
             ip = skip_ptr + skip;
             break;
@@ -972,15 +1351,26 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
                 const uint32_t *next_skip_ptr = skip_ptr + alt_skip;
                 const uint32_t *jptr = next_skip_ptr - 2;
                 if (jptr >= alt_ip && *jptr == SRE_JUMP) {
-                    /* Conservative first-literal skip before snap/recurse. */
-                    const uint32_t *probe = alt_ip;
-                    if (probe + 2 < jptr && *probe == SRE_MARK) probe += 2;
-                    if (probe + 1 < jptr && *probe == SRE_LITERAL) {
-                        if (save_sp >= c->endpos || sre_cp_at(c, save_sp) != probe[1]) {
+                    /* Compile-time 256-bit ASCII first-byte mask filter (O(1) LUT). */
+                    if (c->text.cps == NULL && c->pat->branch_lut != NULL) {
+                        if (sre_branch_mask_test(c->pat, c->text.bytes, c->endpos, save_sp,
+                                                 (uint32_t)(skip_ptr - c->pat->code)) == 0) {
                             if (*next_skip_ptr == SRE_FAILURE) return 0;
                             skip_ptr = next_skip_ptr;
                             alt_ip = skip_ptr + 1;
                             continue;
+                        }
+                    } else {
+                        /* Fallback conservative first-literal skip on wide subjects. */
+                        const uint32_t *probe = alt_ip;
+                        if (probe + 2 < jptr && *probe == SRE_MARK) probe += 2;
+                        if (probe + 1 < jptr && *probe == SRE_LITERAL) {
+                            if (save_sp >= c->endpos || sre_cp_at(c, save_sp) != probe[1]) {
+                                if (*next_skip_ptr == SRE_FAILURE) return 0;
+                                skip_ptr = next_skip_ptr;
+                                alt_ip = skip_ptr + 1;
+                                continue;
+                            }
                         }
                     }
                     const uint32_t *jarg = jptr + 1;
@@ -2645,6 +3035,7 @@ static CvmValue sre_fn_compile(CvmVM *vm, const CvmValue *args, uint32_t argc, C
             }
         }
     }
+    sre_compile_branch_masks(pat);
     return cvm_from_obj((void *)pat);
 }
 

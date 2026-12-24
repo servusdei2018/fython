@@ -704,6 +704,8 @@ CVM_COLD_HELPER void cvm_dealloc_slow(CvmVM *vm, CvmObjHeader *h) {
         free(p->info_prefix);
         free(p->info_overlap);
         free(p->info_charset);
+        free(p->branch_lut);
+        free(p->branch_masks);
         {
             CvmValue ps = p->pattern_str; p->pattern_str = CVM_UNBOUND;
             CvmValue gi = p->groupindex; p->groupindex = CVM_UNBOUND;

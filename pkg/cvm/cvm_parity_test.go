@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/servusdei2018/fython/pkg/compiler"
@@ -5821,5 +5822,184 @@ while isinstance(r, list) and r:
     depth += 1
 print("depth", depth)
 print(repr(heapq.nlargest(1, [big])[0])[:30])
+`)
+}
+
+// A types.MappingProxyType must stay a read-only mapping after crossing the
+// CVM/Go bridge, and assigning an instance __dict__ must replace the instance
+// dictionary wholesale instead of nesting it under a "__dict__" key. Both
+// behaviours are relied on by native extensions that populate an object in
+// place (a model class assigning __dict__ plus its slot attributes).
+func TestInstanceDictAssignmentAndMappingProxyParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import types
+
+class Plain:
+    pass
+
+p = Plain()
+object.__setattr__(p, "__dict__", {"x": 1, "y": 2})
+print("plain_dict", repr(p.__dict__))
+print("plain_attr", p.x, p.y)
+
+class Forwarding:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+
+f = Forwarding()
+object.__setattr__(f, "__dict__", {"z": 9})
+print("fwd_dict", repr(f.__dict__))
+print("fwd_attr", f.z)
+
+mp = types.MappingProxyType({"m": 1})
+print("mp_repr", repr(mp))
+print("mp_len", len(mp))
+print("mp_get", mp["m"])
+try:
+    mp["m"] = 2
+    print("mp_write", "allowed")
+except TypeError:
+    print("mp_write", "TypeError")
+
+class Holder:
+    pass
+
+h = Holder()
+h.__dict__ = {"q": 7}
+print("holder_dict", repr(h.__dict__))
+print("holder_attr", h.q)
+`)
+}
+
+// The bridge must keep a Python frozendict distinct from a
+// types.MappingProxyType: a frozendict payload that arrives from a native
+// extension has to stay a usable mapping rather than collapsing into a
+// read-only proxy.
+func TestFrozendictBridgeStaysUsableMappingNoLeak(t *testing.T) {
+	got, v := runCVMWithPrint(t, `
+import types
+
+fd = frozendict({"a": 1, "b": 2})
+print("kind", type(fd).__name__)
+print("len", len(fd))
+print("getitem", fd["a"])
+print("keys", sorted(fd.keys()))
+print("eq", fd == {"a": 1, "b": 2})
+
+mp = types.MappingProxyType({"a": 1, "b": 2})
+print("mp_kind", type(mp).__name__)
+print("mp_len", len(mp))
+print("mp_getitem", mp["a"])
+`)
+	v.Close()
+	want := []string{
+		"kind dict",
+		"len 2",
+		"getitem 1",
+		"keys ['a', 'b']",
+		"eq True",
+		"mp_kind mappingproxy",
+		"mp_len 2",
+		"mp_getitem 1",
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines, want %d: %q", len(lines), len(want), got)
+	}
+	for i, w := range want {
+		if lines[i] != w {
+			t.Fatalf("line %d = %q, want %q", i, lines[i], w)
+		}
+	}
+	if n := v.LiveObjects(); n != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", n)
+	}
+	if n := v.LiveGoHandles(); n != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", n)
+	}
+}
+
+// Exercises compile-time 256-bit SRE_BRANCH ASCII masks across literals,
+// ranges, categories, IGNORECASE ASCII and Unicode folds (k/K/\u212a,
+// s/S/\u017f), nullable arms, lookahead/lookbehind, backrefs, bytes vs. str,
+// and pos/endpos slicing.
+func TestSreBranchMasksAndIgnoreCaseParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re
+
+# Literals, ranges, categories, nested alternation
+p_alt = re.compile(r"(?:foo|[0-9]+|\s+|\w+)")
+print("alt", [m.group(0) for m in p_alt.finditer("foo 123 bar_9   !")])
+
+# IGNORECASE ASCII + Unicode folds (K/k/\u212a, s/S/\u017f)
+p_k = re.compile(r"(?:k|xyz)", re.IGNORECASE)
+print("fold_k", [p_k.match(s) is not None for s in ("k", "K", "\u212a", "x", "xyz", "XYZ")])
+p_k_uni = re.compile(r"(?:\u212a|zz)", re.IGNORECASE)
+print("fold_kelvin", [p_k_uni.match(s) is not None for s in ("k", "K", "\u212a", "zz", "a")])
+p_s = re.compile(r"(?:s|qq)", re.IGNORECASE)
+print("fold_s", [p_s.match(s) is not None for s in ("s", "S", "\u017f", "qq", "t")])
+p_s_uni = re.compile(r"(?:\u017f|qq)", re.IGNORECASE)
+print("fold_longs", [p_s_uni.match(s) is not None for s in ("s", "S", "\u017f", "qq", "t")])
+
+# Nullable/empty arms must never be falsely skipped
+p_null = re.compile(r"(?:|abc)d")
+print("null1", repr(p_null.match("d").span()), repr(p_null.match("abcd").span()))
+p_null2 = re.compile(r"(?:a*|b)c")
+print("null2", repr(p_null2.match("c").span()), repr(p_null2.match("aaac").span()), repr(p_null2.match("bc").span()))
+p_end = re.compile(r"(?:a|$)")
+print("end_empty", repr(p_end.search("", 0).span()), repr(p_end.search("x", 1).span()))
+
+# Lookahead / lookbehind / backrefs inside alternation
+p_la = re.compile(r"(?:(?=a)ab|cd)")
+print("la", p_la.match("ab").group(0), p_la.match("cd").group(0), p_la.match("ac"))
+p_lb = re.compile(r"(?:(?<=x)y|z)")
+print("lb", repr(p_lb.search("xy").span()), repr(p_lb.search("zy").span()), p_lb.search("ay"))
+p_br = re.compile(r"(?:([a-z])|([0-9]))(?:\1|\2)")
+print("br", p_br.match("aa").group(0), p_br.match("77").group(0), p_br.match("a7"))
+
+# bytes vs str with pos/endpos
+p_b = re.compile(rb"(?:ab|[0-9]+|cd)", re.IGNORECASE)
+print("bytes", repr([m.group(0) for m in p_b.finditer(b"--AB-12-Cd--", 2, 10)]))
+p_s_pos = re.compile(r"(?:ab|[0-9]+|cd)", re.IGNORECASE)
+print("pos_endpos", p_s_pos.match("xxAByy", 2, 4).group(0), p_s_pos.match("xxAByy", 2, 3))
+`)
+}
+
+// Exercises ASCII vs. non-ASCII subject transitions on reused compiled
+// patterns and verifies SRE_REPEAT_ONE / SRE_MIN_REPEAT_ONE backtracking
+// boundaries across literal, negated literal, dot, category, and charset loops.
+func TestSreAsciiTransitionsAndRepeatOneParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re
+
+# Reuse the same compiled pattern across ASCII -> Unicode -> ASCII transitions
+p = re.compile(r"(?:[a-z]+|\d+|[\u00e9\u4e2d]+)", re.IGNORECASE)
+for s in ("abc 123 XYZ", "caf\u00e9 \u4e2d\u6587 42", "back99ascii"):
+    print("trans", [m.group(0) for m in p.finditer(s)])
+
+# REPEAT_ONE / MIN_REPEAT_ONE backtracking boundaries
+cases = [
+    (r"a+a", "aaaaa"),
+    (r"a+a", "a"),
+    (r"a{2,4}a", "aaaaa"),
+    (r"a{2,4}?a", "aaaaa"),
+    (r"[^x]+yz", "abcyzxyz"),
+    (r".+end", "foo\nbar end"),
+    (r"(?s).+end", "foo\nbar end"),
+    (r"\d+9", "1234599"),
+    (r"[a-z]+z", "abcxyz"),
+    (r"(?i)[a-z]+Z", "abcXyZ"),
+    (r"[a-z]+?z", "abczxyz"),
+    (r"(?i)(?:foo|[a-z]+)!", "abCde!"),
+]
+for pat, s in cases:
+    m = re.search(pat, s)
+    print("rep", pat, repr(None if m is None else (m.span(), m.group(0))))
+
+# Non-ASCII REPEAT_ONE / charset path
+p_u = re.compile(r"[^\n]+!")
+print("rep_uni", repr(p_u.search("h\u00e9llo\u4e2d!").span()))
+p_ci = re.compile(r"[a-z]+", re.IGNORECASE)
+print("rep_ci_uni", p_ci.findall("AbC \u00e9 Def"))
 `)
 }

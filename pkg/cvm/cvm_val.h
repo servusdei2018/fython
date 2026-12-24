@@ -518,6 +518,11 @@ typedef struct CvmGoProxy {
     CvmValue     cached_shadow;
 } CvmGoProxy;
 
+/* Compile-time 256-bit ASCII first-byte mask for one SRE_BRANCH arm. */
+typedef struct CvmSreBranchMask {
+    uint64_t bits[4];   /* bits[b >> 6] & (1ULL << (b & 63)) */
+} CvmSreBranchMask;
+
 /* Native _sre pattern (CPython SRE bytecode program). */
 typedef struct CvmSrePattern {
     CvmObjHeader hdr;
@@ -543,6 +548,11 @@ typedef struct CvmSrePattern {
     uint64_t     info_ascii_bits[4]; /* precomputed info_charset test for cp < 256 */
     uint8_t      info_ascii_bits_valid;
     uint8_t      info_pad[7];
+    /* Precomputed per-arm ASCII first-byte masks for SRE_BRANCH (O(1) LUT). */
+    int32_t          *branch_lut;        /* code_len entries: -1 or index into branch_masks */
+    CvmSreBranchMask *branch_masks;      /* packed exact masks */
+    uint32_t          branch_mask_count;
+    uint32_t          branch_pad;
 } CvmSrePattern;
 
 /* Native _sre match (also used for scanner with code==NULL pattern refs). */

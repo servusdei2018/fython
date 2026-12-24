@@ -10034,6 +10034,26 @@ static CvmValue object_m_setattr(CvmVM *vm, const CvmValue *args, uint32_t argc,
          * __set__ descriptors); mock's side_effect property relies on
          * this (NonCallableMock.__setattr__ forwards allowed names here).
          * Mirrors cvm_setattr's descriptor step without its dispatch. */
+        /* CPython's object.__setattr__ assigns through the instance
+         * __dict__ getset descriptor, which replaces the instance
+         * dictionary wholesale. Storing __dict__ as an ordinary slot
+         * instead would leave the instance holding a nested "__dict__"
+         * entry, so native extensions that populate a model in place
+         * (pydantic-core) would not see their fields. */
+        if (val_eq_cstr(name, "__dict__")) {
+            if (!cvm_is_obj(val) || cvm_as_obj(val)->kind != CVM_OBJ_DICT) {
+                cvm_set_exception(vm, "TypeError", "__dict__ must be set to a dictionary");
+                return CVM_UNBOUND;
+            }
+            if (inst->dict != NULL) {
+                cvm_decref(vm, cvm_from_obj(inst->dict));
+            }
+            cvm_incref(val);
+            inst->dict = (CvmDict *)cvm_as_obj(val);
+            /* Invalidate inline shape IC so attribute loads read inst->dict */
+            inst->hdr.aux = 0;
+            return CVM_NONE;
+        }
         if ((inst->type->tp_flags & CVM_TPFLAG_NO_DATA_DESCR) == 0) {
             CvmValue cls_attr = cvm_type_lookup_mro(inst->type, name);
             if (cls_attr != CVM_UNBOUND) {
