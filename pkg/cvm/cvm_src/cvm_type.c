@@ -1409,6 +1409,32 @@ CvmType *cvm_val_type(CvmVM *vm, CvmValue v) {
     }
 }
 
+static inline uint64_t mro_name_hash(CvmValue name, const char **out_ptr, uint32_t *out_len, uint8_t *out_sstr) {
+    if (cvm_is_sstr(name)) {
+        *out_ptr = NULL;
+        *out_len = (uint32_t)cvm_sstr_len(name);
+        *out_sstr = 1;
+        return (uint64_t)name * 0x9E3779B97F4A7C15ULL;
+    }
+    if (cvm_is_obj(name) && cvm_as_obj(name)->kind == CVM_OBJ_STRING) {
+        const CvmString *s = (const CvmString *)cvm_as_obj(name);
+        if (s->len <= CVM_MRO_CACHE_KEY_MAX) {
+            *out_ptr = s->data;
+            *out_len = s->len;
+            *out_sstr = 0;
+            return (uint64_t)s->hash;
+        }
+    }
+    return 0ULL;
+}
+
+void cvm_mro_cache_destroy(CvmVM *vm) {
+    CvmMroCacheEntry *cache = vm->mro_cache;
+    if (cache == NULL) return;
+    vm->mro_cache = NULL;
+    free(cache);
+}
+
 __attribute__((noinline)) CvmValue cvm_type_lookup_mro(const CvmType *t, CvmValue name) {
     if (t == NULL || t->mro == NULL) return CVM_UNBOUND;
     uint32_t n = t->mro->len;
@@ -1424,9 +1450,53 @@ __attribute__((noinline)) CvmValue cvm_type_lookup_mro(const CvmType *t, CvmValu
     return CVM_UNBOUND;
 }
 
+__attribute__((noinline)) CvmValue cvm_type_lookup_mro_vm(CvmVM *vm, const CvmType *t, CvmValue name) {
+    if (t == NULL || t->mro == NULL) return CVM_UNBOUND;
+    if (vm == NULL || vm->destroying || t->type_version == 0) {
+        return cvm_type_lookup_mro(t, name);
+    }
+    const char *kptr = NULL;
+    uint32_t klen = 0;
+    uint8_t is_sstr = 0;
+    uint64_t nh = mro_name_hash(name, &kptr, &klen, &is_sstr);
+    if (nh != 0ULL) {
+        CvmMroCacheEntry *cache = vm->mro_cache;
+        if (cache == NULL) {
+            cache = (CvmMroCacheEntry *)calloc(CVM_MRO_CACHE_SIZE, sizeof(CvmMroCacheEntry));
+            if (cache == NULL) return cvm_type_lookup_mro(t, name);
+            vm->mro_cache = cache;
+        }
+        uint32_t idx = (uint32_t)((t->type_version * 0x9E3779B97F4A7C15ULL) ^
+                                  (nh * 0xBF58476D1CE4E5B9ULL)) & (CVM_MRO_CACHE_SIZE - 1U);
+        CvmMroCacheEntry *e = &cache[idx];
+        if (e->type_ver == t->type_version && e->name_hash == nh && e->is_sstr == is_sstr && e->key_len == (uint8_t)klen) {
+            if (is_sstr) {
+                CvmValue stored;
+                memcpy(&stored, e->key, sizeof(CvmValue));
+                if (stored == name) return e->result;
+            } else if (klen == 0 || memcmp(e->key, kptr, klen) == 0) {
+                return e->result;
+            }
+        }
+        CvmValue found = cvm_type_lookup_mro(t, name);
+        e->type_ver = t->type_version;
+        e->name_hash = nh;
+        e->result = found;
+        e->is_sstr = is_sstr;
+        e->key_len = (uint8_t)klen;
+        if (is_sstr) {
+            memcpy(e->key, &name, sizeof(CvmValue));
+        } else if (klen > 0) {
+            memcpy(e->key, kptr, klen);
+        }
+        return found;
+    }
+    return cvm_type_lookup_mro(t, name);
+}
+
 static CvmValue lookup_mro_cstr(CvmVM *vm, const CvmType *t, const char *name) {
     CvmValue k = make_cstr(vm, name);
-    CvmValue v = cvm_type_lookup_mro(t, k);
+    CvmValue v = cvm_type_lookup_mro_vm(vm, t, k);
     cvm_decref(vm, k);
     return v;
 }
@@ -3420,7 +3490,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
          * (e.g. proxy objects pretending to be another class). */
         bool shadowed = false;
         if (tp != NULL) {
-            CvmValue found = cvm_type_lookup_mro(tp, name);
+            CvmValue found = cvm_type_lookup_mro_vm(vm, tp, name);
             if (found != CVM_UNBOUND && cvm_is_obj(found) &&
                 cvm_as_obj(found)->kind == CVM_OBJ_PROPERTY) {
                 shadowed = true;
@@ -4039,14 +4109,14 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
 
             /* Metaclass data descriptor check */
             CvmType *meta = (t->metaclass != NULL) ? t->metaclass : vm->type_type;
-            CvmValue meta_attr = cvm_type_lookup_mro(meta, name);
+            CvmValue meta_attr = cvm_type_lookup_mro_vm(vm, meta, name);
             if (meta_attr != CVM_UNBOUND && is_data_descriptor(vm, meta_attr)) {
                 CvmValue out = CVM_UNBOUND;
                 if (descr_get(vm, meta_attr, obj, meta, &out)) return out;
             }
 
             /* Type MRO lookup */
-            CvmValue found = cvm_type_lookup_mro(t, name);
+            CvmValue found = cvm_type_lookup_mro_vm(vm, t, name);
             if (found != CVM_UNBOUND) {
                 /* Class-level access binds plain Go builtins (module funcs
                  * like PathFinder.find_distributions) to the class itself,
@@ -4133,7 +4203,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
 
     /* Builtin/primitive value lookup via its CvmType MRO */
     CvmType *tp = cvm_val_type(vm, obj);
-    CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+    CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
     if (cls_attr != CVM_UNBOUND) {
         CvmValue out = CVM_UNBOUND;
         if (descr_get(vm, cls_attr, obj, tp, &out)) return out;
@@ -4336,7 +4406,7 @@ CVM_PRESERVE_MOST static CvmValue cvm_instance_lookup_general(CvmVM *vm, CvmValu
             }
 
             /* 1. Data descriptor on type MRO */
-            CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+            CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
             if (cls_attr != CVM_UNBOUND && is_data_descriptor(vm, cls_attr)) {
                 CvmValue out = CVM_UNBOUND;
                 if (descr_get(vm, cls_attr, obj, tp, &out)) {
@@ -4535,7 +4605,7 @@ CVM_PRESERVE_MOST static CvmValue cvm_getattr_precheck(CvmVM *vm, CvmValue obj, 
     }
     if (val_eq_cstr(name, "__class__")) {
         if (tp != NULL) {
-            CvmValue found = cvm_type_lookup_mro(tp, name);
+            CvmValue found = cvm_type_lookup_mro_vm(vm, tp, name);
             if (found != CVM_UNBOUND && found != vm->object_class_descr &&
                 !(cvm_is_obj(found) && cvm_as_obj(found)->kind == CVM_OBJ_PROPERTY)) {
                 return cvm_instance_lookup_general(vm, obj, name, raw);
@@ -4579,7 +4649,7 @@ static CvmValue cvm_weakref_subclass_getattr(CvmVM *vm, CvmValue obj, CvmValue n
         cvm_incref(cvm_from_obj(wr->sub_dict));
         return cvm_from_obj(wr->sub_dict);
     }
-    CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+    CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
     if (cls_attr != CVM_UNBOUND && is_data_descriptor(vm, cls_attr)) {
         CvmValue out = CVM_UNBOUND;
         if (descr_get(vm, cls_attr, obj, tp, &out)) return out;
@@ -4700,7 +4770,7 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
                 return true;
             }
             if ((tp->tp_flags & CVM_TPFLAG_NO_DATA_DESCR) == 0) {
-                CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+                CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
                 if (cls_attr != CVM_UNBOUND) {
                     bool handled = false;
                     bool ok = descr_set(vm, cls_attr, obj, val, &handled);
@@ -4899,7 +4969,7 @@ bool cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val) {
             return cvm_instance_assign_class(vm, inst, val);
         }
         if ((tp->tp_flags & CVM_TPFLAG_NO_DATA_DESCR) == 0) {
-            CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+            CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
             if (cls_attr != CVM_UNBOUND) {
                 bool handled = false;
                 bool ok = descr_set(vm, cls_attr, obj, val, &handled);
@@ -5009,7 +5079,7 @@ bool cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name) {
         if (wr->sub_type != NULL) {
             CvmType *tp = wr->sub_type;
             if ((tp->tp_flags & CVM_TPFLAG_NO_DATA_DESCR) == 0 && (tp->tp_flags & CVM_TPFLAG_CUSTOM_DELATTR) == 0) {
-                CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+                CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
                 if (cls_attr != CVM_UNBOUND) {
                     bool handled = false;
                     bool ok = descr_delete(vm, cls_attr, obj, &handled);
@@ -5137,7 +5207,7 @@ bool cvm_delattr(CvmVM *vm, CvmValue obj, CvmValue name) {
             }
         }
 
-        CvmValue cls_attr = cvm_type_lookup_mro(tp, name);
+        CvmValue cls_attr = cvm_type_lookup_mro_vm(vm, tp, name);
         if (cls_attr != CVM_UNBOUND) {
             bool handled = false;
             bool ok = descr_delete(vm, cls_attr, obj, &handled);

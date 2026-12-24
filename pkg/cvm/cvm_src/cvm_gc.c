@@ -867,21 +867,29 @@ static uint64_t collect_generation_impl(CvmVM *vm, uint32_t max_gen, bool force_
     /* Count total candidates across generations [0 .. max_gen]. */
     uint32_t total = 0;
     for (uint32_t g = 0; g <= max_gen; g++) {
-        CvmGCHead *head = &vm->gc.gens[g].head;
-        for (CvmGCHead *n = head->gc_next; n != head; n = n->gc_next) {
-            total++;
-        }
+        total += vm->gc.gens[g].count;
     }
     if (total == 0) {
         vm->gc.collecting = false;
         return 0;
     }
 
-    CvmObjHeader **objs = (CvmObjHeader **)malloc((size_t)total * sizeof(CvmObjHeader *));
-    CvmObjHeader **queue = (CvmObjHeader **)malloc((size_t)total * sizeof(CvmObjHeader *));
-    if (!objs || !queue) {
-        abort();
+    if (total > vm->gc_scratch_cap) {
+        uint32_t new_cap = vm->gc_scratch_cap ? vm->gc_scratch_cap : 256U;
+        while (new_cap < total) new_cap *= 2U;
+        CvmObjHeader **no = (CvmObjHeader **)realloc(
+            vm->gc_scratch_objs, (size_t)new_cap * sizeof(CvmObjHeader *));
+        CvmObjHeader **nq = (CvmObjHeader **)realloc(
+            vm->gc_scratch_queue, (size_t)new_cap * sizeof(CvmObjHeader *));
+        if (!no || !nq) {
+            abort();
+        }
+        vm->gc_scratch_objs = no;
+        vm->gc_scratch_queue = nq;
+        vm->gc_scratch_cap = new_cap;
     }
+    CvmObjHeader **objs = vm->gc_scratch_objs;
+    CvmObjHeader **queue = vm->gc_scratch_queue;
 
     /* Detach candidate generations [0 .. max_gen], mark CVM_FLAG_GC_UNREACHABLE,
      * and store initial gc_refs directly in CvmGCHead (aliasing gc_prev_gen). */
@@ -984,9 +992,6 @@ static uint64_t collect_generation_impl(CvmVM *vm, uint32_t max_gen, bool force_
             cvm_decref(vm, cvm_from_obj(queue[i]));
         }
     }
-
-    free(queue);
-    free(objs);
 
     if (max_gen == CVM_GC_NUM_GENS - 1) {
         vm->gc.long_lived_total = vm->gc.gens[CVM_GC_NUM_GENS - 1].count;

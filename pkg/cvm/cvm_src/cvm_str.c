@@ -4393,12 +4393,10 @@ static CvmValue markup_escape_impl(CvmVM *vm, const CvmValue *args, uint32_t arg
     CvmType *st = cvm_val_type(vm, s);
     if (st != NULL) {
         CvmValue kh = cvm_string_new(vm, "__html__", 8);
-        CvmValue hfn = cvm_type_lookup_mro(st, kh);
-        cvm_decref(vm, kh);
+        CvmValue hfn = cvm_type_lookup_mro_vm(vm, st, kh);
         if (hfn != CVM_UNBOUND && hfn != CVM_NONE) {
-            CvmValue kh2 = cvm_string_new(vm, "__html__", 8);
-            CvmValue html_fn = cvm_getattr(vm, s, kh2);
-            cvm_decref(vm, kh2);
+            CvmValue html_fn = cvm_getattr(vm, s, kh);
+            cvm_decref(vm, kh);
             if (html_fn == CVM_UNBOUND) return CVM_UNBOUND;
             CvmValue r = cvm_call_value(vm, html_fn, NULL, 0, NULL);
             cvm_decref(vm, html_fn);
@@ -4408,6 +4406,7 @@ static CvmValue markup_escape_impl(CvmVM *vm, const CvmValue *args, uint32_t arg
             cvm_decref(vm, r);
             return out;
         }
+        cvm_decref(vm, kh);
     }
     CvmValue s2 = cvm_val_to_str(vm, s);
     if (s2 == CVM_UNBOUND) return CVM_UNBOUND;

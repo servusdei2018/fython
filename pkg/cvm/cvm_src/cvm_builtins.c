@@ -130,7 +130,7 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
         const CvmType *t = (const CvmType *)h;
         if (t->metaclass != NULL && t->metaclass != vm->type_type) {
             CvmValue k_iter = cvm_string_new(vm, "__iter__", 8);
-            CvmValue iter_fn = cvm_type_lookup_mro(t->metaclass, k_iter);
+            CvmValue iter_fn = cvm_type_lookup_mro_vm(vm, t->metaclass, k_iter);
             cvm_decref(vm, k_iter);
             if (iter_fn != CVM_UNBOUND) {
                 return cvm_call_value(vm, iter_fn, &obj, 1, NULL);
@@ -140,7 +140,7 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
     }
     case CVM_OBJ_INSTANCE: {
         CvmValue k_iter = cvm_string_new(vm, "__iter__", 8);
-        CvmValue iter_fn = cvm_type_lookup_mro(((const CvmInstance *)h)->type, k_iter);
+        CvmValue iter_fn = cvm_type_lookup_mro_vm(vm, ((const CvmInstance *)h)->type, k_iter);
         cvm_decref(vm, k_iter);
         if (iter_fn != CVM_UNBOUND) {
             return cvm_call_value(vm, iter_fn, &obj, 1, NULL);
@@ -151,7 +151,7 @@ CvmValue cvm_get_iter(CvmVM *vm, CvmValue obj) {
         {
             /* Sequence-protocol fallback: __getitem__(0..) until IndexError. */
             CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
-            CvmValue gi_fn = cvm_type_lookup_mro(((const CvmInstance *)h)->type, k_gi);
+            CvmValue gi_fn = cvm_type_lookup_mro_vm(vm, ((const CvmInstance *)h)->type, k_gi);
             cvm_decref(vm, k_gi);
             if (gi_fn != CVM_UNBOUND) {
                 return cvm_from_obj(iter_alloc(vm, CVM_ITER_SEQPROTO, 0, obj, CVM_NONE, 0, 0, 1));

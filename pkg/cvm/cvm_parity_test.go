@@ -5579,3 +5579,123 @@ d = {x["v"]: x["k"] for x in items}
 print(sum(d.values()), sorted(d.keys())[0], sorted(d.keys())[-1])
 `)
 }
+
+// TestSreHotPathAndEdgeCasesNoLeak exercises _sre stack/heap marks (ngroups > 31),
+// alternation first-literal skips, empty-matchable arms, Unicode IGNORECASE,
+// fixed-width lookbehind, pos/endpos boundaries, and bytes vs str patterns.
+func TestSreHotPathAndEdgeCasesNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import re
+
+# Alternation with literal prefixes, grouped literal prefixes, and empty arm
+pat = re.compile(r"(alpha)|(beta)|gamma|")
+for s in ("alpha!", "beta!", "gamma!", "zzz"):
+    m = pat.match(s)
+    print("alt", m.group(0), m.lastindex)
+
+# Heap marks path: ngroups > 31
+many_pat = re.compile("".join(f"(a)" for _ in range(36)))
+mm = many_pat.match("a" * 36)
+print("many", mm is not None, len(mm.groups()), mm.group(36))
+mm_miss = many_pat.match("a" * 35)
+print("many_miss", mm_miss is None)
+
+# Unicode IGNORECASE + fixed-width lookbehind + pos/endpos
+ui = re.compile(r"(?<=café )\w+", re.IGNORECASE)
+mu = ui.search("xx CAFÉ Crème yy")
+print("uni", mu.group(0) if mu else None)
+
+# pos / endpos boundaries
+pb = re.compile(r"abc")
+print("pos", pb.match("xxabcxx", 2, 5).group(0), pb.match("xxabcxx", 2, 4) is None)
+
+# bytes vs str pattern separation
+bm = re.compile(rb"(foo)|(bar)").match(b"barbaz")
+print("bytes", bm.group(0).decode("ascii"), bm.lastindex)
+try:
+    re.compile(rb"x").match("x")
+    print("bytes_err", False)
+except TypeError:
+    print("bytes_err", True)
+`)
+}
+
+// TestMroCacheInvalidationNoLeak verifies VM-scoped MRO lookup cache invalidates
+// properly on base attribute mutation, deletion, and descriptor replacement.
+func TestMroCacheInvalidationNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Base:
+    def greet(self):
+        return "base"
+    tag = "v1"
+
+class Child(Base):
+    pass
+
+c = Child()
+print(c.greet(), c.tag)
+
+# Mutate base attribute and method
+Base.tag = "v2"
+Base.greet = lambda self: "patched"
+print(c.greet(), c.tag)
+
+# Negative lookup cache -> add attribute -> positive hit -> delete -> negative hit
+print(hasattr(c, "dyn_attr"))
+Base.dyn_attr = 99
+print(c.dyn_attr)
+del Base.dyn_attr
+print(hasattr(c, "dyn_attr"))
+
+# Data vs non-data descriptor replacement
+class DataDescr:
+    def __get__(self, obj, objtype=None):
+        return "data_get"
+    def __set__(self, obj, val):
+        pass
+
+class NonDataDescr:
+    def __get__(self, obj, objtype=None):
+        return "nondata_get"
+
+c.__dict__["x"] = "inst"
+Base.x = NonDataDescr()
+print("nd", c.x)
+Base.x = DataDescr()
+print("dd", c.x)
+del Base.x
+print("del", c.x)
+`)
+}
+
+// TestGcCycleWeakrefAndScratchReuseNoLeak exercises repeated GC sweeps (scratch
+// buffer reuse + generation counts), container cycles, weakref callbacks, and
+// leaf tuples with zero leaked objects/handles.
+func TestGcCycleWeakrefAndScratchReuseNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import gc, weakref
+
+# Leaf tuples alongside cyclic lists/dicts
+leaf_tuples = [(i, f"s{i}", i * 0.5, True, None) for i in range(64)]
+print("leaves", len(leaf_tuples), leaf_tuples[0][0], leaf_tuples[-1][1])
+
+# Unreachable cycle collection
+for _ in range(8):
+    a = []
+    b = {"self": a}
+    a.append(b)
+    del a, b
+gc.collect()
+
+# Weakref callback on unreachable object
+fired = []
+class Node:
+    pass
+
+n = Node()
+r = weakref.ref(n, lambda ref: fired.append(ref() is None))
+del n
+gc.collect()
+print("weakref", fired)
+`)
+}

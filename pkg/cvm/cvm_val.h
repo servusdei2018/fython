@@ -1606,7 +1606,24 @@ struct CvmVM {
     CvmType *type_typing_nodefault;
     CvmValue typing_nodefault;
     uint8_t sys_extras_loaded;
+    /* VM-scoped direct-mapped (type_version, name) MRO lookup cache (strict cold tail). */
+    struct CvmMroCacheEntry *mro_cache;
+    /* Reusable GC scratch arrays (strict cold tail; freed in cvm_vm_destroy). */
+    CvmObjHeader **gc_scratch_objs;
+    CvmObjHeader **gc_scratch_queue;
+    uint32_t       gc_scratch_cap;
 };
+
+#define CVM_MRO_CACHE_SIZE 1024U
+#define CVM_MRO_CACHE_KEY_MAX 32U
+typedef struct CvmMroCacheEntry {
+    uint64_t type_ver;
+    uint64_t name_hash;
+    CvmValue result;
+    uint8_t  key_len;
+    uint8_t  is_sstr;
+    char     key[CVM_MRO_CACHE_KEY_MAX];
+} CvmMroCacheEntry;
 
 /* Value tag helpers */
 static inline bool cvm_is_obj(CvmValue v)  { return (v & CVM_TAG_MASK) == CVM_TAG_OBJ; }
@@ -2040,6 +2057,8 @@ CvmValue         cvm_json_scanner_call(CvmVM *vm, CvmJsonScanner *sc, const CvmV
 CvmValue         cvm_json_encoder_call(CvmVM *vm, CvmJsonEncoder *enc, const CvmValue *args, uint32_t argc);
 
 CvmValue         cvm_type_lookup_mro(const CvmType *t, CvmValue name);
+CvmValue         cvm_type_lookup_mro_vm(CvmVM *vm, const CvmType *t, CvmValue name);
+void             cvm_mro_cache_destroy(CvmVM *vm);
 CvmValue         cvm_getattr(CvmVM *vm, CvmValue obj, CvmValue name);
 CvmValue         cvm_getattr_raw(CvmVM *vm, CvmValue obj, CvmValue name);
 bool             cvm_setattr(CvmVM *vm, CvmValue obj, CvmValue name, CvmValue val);

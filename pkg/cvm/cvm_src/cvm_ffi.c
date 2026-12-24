@@ -97,6 +97,7 @@ void cvm_vm_init(CvmVM *vm, uint64_t vm_id, CvmGoInvokeFn go_invoke) {
 
 void cvm_vm_destroy(CvmVM *vm) {
     vm->destroying = true;
+    cvm_mro_cache_destroy(vm);
     cvm_monitoring_destroy(vm);
     cvm_id_hash_destroy(vm);
     free(vm->repr_active);
@@ -169,6 +170,11 @@ void cvm_vm_destroy(CvmVM *vm) {
      * owned child (e.g. a type's bases tuple) while its owner still
      * points at it, which the next owner's dealloc then reads. */
     cvm_gc_force_collect_all(vm);
+    free(vm->gc_scratch_objs);
+    free(vm->gc_scratch_queue);
+    vm->gc_scratch_objs = NULL;
+    vm->gc_scratch_queue = NULL;
+    vm->gc_scratch_cap = 0;
     cvm_immortals_free(vm);
     cvm_gen_pool_destroy(vm);
     cvm_str_cp_index_destroy(vm);

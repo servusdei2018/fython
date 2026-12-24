@@ -972,6 +972,17 @@ static int sre_exec(SreCtx *c, const uint32_t *ip, const uint32_t *stop, int32_t
                 const uint32_t *next_skip_ptr = skip_ptr + alt_skip;
                 const uint32_t *jptr = next_skip_ptr - 2;
                 if (jptr >= alt_ip && *jptr == SRE_JUMP) {
+                    /* Conservative first-literal skip before snap/recurse. */
+                    const uint32_t *probe = alt_ip;
+                    if (probe + 2 < jptr && *probe == SRE_MARK) probe += 2;
+                    if (probe + 1 < jptr && *probe == SRE_LITERAL) {
+                        if (save_sp >= c->endpos || sre_cp_at(c, save_sp) != probe[1]) {
+                            if (*next_skip_ptr == SRE_FAILURE) return 0;
+                            skip_ptr = next_skip_ptr;
+                            alt_ip = skip_ptr + 1;
+                            continue;
+                        }
+                    }
                     const uint32_t *jarg = jptr + 1;
                     const uint32_t *rest = jarg + *jarg;
                     SreSnap snap = sre_snap_save(c, save_sp);
@@ -1179,16 +1190,18 @@ typedef struct {
 } SreRunResult;
 
 /* Try to match pat against text at exactly start_pos (cp index).
- * Text/subject buffers are owned by caller frame. */
+ * Text/subject buffers are owned by caller frame. If mark_words <= marks_cap,
+ * writes directly into marks_buf and sets res->marks = marks_buf (no heap alloc).
+ * Otherwise allocates res->marks on the heap; caller frees when res->marks != marks_buf. */
 static bool sre_try_at(CvmVM *vm, CvmSrePattern *pat, SreText *text, int32_t start_pos,
-                       int32_t endpos, int32_t require_end, SreRunResult *res) {
+                       int32_t endpos, int32_t require_end, int32_t *marks_buf,
+                       uint32_t marks_cap, SreRunResult *res) {
     SreCtx ctx;
     ctx.vm = vm;
     ctx.pat = pat;
     ctx.text = *text;
     ctx.mark_words = 2 * (pat->ngroups + 1);
-    int32_t marks_buf[64];
-    bool use_heap = (ctx.mark_words > 64U);
+    bool use_heap = (ctx.mark_words > marks_cap);
     ctx.marks = use_heap ? (int32_t *)malloc(ctx.mark_words * sizeof(int32_t)) : marks_buf;
     if (!ctx.marks) abort();
     for (uint32_t i = 0; i < ctx.mark_words; i++) ctx.marks[i] = -1;
@@ -1204,13 +1217,7 @@ static bool sre_try_at(CvmVM *vm, CvmSrePattern *pat, SreText *text, int32_t sta
     res->lastindex = ctx.lastindex;
     res->end_sp = out_sp;
     if (r) {
-        if (use_heap) {
-            res->marks = ctx.marks; /* ownership transferred */
-        } else {
-            res->marks = (int32_t *)malloc(ctx.mark_words * sizeof(int32_t));
-            if (!res->marks) abort();
-            memcpy(res->marks, marks_buf, ctx.mark_words * sizeof(int32_t));
-        }
+        res->marks = ctx.marks; /* borrowed marks_buf or transferred heap buffer */
     } else {
         if (use_heap) free(ctx.marks);
         res->marks = NULL;
@@ -1271,11 +1278,12 @@ static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int3
     }
     SreText text;
     sre_text_init(&text, bytes, nbytes, is_ascii, is_bytes);
+    if (endpos < 0) endpos = (int32_t)text.ncps;
     if (pos_from < 0) pos_from = 0;
     if (pos_from > (int32_t)text.ncps) pos_from = (int32_t)text.ncps;
-    if (endpos < 0) endpos = 0;
     if (endpos > (int32_t)text.ncps) endpos = (int32_t)text.ncps;
     CvmValue result = CVM_NONE;
+    int32_t marks_buf[64];
     if (endpos >= pos_from) {
         /* memchr-backed literal-prefix scan for ASCII/bytes search:
          * any start position passing sre_prefix_check has the prefix's
@@ -1310,10 +1318,10 @@ static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int3
                         if (!sre_charset_check(pat, &text, p)) continue;
                         if (!sre_prefix_check(pat, &text, p)) continue;
                         SreRunResult res;
-                        if (sre_try_at(vm, pat, &text, p, endpos, -1, &res)) {
+                        if (sre_try_at(vm, pat, &text, p, endpos, -1, marks_buf, 64U, &res)) {
                             result = sre_match_new(vm, pat, pat_val, subject, res.marks,
                                                    res.lastindex, pos_from, endpos, p, res.end_sp);
-                            free(res.marks);
+                            if (res.marks != marks_buf) free(res.marks);
                             break;
                         }
                         if (vm->exc_pending) break;
@@ -1335,15 +1343,16 @@ static CvmValue sre_do_match(CvmVM *vm, CvmValue pat_val, CvmValue subject, int3
                 continue;
             }
             SreRunResult res;
-            if (sre_try_at(vm, pat, &text, p, endpos, (mode == 2) ? endpos : -1, &res)) {
+            if (sre_try_at(vm, pat, &text, p, endpos, (mode == 2) ? endpos : -1,
+                           marks_buf, 64U, &res)) {
                 if (mode == 2 && res.end_sp != endpos) {
-                    free(res.marks);
+                    if (res.marks != marks_buf) free(res.marks);
                     if (mode != 0) break;
                     continue;
                 }
                 result = sre_match_new(vm, pat, pat_val, subject, res.marks, res.lastindex,
                                        pos_from, endpos, p, res.end_sp);
-                free(res.marks);
+                if (res.marks != marks_buf) free(res.marks);
                 break;
             }
             if (vm->exc_pending) break;
@@ -1552,10 +1561,7 @@ static CvmValue sre_pat_match_impl(CvmVM *vm, const CvmValue *args, uint32_t arg
     }
     int32_t pos = 0, endpos = -1;
     if (!sre_parse_pos_args(vm, args, argc, 2, &pos, &endpos)) return CVM_UNBOUND;
-    CvmValue ep = sre_resolve_endpos(vm, args[1], endpos);
-    int64_t epv = 0;
-    (void)cvm_val_as_i64(ep, &epv);
-    return sre_do_match(vm, args[0], args[1], pos, (int32_t)epv, mode);
+    return sre_do_match(vm, args[0], args[1], pos, endpos, mode);
 }
 
 static CvmValue sre_m_match(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -2194,10 +2200,7 @@ static CvmValue sre_m_split(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
 /* ---------------- Scanner ---------------- */
 
 static CvmValue sre_scanner_run(CvmVM *vm, CvmSreScanner *sc, int mode) {
-    CvmValue ep = sre_resolve_endpos(vm, sc->string, sc->endpos);
-    int64_t epv = 0;
-    (void)cvm_val_as_i64(ep, &epv);
-    CvmValue m = sre_do_match(vm, sc->pattern, sc->string, sc->pos, (int32_t)epv, mode);
+    CvmValue m = sre_do_match(vm, sc->pattern, sc->string, sc->pos, sc->endpos, mode);
     if (m != CVM_NONE && m != CVM_UNBOUND && cvm_is_obj(m)) {
         CvmSreMatch *mm = (CvmSreMatch *)cvm_as_obj(m);
         sc->pos = mm->spans[1];
