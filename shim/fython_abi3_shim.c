@@ -340,6 +340,43 @@ enum { BA_INT, BA_UINT, BA_DOUBLE, BA_OBJ, BA_STR, BA_PTR };
 // that its length modifier and conversion require; the Go formatter re-walks
 // the same format and consumes the entries in the same order (including the
 // int consumed by a '*' width/precision).
+static uint64_t fython_count_format_args(const char *fmt) {
+    uint64_t count = 0;
+    if (!fmt) return 0;
+    const char *p = fmt;
+    while (*p) {
+        if (*p != '%') { p++; continue; }
+        p++;
+        if (*p == '%') { p++; continue; }
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' || *p == '\'') p++;
+        if (*p == '*') { count++; p++; }
+        else { while (*p >= '0' && *p <= '9') p++; }
+        if (*p == '.') {
+            p++;
+            if (*p == '*') { count++; p++; }
+            else { while (*p >= '0' && *p <= '9') p++; }
+        }
+        while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'j' || *p == 't' || *p == 'L') p++;
+        char c = *p;
+        if (!c) break;
+        p++;
+        switch (c) {
+            case 'd': case 'i': case 'u': case 'o': case 'x': case 'X':
+            case 'c': case 'f': case 'F': case 'e': case 'E': case 'g':
+            case 'G': case 'a': case 's': case 'p': case 'n':
+            case 'S': case 'R': case 'A': case 'U':
+                count++;
+                break;
+            case 'V':
+                count += 2;
+                break;
+            default:
+                break;
+        }
+    }
+    return count;
+}
+
 static uint64_t fython_pack_format_args(const char *fmt, va_list ap, struct BuildArg *args, uint64_t max_args) {
     uint64_t count = 0;
     if (!fmt) return 0;
@@ -381,12 +418,20 @@ static uint64_t fython_pack_format_args(const char *fmt, va_list ap, struct Buil
         if (!c) break;
         p++;
         switch (c) {
-            case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': {
+            case 'd': case 'i': {
                 uint64_t bits;
                 if (lcount >= 2) bits = (uint64_t)va_arg(ap, long long);
                 else if (lcount == 1 || wide) bits = (uint64_t)va_arg(ap, long);
                 else bits = (uint64_t)(int64_t)va_arg(ap, int);
                 args[count].tag = BA_INT; args[count].bits = bits; args[count].ptr = NULL; args[count].d = 0; count++;
+                break;
+            }
+            case 'u': case 'o': case 'x': case 'X': {
+                uint64_t bits;
+                if (lcount >= 2) bits = (uint64_t)va_arg(ap, unsigned long long);
+                else if (lcount == 1 || wide) bits = (uint64_t)va_arg(ap, unsigned long);
+                else bits = (uint64_t)va_arg(ap, unsigned int);
+                args[count].tag = BA_UINT; args[count].bits = bits; args[count].ptr = NULL; args[count].d = 0; count++;
                 break;
             }
             case 'c': {
@@ -428,6 +473,22 @@ static uint64_t fython_pack_format_args(const char *fmt, va_list ap, struct Buil
         }
     }
     return count;
+}
+
+static struct BuildArg *fython_pack_format_args_dyn(const char *fmt, va_list ap, struct BuildArg stack_args[32], uint64_t *out_count) {
+    uint64_t needed = fython_count_format_args(fmt);
+    struct BuildArg *args = stack_args;
+    uint64_t cap = 32;
+    if (needed > 32) {
+        args = (struct BuildArg *)malloc((size_t)needed * sizeof(struct BuildArg));
+        if (!args) {
+            *out_count = 0;
+            return NULL;
+        }
+        cap = needed;
+    }
+    *out_count = fython_pack_format_args(fmt, ap, args, cap);
+    return args;
 }
 
 PyObject *Py_BuildValue(const char *fmt, ...)
@@ -548,14 +609,18 @@ void PyErr_Clear(void) {
 // are honoured and no fixed-size buffer truncates the message. Returns NULL.
 PyObject *PyErr_Format(PyObject *exctype, const char *format, ...) {
     if (!dispatch[57]) return NULL;
-    struct BuildArg args[32];
+    struct BuildArg stack_args[32];
+    struct BuildArg *args = stack_args;
     uint64_t count = 0;
     if (format) {
         va_list ap; va_start(ap, format);
-        count = fython_pack_format_args(format, ap, args, 32);
+        args = fython_pack_format_args_dyn(format, ap, stack_args, &count);
         va_end(ap);
+        if (!args) return NULL;
     }
-    return ((PyObject *(*)(PyObject *, const char *, struct BuildArg *, uint64_t))dispatch[57])(exctype, format, args, count);
+    PyObject *res = ((PyObject *(*)(PyObject *, const char *, struct BuildArg *, uint64_t))dispatch[57])(exctype, format, args, count);
+    if (args != stack_args) free(args);
+    return res;
 }
 int PyGILState_Ensure(void) {
     if (!dispatch[58]) return 0;
@@ -701,12 +766,21 @@ PyObject *PyImport_Import(PyObject *name) {
     return ((PyObject *(*)(PyObject *))dispatch[90])(name);
 }
 void _Py_IncRef(PyObject *o) {
-    if (!dispatch[91]) return;
-    ((void (*)(PyObject *))dispatch[91])(o);
+    if (!o) return;
+    int64_t rc = *(int64_t *)o;
+    if (rc < (1LL << 30)) {
+        *(int64_t *)o = rc + 1;
+    }
 }
 void _Py_DecRef(PyObject *o) {
-    if (!dispatch[92]) return;
-    ((void (*)(PyObject *))dispatch[92])(o);
+    if (!o) return;
+    int64_t rc = *(int64_t *)o;
+    if (rc >= (1LL << 30)) return;
+    rc--;
+    *(int64_t *)o = rc;
+    if (rc <= 0 && dispatch[62]) {
+        ((void (*)(PyObject *))dispatch[62])(o);
+    }
 }
 void *PyInterpreterState_Get(void) {
     if (!dispatch[93]) return NULL;
@@ -729,6 +803,9 @@ int Py_IS_TYPE(PyObject *o, PyTypeObject *type) {
     return ((int (*)(PyObject *, PyTypeObject *))dispatch[97])(o, type);
 }
 PyTypeObject *Py_TYPE(PyObject *o) {
+    if (!o) return NULL;
+    PyTypeObject *t = *(PyTypeObject *const *)((const char *)o + 8);
+    if (t) return t;
     if (!dispatch[98]) return NULL;
     return ((PyTypeObject *(*)(PyObject *))dispatch[98])(o);
 }
@@ -777,8 +854,8 @@ int PyTraceBack_Print(PyObject *v, PyObject *f) {
     return ((int (*)(PyObject *, PyObject *))dispatch[109])(v, f);
 }
 unsigned long PyType_GetFlags(PyTypeObject *type) {
-    if (!dispatch[110]) return 0;
-    return ((unsigned long (*)(PyTypeObject *))dispatch[110])(type);
+    if (!type) return 0;
+    return *(const unsigned long *)((const char *)type + 168);
 }
 PyObject *PyType_GetModuleName(PyTypeObject *type) {
     if (!dispatch[111]) return NULL;
@@ -821,7 +898,25 @@ void PyCriticalSection_End(void *c) {
 }
 
 // Additional stubs for robustness (not in dispatch table): return NULL with no crash.
-PyObject *PyUnicode_FromFormat(const char *fmt, ...) { (void)fmt; return NULL; }
+PyObject *PyUnicode_FromFormatV(const char *format, va_list vargs) {
+    if (!dispatch[214] || !format) return NULL;
+    struct BuildArg stack_args[32];
+    uint64_t count = 0;
+    struct BuildArg *args = fython_pack_format_args_dyn(format, vargs, stack_args, &count);
+    if (!args) return NULL;
+    PyObject *res = ((PyObject *(*)(const char *, struct BuildArg *, uint64_t))dispatch[214])(format, args, count);
+    if (args != stack_args) free(args);
+    return res;
+}
+
+PyObject *PyUnicode_FromFormat(const char *format, ...) {
+    if (!dispatch[214] || !format) return NULL;
+    va_list ap;
+    va_start(ap, format);
+    PyObject *res = PyUnicode_FromFormatV(format, ap);
+    va_end(ap);
+    return res;
+}
 PyObject *PyObject_Repr(PyObject *o) {
     if (!dispatch[119]) return NULL;
     return ((PyObject *(*)(PyObject *))dispatch[119])(o);

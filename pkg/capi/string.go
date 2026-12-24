@@ -33,6 +33,20 @@ func PyUnicode_FromStringAndSize(p unsafe.Pointer, size int64) unsafe.Pointer {
 	return val.ArenaToStub(val.NewStringVal(string(b)))
 }
 
+// PyUnicode_FromFormat formats a CPython printf-style string using the typed
+// argument array packed by shim/fython_abi3_shim.c and returns a new str.
+func PyUnicode_FromFormat(format unsafe.Pointer, argsArr unsafe.Pointer, count int64) unsafe.Pointer {
+	if format == nil {
+		pyErrSetString(val.RuntimeErrorType, "PyUnicode_FromFormat called with NULL")
+		return nil
+	}
+	s, ok := formatPyFormat(GoString(format), argsArr, count, true)
+	if !ok {
+		return nil
+	}
+	return val.ArenaToStub(val.NewStringVal(s))
+}
+
 func PyUnicode_AsUTF8(o unsafe.Pointer) unsafe.Pointer {
 	if o == nil {
 		pyErrSetTypeError("PyUnicode_AsUTF8 called with NULL")

@@ -128,6 +128,11 @@ func PyErr_Format(exc unsafe.Pointer, format unsafe.Pointer, argsArr unsafe.Poin
 // precision). Numeric rendering is delegated to fmt with a reconstructed verb so
 // flags/width/precision behave like the C library.
 func formatPyErr(format string, argsArr unsafe.Pointer, count int64) string {
+	s, _ := formatPyFormat(format, argsArr, count, false)
+	return s
+}
+
+func formatPyFormat(format string, argsArr unsafe.Pointer, count int64, propagateErr bool) (string, bool) {
 	var b strings.Builder
 	ai := int64(0)
 	next := func() (tag int32, bits uint64, ptr unsafe.Pointer, d float64) {
@@ -244,13 +249,21 @@ func formatPyErr(format string, argsArr unsafe.Pointer, count int64) string {
 			}
 		case 'S', 'R', 'A', 'U':
 			_, _, ptr, _ := next()
-			fmt.Fprintf(&b, verb+"s", pyFormatObject(ptr, conv))
+			sv, ok := pyFormatObjectChecked(ptr, conv, propagateErr)
+			if !ok {
+				return "", false
+			}
+			fmt.Fprintf(&b, verb+"s", sv)
 		case 'V':
 			_, _, ptr, _ := next()
 			_, _, fb, _ := next()
 			sv := ""
 			if ptr != nil {
-				sv = pyFormatObject(ptr, 'S')
+				var ok bool
+				sv, ok = pyFormatObjectChecked(ptr, 'S', propagateErr)
+				if !ok {
+					return "", false
+				}
 			} else if fb != nil {
 				sv = GoString(fb)
 			}
@@ -260,14 +273,14 @@ func formatPyErr(format string, argsArr unsafe.Pointer, count int64) string {
 			b.WriteByte(conv)
 		}
 	}
-	return b.String()
+	return b.String(), true
 }
 
 // pyFormatObject renders a PyObject* for the %S (str), %R (repr), %A (ascii)
-// and %U (str) units of PyErr_Format.
-func pyFormatObject(ptr unsafe.Pointer, conv byte) string {
+// and %U (str) units of PyErr_Format and PyUnicode_FromFormat.
+func pyFormatObjectChecked(ptr unsafe.Pointer, conv byte, propagateErr bool) (string, bool) {
 	if ptr == nil {
-		return "(null)"
+		return "(null)", true
 	}
 	ctx := CurrentContext()
 	v := val.ArenaFromStub(ptr)
@@ -285,12 +298,32 @@ func pyFormatObject(ptr unsafe.Pointer, conv byte) string {
 		res = val.FormatValueCtx(ctx, v, "", c)
 	}()
 	if rec != nil || HasError() {
-		return "<exception>"
+		if propagateErr {
+			if !HasError() {
+				if exc, ok := rec.(val.Value); ok {
+					SetError(exc)
+				} else {
+					pyErrSetString(val.RuntimeErrorType, fmt.Sprintf("%v", rec))
+				}
+			}
+			return "", false
+		}
+		return "<exception>", true
 	}
 	if res.IsAnyString() {
-		return res.AsString()
+		s := res.AsString()
+		if propagateErr && conv == 'R' && v.IsAnyString() {
+			if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
+				return `"` + s + `"`, true
+			}
+			return `'` + strings.ReplaceAll(s, `'`, `\'`) + `'`, true
+		}
+		if propagateErr && conv == 'A' && v.IsAnyString() {
+			return strconv.QuoteToASCII(s), true
+		}
+		return s, true
 	}
-	return res.String()
+	return res.String(), true
 }
 
 // PyErr_NormalizeException

@@ -5568,3 +5568,14 @@ bmv.release()
 bio.close()
 `)
 }
+
+// TestFormatAndRefcountTeardownNoLeak verifies formatted string rendering and
+// nested container lifetimes tear down with zero live CVM objects/handles.
+func TestFormatAndRefcountTeardownNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+items = [{"k": i, "v": f"val-{i}", "hex": hex(i)} for i in range(16)]
+print(len(items), items[0]["v"], items[-1]["hex"])
+d = {x["v"]: x["k"] for x in items}
+print(sum(d.values()), sorted(d.keys())[0], sorted(d.keys())[-1])
+`)
+}

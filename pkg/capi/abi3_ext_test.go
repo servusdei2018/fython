@@ -1,6 +1,8 @@
 package capi
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -1240,5 +1242,99 @@ func TestOrjsonExtendedSymbolsZeroLeak(t *testing.T) {
 	h1, c1, r1 := arena.LiveCounts()
 	if h1 != h0 || c1 != c0 || r1 != r0 {
 		t.Fatalf("orjson extended symbols leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestUnicodeFromFormatAndDirectTrampolinesNoLeak verifies PyUnicode_FromFormat
+// specifier parity (including >32 args overflow), direct cgo trampoline table
+// wiring, and exact refcount balance with zero arena leaks.
+func TestUnicodeFromFormatAndDirectTrampolinesNoLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	_ = val.ArenaToStub(val.TypeVal(val.StrType))
+	h0, c0, r0 := arena.LiveCounts()
+
+	// Verify dispatch table length includes PyUnicode_FromFormat (slot 214).
+	table := BuildDispatchTable()
+	if len(table) != 215 {
+		t.Fatalf("BuildDispatchTable len = %d, want 215", len(table))
+	}
+	if table[214] == 0 {
+		t.Fatal("slot 214 (PyUnicode_FromFormat) is 0")
+	}
+	if hasDirectCgoTrampolines {
+		for _, slot := range []int{0, 2, 4, 8, 12, 14, 15, 16, 17, 18, 22, 23, 24, 28, 31, 33, 60, 61, 62, 89, 91, 92, 98, 105, 106, 110, 114, 117, 136, 145, 156, 160, 166, 181, 197, 206, 210, 212} {
+			if table[slot] == 0 {
+				t.Fatalf("hot trampoline slot %d is 0", slot)
+			}
+		}
+	}
+
+	// Build packed args matching shim/fython_abi3_shim.c BuildArg (32 bytes each).
+	type buildArg struct {
+		tag  int32
+		pad  int32
+		bits uint64
+		ptr  unsafe.Pointer
+		d    float64
+	}
+	sObj := val.ArenaToStub(val.NewStringVal("hi"))
+	cstr := append([]byte("world"), 0)
+	fb := append([]byte("fallback"), 0)
+	fmtBytes := append([]byte("NativeEvent(path=%R, inode=%llu, flags=%#x, id=%d, s=%s, u=%U, v1=%V, v2=%V, ch=%c, pct=%%)"), 0)
+	args := []buildArg{
+		{tag: 3, ptr: sObj},
+		{tag: 1, bits: 1234567890123},
+		{tag: 1, bits: 0x2a},
+		{tag: 0, bits: 7},
+		{tag: 4, ptr: unsafe.Pointer(&cstr[0])},
+		{tag: 3, ptr: sObj},
+		{tag: 3, ptr: sObj},
+		{tag: 4, ptr: unsafe.Pointer(&fb[0])},
+		{tag: 3, ptr: nil},
+		{tag: 4, ptr: unsafe.Pointer(&fb[0])},
+		{tag: 0, bits: 'Z'},
+	}
+	out := PyUnicode_FromFormat(unsafe.Pointer(&fmtBytes[0]), unsafe.Pointer(&args[0]), int64(len(args)))
+	if out == nil {
+		t.Fatal("PyUnicode_FromFormat returned nil")
+	}
+	want := `NativeEvent(path='hi', inode=1234567890123, flags=0x2a, id=7, s=world, u=hi, v1=hi, v2=fallback, ch=Z, pct=%)`
+	if got := val.ArenaFromStub(out).AsString(); got != want {
+		t.Fatalf("PyUnicode_FromFormat = %q, want %q", got, want)
+	}
+	_Py_DecRef(out)
+
+	// Verify >32 argument overflow works without truncation (40 ints).
+	var fmt40 []byte
+	var args40 []buildArg
+	var want40 strings.Builder
+	for i := range 40 {
+		if i > 0 {
+			fmt40 = append(fmt40, ',')
+			want40.WriteByte(',')
+		}
+		fmt40 = append(fmt40, '%', 'd')
+		args40 = append(args40, buildArg{tag: 0, bits: uint64(i)})
+		want40.WriteString(strconv.Itoa(i))
+	}
+	fmt40 = append(fmt40, 0)
+	out40 := PyUnicode_FromFormat(unsafe.Pointer(&fmt40[0]), unsafe.Pointer(&args40[0]), int64(len(args40)))
+	if out40 == nil {
+		t.Fatal("PyUnicode_FromFormat(>32 args) returned nil")
+	}
+	if got := val.ArenaFromStub(out40).AsString(); got != want40.String() {
+		t.Fatalf("PyUnicode_FromFormat(>32 args) = %q, want %q", got, want40.String())
+	}
+	_Py_DecRef(out40)
+	_Py_DecRef(sObj)
+
+	release()
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyUnicode_FromFormat/trampoline leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }

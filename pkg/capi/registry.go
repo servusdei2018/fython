@@ -106,7 +106,7 @@ func BuildDispatchTable() []uintptr {
 	// 79 PyBuffer_IsContiguous
 	// To keep table in sync, shim header defines FYTHON_SLOT_COUNT=80
 
-	return []uintptr{
+	table := []uintptr{
 		cb(PyLong_FromLong),
 		cb(PyLong_FromLongLong),
 		cb(PyLong_FromUnsignedLongLong),
@@ -321,7 +321,10 @@ func BuildDispatchTable() []uintptr {
 		cb(PyDict_NewPresized),
 		cb(PyDict_SetItemKnownHashLockHeld),
 		cb(PyLong_AsByteArray),
+		cb(PyUnicode_FromFormat),
 	}
+	overrideHotDispatchSlots(table)
+	return table
 }
 
 // BindToShim fills shim's table by calling fython_abi3_bind(table, n).
