@@ -295,6 +295,15 @@ CVM_COLD_HELPER int64_t cvm_proxy_len(CvmVM *vm, CvmGoProxy *p) {
     return n;
 }
 
+CVM_COLD_HELPER CvmValue cvm_proxy_memoryview(CvmVM *vm, CvmGoProxy *p) {
+    CvmValue out = CVM_UNBOUND;
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_MEMORYVIEW, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);
+    if (rc != 0) {
+        return CVM_UNBOUND;
+    }
+    return out;
+}
+
 CVM_COLD_HELPER bool cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p) {
     CvmValue out = CVM_TRUE;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_BOOL, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);

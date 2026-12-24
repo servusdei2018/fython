@@ -84,8 +84,8 @@ func PyTuple_SetItem(o unsafe.Pointer, idx int64, item unsafe.Pointer) int32 {
 		return -1
 	}
 	items[idx] = val.ArenaFromStub(item)
-	// Steals reference: do not incref. Caller considered item ownership transferred.
-	// We keep stub alive via tuple's Items; no refcount change needed.
+	// Steals reference: transfer item ownership into compact tuple ob_item[idx].
+	val.ArenaTupleSetItemStub(o, int(idx), item)
 	return 0
 }
 
@@ -190,6 +190,7 @@ func PyDict_SetItemString(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Po
 	}
 	k := GoString(key)
 	v.AsDict().Set(val.NewStringVal(k), val.ArenaFromStub(valPtr))
+	val.ArenaSyncDictLen(o)
 	return 0
 }
 func PyDict_GetItemString(o unsafe.Pointer, key unsafe.Pointer) unsafe.Pointer {
@@ -218,6 +219,7 @@ func PyDict_SetItem(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Pointer)
 		return -1
 	}
 	v.AsDict().Set(val.ArenaFromStub(key), val.ArenaFromStub(valPtr))
+	val.ArenaSyncDictLen(o)
 	return 0
 }
 func PyDict_GetItemWithError(o unsafe.Pointer, key unsafe.Pointer) unsafe.Pointer {
@@ -450,4 +452,28 @@ func PyObject_SetAttrString(o unsafe.Pointer, name unsafe.Pointer, valPtr unsafe
 		return -1
 	}
 	return 0
+}
+
+func PyMapping_GetItemString(oPtr, keyPtr unsafe.Pointer) unsafe.Pointer {
+	if oPtr == nil || keyPtr == nil {
+		pyErrSetTypeError("PyMapping_GetItemString called with NULL")
+		return nil
+	}
+	kStub := PyUnicode_FromString(keyPtr)
+	if kStub == nil {
+		return nil
+	}
+	res := PyObject_GetItem(oPtr, kStub)
+	_Py_DecRef(kStub)
+	return res
+}
+
+func PyDict_NewPresized(minused int64) unsafe.Pointer {
+	_ = minused
+	return PyDict_New()
+}
+
+func PyDict_SetItemKnownHashLockHeld(mp, key, item unsafe.Pointer, hash int64) int32 {
+	_ = hash
+	return PyDict_SetItem(mp, key, item)
 }

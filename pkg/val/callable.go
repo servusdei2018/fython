@@ -12074,9 +12074,7 @@ func initTypes() {
 			ctx.Raise(NewException(TypeErrorType, "release() takes no arguments"))
 			return NoneVal()
 		}
-		mv := args[0].AsMemoryView()
-		mv.released = true
-		mv.Buf = nil
+		args[0].AsMemoryView().ReleaseView()
 		return NoneVal()
 	}))
 	MemoryViewType.Dict.Set(InternString("__enter__"), NewBuiltinFuncVal("__enter__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
@@ -12088,9 +12086,7 @@ func initTypes() {
 	}))
 	MemoryViewType.Dict.Set(InternString("__exit__"), NewBuiltinFuncVal("__exit__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) > 0 {
-			mv := args[0].AsMemoryView()
-			mv.released = true
-			mv.Buf = nil
+			args[0].AsMemoryView().ReleaseView()
 		}
 		return NoneVal()
 	}))

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -337,12 +339,15 @@ func packValues(pf *parsedFormat, args []val.Value, buf []byte) error {
 		if field.op == 's' {
 			v := args[argIdx]
 			argIdx++
-			b, ok := getBytesFromValue(v)
+			b, rel, ok := acquireReadBuffer(nil, v, false)
 			if !ok {
 				return errors.New("struct: required bytes-like object for 's' format")
 			}
 			copyLen := min(len(b), field.count)
 			copy(buf[offset:offset+copyLen], b[:copyLen])
+			if rel != nil {
+				rel()
+			}
 			for i := copyLen; i < field.count; i++ {
 				buf[offset+i] = 0
 			}
@@ -353,7 +358,7 @@ func packValues(pf *parsedFormat, args []val.Value, buf []byte) error {
 		if field.op == 'p' {
 			v := args[argIdx]
 			argIdx++
-			b, ok := getBytesFromValue(v)
+			b, rel, ok := acquireReadBuffer(nil, v, false)
 			if !ok {
 				return errors.New("struct: required bytes-like object for 'p' format")
 			}
@@ -362,6 +367,9 @@ func packValues(pf *parsedFormat, args []val.Value, buf []byte) error {
 			pLen = min(pLen, 255)
 			buf[offset] = byte(pLen)
 			copy(buf[offset+1:offset+1+pLen], b[:pLen])
+			if rel != nil {
+				rel()
+			}
 			for i := 1 + pLen; i < field.count; i++ {
 				buf[offset+i] = 0
 			}
@@ -375,11 +383,17 @@ func packValues(pf *parsedFormat, args []val.Value, buf []byte) error {
 
 			switch field.op {
 			case 'c':
-				b, ok := getBytesFromValue(v)
+				b, rel, ok := acquireReadBuffer(nil, v, false)
 				if !ok || len(b) != 1 {
+					if rel != nil {
+						rel()
+					}
 					return errors.New("struct: char format requires a bytes object of length 1")
 				}
 				buf[offset] = b[0]
+				if rel != nil {
+					rel()
+				}
 			case '?':
 				if v.IsTruthy() {
 					buf[offset] = 1
@@ -644,6 +658,34 @@ func tupleFromUnpack(pf *parsedFormat, buf []byte) (val.Value, error) {
 	return val.NewTupleVal(vals...), nil
 }
 
+func makeIterUnpack(pf *parsedFormat, b []byte, rel func()) val.Value {
+	curOffset := 0
+	var released atomic.Bool
+	relOnce := func() {
+		if rel != nil && released.CompareAndSwap(false, true) {
+			rel()
+		}
+	}
+	it := val.NewIterValWithNext(func() (val.Value, bool) {
+		if curOffset >= len(b) {
+			relOnce()
+			return val.NoneVal(), false
+		}
+		tv, _ := tupleFromUnpack(pf, b[curOffset:])
+		curOffset += pf.size
+		if curOffset >= len(b) {
+			relOnce()
+		}
+		return tv, true
+	})
+	if rel != nil {
+		runtime.AddCleanup(it.HeaderPtr(), func(fn func()) {
+			fn()
+		}, relOnce)
+	}
+	return it
+}
+
 type pyStruct struct {
 	inst   val.PyInstance
 	format string
@@ -714,10 +756,15 @@ func initStructTypes() {
 				return val.NoneVal()
 			}
 			ps := (*pyStruct)(val.AsPointer(args[0]))
-			b, ok := getBytesFromValue(args[1])
+			b, rel, ok := acquireWritableBuffer(ctx, args[1])
 			if !ok {
-				ctx.Raise(val.NewException(val.TypeErrorType, "pack_into() requires a buffer"))
+				if !ctx.HasException() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "pack_into() requires a buffer"))
+				}
 				return val.NoneVal()
+			}
+			if rel != nil {
+				defer rel()
 			}
 			offset := int(args[2].AsInt64())
 			if offset < 0 || offset+ps.pf.size > len(b) {
@@ -739,10 +786,15 @@ func initStructTypes() {
 				return val.NoneVal()
 			}
 			ps := (*pyStruct)(val.AsPointer(args[0]))
-			b, ok := getBytesFromValue(args[1])
+			b, rel, ok := acquireReadBuffer(ctx, args[1], false)
 			if !ok {
-				ctx.Raise(val.NewException(val.TypeErrorType, "unpack() requires bytes-like object"))
+				if !ctx.HasException() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "unpack() requires bytes-like object"))
+				}
 				return val.NoneVal()
+			}
+			if rel != nil {
+				defer rel()
 			}
 			tv, err := tupleFromUnpack(ps.pf, b)
 			if err != nil {
@@ -759,10 +811,15 @@ func initStructTypes() {
 				return val.NoneVal()
 			}
 			ps := (*pyStruct)(val.AsPointer(args[0]))
-			b, ok := getBytesFromValue(args[1])
+			b, rel, ok := acquireReadBuffer(ctx, args[1], false)
 			if !ok {
-				ctx.Raise(val.NewException(val.TypeErrorType, "unpack_from() requires bytes-like object"))
+				if !ctx.HasException() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "unpack_from() requires bytes-like object"))
+				}
 				return val.NoneVal()
+			}
+			if rel != nil {
+				defer rel()
 			}
 			offset := 0
 			if len(args) > 2 {
@@ -788,30 +845,30 @@ func initStructTypes() {
 				return val.NoneVal()
 			}
 			ps := (*pyStruct)(val.AsPointer(args[0]))
-			b, ok := getBytesFromValue(args[1])
+			b, rel, ok := acquireReadBuffer(ctx, args[1], false)
 			if !ok {
-				ctx.Raise(val.NewException(val.TypeErrorType, "iter_unpack() requires bytes-like object"))
+				if !ctx.HasException() {
+					ctx.Raise(val.NewException(val.TypeErrorType, "iter_unpack() requires bytes-like object"))
+				}
 				return val.NoneVal()
 			}
 			if ps.pf.size == 0 {
+				if rel != nil {
+					rel()
+				}
 				exc := val.NewException(structErrorType, "cannot iter_unpack with zero size")
 				ctx.Raise(exc)
 				return val.NoneVal()
 			}
 			if len(b)%ps.pf.size != 0 {
+				if rel != nil {
+					rel()
+				}
 				exc := val.NewException(structErrorType, "iter_unpack requires a buffer of a multiple of size")
 				ctx.Raise(exc)
 				return val.NoneVal()
 			}
-			curOffset := 0
-			return val.NewIterValWithNext(func() (val.Value, bool) {
-				if curOffset >= len(b) {
-					return val.NoneVal(), false
-				}
-				tv, _ := tupleFromUnpack(ps.pf, b[curOffset:])
-				curOffset += ps.pf.size
-				return tv, true
-			})
+			return makeIterUnpack(ps.pf, b, rel)
 		}))
 	})
 }
@@ -892,10 +949,15 @@ func (e *Engine) createStructModule() val.Value {
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
-		b, ok := getBytesFromValue(pa[1])
+		b, rel, ok := acquireWritableBuffer(ctx, pa[1])
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "pack_into() requires a buffer"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "pack_into() requires a buffer"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		offset := int(pa[2].AsInt64())
 		if offset < 0 || offset+pf.size > len(b) {
@@ -925,10 +987,15 @@ func (e *Engine) createStructModule() val.Value {
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
-		b, ok := getBytesFromValue(pa[1])
+		b, rel, ok := acquireReadBuffer(ctx, pa[1], false)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "unpack() requires bytes-like object"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "unpack() requires bytes-like object"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		tv, err := tupleFromUnpack(pf, b)
 		if err != nil {
@@ -953,10 +1020,15 @@ func (e *Engine) createStructModule() val.Value {
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
-		b, ok := getBytesFromValue(pa[1])
+		b, rel, ok := acquireReadBuffer(ctx, pa[1], false)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "unpack_from() requires bytes-like object"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "unpack_from() requires bytes-like object"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		offset := 0
 		if len(pa) > 2 {
@@ -990,30 +1062,30 @@ func (e *Engine) createStructModule() val.Value {
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
-		b, ok := getBytesFromValue(pa[1])
+		b, rel, ok := acquireReadBuffer(ctx, pa[1], false)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "iter_unpack() requires bytes-like object"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "iter_unpack() requires bytes-like object"))
+			}
 			return val.NoneVal()
 		}
 		if pf.size == 0 {
+			if rel != nil {
+				rel()
+			}
 			exc := val.NewException(structErrorType, "cannot iter_unpack with zero size")
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
 		if len(b)%pf.size != 0 {
+			if rel != nil {
+				rel()
+			}
 			exc := val.NewException(structErrorType, "iter_unpack requires a buffer of a multiple of size")
 			ctx.Raise(exc)
 			return val.NoneVal()
 		}
-		curOffset := 0
-		return val.NewIterValWithNext(func() (val.Value, bool) {
-			if curOffset >= len(b) {
-				return val.NoneVal(), false
-			}
-			tv, _ := tupleFromUnpack(pf, b[curOffset:])
-			curOffset += pf.size
-			return tv, true
-		})
+		return makeIterUnpack(pf, b, rel)
 	})
 
 	return modVal

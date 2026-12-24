@@ -5522,3 +5522,49 @@ f = Foo.method.__get__(None, Foo)
 print(callable(f), str(inspect.signature(f)))
 `)
 }
+
+// TestMmapBytesIOAndStructBufferParityNoLeak verifies real OS-backed mmap
+// (including 4 GiB PROT_READ zero-copy export and BufferError on close),
+// BytesIO.getbuffer() live write-through, and struct/binascii over memoryview
+// and mmap with zero live objects/handles on VM teardown.
+func TestMmapBytesIOAndStructBufferParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import binascii, io, mmap, struct
+
+mm = mmap.mmap(-1, 32)
+mm[0:5] = b"hello"
+mv = memoryview(mm)
+mv[0:5] = b"HELLO"
+assert mm[0:5] == b"HELLO"
+print(mm[0:5].decode("ascii"))
+try:
+    mm.close()
+except BufferError:
+    print("mmap_close_guard_ok")
+mv.release()
+struct.pack_into("<4I", mm, 16, 1, 2, 3, 4)
+assert struct.unpack_from("<4I", mm, 16) == (1, 2, 3, 4)
+assert list(struct.iter_unpack("<I", mm[16:32])) == [(1,), (2,), (3,), (4,)]
+assert binascii.hexlify(mm[0:5]) == b"48454c4c4f"
+print(binascii.hexlify(mm[0:5]).decode("ascii"))
+mm.close()
+print(mm.closed)
+
+mm4g = mmap.mmap(-1, 1 << 32, prot=mmap.PROT_READ)
+mv4g = memoryview(mm4g)
+assert len(mv4g) == (1 << 32)
+assert bytes(mv4g[0:4]) == b"\x00\x00\x00\x00"
+assert bytes(mv4g[(1 << 32) - 4:]) == b"\x00\x00\x00\x00"
+print(len(mv4g))
+mv4g.release()
+mm4g.close()
+
+bio = io.BytesIO(b"\x00" * 8)
+bmv = bio.getbuffer()
+struct.pack_into(">Q", bmv, 0, 0x0102030405060708)
+assert bio.getvalue() == b"\x01\x02\x03\x04\x05\x06\x07\x08"
+print(binascii.hexlify(bio.getvalue()).decode("ascii"))
+bmv.release()
+bio.close()
+`)
+}

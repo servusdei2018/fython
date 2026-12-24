@@ -37,10 +37,98 @@ func getBytesFromValue(v val.Value) ([]byte, bool) {
 	if v.IsByteArray() {
 		return v.AsByteArray().Data, true
 	}
+	if v.Kind() == val.KindMemoryView {
+		if b, err := v.AsMemoryView().ContiguousBytes(false); err == nil {
+			return b, true
+		}
+		return nil, false
+	}
 	if v.IsAnyString() {
 		return []byte(v.AsString()), true
 	}
 	return nil, false
+}
+
+func acquireReadBuffer(ctx *val.ExecContext, v val.Value, allowStr bool) ([]byte, func(), bool) {
+	if v.IsBytes() {
+		return v.AsBytes().Data, nil, true
+	}
+	if v.IsByteArray() {
+		return v.AsByteArray().Data, nil, true
+	}
+	if v.Kind() == val.KindMemoryView {
+		mv := v.AsMemoryView()
+		b, err := mv.ContiguousBytes(false)
+		if err != nil {
+			if ctx != nil {
+				if mv.IsReleased() {
+					ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
+				} else {
+					ctx.Raise(val.NewException(val.BufferErrorType, err.Error()))
+				}
+			}
+			return nil, nil, false
+		}
+		return b, nil, true
+	}
+	if allowStr && v.IsAnyString() {
+		return []byte(v.AsString()), nil, true
+	}
+	if tp := v.Type(); tp != nil && tp.Slots.TpAsBuffer != nil {
+		var view val.PyBuffer
+		if err := tp.Slots.TpAsBuffer(ctx, v, &view, val.PyBUF_SIMPLE); err != nil {
+			if ctx != nil && !ctx.HasException() {
+				ctx.Raise(val.NewException(val.BufferErrorType, err.Error()))
+			}
+			return nil, nil, false
+		}
+		return view.Buf, view.Release, true
+	}
+	return nil, nil, false
+}
+
+func acquireWritableBuffer(ctx *val.ExecContext, v val.Value) ([]byte, func(), bool) {
+	if v.IsByteArray() {
+		return v.AsByteArray().Data, nil, true
+	}
+	if v.Kind() == val.KindMemoryView {
+		mv := v.AsMemoryView()
+		b, err := mv.ContiguousBytes(true)
+		if err != nil {
+			if ctx != nil {
+				switch {
+				case mv.IsReleased():
+					ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
+				case mv.ReadOnly:
+					ctx.Raise(val.NewException(val.TypeErrorType, err.Error()))
+				default:
+					ctx.Raise(val.NewException(val.BufferErrorType, err.Error()))
+				}
+			}
+			return nil, nil, false
+		}
+		return b, nil, true
+	}
+	if tp := v.Type(); tp != nil && tp.Slots.TpAsBuffer != nil {
+		var view val.PyBuffer
+		if err := tp.Slots.TpAsBuffer(ctx, v, &view, val.PyBUF_WRITABLE); err != nil {
+			if ctx != nil && !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, err.Error()))
+			}
+			return nil, nil, false
+		}
+		if view.ReadOnly {
+			if view.Release != nil {
+				view.Release()
+			}
+			if ctx != nil {
+				ctx.Raise(val.NewException(val.TypeErrorType, "cannot modify read-only memory"))
+			}
+			return nil, nil, false
+		}
+		return view.Buf, view.Release, true
+	}
+	return nil, nil, false
 }
 
 func (e *Engine) createBinasciiModule() val.Value {
@@ -66,10 +154,15 @@ func (e *Engine) createBinasciiModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "b2a_base64() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		data, ok := getBytesFromValue(pa[0])
+		data, rel, ok := acquireReadBuffer(ctx, pa[0], true)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		newline := true
 		padded := true
@@ -139,10 +232,15 @@ func (e *Engine) createBinasciiModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "a2b_base64() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		data, ok := getBytesFromValue(pa[0])
+		data, rel, ok := acquireReadBuffer(ctx, pa[0], true)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		strictMode := false
 		padded := true
@@ -269,10 +367,15 @@ func (e *Engine) createBinasciiModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "hexlify() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		data, ok := getBytesFromValue(pa[0])
+		data, rel, ok := acquireReadBuffer(ctx, pa[0], true)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		encoded := make([]byte, hex.EncodedLen(len(data)))
 		hex.Encode(encoded, data)
@@ -288,10 +391,15 @@ func (e *Engine) createBinasciiModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "unhexlify() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		data, ok := getBytesFromValue(pa[0])
+		data, rel, ok := acquireReadBuffer(ctx, pa[0], true)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		trimmed := bytes.TrimSpace(data)
 		if len(trimmed)%2 != 0 {
@@ -316,10 +424,15 @@ func (e *Engine) createBinasciiModule() val.Value {
 			ctx.Raise(val.NewException(val.TypeErrorType, "crc32() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		data, ok := getBytesFromValue(pa[0])
+		data, rel, ok := acquireReadBuffer(ctx, pa[0], true)
 		if !ok {
-			ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
+			}
 			return val.NoneVal()
+		}
+		if rel != nil {
+			defer rel()
 		}
 		var crc uint32 = 0
 		if len(pa) > 1 && pa[1].IsInt64() {

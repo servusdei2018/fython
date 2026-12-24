@@ -2449,3 +2449,48 @@ func Py_GetConstant(constantID uint32) unsafe.Pointer {
 	}
 	return p
 }
+
+func PyObject_HasAttr(oPtr, namePtr unsafe.Pointer) int32 {
+	rc := PyObject_HasAttrWithError(oPtr, namePtr)
+	if rc < 0 {
+		PyErr_Clear()
+		return 0
+	}
+	return rc
+}
+
+func PyType_GetDict(tpPtr unsafe.Pointer) unsafe.Pointer {
+	if tpPtr == nil {
+		pyErrSetTypeError("PyType_GetDict called with NULL")
+		return nil
+	}
+	gt := val.ArenaTypeFromShadow(tpPtr)
+	if gt == nil {
+		v := val.ArenaFromStub(tpPtr)
+		if v.IsType() {
+			gt = v.AsType()
+		}
+	}
+	if gt == nil || gt.Dict == nil {
+		pyErrSetTypeError("PyType_GetDict expects a type object")
+		return nil
+	}
+	return val.ArenaToStub(val.ObjectVal(&gt.Dict.Header))
+}
+
+func Py_HashBuffer(ptr unsafe.Pointer, length int64) int64 {
+	if length <= 0 || ptr == nil {
+		return 0
+	}
+	data := unsafe.Slice((*byte)(ptr), int(length))
+	var h uint64 = 14695981039346656037
+	for _, b := range data {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	res := int64(h)
+	if res == -1 {
+		return -2
+	}
+	return res
+}

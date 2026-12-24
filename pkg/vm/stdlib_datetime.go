@@ -890,7 +890,46 @@ func initDatetimeTypes() {
 		initDateType()
 		initTimeType()
 		initDateTimeType()
+		val.ShadowDateTimePacker = packShadowDateTime
 	})
+}
+
+func packShadowDateTime(v val.Value) (uint8, [10]byte, byte, val.Value) {
+	var data [10]byte
+	tp := v.Type()
+	switch tp {
+	case dateType:
+		d := (*pyDate)(val.AsPointer(v))
+		data[0] = byte(d.year >> 8)
+		data[1] = byte(d.year & 0xFF)
+		data[2] = byte(d.month)
+		data[3] = byte(d.day)
+		return 1, data, 0, val.NoneVal()
+	case timeType:
+		t := (*pyTime)(val.AsPointer(v))
+		data[0] = byte(t.hour)
+		data[1] = byte(t.minute)
+		data[2] = byte(t.second)
+		data[3] = byte(t.microsecond >> 16)
+		data[4] = byte((t.microsecond >> 8) & 0xFF)
+		data[5] = byte(t.microsecond & 0xFF)
+		return 2, data, byte(t.fold), t.tzinfo
+	case datetimeType:
+		dt := (*pyDateTime)(val.AsPointer(v))
+		data[0] = byte(dt.year >> 8)
+		data[1] = byte(dt.year & 0xFF)
+		data[2] = byte(dt.month)
+		data[3] = byte(dt.day)
+		data[4] = byte(dt.hour)
+		data[5] = byte(dt.minute)
+		data[6] = byte(dt.second)
+		data[7] = byte(dt.microsecond >> 16)
+		data[8] = byte((dt.microsecond >> 8) & 0xFF)
+		data[9] = byte(dt.microsecond & 0xFF)
+		return 3, data, byte(dt.fold), dt.tzinfo
+	default:
+		return 0, data, 0, val.NoneVal()
+	}
 }
 
 func initTzinfoType() {

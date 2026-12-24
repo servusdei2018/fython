@@ -1352,6 +1352,28 @@ func NewForeignByteArrayVal(data []byte, release func()) Value {
 	return Value{num: 0, ptr: &obj.Header}
 }
 
+// NewOwnedMemoryViewVal constructs a zero-copy Go-heap memoryview backed
+// directly by data, invoking release once when the view is explicitly released
+// or garbage-collected.
+func NewOwnedMemoryViewVal(owner Value, data []byte, readOnly bool, release func()) Value {
+	obj := &PyMemoryView{
+		Header:   ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
+		Obj:      owner,
+		Buf:      data,
+		ReadOnly: readOnly,
+		ItemSize: 1,
+		Format:   "B",
+		NDim:     1,
+		Dim0:     len(data),
+		Stride0:  1,
+		Release:  release,
+	}
+	if release != nil {
+		runtime.AddCleanup(obj, func(r func()) { r() }, release)
+	}
+	return Value{num: 0, ptr: &obj.Header}
+}
+
 // NewForeignMemoryViewVal constructs a memoryview that aliases storage outside
 // the Go heap. release drops the reference that keeps the owner of that
 // storage alive; it runs when the view becomes unreachable and must be safe
@@ -1664,9 +1686,72 @@ func newMemoryViewSlow(target Value, tp *PyType) Value {
 		Format:     format,
 		NDim:       ndim,
 		Suboffsets: view.Suboffsets,
+		Foreign:    view.Foreign,
+		Release:    view.Release,
+	}
+	if view.Release != nil {
+		runtime.AddCleanup(obj, func(r func()) { r() }, view.Release)
 	}
 	obj.SetShape(shape, strides)
 	return Value{num: 0, ptr: &obj.Header}
+}
+
+// ReleaseView marks the memoryview released and invokes any one-shot foreign
+// buffer release callback immediately.
+func (mv *PyMemoryView) ReleaseView() {
+	if mv == nil {
+		return
+	}
+	mv.released = true
+	mv.Buf = nil
+	if mv.Release != nil {
+		r := mv.Release
+		mv.Release = nil
+		r()
+	}
+}
+
+// IsReleased reports whether mv has been released.
+func (mv *PyMemoryView) IsReleased() bool {
+	return mv == nil || mv.released
+}
+
+// ContiguousBytes returns the contiguous byte slice exposed by mv without
+// allocating on the 1-D fast path, or an error if mv is released, non-contiguous,
+// or read-only when writable is true.
+func (mv *PyMemoryView) ContiguousBytes(writable bool) ([]byte, error) {
+	if mv == nil || mv.released {
+		return nil, errors.New("operation forbidden on released memoryview object")
+	}
+	if writable && mv.ReadOnly {
+		return nil, errors.New("cannot modify read-only memory")
+	}
+	itemSize := mv.ItemSize
+	if itemSize <= 0 {
+		itemSize = 1
+	}
+	if len(mv.Shape) == 0 && len(mv.Strides) == 0 && mv.NDim <= 1 {
+		if mv.Stride0 != 0 && mv.Stride0 != itemSize {
+			return nil, errors.New("memoryview: underlying buffer is not C-contiguous")
+		}
+		n := len(mv.Buf)
+		if mv.NDim == 1 {
+			if want := mv.Dim0 * itemSize; want < n {
+				n = want
+			}
+		}
+		return mv.Buf[:n], nil
+	}
+	shape := mv.Shape
+	strides := mv.Strides
+	if len(strides) == 0 {
+		strides = CContiguousStrides(shape, itemSize)
+	}
+	if !memoryViewIsCContiguous(shape, strides, itemSize) {
+		return nil, errors.New("memoryview: underlying buffer is not C-contiguous")
+	}
+	n := min(ShapeNumElements(shape)*itemSize, len(mv.Buf))
+	return mv.Buf[:n], nil
 }
 
 // NewSliceVal constructs a heap-allocated KindSlice Value.

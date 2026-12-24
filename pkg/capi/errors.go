@@ -408,5 +408,10 @@ func PyErr_GetContext() unsafe.Pointer {
 	return nil
 }
 
+// PyErr_NewException creates a new exception type (convenience wrapper over PyErr_NewExceptionWithDoc).
+func PyErr_NewException(namePtr, basePtr, dictPtr unsafe.Pointer) unsafe.Pointer {
+	return PyErr_NewExceptionWithDoc(namePtr, nil, basePtr, dictPtr)
+}
+
 // Helper for capsule destructor to avoid import in errors.go: defined here via dynload
 // (we import dynload in module.go; here we import directly)

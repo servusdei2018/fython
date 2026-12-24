@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
 	"unsafe"
@@ -37,6 +38,7 @@ type pyBytesIO struct {
 	buf      []byte
 	pos      int
 	isClosed bool
+	exports  atomic.Int32
 	mu       sync.RWMutex
 }
 
@@ -1287,6 +1289,10 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.TypeErrorType, "a bytes-like object is required"))
 				return val.NoneVal()
 			}
+			if bio.exports.Load() > 0 {
+				ctx.Raise(val.NewException(val.BufferErrorType, "Existing exports of data: object cannot be re-sized"))
+				return val.NoneVal()
+			}
 			n := len(data)
 			if n == 0 {
 				return val.Int64Val(0)
@@ -1346,9 +1352,13 @@ func initIOTypes() {
 				ctx.Raise(val.NewException(val.ValueErrorType, "I/O operation on closed file."))
 				return val.NoneVal()
 			}
-			res := make([]byte, len(bio.buf))
-			copy(res, bio.buf)
-			return val.NewMemoryViewVal(val.NewByteArrayVal(res))
+			bio.exports.Add(1)
+			var released atomic.Bool
+			return val.NewOwnedMemoryViewVal(args[0], bio.buf, false, func() {
+				if released.CompareAndSwap(false, true) {
+					bio.exports.Add(-1)
+				}
+			})
 		}))
 
 		BytesIOType.Dict.Set(val.InternString("seek"), val.NewBuiltinFuncVal("seek", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1400,6 +1410,11 @@ func initIOTypes() {
 		BytesIOType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			bio := (*pyBytesIO)(val.AsPointer(args[0]))
 			bio.mu.Lock()
+			if bio.exports.Load() > 0 {
+				bio.mu.Unlock()
+				ctx.Raise(val.NewException(val.BufferErrorType, "Existing exports of data: object cannot be re-sized"))
+				return val.NoneVal()
+			}
 			bio.buf = nil
 			bio.pos = 0
 			bio.isClosed = true
@@ -1603,6 +1618,10 @@ func initIOTypes() {
 			}
 			if size < 0 {
 				ctx.Raise(val.NewException(val.ValueErrorType, "Negative size not allowed"))
+				return val.NoneVal()
+			}
+			if bio.exports.Load() > 0 {
+				ctx.Raise(val.NewException(val.BufferErrorType, "Existing exports of data: object cannot be re-sized"))
 				return val.NoneVal()
 			}
 			// CPython semantics: truncate does not move pos, and size > len(buf)

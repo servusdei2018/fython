@@ -1,6 +1,7 @@
 package val
 
 import (
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -78,21 +79,126 @@ type ShadowArena struct {
 	customAlloc     map[unsafe.Pointer]int // base -> total size incl. prefix
 	customHandles   map[unsafe.Pointer]uint64
 	customKind      map[unsafe.Pointer]uint8
+	customPinners   map[unsafe.Pointer]*PinnerState
 	typeDataOffsets map[*PyType]int
 	// Deferred stub free list keeps non-custom PyObject* addresses unique
 	// during a C-API call (matching CPython pointer-identity semantics).
 	deferFreeDepth    int
 	deferredFreeStubs []unsafe.Pointer
+	scopeLists        []unsafe.Pointer
 }
 
 const (
-	customKindNone    uint8 = 0
-	customKindUnicode uint8 = 1
-	customKindTuple   uint8 = 2
-	customKindList    uint8 = 3
-	customKindFloat   uint8 = 4
-	customKindBytes   uint8 = 5
+	customKindNone       uint8 = 0
+	customKindUnicode    uint8 = 1
+	customKindTuple      uint8 = 2
+	customKindList       uint8 = 3
+	customKindFloat      uint8 = 4
+	customKindBytes      uint8 = 5
+	customKindLong       uint8 = 6
+	customKindDict       uint8 = 7
+	customKindMemoryView uint8 = 8
+	customKindDateTime   uint8 = 9
 )
+
+// ShadowDateTimePacker extracts CPython PyDateTime_Date/Time/DateTime fields
+// from native datetime instances so C extensions reading datetime.h structs
+// directly (e.g. orjson) observe exact year/month/day/time/tzinfo bytes.
+// kind: 0 = not datetime, 1 = date, 2 = time, 3 = datetime.
+var ShadowDateTimePacker func(v Value) (kind uint8, data [10]byte, fold byte, tz Value)
+
+func isDateTimeInstance(v Value) uint8 {
+	if !v.IsInstance() {
+		return 0
+	}
+	tp := v.Type()
+	if tp == nil {
+		return 0
+	}
+	var k uint8
+	switch tp.Name {
+	case "date":
+		k = 1
+	case "time":
+		k = 2
+	case "datetime":
+		k = 3
+	default:
+		return 0
+	}
+	if mod, ok := tp.Dict.Get(InternString("__module__")); ok && mod.IsAnyString() && mod.AsString() == "datetime" {
+		return k
+	}
+	return 0
+}
+
+func dtReadAttr(v Value, tp *PyType, name string) (Value, bool) {
+	key := InternString(name)
+	if val, ok := v.AsInstance().GetAttr(key); ok {
+		return val, true
+	}
+	if tp.Slots.TpGetAttr != nil {
+		res := tp.Slots.TpGetAttr(nil, v, key)
+		if res.ptr != nil || res.num != 0 {
+			return res, true
+		}
+	}
+	return NoneVal(), false
+}
+
+func dtReadInt(v Value, tp *PyType, pub string) int {
+	if r, ok := dtReadAttr(v, tp, pub); ok && r.IsInt64() {
+		return int(r.AsInt64())
+	}
+	return 0
+}
+
+func extractDateTimeFields(v Value) (uint8, [10]byte, byte, Value) {
+	if ShadowDateTimePacker != nil {
+		if k, d, f, tz := ShadowDateTimePacker(v); k != 0 {
+			return k, d, f, tz
+		}
+	}
+	k := isDateTimeInstance(v)
+	var data [10]byte
+	if k == 0 {
+		return 0, data, 0, NoneVal()
+	}
+	tp := v.Type()
+	switch k {
+	case 1:
+		y := dtReadInt(v, tp, "year")
+		m := dtReadInt(v, tp, "month")
+		d := dtReadInt(v, tp, "day")
+		data[0], data[1], data[2], data[3] = byte(y>>8), byte(y&0xFF), byte(m), byte(d)
+		return 1, data, 0, NoneVal()
+	case 2:
+		h := dtReadInt(v, tp, "hour")
+		mi := dtReadInt(v, tp, "minute")
+		s := dtReadInt(v, tp, "second")
+		us := dtReadInt(v, tp, "microsecond")
+		fold := byte(dtReadInt(v, tp, "fold"))
+		tz, _ := dtReadAttr(v, tp, "tzinfo")
+		data[0], data[1], data[2] = byte(h), byte(mi), byte(s)
+		data[3], data[4], data[5] = byte(us>>16), byte((us>>8)&0xFF), byte(us&0xFF)
+		return 2, data, fold, tz
+	case 3:
+		y := dtReadInt(v, tp, "year")
+		m := dtReadInt(v, tp, "month")
+		d := dtReadInt(v, tp, "day")
+		h := dtReadInt(v, tp, "hour")
+		mi := dtReadInt(v, tp, "minute")
+		s := dtReadInt(v, tp, "second")
+		us := dtReadInt(v, tp, "microsecond")
+		fold := byte(dtReadInt(v, tp, "fold"))
+		tz, _ := dtReadAttr(v, tp, "tzinfo")
+		data[0], data[1], data[2], data[3] = byte(y>>8), byte(y&0xFF), byte(m), byte(d)
+		data[4], data[5], data[6] = byte(h), byte(mi), byte(s)
+		data[7], data[8], data[9] = byte(us>>16), byte((us>>8)&0xFF), byte(us&0xFF)
+		return 3, data, fold, tz
+	}
+	return 0, data, 0, NoneVal()
+}
 
 const (
 	pyBytesSizeOff = 0x10
@@ -142,6 +248,7 @@ func NewShadowArena() *ShadowArena {
 		customAlloc:     make(map[unsafe.Pointer]int),
 		customHandles:   make(map[unsafe.Pointer]uint64),
 		customKind:      make(map[unsafe.Pointer]uint8),
+		customPinners:   make(map[unsafe.Pointer]*PinnerState),
 		typeDataOffsets: make(map[*PyType]int),
 	}
 	return a
@@ -346,6 +453,55 @@ func (a *ShadowArena) allocCompactBytesLocked(v Value) unsafe.Pointer {
 	return stub
 }
 
+// ResizeBytesStub implements _PyBytes_Resize on a compact bytes stub.
+// Shrinking or keeping the same length mutates the stub in place; growing
+// allocates a fresh compact stub and returns it so the caller can replace *pv
+// and DECREF the old stub.
+func (a *ShadowArena) ResizeBytesStub(p unsafe.Pointer, newSize int) (unsafe.Pointer, bool) {
+	if p == nil || newSize < 0 {
+		return nil, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	idx, ok := a.customHandles[p]
+	if !ok || a.customKind[p] != customKindBytes || idx >= uint64(len(a.handleTable)) {
+		return nil, false
+	}
+	v := a.handleTable[idx]
+	if !v.IsBytes() {
+		return nil, false
+	}
+	oldSize := int(*(*int64)(unsafe.Add(p, pyBytesSizeOff)))
+	bs := v.AsBytes()
+	if newSize <= oldSize {
+		*(*int64)(unsafe.Add(p, pyBytesSizeOff)) = int64(newSize)
+		*(*int64)(unsafe.Add(p, pyBytesHashOff)) = -1
+		*(*byte)(unsafe.Add(p, pyBytesDataOff+newSize)) = 0
+		if newSize == 0 {
+			bs.Data = nil
+		} else {
+			if cap(bs.Data) >= newSize {
+				bs.Data = bs.Data[:newSize]
+			} else {
+				bs.Data = make([]byte, newSize)
+			}
+			copy(bs.Data, unsafe.Slice((*byte)(unsafe.Add(p, pyBytesDataOff)), newSize))
+		}
+		return p, true
+	}
+	nb := make([]byte, newSize)
+	if oldSize > 0 {
+		copy(nb, unsafe.Slice((*byte)(unsafe.Add(p, pyBytesDataOff)), oldSize))
+	}
+	nv := NewBytesVal(nb)
+	np := a.allocCompactBytesLocked(nv)
+	return np, true
+}
+
+func ArenaResizeBytesStub(p unsafe.Pointer, newSize int) (unsafe.Pointer, bool) {
+	return GetDefaultArena().ResizeBytesStub(p, newSize)
+}
+
 func (a *ShadowArena) allocCompactFloatLocked(v Value) unsafe.Pointer {
 	const total = 24
 	stub := a.allocCustomBytesLocked(total)
@@ -360,12 +516,240 @@ func (a *ShadowArena) allocCompactFloatLocked(v Value) unsafe.Pointer {
 	return stub
 }
 
+// allocCompactLongLocked lays out a CPython 3.12-3.15 PyLongObject:
+//
+//	@0  ob_refcnt (8)
+//	@8  ob_type   (8)
+//	@16 lv_tag    (8): (ndigits << 3) | sign_bits (0=pos, 1=zero, 2=neg)
+//	@24 ob_digit  (4 * max(ndigits, 1)): little-endian base-2^30 digits
+func (a *ShadowArena) allocCompactLongLocked(v Value) unsafe.Pointer {
+	var stackDigits [4]uint32
+	var digits []uint32
+	var signBits uint64
+	if v.IsInt64() {
+		iv := v.AsInt64()
+		if iv == 0 {
+			signBits = 1
+		} else {
+			var mag uint64
+			if iv < 0 {
+				signBits = 2
+				mag = uint64(-iv)
+			} else {
+				signBits = 0
+				mag = uint64(iv)
+			}
+			n := 0
+			for mag > 0 {
+				stackDigits[n] = uint32(mag & ((1 << 30) - 1))
+				mag >>= 30
+				n++
+			}
+			digits = stackDigits[:n]
+		}
+	} else {
+		bi := &v.AsBigInt().Val
+		s := bi.Sign()
+		if s == 0 {
+			signBits = 1
+		} else {
+			if s < 0 {
+				signBits = 2
+			}
+			tmp := new(big.Int).Abs(bi)
+			mask := big.NewInt((1 << 30) - 1)
+			rem := new(big.Int)
+			for tmp.Sign() > 0 {
+				rem.And(tmp, mask)
+				digits = append(digits, uint32(rem.Uint64()))
+				tmp.Rsh(tmp, 30)
+			}
+		}
+	}
+	slots := max(len(digits), 1)
+	total := (24 + slots*4 + 7) &^ 7
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(IntType)
+	*(*uint64)(unsafe.Add(stub, 16)) = (uint64(len(digits)) << 3) | signBits
+	for i, d := range digits {
+		*(*uint32)(unsafe.Add(stub, 24+i*4)) = d
+	}
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindLong
+	a.reverse[v] = stub
+	return stub
+}
+
+// allocCompactDictLocked lays out a CPython 3.15 PyDictObject header with
+// ma_used at offset 16 so extensions reading PyDict_GET_SIZE / ma_used directly
+// see the exact dictionary length instead of an arena handle index.
+func (a *ShadowArena) allocCompactDictLocked(v Value) unsafe.Pointer {
+	const total = 48
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(DictType)
+	*(*int64)(unsafe.Add(stub, 16)) = int64(v.AsDict().Len())
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindDict
+	a.reverse[v] = stub
+	return stub
+}
+
+// SyncDictLen refreshes ma_used @16 on a compact dict stub after mutation.
+func (a *ShadowArena) SyncDictLen(p unsafe.Pointer) {
+	if p == nil {
+		return
+	}
+	a.mu.Lock()
+	if idx, ok := a.customHandles[p]; ok && a.customKind[p] == customKindDict && idx < uint64(len(a.handleTable)) {
+		if v := a.handleTable[idx]; v.IsDict() {
+			*(*int64)(unsafe.Add(p, 16)) = int64(v.AsDict().Len())
+		}
+	}
+	a.mu.Unlock()
+}
+
+func ArenaSyncDictLen(p unsafe.Pointer) {
+	GetDefaultArena().SyncDictLen(p)
+}
+
+// allocCompactMemoryViewLocked lays out a CPython 3.15 PyMemoryViewObject with
+// an inline Py_buffer at offset 56 so PyMemoryView_GET_BUFFER reads the exact
+// backing pointer, length, shape, strides, and readonly flag.
+func (a *ShadowArena) allocCompactMemoryViewLocked(v Value) unsafe.Pointer {
+	const total = 160
+	mv := v.AsMemoryView()
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(MemoryViewType)
+	*(*int64)(unsafe.Add(stub, 16)) = int64(len(mv.Buf))
+	*(*int64)(unsafe.Add(stub, 32)) = -1 // hash
+	var flags int32
+	if mv.released {
+		flags = 1 // _Py_MEMORYVIEW_RELEASED
+	} else {
+		flags = 2 // _Py_MEMORYVIEW_C
+	}
+	*(*int32)(unsafe.Add(stub, 40)) = flags
+	var bufPtr unsafe.Pointer
+	if len(mv.Buf) > 0 && !mv.released {
+		if !mv.Foreign {
+			ps := &PinnerState{}
+			ps.Pin(mv.Buf)
+			a.customPinners[stub] = ps
+		}
+		bufPtr = unsafe.Pointer(&mv.Buf[0])
+	}
+	itemSize := max(mv.ItemSize, 1)
+	ndim := max(mv.NDim, 1)
+	var ro int32
+	if mv.ReadOnly {
+		ro = 1
+	}
+	// Inline shape[0] @136, strides[0] @144, format @152.
+	*(*int64)(unsafe.Add(stub, 136)) = int64(mv.Dim(0))
+	stride0 := mv.Stride(0)
+	if stride0 == 0 {
+		stride0 = itemSize
+	}
+	*(*int64)(unsafe.Add(stub, 144)) = int64(stride0)
+	fmtStr := mv.Format
+	if fmtStr == "" || len(fmtStr) > 7 {
+		fmtStr = "B"
+	}
+	fmtBuf := unsafe.Slice((*byte)(unsafe.Add(stub, 152)), 8)
+	copy(fmtBuf, fmtStr)
+	fmtBuf[len(fmtStr)] = 0
+
+	// Py_buffer view @56 (80 bytes).
+	*(*unsafe.Pointer)(unsafe.Add(stub, 56)) = bufPtr
+	*(*unsafe.Pointer)(unsafe.Add(stub, 64)) = stub
+	*(*int64)(unsafe.Add(stub, 72)) = int64(len(mv.Buf))
+	*(*int64)(unsafe.Add(stub, 80)) = int64(itemSize)
+	*(*int32)(unsafe.Add(stub, 88)) = ro
+	*(*int32)(unsafe.Add(stub, 92)) = int32(ndim)
+	*(*unsafe.Pointer)(unsafe.Add(stub, 96)) = unsafe.Add(stub, 152)
+	*(*unsafe.Pointer)(unsafe.Add(stub, 104)) = unsafe.Add(stub, 136)
+	*(*unsafe.Pointer)(unsafe.Add(stub, 112)) = unsafe.Add(stub, 144)
+
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindMemoryView
+	a.reverse[v] = stub
+	return stub
+}
+
+// allocCompactDateTimeLocked lays out a CPython 3.15 PyDateTime_Date,
+// PyDateTime_Time, or PyDateTime_DateTime header (48 bytes).
+func (a *ShadowArena) allocCompactDateTimeLocked(v Value, dtKind uint8, data [10]byte, fold byte, tz Value) unsafe.Pointer {
+	const total = 48
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(v.Type())
+	*(*int64)(unsafe.Add(stub, 16)) = -1 // hashcode
+	hasTZ := tz.ptr != nil && !tz.IsNone()
+	if hasTZ {
+		*(*byte)(unsafe.Add(stub, 24)) = 1
+	}
+	switch dtKind {
+	case 1: // date: 4 bytes @25
+		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 25)), 4), data[:4])
+	case 2: // time: 6 bytes @25, fold @31, tzinfo @32
+		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 25)), 6), data[:6])
+		*(*byte)(unsafe.Add(stub, 31)) = fold
+		if hasTZ {
+			*(*unsafe.Pointer)(unsafe.Add(stub, 32)) = a.borrowStubNoLockCheck(tz)
+		}
+	case 3: // datetime: 10 bytes @25, fold @35, tzinfo @40
+		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 25)), 10), data[:10])
+		*(*byte)(unsafe.Add(stub, 35)) = fold
+		if hasTZ {
+			*(*unsafe.Pointer)(unsafe.Add(stub, 40)) = a.borrowStubNoLockCheck(tz)
+		}
+	}
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindDateTime
+	a.reverse[v] = stub
+	return stub
+}
+
 func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
 	}
 	if stub, ok := a.reverse[v]; ok {
+		if a.customKind[stub] == customKindDict && v.IsDict() {
+			*(*int64)(unsafe.Add(stub, 16)) = int64(v.AsDict().Len())
+		}
 		return stub
+	}
+	if v.IsDict() && v.Type() == DictType {
+		return a.allocCompactDictLocked(v)
+	}
+	if v.IsMemoryView() {
+		return a.allocCompactMemoryViewLocked(v)
+	}
+	if isDateTimeInstance(v) != 0 {
+		a.mu.Unlock()
+		dtKind, data, fold, tz := extractDateTimeFields(v)
+		a.mu.Lock()
+		if stub, ok := a.reverse[v]; ok {
+			return stub
+		}
+		if dtKind != 0 {
+			return a.allocCompactDateTimeLocked(v, dtKind, data, fold, tz)
+		}
+	}
+	if v.IsInt64() || v.Kind() == KindBigInt {
+		return a.allocCompactLongLocked(v)
 	}
 	if v.IsFloat64() {
 		return a.allocCompactFloatLocked(v)
@@ -410,7 +794,16 @@ func (a *ShadowArena) allocCompactTupleLocked(v Value) unsafe.Pointer {
 	a.customKind[stub] = customKindTuple
 	a.reverse[v] = stub
 	for i, it := range items {
-		itStub := a.borrowStubNoLockCheck(it)
+		var itStub unsafe.Pointer
+		if existing, ok := a.reverse[it]; ok {
+			rc := *stubRefcnt(existing)
+			if rc < ImmortalRefcnt {
+				*stubRefcnt(existing) = rc + 1
+			}
+			itStub = existing
+		} else {
+			itStub = a.borrowStubNoLockCheck(it)
+		}
 		*(*unsafe.Pointer)(unsafe.Add(stub, pyTupleItemsOff+i*8)) = itStub
 	}
 	return stub
@@ -430,7 +823,16 @@ func (a *ShadowArena) allocCompactListLocked(v Value) unsafe.Pointer {
 		*(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff)) = itemsBuf
 		for i := range n {
 			it, _ := lst.Get(i)
-			itStub := a.borrowStubNoLockCheck(it)
+			var itStub unsafe.Pointer
+			if existing, ok := a.reverse[it]; ok {
+				rc := *stubRefcnt(existing)
+				if rc < ImmortalRefcnt {
+					*stubRefcnt(existing) = rc + 1
+				}
+				itStub = existing
+			} else {
+				itStub = a.borrowStubNoLockCheck(it)
+			}
 			*(*unsafe.Pointer)(unsafe.Add(itemsBuf, i*8)) = itStub
 		}
 	}
@@ -439,6 +841,9 @@ func (a *ShadowArena) allocCompactListLocked(v Value) unsafe.Pointer {
 	a.customHandles[stub] = hidx
 	a.customKind[stub] = customKindList
 	a.reverse[v] = stub
+	if a.deferFreeDepth > 0 {
+		a.scopeLists = append(a.scopeLists, stub)
+	}
 	return stub
 }
 
@@ -823,6 +1228,11 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return blk
 	}
+	if v.IsInt64() || v.Kind() == KindBigInt {
+		stub := a.allocCompactLongLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
 	if v.IsFloat64() {
 		stub := a.allocCompactFloatLocked(v)
 		a.mu.Unlock()
@@ -847,6 +1257,30 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		stub := a.allocCompactListLocked(v)
 		a.mu.Unlock()
 		return stub
+	}
+	if v.IsDict() && v.Type() == DictType {
+		stub := a.allocCompactDictLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.IsMemoryView() {
+		stub := a.allocCompactMemoryViewLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if isDateTimeInstance(v) != 0 {
+		a.mu.Unlock()
+		dtKind, data, fold, tz := extractDateTimeFields(v)
+		a.mu.Lock()
+		if stub, ok := a.reverse[v]; ok {
+			a.mu.Unlock()
+			return stub
+		}
+		if dtKind != 0 {
+			stub := a.allocCompactDateTimeLocked(v, dtKind, data, fold, tz)
+			a.mu.Unlock()
+			return stub
+		}
 	}
 	if needsCustomLocked(v) {
 		stub := a.allocCustomLocked(v)
@@ -880,6 +1314,11 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return blk
 	}
+	if v.IsInt64() || v.Kind() == KindBigInt {
+		stub := a.allocCompactLongLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
 	if v.IsFloat64() {
 		stub := a.allocCompactFloatLocked(v)
 		a.mu.Unlock()
@@ -904,6 +1343,30 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 		stub := a.allocCompactListLocked(v)
 		a.mu.Unlock()
 		return stub
+	}
+	if v.IsDict() && v.Type() == DictType {
+		stub := a.allocCompactDictLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.IsMemoryView() {
+		stub := a.allocCompactMemoryViewLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if isDateTimeInstance(v) != 0 {
+		a.mu.Unlock()
+		dtKind, data, fold, tz := extractDateTimeFields(v)
+		a.mu.Lock()
+		if stub, ok := a.reverse[v]; ok {
+			a.mu.Unlock()
+			return stub
+		}
+		if dtKind != 0 {
+			stub := a.allocCompactDateTimeLocked(v, dtKind, data, fold, tz)
+			a.mu.Unlock()
+			return stub
+		}
 	}
 	if needsCustomLocked(v) {
 		stub := a.allocCustomLocked(v)
@@ -957,7 +1420,20 @@ func (a *ShadowArena) EndCScope() {
 	if a.deferFreeDepth > 0 {
 		a.deferFreeDepth--
 	}
-	if a.deferFreeDepth > 0 || len(a.deferredFreeStubs) == 0 {
+	if a.deferFreeDepth > 0 {
+		a.mu.Unlock()
+		return
+	}
+	if len(a.scopeLists) > 0 {
+		lists := a.scopeLists
+		a.scopeLists = a.scopeLists[:0]
+		for _, lp := range lists {
+			if idx, ok := a.customHandles[lp]; ok && a.customKind[lp] == customKindList && idx < uint64(len(a.handleTable)) {
+				a.syncListFromStubLocked(lp, a.handleTable[idx])
+			}
+		}
+	}
+	if len(a.deferredFreeStubs) == 0 {
 		a.mu.Unlock()
 		return
 	}
@@ -1029,6 +1505,33 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	}
 	if isCustom {
 		kind := a.customKind[p]
+		var tupleChildren []unsafe.Pointer
+		if kind == customKindTuple {
+			n := int(*(*int64)(unsafe.Add(p, pyTupleSizeOff)))
+			if n > 0 {
+				tupleChildren = make([]unsafe.Pointer, n)
+				for i := range n {
+					tupleChildren[i] = *(*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8))
+					*(*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8)) = nil
+				}
+			}
+		}
+		if kind == customKindList {
+			a.syncListFromStubLocked(p, v)
+			n := int(*(*int64)(unsafe.Add(p, pyListSizeOff)))
+			itemsPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff))
+			if n > 0 && itemsPtr != nil {
+				tupleChildren = make([]unsafe.Pointer, n)
+				for i := range n {
+					tupleChildren[i] = *(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
+					*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = nil
+				}
+			}
+		}
+		if ps, ok := a.customPinners[p]; ok {
+			ps.Unpin()
+			delete(a.customPinners, p)
+		}
 		delete(a.customHandles, p)
 		delete(a.customAlloc, p)
 		delete(a.customKind, p)
@@ -1052,6 +1555,18 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		}
 		hook := CDeallocHook
 		a.mu.Unlock()
+		for _, child := range tupleChildren {
+			if child != nil {
+				rc := *stubRefcnt(child)
+				if rc > 0 && rc < ImmortalRefcnt {
+					rc--
+					*stubRefcnt(child) = rc
+					if rc == 0 {
+						a.DeallocStub(child)
+					}
+				}
+			}
+		}
 		if kind == customKindNone && hook != nil && v.ptr != nil {
 			hook(v)
 		}
@@ -1345,16 +1860,30 @@ func (a *ShadowArena) SetListStubItem(p unsafe.Pointer, i int, itemStub unsafe.P
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.customKind[p] != customKindList {
+		a.mu.Unlock()
 		return
 	}
 	n := int(*(*int64)(unsafe.Add(p, pyListSizeOff)))
 	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff))
 	if itemsPtr == nil || i >= n {
+		a.mu.Unlock()
 		return
 	}
-	*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = itemStub
+	slot := (*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
+	old := *slot
+	*slot = itemStub
+	a.mu.Unlock()
+	if old != nil {
+		rc := *stubRefcnt(old)
+		if rc > 0 && rc < ImmortalRefcnt {
+			rc--
+			*stubRefcnt(old) = rc
+			if rc == 0 {
+				a.DeallocStub(old)
+			}
+		}
+	}
 }
 
 // ArenaStats exposes counts for GC/leak tests.
@@ -1386,4 +1915,34 @@ func ArenaTypeDataOffset(t *PyType) int         { return GetDefaultArena().TypeD
 func ArenaSyncListStub(p unsafe.Pointer)        { GetDefaultArena().SyncListStub(p) }
 func ArenaSetListStubItem(p unsafe.Pointer, i int, itemStub unsafe.Pointer) {
 	GetDefaultArena().SetListStubItem(p, i, itemStub)
+}
+
+// ArenaTupleSetItemStub updates ob_item[i] in a compact tuple stub, transferring
+// the stolen reference itemStub and decref'ing the replaced slot.
+func ArenaTupleSetItemStub(p unsafe.Pointer, i int, itemStub unsafe.Pointer) {
+	a := GetDefaultArena()
+	a.mu.Lock()
+	if a.customKind[p] != customKindTuple {
+		a.mu.Unlock()
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(p, pyTupleSizeOff)))
+	if i < 0 || i >= n {
+		a.mu.Unlock()
+		return
+	}
+	slot := (*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8))
+	old := *slot
+	*slot = itemStub
+	a.mu.Unlock()
+	if old != nil {
+		rc := *stubRefcnt(old)
+		if rc > 0 && rc < ImmortalRefcnt {
+			rc--
+			*stubRefcnt(old) = rc
+			if rc == 0 {
+				a.DeallocStub(old)
+			}
+		}
+	}
 }

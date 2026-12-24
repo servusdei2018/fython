@@ -311,6 +311,16 @@ func BuildDispatchTable() []uintptr {
 		cb(PyObject_Init),
 		cb(PyType_GenericAlloc),
 		cb(Py_GetConstant),
+		cb(PyErr_NewException),
+		cb(PyMapping_GetItemString),
+		cb(PyObject_HasAttr),
+		cb(PyType_GetDict),
+		cb(PyUnicode_InternFromString),
+		cb(Py_HashBuffer),
+		cb(PyBytes_Resize),
+		cb(PyDict_NewPresized),
+		cb(PyDict_SetItemKnownHashLockHeld),
+		cb(PyLong_AsByteArray),
 	}
 }
 
@@ -403,6 +413,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyBool_Type":       val.BoolType,
 		"PyBaseObject_Type": val.ObjectType,
 		"PyByteArray_Type":  val.ByteArrayType,
+		"PyMemoryView_Type": val.MemoryViewType,
 		"PySlice_Type":      val.SliceType,
 		"PySet_Type":        val.SetType,
 		"PyFrozenSet_Type":  val.FrozenSetType,
@@ -514,7 +525,7 @@ func allBuiltinTypes() []*val.PyType {
 	return []*val.PyType{
 		val.ObjectType, val.TypeType, val.NoneType, val.BoolType, val.IntType, val.FloatType,
 		val.StrType, val.ListType, val.DictType, val.TupleType, val.ModuleType, val.BytesType,
-		val.ByteArrayType, val.ComplexType, val.SliceType, val.WarningType, val.UserWarningType,
+		val.ByteArrayType, val.MemoryViewType, val.ComplexType, val.SliceType, val.WarningType, val.UserWarningType,
 		val.DeprecationWarningType, val.BaseExceptionGroupType, val.SetType, val.FrozenSetType,
 		val.FunctionType, val.FrozenDictType,
 	}

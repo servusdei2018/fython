@@ -431,6 +431,157 @@ func PyLong_FromBase30(negative int32, digits unsafe.Pointer, ndigits int64) uns
 	return val.ArenaToStub(val.NewBigIntVal(bi))
 }
 
+// PyLong_AsByteArray implements CPython 3.13+'s 6-argument _PyLong_AsByteArray.
+func PyLong_AsByteArray(vPtr, bufPtr unsafe.Pointer, n uint64, littleEndian, isSigned, withExceptions int32) int32 {
+	if vPtr == nil || (n > 0 && bufPtr == nil) {
+		if withExceptions != 0 {
+			pyErrSetTypeError("_PyLong_AsByteArray called with NULL")
+		}
+		return -1
+	}
+	v := val.ArenaFromStub(vPtr)
+	var out []byte
+	if n > 0 {
+		out = unsafe.Slice((*byte)(bufPtr), int(n))
+	}
+	if v.IsBool() || v.IsInt64() {
+		var iv int64
+		if v.IsBool() {
+			if v.AsBool() {
+				iv = 1
+			}
+		} else {
+			iv = v.AsInt64()
+		}
+		if isSigned == 0 {
+			if iv < 0 {
+				if withExceptions != 0 {
+					pyErrSetString(val.OverflowErrorType, "can't convert negative int to unsigned")
+				}
+				return -1
+			}
+			u := uint64(iv)
+			if n == 0 {
+				if u != 0 {
+					if withExceptions != 0 {
+						pyErrSetString(val.OverflowErrorType, "int too big to convert")
+					}
+					return -1
+				}
+				return 0
+			}
+			if n < 8 && (u>>(8*n)) != 0 {
+				if withExceptions != 0 {
+					pyErrSetString(val.OverflowErrorType, "int too big to convert")
+				}
+				return -1
+			}
+			clear(out)
+			if littleEndian != 0 {
+				limit := min(int(n), 8)
+				for i := range limit {
+					out[i] = byte(u >> (8 * i))
+				}
+			} else {
+				limit := min(int(n), 8)
+				for i := range limit {
+					out[int(n)-1-i] = byte(u >> (8 * i))
+				}
+			}
+			return 0
+		}
+		if n == 0 {
+			if iv != 0 {
+				if withExceptions != 0 {
+					pyErrSetString(val.OverflowErrorType, "int too big to convert")
+				}
+				return -1
+			}
+			return 0
+		}
+		if n < 8 {
+			minV := -(int64(1) << (8*n - 1))
+			maxV := (int64(1) << (8*n - 1)) - 1
+			if iv < minV || iv > maxV {
+				if withExceptions != 0 {
+					pyErrSetString(val.OverflowErrorType, "int too big to convert")
+				}
+				return -1
+			}
+		}
+		var fill byte
+		if iv < 0 {
+			fill = 0xFF
+		}
+		for i := range out {
+			out[i] = fill
+		}
+		u := uint64(iv)
+		limit := min(int(n), 8)
+		if littleEndian != 0 {
+			for i := range limit {
+				out[i] = byte(u >> (8 * i))
+			}
+		} else {
+			for i := range limit {
+				out[int(n)-1-i] = byte(u >> (8 * i))
+			}
+		}
+		return 0
+	}
+	if v.Kind() != val.KindBigInt {
+		if withExceptions != 0 {
+			pyErrSetTypeError("_PyLong_AsByteArray expects an int")
+		}
+		return -1
+	}
+	bi := &v.AsBigInt().Val
+	if n == 0 {
+		if bi.Sign() != 0 {
+			if withExceptions != 0 {
+				pyErrSetString(val.OverflowErrorType, "int too big to convert")
+			}
+			return -1
+		}
+		return 0
+	}
+	bits := int(n) * 8
+	var mag *big.Int
+	if bi.Sign() < 0 {
+		if isSigned == 0 {
+			if withExceptions != 0 {
+				pyErrSetString(val.OverflowErrorType, "can't convert negative int to unsigned")
+			}
+			return -1
+		}
+		twos := new(big.Int).Add(bi, new(big.Int).Lsh(big.NewInt(1), uint(bits)))
+		if twos.Sign() < 0 || twos.Bit(bits-1) == 0 {
+			if withExceptions != 0 {
+				pyErrSetString(val.OverflowErrorType, "int too big to convert")
+			}
+			return -1
+		}
+		mag = twos
+	} else {
+		maxBits := bits
+		if isSigned != 0 {
+			maxBits = bits - 1
+		}
+		if bi.BitLen() > maxBits {
+			if withExceptions != 0 {
+				pyErrSetString(val.OverflowErrorType, "int too big to convert")
+			}
+			return -1
+		}
+		mag = bi
+	}
+	mag.FillBytes(out)
+	if littleEndian != 0 {
+		slices.Reverse(out)
+	}
+	return 0
+}
+
 // Aliases for registry convenience.
 var (
 	_ = PyLong_FromLong

@@ -115,3 +115,39 @@ func PyBytes_Size(o unsafe.Pointer) int64 {
 		return -1
 	}
 }
+
+func PyUnicode_InternFromString(sPtr unsafe.Pointer) unsafe.Pointer {
+	if sPtr == nil {
+		pyErrSetTypeError("PyUnicode_InternFromString called with NULL")
+		return nil
+	}
+	return val.ArenaToStub(val.InternString(GoString(sPtr)))
+}
+
+func PyBytes_Resize(pvPtr unsafe.Pointer, newSize int64) int32 {
+	if pvPtr == nil {
+		pyErrSetString(val.SystemErrorType, "_PyBytes_Resize called with NULL")
+		return -1
+	}
+	old := *(*unsafe.Pointer)(pvPtr)
+	if old == nil || newSize < 0 {
+		if old != nil {
+			_Py_DecRef(old)
+			*(*unsafe.Pointer)(pvPtr) = nil
+		}
+		pyErrSetString(val.SystemErrorType, "bad argument to internal function _PyBytes_Resize")
+		return -1
+	}
+	np, ok := val.ArenaResizeBytesStub(old, int(newSize))
+	if !ok {
+		_Py_DecRef(old)
+		*(*unsafe.Pointer)(pvPtr) = nil
+		pyErrSetString(val.SystemErrorType, "_PyBytes_Resize expects a bytes object")
+		return -1
+	}
+	if np != old {
+		*(*unsafe.Pointer)(pvPtr) = np
+		_Py_DecRef(old)
+	}
+	return 0
+}

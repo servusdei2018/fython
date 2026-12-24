@@ -378,6 +378,7 @@ func mvSubview(mv *PyMemoryView, byteOffset int, shape, strides []int) Value {
 		NDim:     len(shape),
 		Shape:    append([]int(nil), shape...),
 		Strides:  append([]int(nil), strides...),
+		Foreign:  mv.Foreign,
 	}
 	if obj.ItemSize == 0 {
 		if sz, err := FormatSize(obj.Format); err == nil && sz > 0 {

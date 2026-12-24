@@ -320,6 +320,8 @@ func proxyOpName(op uint8) string {
 		return "hash"
 	case C.CVM_PROXY_BINARY_OP:
 		return "binary_op"
+	case C.CVM_PROXY_MEMORYVIEW:
+		return "memoryview"
 	default:
 		return fmt.Sprintf("op_%d", op)
 	}
@@ -3229,6 +3231,34 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			goto done
 		}
 		*outRes = v.goValToCvm(res, modName, symName)
+		rc = 0
+		goto done
+
+	case C.CVM_PROXY_MEMORYVIEW:
+		var mv val.Value
+		var mvErr string
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					mvErr = fmt.Sprint(r)
+				}
+			}()
+			mv = val.NewMemoryViewVal(pv)
+		}()
+		if mvErr != "" {
+			excType := "TypeError"
+			msg := mvErr
+			if strings.HasPrefix(mvErr, "BufferError: ") {
+				excType = "BufferError"
+				msg = strings.TrimPrefix(mvErr, "BufferError: ")
+			} else if strings.HasPrefix(mvErr, "TypeError: ") {
+				msg = strings.TrimPrefix(mvErr, "TypeError: ")
+			}
+			setCvmException(v.cvm, excType, msg)
+			rc = -1
+			goto done
+		}
+		*outRes = v.goValToCvm(mv, modName, symName)
 		rc = 0
 		goto done
 

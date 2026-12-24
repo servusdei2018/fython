@@ -1134,3 +1134,111 @@ func TestCompactLayoutAndDictNextZeroLeak(t *testing.T) {
 		t.Fatalf("compact layout / Dict_Next leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestOrjsonExtendedSymbolsZeroLeak(t *testing.T) {
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	arena := val.GetDefaultArena()
+
+	// 1. PyErr_NewException (creates a heap PyType whose shadow is arena-cached)
+	excName := append([]byte("orjson.JSONDecodeError"), 0)
+	excType := PyErr_NewException(unsafe.Pointer(&excName[0]), nil, nil)
+	if excType == nil {
+		t.Fatal("PyErr_NewException returned nil")
+	}
+	_Py_DecRef(excType)
+
+	// Warm DictType's immortal type shadow before snapshotting live counts.
+	typeStub := val.ArenaToStub(val.TypeVal(val.DictType))
+	h0, c0, r0 := arena.LiveCounts()
+
+	// 2. PyDict_NewPresized + _PyDict_SetItem_KnownHash_LockHeld + PyMapping_GetItemString
+	d := PyDict_NewPresized(8)
+	if d == nil {
+		t.Fatal("PyDict_NewPresized returned nil")
+	}
+	kBytes := append([]byte("alpha"), 0)
+	kIntern := PyUnicode_InternFromString(unsafe.Pointer(&kBytes[0]))
+	if kIntern == nil {
+		t.Fatal("PyUnicode_InternFromString returned nil")
+	}
+	kh := Py_HashBuffer(unsafe.Pointer(&kBytes[0]), 5)
+	if kh == -1 {
+		t.Fatal("Py_HashBuffer returned -1")
+	}
+	vObj := PyLong_FromLongLong(12345)
+	if PyDict_SetItemKnownHashLockHeld(d, kIntern, vObj, kh) != 0 {
+		t.Fatal("PyDict_SetItemKnownHashLockHeld failed")
+	}
+	gotVal := PyMapping_GetItemString(d, unsafe.Pointer(&kBytes[0]))
+	if gotVal == nil || val.ArenaFromStub(gotVal).AsInt64() != 12345 {
+		t.Fatalf("PyMapping_GetItemString got %v, want 12345", gotVal)
+	}
+	_Py_DecRef(gotVal)
+	_Py_DecRef(vObj)
+	_Py_DecRef(kIntern)
+	_Py_DecRef(d)
+
+	// 3. PyObject_HasAttr + PyType_GetDict
+	attrName := val.ArenaToStub(val.NewStringVal("keys"))
+	if PyObject_HasAttr(typeStub, attrName) != 1 {
+		t.Fatal("PyObject_HasAttr(dict, 'keys') != 1")
+	}
+	td := PyType_GetDict(typeStub)
+	if td == nil {
+		t.Fatal("PyType_GetDict(dict) returned nil")
+	}
+	_Py_DecRef(td)
+	_Py_DecRef(attrName)
+
+	// 4. _PyLong_AsByteArray (CPython 3.13+ 6-argument signature)
+	bigVal := PyLong_FromLongLong(-0x01020304)
+	var outBuf [8]byte
+	if rc := PyLong_AsByteArray(bigVal, unsafe.Pointer(&outBuf[0]), 8, 1, 1, 1); rc != 0 {
+		t.Fatalf("PyLong_AsByteArray signed negative failed: rc=%d", rc)
+	}
+	if outBuf[0] != 0xfc || outBuf[1] != 0xfc || outBuf[2] != 0xfd || outBuf[3] != 0xfe || outBuf[7] != 0xff {
+		t.Fatalf("PyLong_AsByteArray two's complement mismatch: %x", outBuf)
+	}
+	_Py_DecRef(bigVal)
+
+	// 5. _PyBytes_Resize: direct ob_sval write, shrink, grow, and error (*pv = NULL)
+	bStub := PyBytes_FromStringAndSize(nil, 16)
+	if bStub == nil {
+		t.Fatal("PyBytes_FromStringAndSize(nil, 16) returned nil")
+	}
+	raw := unsafe.Slice((*byte)(unsafe.Add(bStub, 32)), 16)
+	copy(raw, "hello world!!!!!")
+	if rc := PyBytes_Resize(unsafe.Pointer(&bStub), 5); rc != 0 || bStub == nil {
+		t.Fatalf("PyBytes_Resize shrink failed: rc=%d bStub=%p", rc, bStub)
+	}
+	if got := string(val.ArenaFromStub(bStub).AsBytes().Data); got != "hello" {
+		t.Fatalf("PyBytes_Resize shrink data = %q, want %q", got, "hello")
+	}
+	if rc := PyBytes_Resize(unsafe.Pointer(&bStub), 10); rc != 0 || bStub == nil {
+		t.Fatalf("PyBytes_Resize grow failed: rc=%d bStub=%p", rc, bStub)
+	}
+	if got := string(val.ArenaFromStub(bStub).AsBytes().Data[:5]); got != "hello" {
+		t.Fatalf("PyBytes_Resize grow prefix = %q, want %q", got, "hello")
+	}
+	// Negative newsize must fail and set *pv = NULL.
+	if rc := PyBytes_Resize(unsafe.Pointer(&bStub), -1); rc != -1 || bStub != nil {
+		t.Fatalf("PyBytes_Resize(-1) = (rc=%d, bStub=%p), want (-1, nil)", rc, bStub)
+	}
+	ClearError()
+
+	// 6. Compact PyMemoryView stub (PyMemoryView_Type)
+	mvVal := val.NewMemoryViewVal(val.NewBytesVal([]byte("abcdef")))
+	mvStub := val.ArenaToStub(mvVal)
+	if mvStub == nil {
+		t.Fatal("ArenaToStub(memoryview) returned nil")
+	}
+	_Py_DecRef(mvStub)
+
+	release()
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("orjson extended symbols leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

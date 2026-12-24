@@ -55,6 +55,7 @@ struct { char dummy[512]; } PyComplex_Type;
 struct { char dummy[512]; } PyBool_Type;
 struct { char dummy[512]; } PyBaseObject_Type;
 struct { char dummy[512]; } PyByteArray_Type;
+struct { char dummy[512]; } PyMemoryView_Type;
 struct { char dummy[512]; } PySlice_Type;
 struct { char dummy[512]; } PySet_Type;
 struct { char dummy[512]; } PyFrozenSet_Type;
@@ -1484,4 +1485,46 @@ PyObject *PyType_GenericAlloc(PyTypeObject *type, Py_ssize_t nitems) {
 PyObject *Py_GetConstant(unsigned int constant_id) {
     if (!dispatch[203]) return NULL;
     return ((PyObject *(*)(unsigned int))dispatch[203])(constant_id);
+}
+
+// --- orjson / CPython 3.15 ABI helpers (slots 204..213) ---
+PyObject *PyErr_NewException(const char *name, PyObject *base, PyObject *dict) {
+    if (!dispatch[204]) return NULL;
+    return ((PyObject *(*)(const char *, PyObject *, PyObject *))dispatch[204])(name, base, dict);
+}
+PyObject *PyMapping_GetItemString(PyObject *o, const char *key) {
+    if (!dispatch[205]) return NULL;
+    return ((PyObject *(*)(PyObject *, const char *))dispatch[205])(o, key);
+}
+int PyObject_HasAttr(PyObject *o, PyObject *attr_name) {
+    if (!dispatch[206]) return 0;
+    return ((int (*)(PyObject *, PyObject *))dispatch[206])(o, attr_name);
+}
+PyObject *PyType_GetDict(PyTypeObject *tp) {
+    if (!dispatch[207]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *))dispatch[207])(tp);
+}
+PyObject *PyUnicode_InternFromString(const char *u) {
+    if (!dispatch[208]) return NULL;
+    return ((PyObject *(*)(const char *))dispatch[208])(u);
+}
+Py_ssize_t Py_HashBuffer(const void *ptr, Py_ssize_t len) {
+    if (!dispatch[209]) return 0;
+    return ((Py_ssize_t (*)(const void *, Py_ssize_t))dispatch[209])(ptr, len);
+}
+int _PyBytes_Resize(PyObject **pv, Py_ssize_t newsize) {
+    if (!dispatch[210]) return -1;
+    return ((int (*)(PyObject **, Py_ssize_t))dispatch[210])(pv, newsize);
+}
+PyObject *_PyDict_NewPresized(Py_ssize_t minused) {
+    if (!dispatch[211]) return NULL;
+    return ((PyObject *(*)(Py_ssize_t))dispatch[211])(minused);
+}
+int _PyDict_SetItem_KnownHash_LockHeld(PyObject *mp, PyObject *key, PyObject *value, Py_ssize_t hash) {
+    if (!dispatch[212]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject *, Py_ssize_t))dispatch[212])(mp, key, value, hash);
+}
+int _PyLong_AsByteArray(PyObject *v, unsigned char *bytes, size_t n, int little_endian, int is_signed, int with_exceptions) {
+    if (!dispatch[213]) return -1;
+    return ((int (*)(PyObject *, unsigned char *, size_t, int, int, int))dispatch[213])(v, bytes, n, little_endian, is_signed, with_exceptions);
 }

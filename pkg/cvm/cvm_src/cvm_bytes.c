@@ -140,25 +140,41 @@ CvmMemoryView *cvm_memoryview_slice(CvmVM *vm, CvmMemoryView *mv,
  * it must be handed back to cvm_shared_buffer_release once the borrowed view
  * is done. This keeps the backing storage alive for as long as the borrow
  * lasts. */
-static bool cvm_shared_root_owner(const CvmObjHeader *h, const uint8_t **root_data,
-                                  int64_t *root_len) {
-    if (h->kind == CVM_OBJ_BYTES) {
-        const CvmBytes *b = (const CvmBytes *)h;
-        *root_data = b->data;
-        *root_len = (int64_t)b->len;
-        return true;
-    }
-    if (h->kind == CVM_OBJ_BYTEARRAY) {
-        const CvmByteArray *ba = (const CvmByteArray *)h;
-        *root_data = ba->data;
-        *root_len = (int64_t)ba->len;
-        return true;
-    }
-    if (h->kind == CVM_OBJ_MEMORYVIEW) {
-        const CvmMemoryView *mv = (const CvmMemoryView *)h;
-        if (mv->released) return false;
-        if (!cvm_is_obj(mv->owner)) return false;
-        return cvm_shared_root_owner(cvm_as_obj(mv->owner), root_data, root_len);
+static inline __attribute__((always_inline)) bool cvm_shared_root_owner(
+    const CvmObjHeader *h, const uint8_t **root_data, int64_t *root_len) {
+    for (int depth = 0; depth < 8 && h != NULL; depth++) {
+        if (h->kind == CVM_OBJ_BYTES) {
+            const CvmBytes *b = (const CvmBytes *)h;
+            *root_data = b->data;
+            *root_len = (int64_t)b->len;
+            return true;
+        }
+        if (h->kind == CVM_OBJ_BYTEARRAY) {
+            const CvmByteArray *ba = (const CvmByteArray *)h;
+            *root_data = ba->data;
+            *root_len = (int64_t)ba->len;
+            return true;
+        }
+        if (h->kind == CVM_OBJ_BYTESIO) {
+            const CvmBytesIO *bio = (const CvmBytesIO *)h;
+            if (bio->closed) return false;
+            *root_data = bio->buf;
+            *root_len = (int64_t)bio->len;
+            return true;
+        }
+        if (h->kind == CVM_OBJ_MEMORYVIEW) {
+            const CvmMemoryView *mv = (const CvmMemoryView *)h;
+            if (mv->released || !cvm_is_obj(mv->owner)) return false;
+            h = cvm_as_obj(mv->owner);
+            continue;
+        }
+        if (h->kind == CVM_OBJ_INSTANCE) {
+            const CvmInstance *inst = (const CvmInstance *)h;
+            if (!cvm_is_obj(inst->base_val)) return false;
+            h = cvm_as_obj(inst->base_val);
+            continue;
+        }
+        return false;
     }
     return false;
 }
@@ -3710,6 +3726,9 @@ static CvmValue ctor_memoryview(CvmVM *vm, CvmValue cls, const CvmValue *args, u
     if (argc != 1) {
         cvm_set_exception(vm, "TypeError", "memoryview() takes exactly one argument");
         return CVM_UNBOUND;
+    }
+    if (cvm_is_obj(args[0]) && cvm_as_obj(args[0])->kind == CVM_OBJ_GO_PROXY) {
+        return cvm_proxy_memoryview(vm, (CvmGoProxy *)cvm_as_obj(args[0]));
     }
     CvmMemoryView *mv = cvm_memoryview_new(vm, args[0]);
     if (mv == NULL) return CVM_UNBOUND;
