@@ -1239,7 +1239,7 @@ static CvmValue bi_importlib_import_module(CvmVM *vm, const CvmValue *args, uint
                               "the 'package' argument is required to perform a relative import");
             return CVM_UNBOUND;
         }
-        if (level >= nlen) {
+        if (level > nlen || (level == nlen && plen == 0)) {
             cvm_set_exception(vm, "ValueError", "Empty module name");
             return CVM_UNBOUND;
         }

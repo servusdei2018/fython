@@ -2,6 +2,7 @@ package val
 
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -45,6 +46,17 @@ type typePage struct {
 // to bridge to the C tp_dealloc slot. val never imports capi (avoids cycle).
 var CDeallocHook func(v Value)
 
+// Default CPython PyTypeObject callbacks registered by capi so lazily shadowed
+// pure-Python classes expose valid tp_alloc/tp_free/tp_new/tp_init/tp_dealloc
+// pointers to C/Rust extensions (e.g., pydantic_core).
+var (
+	ShadowDefaultTpAlloc   atomic.Uintptr
+	ShadowDefaultTpFree    atomic.Uintptr
+	ShadowDefaultTpNew     atomic.Uintptr
+	ShadowDefaultTpInit    atomic.Uintptr
+	ShadowDefaultTpDealloc atomic.Uintptr
+)
+
 // ShadowArena holds handle table + reverse identity maps + freelist.
 type ShadowArena struct {
 	mu            sync.Mutex
@@ -67,6 +79,10 @@ type ShadowArena struct {
 	customHandles   map[unsafe.Pointer]uint64
 	customKind      map[unsafe.Pointer]uint8
 	typeDataOffsets map[*PyType]int
+	// Deferred stub free list keeps non-custom PyObject* addresses unique
+	// during a C-API call (matching CPython pointer-identity semantics).
+	deferFreeDepth    int
+	deferredFreeStubs []unsafe.Pointer
 }
 
 const (
@@ -74,6 +90,14 @@ const (
 	customKindUnicode uint8 = 1
 	customKindTuple   uint8 = 2
 	customKindList    uint8 = 3
+	customKindFloat   uint8 = 4
+	customKindBytes   uint8 = 5
+)
+
+const (
+	pyBytesSizeOff = 0x10
+	pyBytesHashOff = 0x18
+	pyBytesDataOff = 0x20
 )
 
 const (
@@ -144,6 +168,27 @@ func (a *ShadowArena) allocCustomBytesLocked(size int) unsafe.Pointer {
 	return base
 }
 
+// allocCustomBytesNoZeroLocked allocates aligned off-heap bytes from customPages
+// without clearing the payload. Callers must initialize all bytes they expose.
+func (a *ShadowArena) allocCustomBytesNoZeroLocked(size int) unsafe.Pointer {
+	total := max((size+7)&^7, 8)
+	if len(a.customPages) == 0 || a.customPages[len(a.customPages)-1].next+total > len(a.customPages[len(a.customPages)-1].data) {
+		capSize := 256 * 1024
+		if total > capSize {
+			capSize = (total + 4095) &^ 4095
+		}
+		data, _, err := arenaMmap(capSize)
+		if err != nil {
+			panic("val: shadow custom mmap failed: " + err.Error())
+		}
+		a.customPages = append(a.customPages, arenaPage{data: data, next: 0})
+	}
+	pg := &a.customPages[len(a.customPages)-1]
+	base := unsafe.Pointer(&pg.data[pg.next])
+	pg.next += total
+	return base
+}
+
 // allocUnicodeRawLocked allocates a CPython 3.15 compact PyASCIIObject/PyCompactUnicodeObject.
 func (a *ShadowArena) allocUnicodeRawLocked(length int, maxchar uint32) (unsafe.Pointer, int) {
 	if length < 0 {
@@ -166,7 +211,9 @@ func (a *ShadowArena) allocUnicodeRawLocked(length int, maxchar uint32) (unsafe.
 	}
 	payload := (length + 1) * kind
 	total := (hdrSize + payload + 7) &^ 7
-	stub := a.allocCustomBytesLocked(total)
+	stub := a.allocCustomBytesNoZeroLocked(total)
+	clear(unsafe.Slice((*byte)(stub), hdrSize))
+	clear(unsafe.Slice((*byte)(unsafe.Add(stub, hdrSize+length*kind)), kind))
 	*stubRefcnt(stub) = 1
 	*stubTypePtr(stub) = a.shadowTypeLocked(StrType)
 	*(*int64)(unsafe.Add(stub, pyUnicodeLenOff)) = int64(length)
@@ -203,8 +250,8 @@ func (a *ShadowArena) allocCompactUnicodeLocked(v Value) unsafe.Pointer {
 	}
 	stub, total := a.allocUnicodeRawLocked(length, maxchar)
 	if isASCII {
-		for i := range len(s) {
-			*(*byte)(unsafe.Add(stub, pyASCIIObjectSize+i)) = s[i]
+		if len(s) > 0 {
+			copy(unsafe.Slice((*byte)(unsafe.Add(stub, pyASCIIObjectSize)), len(s)), s)
 		}
 	} else {
 		kind := 1
@@ -257,11 +304,7 @@ func readCompactUnicode(stub unsafe.Pointer) string {
 		return ""
 	}
 	if kind == 1 && isASCII {
-		buf := make([]byte, length)
-		for i := range length {
-			buf[i] = *(*byte)(unsafe.Add(data, i))
-		}
-		return string(buf)
+		return string(unsafe.Slice((*byte)(data), length))
 	}
 	runes := make([]rune, length)
 	switch kind {
@@ -283,12 +326,52 @@ func readCompactUnicode(stub unsafe.Pointer) string {
 	return string(runes)
 }
 
+func (a *ShadowArena) allocCompactBytesLocked(v Value) unsafe.Pointer {
+	data := v.AsBytes().Data
+	total := (pyBytesDataOff + len(data) + 1 + 7) &^ 7
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(BytesType)
+	*(*int64)(unsafe.Add(stub, pyBytesSizeOff)) = int64(len(data))
+	*(*int64)(unsafe.Add(stub, pyBytesHashOff)) = -1
+	if len(data) > 0 {
+		copy(unsafe.Slice((*byte)(unsafe.Add(stub, pyBytesDataOff)), len(data)), data)
+	}
+	*(*byte)(unsafe.Add(stub, pyBytesDataOff+len(data))) = 0
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindBytes
+	a.reverse[v] = stub
+	return stub
+}
+
+func (a *ShadowArena) allocCompactFloatLocked(v Value) unsafe.Pointer {
+	const total = 24
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(FloatType)
+	*(*float64)(unsafe.Add(stub, 16)) = v.AsFloat64()
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindFloat
+	a.reverse[v] = stub
+	return stub
+}
+
 func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
 	}
 	if stub, ok := a.reverse[v]; ok {
 		return stub
+	}
+	if v.IsFloat64() {
+		return a.allocCompactFloatLocked(v)
+	}
+	if v.IsBytes() && v.Type() == BytesType {
+		return a.allocCompactBytesLocked(v)
 	}
 	if v.IsAnyString() {
 		return a.allocCompactUnicodeLocked(v)
@@ -402,6 +485,12 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 				v = NewStringVal(s)
 				a.handleTable[idx] = v
 				a.reverse[v] = p
+			}
+		case customKindBytes:
+			if v.IsBytes() {
+				if dst := v.AsBytes().Data; len(dst) > 0 {
+					copy(dst, unsafe.Slice((*byte)(unsafe.Add(p, pyBytesDataOff)), len(dst)))
+				}
 			}
 		case customKindList:
 			a.syncListFromStubLocked(p, v)
@@ -694,6 +783,21 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	*(*uint64)(unsafe.Add(blk, 168)) = cflags
 	// tp_itemsize at 40
 	*(*int64)(unsafe.Add(blk, 40)) = 0
+	if cb := ShadowDefaultTpDealloc.Load(); cb != 0 {
+		*(*uintptr)(unsafe.Add(blk, 48)) = cb
+	}
+	if cb := ShadowDefaultTpInit.Load(); cb != 0 {
+		*(*uintptr)(unsafe.Add(blk, 296)) = cb
+	}
+	if cb := ShadowDefaultTpAlloc.Load(); cb != 0 {
+		*(*uintptr)(unsafe.Add(blk, 304)) = cb
+	}
+	if cb := ShadowDefaultTpNew.Load(); cb != 0 {
+		*(*uintptr)(unsafe.Add(blk, 312)) = cb
+	}
+	if cb := ShadowDefaultTpFree.Load(); cb != 0 {
+		*(*uintptr)(unsafe.Add(blk, 320)) = cb
+	}
 	a.typeMap[t] = blk
 	a.typeReverse[blk] = t
 	return blk
@@ -718,6 +822,16 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		blk := a.shadowTypeLocked(v.AsType())
 		a.mu.Unlock()
 		return blk
+	}
+	if v.IsFloat64() {
+		stub := a.allocCompactFloatLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.IsBytes() && v.Type() == BytesType {
+		stub := a.allocCompactBytesLocked(v)
+		a.mu.Unlock()
+		return stub
 	}
 	if v.IsAnyString() {
 		stub := a.allocCompactUnicodeLocked(v)
@@ -765,6 +879,16 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 		blk := a.shadowTypeLocked(v.AsType())
 		a.mu.Unlock()
 		return blk
+	}
+	if v.IsFloat64() {
+		stub := a.allocCompactFloatLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.IsBytes() && v.Type() == BytesType {
+		stub := a.allocCompactBytesLocked(v)
+		a.mu.Unlock()
+		return stub
 	}
 	if v.IsAnyString() {
 		stub := a.allocCompactUnicodeLocked(v)
@@ -817,6 +941,54 @@ func (a *ShadowArena) IsImmortal(p unsafe.Pointer) bool {
 	return *stubRefcnt(p) >= ImmortalRefcnt
 }
 
+const stubFlagDeferredFree uint64 = 1
+
+// BeginCScope defers freeing non-custom stubs until the matching EndCScope so
+// PyObject* pointer identity cannot collide during a C-API traversal.
+func (a *ShadowArena) BeginCScope() {
+	a.mu.Lock()
+	a.deferFreeDepth++
+	a.mu.Unlock()
+}
+
+// EndCScope releases any deferred stubs whose refcount is still zero.
+func (a *ShadowArena) EndCScope() {
+	a.mu.Lock()
+	if a.deferFreeDepth > 0 {
+		a.deferFreeDepth--
+	}
+	if a.deferFreeDepth > 0 || len(a.deferredFreeStubs) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	pending := a.deferredFreeStubs
+	a.deferredFreeStubs = a.deferredFreeStubs[:0]
+	for _, p := range pending {
+		flags := *stubFlags(p) &^ stubFlagDeferredFree
+		*stubFlags(p) = flags
+		if *stubRefcnt(p) != 0 {
+			continue
+		}
+		idx := *stubHandle(p)
+		var v Value
+		if idx < uint64(len(a.handleTable)) {
+			v = a.handleTable[idx]
+			a.handleTable[idx] = NoneVal()
+			a.freeHandles = append(a.freeHandles, idx)
+		}
+		if v.ptr != nil || v.num != 0 {
+			delete(a.reverse, v)
+		}
+		delete(a.strCache, p)
+		*stubRefcnt(p) = 0
+		*stubTypePtr(p) = nil
+		*stubHandle(p) = 0
+		*stubFlags(p) = 0
+		a.freeStubs = append(a.freeStubs, p)
+	}
+	a.mu.Unlock()
+}
+
 // DeallocStub is called by _Py_Dealloc when refcnt hits 0.
 func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	if p == nil {
@@ -840,6 +1012,14 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		isCustom = true
 	} else {
 		idx = *stubHandle(p)
+	}
+	if !isCustom && a.deferFreeDepth > 0 {
+		if (*stubFlags(p) & stubFlagDeferredFree) == 0 {
+			*stubFlags(p) |= stubFlagDeferredFree
+			a.deferredFreeStubs = append(a.deferredFreeStubs, p)
+		}
+		a.mu.Unlock()
+		return
 	}
 	var v Value
 	if idx < uint64(len(a.handleTable)) {
@@ -964,6 +1144,9 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 	if idx, ok := a.customHandles[p]; ok {
 		if idx >= uint64(len(a.handleTable)) {
 			return nil
+		}
+		if a.customKind[p] == customKindBytes {
+			return unsafe.Add(p, pyBytesDataOff)
 		}
 		v = a.handleTable[idx]
 		if a.customKind[p] == customKindUnicode && v.IsNone() {
@@ -1185,7 +1368,13 @@ func (a *ShadowArena) ArenaStats() (handles int, freeStubs int, reverse int) {
 func (a *ShadowArena) LiveCounts() (liveHandles int, liveCustom int, liveReverse int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.handleTable) - len(a.freeHandles), len(a.customHandles), len(a.reverse)
+	deferredDead := 0
+	for _, p := range a.deferredFreeStubs {
+		if *stubRefcnt(p) == 0 {
+			deferredDead++
+		}
+	}
+	return len(a.handleTable) - len(a.freeHandles) - deferredDead, len(a.customHandles), len(a.reverse) - deferredDead
 }
 
 // Package-level helpers for CPython-layout unicode buffers and PEP 697 type data.

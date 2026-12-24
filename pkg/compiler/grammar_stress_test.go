@@ -357,3 +357,35 @@ func checkGlobalBool(t *testing.T, v *vm.VM, name string, expected bool) {
 		t.Fatalf("global '%s' = %v, want %v", name, got, expected)
 	}
 }
+
+func TestPEP634OrAsPrecedence(t *testing.T) {
+	src := `
+def classify(obj):
+    match obj:
+        case {"type": "a" | "b" | "c" as kind}:
+            return kind
+        case "x" | "y" as val:
+            return val
+        case _:
+            return "other"
+
+r1 = classify({"type": "b"})
+r2 = classify({"type": "c"})
+r3 = classify("y")
+r4 = classify({"type": "z"})
+`
+	_, v := runPython(t, src)
+	checkGlobalString(t, v, "r1", "b")
+	checkGlobalString(t, v, "r2", "c")
+	checkGlobalString(t, v, "r3", "y")
+	checkGlobalString(t, v, "r4", "other")
+
+	bad := `
+match 1:
+    case 1 as _:
+        pass
+`
+	if _, err := Compile([]byte(bad), NewASTArena(len(bad))); err == nil {
+		t.Fatalf("expected SyntaxError for 'case 1 as _:', got nil")
+	}
+}

@@ -2427,6 +2427,28 @@ CVM_COLD_HELPER static bool cvm_store_subscr_slow(CvmVM *vm, CvmValue val, CvmVa
     return false;
 }
 
+CVM_COLD_HELPER static CvmValue cvm_load_global_spec_lazy(CvmVM *vm, CvmDict *g, CvmValue name) {
+    CvmValue kname = cvm_string_new_ascii(vm, "__name__", 8);
+    CvmValue modname = CVM_UNBOUND;
+    if (cvm_dict_get(g, kname, &modname)) {
+        CvmValue modv = CVM_UNBOUND;
+        if (cvm_dict_get(vm->modules, modname, &modv) &&
+            cvm_is_obj(modv) && cvm_as_obj(modv)->kind == CVM_OBJ_MODULE) {
+            CvmModule *m = (CvmModule *)cvm_as_obj(modv);
+            if (m->dict == g && cvm_module_make_spec(vm, m)) {
+                CvmValue sv = CVM_UNBOUND;
+                if (cvm_dict_get(g, name, &sv)) {
+                    cvm_decref(vm, kname);
+                    cvm_incref(sv);
+                    return sv;
+                }
+            }
+        }
+    }
+    cvm_decref(vm, kname);
+    return CVM_UNBOUND;
+}
+
 CVM_COLD_HELPER static CvmValue cvm_load_global_slow(CvmVM *vm, CvmValue name) {
     CvmValue val = CVM_UNBOUND;
     CvmDict *g = (vm->fp > 0) ? vm->frames[vm->fp - 1].globals : vm->globals;
@@ -2436,6 +2458,10 @@ CVM_COLD_HELPER static CvmValue cvm_load_global_slow(CvmVM *vm, CvmValue name) {
         }
         cvm_incref(val);
         return val;
+    }
+    if (val_eq_cstr(name, "__spec__")) {
+        CvmValue sv = cvm_load_global_spec_lazy(vm, g, name);
+        if (sv != CVM_UNBOUND) return sv;
     }
     if (vm->fp > 0) {
         CvmValue gobj = vm->frames[vm->fp - 1].globals_obj;
@@ -2544,6 +2570,11 @@ CVM_COLD_HELPER static CvmValue cvm_load_name_slow(CvmVM *vm, CvmValue *sp, CvmV
     if (cvm_dict_get(vm->builtins, name, &val)) {
         cvm_incref(val);
         return val;
+    }
+    if (val_eq_cstr(name, "__spec__")) {
+        CvmDict *g = (vm->fp > 0) ? vm->frames[vm->fp - 1].globals : vm->globals;
+        CvmValue sv = cvm_load_global_spec_lazy(vm, g, name);
+        if (sv != CVM_UNBOUND) return sv;
     }
     char tmp[8]; const char *p = NULL; uint32_t l = 0;
     if (cvm_str_view(name, tmp, &p, &l)) {

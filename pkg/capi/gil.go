@@ -1,7 +1,6 @@
 package capi
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -13,7 +12,7 @@ import (
 // entering a C extension function (no GIL overhead on the hot path).
 var (
 	capiMu     sync.Mutex
-	gilOwner   int64
+	gilOwner   *val.ExecContext
 	gilDepth   int
 	activeCtx  atomic.Pointer[val.ExecContext]
 	gilEnabled atomic.Bool
@@ -35,25 +34,12 @@ func ChargeNative(ctx *val.ExecContext) {
 	}
 }
 
-// goroutine ID via runtime.Stack parsing (no external dep).
-func currentGID() int64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	// format: "goroutine 19 [running]:"
-	var id int64
-	start := len("goroutine ")
-	for i := start; i < n && buf[i] >= '0' && buf[i] <= '9'; i++ {
-		id = id*10 + int64(buf[i]-'0')
-	}
-	return id
-}
-
 // AcquireGIL binds ctx as the active C dispatch context and holds the mutex.
-// Returns a release function. Re-entrant for the same goroutine.
+// Returns a release function. Re-entrant for the same ExecContext without
+// paying for runtime.Stack() unwinding.
 func AcquireGIL(ctx *val.ExecContext) func() {
-	gid := currentGID()
 	capiMu.Lock()
-	if gilOwner == gid {
+	if ctx != nil && gilOwner == ctx {
 		gilDepth++
 		capiMu.Unlock()
 		prev := activeCtx.Load()
@@ -62,28 +48,32 @@ func AcquireGIL(ctx *val.ExecContext) func() {
 			capiMu.Lock()
 			gilDepth--
 			if gilDepth == 0 {
-				gilOwner = 0
+				gilOwner = nil
 				activeCtx.Store(prev)
-				capiMu.Unlock()
-			} else {
-				capiMu.Unlock()
 			}
+			capiMu.Unlock()
 		}
 	}
-	gilOwner = gid
+	gilOwner = ctx
 	gilDepth = 1
 	capiMu.Unlock()
+	val.GetDefaultArena().BeginCScope()
 	prev := activeCtx.Load()
 	activeCtx.Store(ctx)
 	return func() {
 		capiMu.Lock()
 		gilDepth--
+		endScope := false
 		if gilDepth <= 0 {
 			gilDepth = 0
-			gilOwner = 0
+			gilOwner = nil
 			activeCtx.Store(prev)
+			endScope = true
 		}
 		capiMu.Unlock()
+		if endScope {
+			val.GetDefaultArena().EndCScope()
+		}
 	}
 }
 

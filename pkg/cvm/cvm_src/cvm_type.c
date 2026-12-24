@@ -6566,6 +6566,13 @@ static CvmValue descr_m_get(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         owner = cvm_val_type(vm, inst);
     }
     CvmValue out = CVM_UNBOUND;
+    if (inst == CVM_NONE && owner != NULL && cvm_is_obj(self)) {
+        uint8_t sk = cvm_as_obj(self)->kind;
+        if (sk == CVM_OBJ_FUNC || sk == CVM_OBJ_PARTIAL ||
+            sk == CVM_OBJ_LRU_CACHE || sk == CVM_OBJ_METHOD_DESCR) {
+            inst = CVM_UNBOUND;
+        }
+    }
     if (descr_get(vm, self, inst, owner, &out)) return out;
     cvm_incref(self);
     return self;
@@ -6607,6 +6614,30 @@ static CvmValue type_m_subclasses(CvmVM *vm, const CvmValue *args, uint32_t argc
         }
     }
     return cvm_from_obj(res);
+}
+
+static CvmValue type_m_instancecheck(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_TYPE) {
+        cvm_set_exception(vm, "TypeError", "descriptor '__instancecheck__' of 'type' object needs a 'type' and an instance");
+        return CVM_UNBOUND;
+    }
+    CvmType *target = (CvmType *)cvm_as_obj(args[0]);
+    CvmType *obj_type = cvm_val_type(vm, args[1]);
+    return cvm_from_bool(cvm_type_is_subclass(obj_type, target));
+}
+
+static CvmValue type_m_subclasscheck(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2 || !cvm_is_obj(args[0]) || cvm_as_obj(args[0])->kind != CVM_OBJ_TYPE) {
+        cvm_set_exception(vm, "TypeError", "descriptor '__subclasscheck__' of 'type' object needs a 'type' and a class");
+        return CVM_UNBOUND;
+    }
+    if (!cvm_is_obj(args[1]) || cvm_as_obj(args[1])->kind != CVM_OBJ_TYPE) {
+        cvm_set_exception(vm, "TypeError", "issubclass() arg 1 must be a class");
+        return CVM_UNBOUND;
+    }
+    return cvm_from_bool(cvm_type_is_subclass((const CvmType *)cvm_as_obj(args[1]), (const CvmType *)cvm_as_obj(args[0])));
 }
 
 static CvmValue type_m_mro_get(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
@@ -10710,6 +10741,8 @@ void cvm_types_init(CvmVM *vm) {
     reg_obj_meth(vm, vm->type_type, "__call__", type_m_call);
     reg_obj_meth(vm, vm->type_type, "__init__", type_m_init);
     reg_obj_meth(vm, vm->type_type, "__subclasses__", type_m_subclasses);
+    reg_obj_meth(vm, vm->type_type, "__instancecheck__", type_m_instancecheck);
+    reg_obj_meth(vm, vm->type_type, "__subclasscheck__", type_m_subclasscheck);
     reg_obj_meth(vm, vm->type_type, "mro", type_m_mro);
     {
         CvmValue kp = make_cstr(vm, "__prepare__");

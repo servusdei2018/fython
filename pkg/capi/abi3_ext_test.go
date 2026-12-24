@@ -1058,3 +1058,79 @@ func TestCPython315ExtendedSymbolsZeroLeak(t *testing.T) {
 		t.Fatalf("CPython 3.15 extended symbols leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestCompactLayoutAndDictNextZeroLeak(t *testing.T) {
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	// Compact float ob_fval at offset 16 (PyFloat_AS_DOUBLE ABI layout).
+	fv := val.Float64Val(98.5)
+	fstub := val.ArenaToStub(fv)
+	if got := *(*float64)(unsafe.Add(fstub, 16)); got != 98.5 {
+		t.Fatalf("compact float ob_fval = %v, want 98.5", got)
+	}
+	_Py_DecRef(fstub)
+
+	// Compact bytes ob_sval at offset 32 (PyBytes_AS_STRING ABI layout) + writeback.
+	bval := val.NewBytesVal([]byte("hello"))
+	bstub := val.ArenaToStub(bval)
+	if got := string(unsafe.Slice((*byte)(unsafe.Add(bstub, 32)), 5)); got != "hello" {
+		t.Fatalf("compact bytes ob_sval = %q, want %q", got, "hello")
+	}
+	*(*byte)(unsafe.Add(bstub, 32)) = 'H'
+	if synced := string(val.ArenaFromStub(bstub).AsBytes().Data); synced != "Hello" {
+		t.Fatalf("compact bytes writeback = %q, want %q", synced, "Hello")
+	}
+	_Py_DecRef(bstub)
+
+	// Compact ASCII unicode round-trip.
+	sval := val.NewStringVal("<div>Alice & Bob</div>")
+	sstub := val.ArenaToStub(sval)
+	if got := val.ArenaFromStub(sstub).AsString(); got != "<div>Alice & Bob</div>" {
+		t.Fatalf("compact unicode round-trip = %q", got)
+	}
+	_Py_DecRef(sstub)
+
+	// PyDict_Next zero-slice iteration order.
+	d := PyDict_New()
+	k1 := val.ArenaToStub(val.NewStringVal("a"))
+	k2 := val.ArenaToStub(val.NewStringVal("b"))
+	v1 := PyLong_FromInt32(1)
+	v2 := PyLong_FromInt32(2)
+	PyDict_SetItem(d, k1, v1)
+	PyDict_SetItem(d, k2, v2)
+	var pos int64
+	var outK, outV unsafe.Pointer
+	count := 0
+	for PyDict_Next(d, unsafe.Pointer(&pos), unsafe.Pointer(&outK), unsafe.Pointer(&outV)) != 0 {
+		count++
+	}
+	if count != 2 {
+		t.Fatalf("PyDict_Next visited %d entries, want 2", count)
+	}
+	_Py_DecRef(k1)
+	_Py_DecRef(k2)
+	_Py_DecRef(v1)
+	_Py_DecRef(v2)
+	_Py_DecRef(d)
+
+	// Deferred-free identity stability inside a C scope.
+	d1 := val.NewDictVal(2)
+	d2 := val.NewDictVal(2)
+	p1 := val.ArenaToStub(d1)
+	_Py_DecRef(p1)
+	p2 := val.ArenaToStub(d2)
+	if p1 == p2 {
+		t.Fatalf("expected distinct PyObject* addresses inside C scope, both %p", p1)
+	}
+	_Py_DecRef(p2)
+
+	release()
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("compact layout / Dict_Next leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

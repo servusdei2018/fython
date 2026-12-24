@@ -76,7 +76,7 @@ func createExceptionForValue(t *val.PyType, value val.Value) val.Value {
 		inst := ctx.Call(val.TypeVal(t), callArgs, nil)
 		if ctx.HasException() {
 			ctx.ClearException()
-		} else if inst.IsInstance() {
+		} else if inst.IsInstance() || inst.Kind() == val.KindNative {
 			return inst
 		}
 	}

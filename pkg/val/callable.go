@@ -12640,6 +12640,26 @@ func initTypes() {
 		return NewListVal(items...)
 	}))
 
+	TypeType.Dict.Set(InternString("__instancecheck__"), NewBuiltinFuncVal("type.__instancecheck__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !args[0].IsType() {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__instancecheck__' of 'type' object needs a 'type' and an instance"))
+			return NoneVal()
+		}
+		return BoolVal(IsInstance(args[1], args[0].AsType()))
+	}))
+
+	TypeType.Dict.Set(InternString("__subclasscheck__"), NewBuiltinFuncVal("type.__subclasscheck__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 || !args[0].IsType() {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__subclasscheck__' of 'type' object needs a 'type' and a class"))
+			return NoneVal()
+		}
+		if !args[1].IsType() {
+			ctx.Raise(NewException(TypeErrorType, "issubclass() arg 1 must be a class"))
+			return NoneVal()
+		}
+		return BoolVal(IsSubclass(args[1].AsType(), args[0].AsType()))
+	}))
+
 	TypeType.Dict.Set(DunderCall, NewBuiltinFuncVal("type.__call__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 || !args[0].IsType() {
 			ctx.Raise(NewException(TypeErrorType, "descriptor '__call__' of 'type' object needs an argument"))

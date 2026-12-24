@@ -1637,14 +1637,37 @@ func (p *Parser) checkOrReachability(pats []PatternID) error {
 }
 
 func (p *Parser) parsePattern() (PatternID, error) {
-	pat, err := p.parsePatternAs()
+	pat, err := p.parsePatternOr()
+	if err != nil {
+		return PatternNone, err
+	}
+	if p.match(TOKEN_AS) {
+		nameTok, err := p.expectIdent()
+		if err != nil {
+			return PatternNone, err
+		}
+		name := p.tokenText(nameTok)
+		if name == "_" {
+			return PatternNone, errors.New("SyntaxError: cannot use '_' as a target")
+		}
+		return p.arena.AllocPattern(ASTPattern{
+			Kind:  PatternKindAs,
+			Expr1: ExprID(pat),
+			Name:  name,
+		}), nil
+	}
+	return pat, nil
+}
+
+func (p *Parser) parsePatternOr() (PatternID, error) {
+	pat, err := p.parsePatternAtom()
 	if err != nil {
 		return PatternNone, err
 	}
 	if p.match(TOKEN_PIPE) {
 		pats := []PatternID{pat}
 		for {
-			nextPat, err := p.parsePatternAs()
+			nextPat, err := p.parsePatternAtom()
 			if err != nil {
 				return PatternNone, err
 			}
@@ -1664,25 +1687,6 @@ func (p *Parser) parsePattern() (PatternID, error) {
 			Kind:  PatternKindOr,
 			Extra: patSlice.Start,
 			Expr1: ExprID(patSlice.Count),
-		}), nil
-	}
-	return pat, nil
-}
-
-func (p *Parser) parsePatternAs() (PatternID, error) {
-	pat, err := p.parsePatternAtom()
-	if err != nil {
-		return PatternNone, err
-	}
-	if p.match(TOKEN_AS) {
-		nameTok, err := p.expectIdent()
-		if err != nil {
-			return PatternNone, err
-		}
-		return p.arena.AllocPattern(ASTPattern{
-			Kind:  PatternKindAs,
-			Expr1: ExprID(pat),
-			Name:  p.tokenText(nameTok),
 		}), nil
 	}
 	return pat, nil

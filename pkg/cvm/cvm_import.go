@@ -2347,8 +2347,10 @@ def new_class(name, bases=(), kwds=None, exec_body=None):
 		// native weakref.ref so cache eviction and weak collection match
 		// CPython.
 		const wvSrc = `from _weakref import ref as _ref
+from types import GenericAlias as _GenericAlias
 
 class WeakValueDictionary:
+    __class_getitem__ = classmethod(_GenericAlias)
     def __init__(self, other=None):
         self._data = {}
         self.data = self._data

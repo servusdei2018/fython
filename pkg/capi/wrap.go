@@ -29,15 +29,35 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 	cAddr := cfn
 	selfStub := val.ArenaBorrowStub(selfVal)
 
-	wrapper := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		// args is slice of call args (positional + kw values), kwnames is names.
-		// For builtin funcs, VM passes args including? For module funcs (NoBind), args does not include self; for bound methods, it may include self? Need to handle both:
-		// Our wrapper registered via NewModuleFuncVal (NoBind) will be called without self prepended; via NewBuiltinFuncVal (binds) will be called with self as args[0] when accessed as method.
-		// To be safe, detect self in args: if flags has METH_STATIC, no self; else if callable is bound (NoBind false and first arg == selfVal), strip it.
-		// For module functions stored in module dict, accessing via module.func returns bound method? In fython, module funcs are NewModuleFuncVal with NoBind true, so they don't bind, args are pure call args.
-		// For methods on types (not module), same.
-		// So assume args are pure call args.
+	// Register the purego trampoline once per method wrapper instead of on every call.
+	var (
+		fnFastCallKw func(self unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer
+		fnFastCall   func(self unsafe.Pointer, args unsafe.Pointer, nargs int64) unsafe.Pointer
+		fnVarargsKw  func(self unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.Pointer) unsafe.Pointer
+		fnVarargs    func(self unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer
+		fnNoargs     func(self unsafe.Pointer, ignored unsafe.Pointer) unsafe.Pointer
+		fnO          func(self unsafe.Pointer, arg unsafe.Pointer) unsafe.Pointer
+	)
+	if cAddr != nil {
+		switch {
+		case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
+			dynload.RegisterFunc(&fnFastCallKw, uintptr(cAddr))
+		case flags&METH_FASTCALL != 0:
+			dynload.RegisterFunc(&fnFastCall, uintptr(cAddr))
+		case flags&METH_KEYWORDS != 0:
+			dynload.RegisterFunc(&fnVarargsKw, uintptr(cAddr))
+		case flags&METH_VARARGS != 0:
+			dynload.RegisterFunc(&fnVarargs, uintptr(cAddr))
+		case flags&METH_NOARGS != 0:
+			dynload.RegisterFunc(&fnNoargs, uintptr(cAddr))
+		case flags&METH_O != 0:
+			dynload.RegisterFunc(&fnO, uintptr(cAddr))
+		default:
+			dynload.RegisterFunc(&fnVarargs, uintptr(cAddr))
+		}
+	}
 
+	wrapper := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		// Take the Virtual GIL and bind ctx so C-API handlers (SetError etc.) operate on the correct ExecContext.
 		release := AcquireGIL(ctx)
 		defer release()
@@ -48,25 +68,22 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 		func() {
 			defer func() { recovered = recover() }()
 			switch {
-			case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
-				resultStub = callFastCallKeywords(cAddr, selfStub, args, kwnames)
-			case flags&METH_FASTCALL != 0:
-				resultStub = callFastCall(cAddr, selfStub, args)
-			case flags&METH_KEYWORDS != 0:
-				resultStub = callVarargsKeywords(cAddr, selfStub, args, kwnames)
-			case flags&METH_VARARGS != 0:
-				resultStub = callVarargs(cAddr, selfStub, args)
-			case flags&METH_NOARGS != 0:
-				resultStub = callNoargs(cAddr, selfStub)
-			case flags&METH_O != 0:
+			case fnFastCallKw != nil:
+				resultStub = invokeFastCallKeywords(fnFastCallKw, selfStub, args, kwnames)
+			case fnFastCall != nil:
+				resultStub = invokeFastCall(fnFastCall, selfStub, args)
+			case fnVarargsKw != nil:
+				resultStub = invokeVarargsKeywords(fnVarargsKw, selfStub, args, kwnames)
+			case fnNoargs != nil:
+				resultStub = fnNoargs(selfStub, val.ArenaBorrowStub(val.NoneVal()))
+			case fnO != nil:
 				if len(args) != 1 {
 					CurrentContext().Raise(val.NewTypeError("expected exactly 1 argument"))
 					return
 				}
-				resultStub = callO(cAddr, selfStub, args[0])
-			default:
-				// Assume VARARGS
-				resultStub = callVarargs(cAddr, selfStub, args)
+				resultStub = fnO(selfStub, val.ArenaBorrowStub(args[0]))
+			case fnVarargs != nil:
+				resultStub = invokeVarargs(fnVarargs, selfStub, args)
 			}
 		}()
 		if recovered != nil {
@@ -94,20 +111,12 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 	return val.NewModuleFuncVal(name, wrapper)
 }
 
-func callVarargs(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
-	var fn func(self unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer
-	dynload.RegisterFunc(&fn, uintptr(cAddr))
-	// Pack args into tuple
+func invokeVarargs(fn func(self unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
 	tupVal := val.NewTupleVal(args...)
 	tupStub := val.ArenaToStub(tupVal)
 	return fn(selfStub, tupStub)
 }
-func callVarargsKeywords(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
-	var fn func(self unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.Pointer) unsafe.Pointer
-	dynload.RegisterFunc(&fn, uintptr(cAddr))
-	// kwargs dict: last len(kwnames) args are kw values? In fython's Vectorcall, args slice includes kw values appended after positional? Check calling convention:
-	// In VM, for CALL with kwnames, args slice includes positional + kw values where kwnames length = number of kw. npos = len(args)-len(kwnames).
-	// So split.
+func invokeVarargsKeywords(fn func(self unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.Pointer) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	var posArgs []val.Value
@@ -127,48 +136,37 @@ func callVarargsKeywords(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []v
 	kwStub := val.ArenaToStub(val.DictVal(kwDict))
 	return fn(selfStub, posStub, kwStub)
 }
-func callNoargs(cAddr unsafe.Pointer, selfStub unsafe.Pointer) unsafe.Pointer {
-	var fn func(self unsafe.Pointer, ignored unsafe.Pointer) unsafe.Pointer
-	dynload.RegisterFunc(&fn, uintptr(cAddr))
-	noneStub := val.ArenaBorrowStub(val.NoneVal())
-	return fn(selfStub, noneStub)
-}
-func callO(cAddr unsafe.Pointer, selfStub unsafe.Pointer, arg val.Value) unsafe.Pointer {
-	var fn func(self unsafe.Pointer, arg unsafe.Pointer) unsafe.Pointer
-	dynload.RegisterFunc(&fn, uintptr(cAddr))
-	argStub := val.ArenaBorrowStub(arg)
-	return fn(selfStub, argStub)
-}
-func callFastCall(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
-	var fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int64) unsafe.Pointer
-	dynload.RegisterFunc(&fn, uintptr(cAddr))
-	// args array of PyObject*
-	stubs := make([]unsafe.Pointer, len(args))
+func invokeFastCall(fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int64) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
+	var stackBuf [8]unsafe.Pointer
+	var stubs []unsafe.Pointer
+	if len(args) <= len(stackBuf) {
+		stubs = stackBuf[:len(args)]
+	} else {
+		stubs = make([]unsafe.Pointer, len(args))
+	}
 	for i, a := range args {
 		stubs[i] = val.ArenaBorrowStub(a)
 	}
-	// Keep slice alive across call: Go slice header points to array; pass pointer to first element.
-	// Use unsafe pointer to backing array.
 	var arrPtr unsafe.Pointer
 	if len(stubs) > 0 {
 		arrPtr = unsafe.Pointer(&stubs[0])
-	} else {
-		arrPtr = nil
 	}
 	return fn(selfStub, arrPtr, int64(len(args)))
 }
-func callFastCallKeywords(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
-	var fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer
-	dynload.RegisterFunc(&fn, uintptr(cAddr))
-	// fython args includes kw values after positional; kwnames gives names.
-	// Vectorcall convention for FASTCALL_WITH_KEYWORDS: args array = positional + kw values, kwnames is tuple of names.
+func invokeFastCallKeywords(fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	if npos < 0 {
 		npos = len(args)
 		nkw = 0
 	}
-	stubs := make([]unsafe.Pointer, len(args))
+	var stackBuf [8]unsafe.Pointer
+	var stubs []unsafe.Pointer
+	if len(args) <= len(stackBuf) {
+		stubs = stackBuf[:len(args)]
+	} else {
+		stubs = make([]unsafe.Pointer, len(args))
+	}
 	for i, a := range args {
 		stubs[i] = val.ArenaBorrowStub(a)
 	}
@@ -181,7 +179,6 @@ func callFastCallKeywords(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []
 		t := val.NewTupleVal(kwnames...)
 		kwTupleStub = val.ArenaToStub(t)
 	}
-	// nargs = npos (positional count). Flag bits for VECTORCALL? In 3.15, nargsf includes flag 0x8000 for offset; we pass npos as is.
 	return fn(selfStub, arrPtr, int64(npos), kwTupleStub)
 }
 

@@ -5492,3 +5492,33 @@ for fn in (lambda: isinstance([], list[int]), lambda: issubclass(list, list[int]
         print("ga_check_typeerror_ok")
 `)
 }
+
+// TestPydanticUnblockParityNoLeak verifies PEP 634 or/as precedence,
+// type.__instancecheck__/__subclasscheck__, lazy global __spec__,
+// WeakValueDictionary subscripting, relative import_module("."), and
+// unbound function __get__(None, Cls) with zero live objects/handles.
+func TestPydanticUnblockParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import inspect
+from weakref import WeakValueDictionary
+
+def match_dict(d):
+    match d:
+        case {"type": "a" | "b" | "c" as kind}:
+            return kind
+        case _:
+            return "none"
+
+print(match_dict({"type": "b"}), match_dict({"type": "z"}))
+print(type.__instancecheck__(int, 1), type.__instancecheck__(int, "x"))
+print(type.__subclasscheck__(object, int), type.__subclasscheck__(int, object))
+print(WeakValueDictionary[str, int].__origin__ is WeakValueDictionary, WeakValueDictionary[str, int].__args__ == (str, int))
+
+class Foo:
+    def method(self) -> "Foo":
+        return self
+
+f = Foo.method.__get__(None, Foo)
+print(callable(f), str(inspect.signature(f)))
+`)
+}

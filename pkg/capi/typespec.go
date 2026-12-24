@@ -323,6 +323,33 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 		name = GoString(namePtr)
 	}
 	cAddr := cfn
+	// Register the purego trampoline once per method descriptor instead of on every call.
+	var (
+		fnFastCallKw func(self unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer
+		fnFastCall   func(self unsafe.Pointer, args unsafe.Pointer, nargs int64) unsafe.Pointer
+		fnVarargsKw  func(self unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.Pointer) unsafe.Pointer
+		fnVarargs    func(self unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer
+		fnNoargs     func(self unsafe.Pointer, ignored unsafe.Pointer) unsafe.Pointer
+		fnO          func(self unsafe.Pointer, arg unsafe.Pointer) unsafe.Pointer
+	)
+	if cAddr != nil {
+		switch {
+		case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
+			dynload.RegisterFunc(&fnFastCallKw, uintptr(cAddr))
+		case flags&METH_FASTCALL != 0:
+			dynload.RegisterFunc(&fnFastCall, uintptr(cAddr))
+		case flags&METH_KEYWORDS != 0:
+			dynload.RegisterFunc(&fnVarargsKw, uintptr(cAddr))
+		case flags&METH_VARARGS != 0:
+			dynload.RegisterFunc(&fnVarargs, uintptr(cAddr))
+		case flags&METH_NOARGS != 0:
+			dynload.RegisterFunc(&fnNoargs, uintptr(cAddr))
+		case flags&METH_O != 0:
+			dynload.RegisterFunc(&fnO, uintptr(cAddr))
+		default:
+			dynload.RegisterFunc(&fnVarargs, uintptr(cAddr))
+		}
+	}
 	wrapper := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		var selfVal val.Value
 		var callArgs []val.Value
@@ -347,24 +374,22 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 		func() {
 			defer func() { recovered = recover() }()
 			switch {
-			case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
-				resultStub = callFastCallKeywords(cAddr, selfStub, callArgs, kwnames)
-			case flags&METH_FASTCALL != 0:
-				resultStub = callFastCall(cAddr, selfStub, callArgs)
-			case flags&METH_KEYWORDS != 0:
-				resultStub = callVarargsKeywords(cAddr, selfStub, callArgs, kwnames)
-			case flags&METH_VARARGS != 0:
-				resultStub = callVarargs(cAddr, selfStub, callArgs)
-			case flags&METH_NOARGS != 0:
-				resultStub = callNoargs(cAddr, selfStub)
-			case flags&METH_O != 0:
+			case fnFastCallKw != nil:
+				resultStub = invokeFastCallKeywords(fnFastCallKw, selfStub, callArgs, kwnames)
+			case fnFastCall != nil:
+				resultStub = invokeFastCall(fnFastCall, selfStub, callArgs)
+			case fnVarargsKw != nil:
+				resultStub = invokeVarargsKeywords(fnVarargsKw, selfStub, callArgs, kwnames)
+			case fnNoargs != nil:
+				resultStub = fnNoargs(selfStub, val.ArenaBorrowStub(val.NoneVal()))
+			case fnO != nil:
 				if len(callArgs) != 1 {
 					CurrentContext().Raise(val.NewTypeError("expected exactly 1 argument"))
 					return
 				}
-				resultStub = callO(cAddr, selfStub, callArgs[0])
-			default:
-				resultStub = callVarargs(cAddr, selfStub, callArgs)
+				resultStub = fnO(selfStub, val.ArenaBorrowStub(callArgs[0]))
+			case fnVarargs != nil:
+				resultStub = invokeVarargs(fnVarargs, selfStub, callArgs)
 			}
 		}()
 		if recovered != nil {
@@ -1678,6 +1703,11 @@ func ensureGenericTpCallbacks() {
 		genericTpNewCb = dynload.NewCallback(goTpNew)
 		genericTpInitCb = dynload.NewCallback(goTpInit)
 		genericTpDeallocCb = dynload.NewCallback(goTpDealloc)
+		val.ShadowDefaultTpAlloc.Store(genericTpAllocCb)
+		val.ShadowDefaultTpFree.Store(genericTpFreeCb)
+		val.ShadowDefaultTpNew.Store(genericTpNewCb)
+		val.ShadowDefaultTpInit.Store(genericTpInitCb)
+		val.ShadowDefaultTpDealloc.Store(genericTpDeallocCb)
 	})
 }
 

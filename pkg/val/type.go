@@ -2312,6 +2312,15 @@ func defaultObjectGetAttrCore(ctx *ExecContext, obj, name Value, allowGetattr bo
 			if val, ok := inst.GetAttr(interned); ok {
 				return val, true
 			}
+			// When __dict__ is declared in __slots__ (e.g. pydantic.BaseModel),
+			// consult that dict for dynamic instance attributes (matches CPython tp_dictoffset).
+			if interned != strDict {
+				if dv, ok := inst.GetAttr(strDict); ok && dv.IsDict() {
+					if v, ok := dv.AsDict().Get(interned); ok {
+						return v, true
+					}
+				}
+			}
 		}
 	}
 

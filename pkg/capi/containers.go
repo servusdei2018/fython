@@ -249,13 +249,12 @@ func PyDict_Next(o unsafe.Pointer, pos unsafe.Pointer, keyPtr unsafe.Pointer, va
 	p := (*int64)(pos)
 	idx := int(*p)
 	d := v.AsDict()
-	items := d.Items()
-	if idx < 0 || idx >= len(items) {
-		*p = int64(len(items))
+	it, nextIdx, ok := d.ItemAt(idx)
+	if !ok {
+		*p = int64(nextIdx)
 		return 0
 	}
-	it := items[idx]
-	*p = int64(idx + 1)
+	*p = int64(nextIdx)
 	*((*unsafe.Pointer)(keyPtr)) = val.ArenaBorrowStub(it.Key)
 	*((*unsafe.Pointer)(valPtr)) = val.ArenaBorrowStub(it.Value)
 	return 1

@@ -165,11 +165,13 @@ type VM struct {
 	hostImportRefs       []C.CvmValue
 	mirrorByCv           map[uintptr]val.Value
 	mirrorActive         atomic.Bool
+	extOwnedAny          atomic.Bool
 	ctxRefs              map[uintptr]cvmCtxRefEntry
 	closed               bool
 	lastLiveObjects      uint64
 	lastJitLiveArenas    uint64
 	ownerTID             atomic.Uint64
+	deadHandleBuf        [64]C.uint64_t
 }
 
 var (
@@ -498,17 +500,16 @@ func (v *VM) clearAllGoHandles() {
 }
 
 func (v *VM) drainDeadGoHandles() {
-	if v.cvm == nil {
+	if v.cvm == nil || v.cvm.dead_go_len == 0 {
 		return
 	}
-	var buf [64]C.uint64_t
 	for {
-		n := C.cvm_drain_dead_go_handles(v.cvm, &buf[0], 64)
+		n := C.cvm_drain_dead_go_handles(v.cvm, &v.deadHandleBuf[0], 64)
 		if n == 0 {
 			return
 		}
 		for i := range n {
-			v.releaseGoHandle(uint64(buf[i]))
+			v.releaseGoHandle(uint64(v.deadHandleBuf[i]))
 		}
 	}
 }

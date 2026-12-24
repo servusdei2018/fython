@@ -5044,6 +5044,36 @@ type DictItem struct {
 }
 
 // Items returns a slice of all active key-value pairs in PyDict in a thread-safe manner.
+// ItemAt returns the idx-th live entry in insertion order without allocating a slice.
+// Returns (item, nextIdx, true) on hit, or (zero, len, false) when exhausted.
+func (d *PyDict) ItemAt(idx int) (DictItem, int, bool) {
+	if d == nil || idx < 0 {
+		return DictItem{}, 0, false
+	}
+	if d.Live != nil {
+		items := d.liveItems()
+		if idx >= len(items) {
+			return DictItem{}, len(items), false
+		}
+		return items[idx], idx + 1, true
+	}
+	if d.rlockDict() {
+		defer d.mu.RUnlock()
+	}
+	if sp := d.split; sp != nil {
+		if idx >= sp.keys.Count {
+			return DictItem{}, sp.keys.Count, false
+		}
+		return DictItem{Key: sp.keys.Keys[idx], Value: sp.vals[idx]}, idx + 1, true
+	}
+	for i := idx; i < len(d.Entries); i++ {
+		if d.Entries[i].Active {
+			return DictItem{Key: d.Entries[i].Key, Value: d.Entries[i].Value}, i + 1, true
+		}
+	}
+	return DictItem{}, len(d.Entries), false
+}
+
 func (d *PyDict) Items() []DictItem {
 	if d == nil {
 		return nil
