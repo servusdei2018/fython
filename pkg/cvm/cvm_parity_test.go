@@ -5699,3 +5699,127 @@ gc.collect()
 print("weakref", fired)
 `)
 }
+
+// TestMutSyncReadOnlySkipParityNoLeak drives nested dict/list/tuple containers
+// through Go-hosted read-only heapq paths. Every mirrored container comes back
+// byte-identical, so the flush write-back is skipped; the containers must
+// still match CPython exactly and tear down with zero live objects/handles.
+func TestMutSyncReadOnlySkipParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import heapq
+d = {"a": [5, 3, 1, 4, 2], "b": {"c": [9, 8, 7]}, "t": (1, [2, 3], {"k": [4, 5]})}
+print(repr(heapq.nlargest(3, d["a"])))
+print(repr(heapq.nsmallest(2, d["a"])))
+print(repr(heapq.nlargest(2, d["b"]["c"])))
+print(repr(d))
+print(repr([x for x in heapq.merge([1, 3, 5], [2, 4, 6])]))
+nested = [[3, 0], [1, 0], [2, 0]]
+heapq.heapify(nested)
+print(repr(nested))
+print(repr(d))
+`)
+}
+
+// TestMutSyncValueIdentityNoLeak pins the representation-identity semantics of
+// the dirty guard. val.Value comparison is raw {num, ptr} identity, so 1 vs
+// True, 0.0 vs -0.0 and NaN are decided by their representation and never by
+// Python equality; read-only crossings must preserve every value exactly.
+func TestMutSyncValueIdentityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import heapq
+for v in (1, True, 0, False, 0.0, -0.0, 2.5, float("nan"), "s", b"b", None):
+    got = heapq.nlargest(1, [v])[0]
+    print(type(got).__name__, repr(got))
+d = {"i": 1, "b": True, "z": 0.0, "nz": -0.0, "l": [1, True, 0.0, -0.0]}
+print(repr(heapq.nlargest(4, d["l"])))
+print(repr(d["z"]), repr(d["nz"]), d["z"] == d["nz"])
+print(d["i"] == d["b"], type(d["i"]).__name__, type(d["b"]).__name__)
+nan = float("nan")
+print(nan != nan, nan == nan)
+print(repr(d))
+`)
+}
+
+// TestMutSyncInPlaceMutationWriteBackNoLeak verifies that genuine in-place
+// mutations performed by Go-hosted code (heapq on a list and on a list nested
+// inside a dict, list.sort/reverse, nested list edits) are still written back
+// to the CVM container exactly.
+func TestMutSyncInPlaceMutationWriteBackNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import heapq
+h = [5, 3, 1, 4, 2, 9, 7]
+heapq.heapify(h)
+print(repr(h))
+heapq.heappush(h, 0)
+print(repr(h))
+print(heapq.heappop(h), repr(h))
+print(heapq.heapreplace(h, 8), repr(h))
+d = {"nums": [5, 1, 4, 2, 3], "tag": "x"}
+heapq.heapify(d["nums"])
+print(repr(d))
+heapq.heappush(d["nums"], 0)
+print(repr(d))
+s = [3, 1, 2, 5, 4]
+s.sort()
+s.reverse()
+print(repr(s))
+g = [[1, 2], [3, 4]]
+g[0].append(99)
+g.append([7, 8])
+print(repr(g))
+d["extra"] = [heapq.heappop(d["nums"])]
+print(repr(d))
+`)
+}
+
+// TestMutSyncCyclicAndDagAliasingNoLeak verifies that shared (DAG)
+// sub-containers keep CPython's aliasing semantics across the bridge and that
+// cyclic containers cross without infinite recursion.
+func TestMutSyncCyclicAndDagAliasingNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+shared = [1, 2, 3]
+dag = [shared, shared, {"s": shared}]
+print(repr(dag))
+dag[0].append(4)
+print(repr(dag), shared is dag[1], shared is dag[2]["s"])
+a = []
+a.append(a)
+print(a[0] is a, len(a))
+b = {"self": None}
+b["self"] = b
+print(b["self"] is b)
+import gc
+gc.collect()
+print(len(a), len(b))
+`)
+}
+
+// TestBulkBridgeContainerParityNoLeak drives large, deep and mixed container
+// trees through the flat Go<->CVM transfer in both directions (heapq reads a
+// CVM container into Go; its result list is rebuilt in CVM), including the
+// C-side heap build stack (>64 records), empty containers, non-ASCII strings
+// and bytes, and deep nesting.
+func TestBulkBridgeContainerParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import heapq
+big = list(range(300))
+print(repr(heapq.nlargest(5, big)))
+print(repr(heapq.nsmallest(3, big)))
+nested = {"a": [[i, i + 1] for i in range(120)], "b": {"c": [str(i) for i in range(90)]}}
+print(repr(heapq.nlargest(2, nested["a"])))
+print(repr(heapq.nsmallest(1, nested["b"]["c"])))
+mixed = {"k": "\u00e9\u4e2d\u6587", "b": b"\x00\xff\x7f", "n": None, "t": True, "f": 1.5, "neg": -7}
+print(repr(heapq.nlargest(1, [mixed])[0]))
+print(repr(heapq.nlargest(1, [[]])[0]), repr(heapq.nlargest(1, [{}])[0]), repr(heapq.nlargest(1, [()])[0]))
+d = [1]
+for _ in range(60):
+    d = [d]
+r = heapq.nlargest(1, [d])[0]
+depth = 0
+while isinstance(r, list) and r:
+    r = r[0]
+    depth += 1
+print("depth", depth)
+print(repr(heapq.nlargest(1, [big])[0])[:30])
+`)
+}

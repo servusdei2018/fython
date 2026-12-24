@@ -1229,6 +1229,49 @@ static_assert(sizeof(CvmArgDesc) == 24, "CvmArgDesc layout");
 static_assert(offsetof(CvmArgDesc, raw) == 8, "CvmArgDesc raw offset");
 static_assert(offsetof(CvmArgDesc, ptr) == 16, "CvmArgDesc ptr offset");
 
+/* Bulk container export for the CVM->Go bridge. Both fill the VM-owned
+ * CvmArgDesc scratch (grown on demand, freed in cvm_vm_destroy) with one
+ * flattened descriptor per element so Go decodes a whole dict/list/tuple in a
+ * single C->Go crossing instead of one crossing per element. The sequence
+ * exporters return the element count; the dict exporter returns the
+ * interleaved key/value descriptor count (2 * entries). STR/BYTES descriptors
+ * borrow the owning CVM object's bytes, which stay alive for the duration of
+ * the crossing. Declared out of line so hot opcode dispatch is unaffected. */
+uint32_t cvm_bridge_export_seq(CvmVM *vm, CvmValue v);
+uint32_t cvm_bridge_export_dict(CvmVM *vm, CvmValue v);
+
+/* Flat Go->CVM container transfer. The Go bridge encodes a whole plain
+ * dict/list/tuple tree into a pointer-free postfix stream of CvmBridgeItem
+ * records plus a side byte buffer holding string/bytes payloads, then asks C
+ * to rebuild the tree in a single crossing. Records are child-before-parent,
+ * so a container record pops its children off a build stack. `children` is the
+ * element count (dict: entry count). Returns an owned CvmValue. */
+typedef struct CvmBridgeItem {
+    uint8_t  kind;
+    uint8_t  flags;
+    uint16_t children;
+    uint32_t len;
+    uint32_t data_off;
+    uint64_t payload;
+} CvmBridgeItem;
+
+enum : uint8_t {
+    CVM_BR_NONE  = 0,
+    CVM_BR_BOOL  = 1,
+    CVM_BR_INT   = 2,
+    CVM_BR_FLOAT = 3,
+    CVM_BR_STR   = 4,
+    CVM_BR_BYTES = 5,
+    CVM_BR_TUPLE = 6,
+    CVM_BR_LIST  = 7,
+    CVM_BR_DICT  = 8,
+};
+
+static_assert(sizeof(CvmBridgeItem) == 24, "CvmBridgeItem layout");
+
+CvmValue cvm_bridge_import(CvmVM *vm, const CvmBridgeItem *items, uint32_t n,
+                           const uint8_t *data, uint32_t data_len);
+
 /* Protocol operations forwarded across the C -> Go boundary for CVM_OBJ_GO_PROXY. */
 typedef enum : uint8_t {
     CVM_PROXY_GETATTR    = 1,
@@ -1612,6 +1655,10 @@ struct CvmVM {
     CvmObjHeader **gc_scratch_objs;
     CvmObjHeader **gc_scratch_queue;
     uint32_t       gc_scratch_cap;
+    /* Reusable container-export scratch for the flat CVM->Go bridge (strict
+     * cold tail; grown on demand, freed in cvm_vm_destroy). */
+    CvmArgDesc    *bridge_items;
+    uint32_t       bridge_items_cap;
 };
 
 #define CVM_MRO_CACHE_SIZE 1024U

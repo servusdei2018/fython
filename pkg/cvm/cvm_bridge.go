@@ -521,6 +521,54 @@ type mutContainerSync struct {
 	cvmVal  C.CvmValue
 	goVal   val.Value
 	origLen int
+	// snap records the leaf identities of the Go mirror exactly as they were
+	// materialized from CVM: dict keys and values interleaved in order, or
+	// list items in order. val.Value is a comparable {num, ptr} pair, so the
+	// comparison is raw representation identity, never Python equality.
+	// A nested mutable container carries its own sync entry, so checking this
+	// level's leaves is sufficient to prove the mirror was not mutated.
+	snap []val.Value
+}
+
+// mutSyncClean reports whether a mirrored Go container still holds exactly the
+// leaf identities captured at registration. It is conservative: any
+// structural change, reordering or leaf replacement reports dirty, so a
+// genuine in-place mutation is never skipped. Kinds without a snapshot
+// (set, bytearray) always report dirty and keep the previous write-back.
+func mutSyncClean(s *mutContainerSync) bool {
+	if s.snap == nil {
+		return false
+	}
+	switch s.kind {
+	case C.CVM_OBJ_LIST:
+		items := s.goVal.AsList().Items
+		if len(items) != len(s.snap) {
+			return false
+		}
+		for i := range items {
+			if items[i] != s.snap[i] {
+				return false
+			}
+		}
+		return true
+	case C.CVM_OBJ_DICT:
+		gd := s.goVal.AsDict()
+		idx := 0
+		n := 0
+		for {
+			it, next, ok := gd.ItemAt(idx)
+			if !ok {
+				break
+			}
+			idx = next
+			if 2*n+1 >= len(s.snap) || it.Key != s.snap[2*n] || it.Value != s.snap[2*n+1] {
+				return false
+			}
+			n++
+		}
+		return 2*n == len(s.snap)
+	}
+	return false
 }
 
 func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
@@ -540,6 +588,16 @@ func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
 	}()
 	for i := range syncs {
 		s := syncs[i]
+		// Read-only calls (orjson.dumps, validate_python, ...) leave every
+		// mirror byte-identical to the CVM container it was built from, so the
+		// full clear-and-rebuild below is provably a no-op. Compare against the
+		// registration snapshot and skip the write-back when nothing changed;
+		// release the snapshot either way so no Go reference outlives the call.
+		if mutSyncClean(&s) {
+			syncs[i].snap = nil
+			continue
+		}
+		syncs[i].snap = nil
 		switch s.kind {
 		case C.CVM_OBJ_LIST:
 			gl := s.goVal.AsList()
@@ -613,6 +671,145 @@ func lookupMutSync(syncs []mutContainerSync, pv val.Value) (C.CvmValue, bool) {
 		}
 	}
 	return 0, false
+}
+
+// cvmFlatContainerKind reports whether pv is a plain tuple/list/dict eligible
+// for the bulk Go->CVM transfer.
+func cvmFlatContainerKind(pv val.Value) bool {
+	switch pv.Kind() {
+	case val.KindTuple, val.KindList, val.KindDict:
+		return true
+	}
+	return false
+}
+
+// goValFlatEncodable reports whether pv and its whole subtree can be encoded by
+// the bulk reverse transfer. Typed containers, instances, sets, bytearrays and
+// values already registered by syncs fall back to the per-element path so the
+// bulk encoder never has to reproduce those special cases.
+func (v *VM) goValFlatEncodable(pv val.Value, syncs []mutContainerSync) bool {
+	switch pv.Kind() {
+	case val.KindNone, val.KindBool, val.KindInt64, val.KindFloat64,
+		val.KindInlineStr, val.KindString, val.KindBytes:
+		return true
+	case val.KindTuple:
+		if pv.Type() != nil && pv.Type() != val.TupleType {
+			return false
+		}
+		items := pv.AsTuple().Items
+		if len(items) > 0xFFFF {
+			return false
+		}
+		for _, it := range items {
+			if !v.goValFlatEncodable(it, syncs) {
+				return false
+			}
+		}
+		return true
+	case val.KindList:
+		if pv.Type() != nil && pv.Type() != val.ListType {
+			return false
+		}
+		items := pv.AsList().Items
+		if len(items) > 0xFFFF {
+			return false
+		}
+		if _, ok := lookupMutSync(syncs, pv); ok {
+			return false
+		}
+		for _, it := range items {
+			if !v.goValFlatEncodable(it, syncs) {
+				return false
+			}
+		}
+		return true
+	case val.KindDict:
+		gd := pv.AsDict()
+		if (gd.Header.Type != nil && gd.Header.Type != val.DictType) || gd.Attrs != nil {
+			return false
+		}
+		if gd.Len() > 0xFFFF {
+			return false
+		}
+		if _, ok := lookupMutSync(syncs, pv); ok {
+			return false
+		}
+		for _, it := range gd.Items() {
+			if !v.goValFlatEncodable(it.Key, syncs) || !v.goValFlatEncodable(it.Value, syncs) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// goValFlatEncode appends pv's subtree to the postfix item stream. String and
+// bytes payloads are appended to data and referenced by offset, so the whole
+// transfer buffer stays pointer-free.
+func (v *VM) goValFlatEncode(pv val.Value, items *[]C.CvmBridgeItem, data *[]byte) {
+	switch pv.Kind() {
+	case val.KindNone:
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_NONE})
+	case val.KindBool:
+		var pl uint64
+		if pv.AsBool() {
+			pl = 1
+		}
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_BOOL, payload: C.uint64_t(pl)})
+	case val.KindInt64:
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_INT, payload: C.uint64_t(pv.AsInt64())})
+	case val.KindFloat64:
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_FLOAT, payload: C.uint64_t(math.Float64bits(pv.AsFloat64()))})
+	case val.KindInlineStr, val.KindString:
+		s := pv.AsString()
+		off := len(*data)
+		*data = append(*data, s...)
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_STR, len: C.uint32_t(len(s)), data_off: C.uint32_t(off)})
+	case val.KindBytes:
+		b := pv.AsBytes().Data
+		off := len(*data)
+		*data = append(*data, b...)
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_BYTES, len: C.uint32_t(len(b)), data_off: C.uint32_t(off)})
+	case val.KindTuple:
+		its := pv.AsTuple().Items
+		for _, it := range its {
+			v.goValFlatEncode(it, items, data)
+		}
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_TUPLE, children: C.uint16_t(len(its))})
+	case val.KindList:
+		its := pv.AsList().Items
+		for _, it := range its {
+			v.goValFlatEncode(it, items, data)
+		}
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_LIST, children: C.uint16_t(len(its))})
+	case val.KindDict:
+		gd := pv.AsDict()
+		n := 0
+		for _, it := range gd.Items() {
+			v.goValFlatEncode(it.Key, items, data)
+			v.goValFlatEncode(it.Value, items, data)
+			n++
+		}
+		*items = append(*items, C.CvmBridgeItem{kind: C.CVM_BR_DICT, children: C.uint16_t(n)})
+	}
+}
+
+// goValToCvmFlat performs the bulk Go->CVM transfer for a validated plain
+// container tree in a single crossing.
+func (v *VM) goValToCvmFlat(pv val.Value) C.CvmValue {
+	items := make([]C.CvmBridgeItem, 0, 16)
+	data := make([]byte, 0, 64)
+	v.goValFlatEncode(pv, &items, &data)
+	var iptr *C.CvmBridgeItem
+	if len(items) > 0 {
+		iptr = &items[0]
+	}
+	var dptr *C.uint8_t
+	if len(data) > 0 {
+		dptr = (*C.uint8_t)(unsafe.Pointer(&data[0]))
+	}
+	return C.cvm_bridge_import(v.cvm, iptr, C.uint32_t(len(items)), dptr, C.uint32_t(len(data)))
 }
 
 // goValToCvm marshals a Go val.Value into an owned CvmValue.
@@ -698,6 +895,10 @@ func (v *VM) goValToCvmWithSyncs(pv val.Value, modName, symName string, syncs []
 	}
 	if refCv, ok := v.lookupCtxRef(pv); ok {
 		return refCv
+	}
+	// Plain container trees cross to CVM in a single flat transfer.
+	if cvmFlatContainerKind(pv) && v.goValFlatEncodable(pv, syncs) {
+		return v.goValToCvmFlat(pv)
 	}
 	switch pv.Kind() {
 	case val.KindNone:
@@ -1063,6 +1264,30 @@ func (v *VM) cvmSharedBufferVal(cv C.CvmValue) (val.Value, bool) {
 	return val.NewForeignMemoryViewVal(data, int(length), int(stride), readonly != 0, release), true
 }
 
+// cvmExportSeq flattens a CVM tuple/list into Go memory in one C->Go
+// crossing. The descriptor array is copied out of the VM-owned scratch before
+// any nested conversion can reuse the scratch; the STR/BYTES descriptors
+// borrow the owning CVM object's bytes, which stay alive for the crossing.
+func (v *VM) cvmExportSeq(cv C.CvmValue) []C.CvmArgDesc {
+	n := uint32(C.cvm_bridge_export_seq(v.cvm, cv))
+	if n == 0 {
+		return nil
+	}
+	src := unsafe.Slice((*C.CvmArgDesc)(unsafe.Pointer(v.cvm.bridge_items)), int(n))
+	return append([]C.CvmArgDesc(nil), src...)
+}
+
+// cvmExportDict flattens a CVM dict into interleaved key/value descriptors in
+// insertion order, copied into Go memory for the same reason as cvmExportSeq.
+func (v *VM) cvmExportDict(cv C.CvmValue) []C.CvmArgDesc {
+	n := uint32(C.cvm_bridge_export_dict(v.cvm, cv))
+	if n == 0 {
+		return nil
+	}
+	src := unsafe.Slice((*C.CvmArgDesc)(unsafe.Pointer(v.cvm.bridge_items)), int(n))
+	return append([]C.CvmArgDesc(nil), src...)
+}
+
 // Mutable containers are recorded in syncs so in-place mutations in Go propagate back to C.
 func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	kind := int(C.cvm_val_kind_go(cv))
@@ -1144,17 +1369,17 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			v.cvmValToGoVal(ct, syncs),
 		)
 	case C.CVM_OBJ_TUPLE:
-		n := uint32(C.cvm_tuple_len(cv))
-		items := make([]val.Value, n)
-		for i := range n {
-			items[i] = v.cvmValToGoVal(C.cvm_tuple_item(cv, C.uint32_t(i)), syncs)
+		descs := v.cvmExportSeq(cv)
+		items := make([]val.Value, len(descs))
+		for i := range descs {
+			items[i] = v.cvmArgDescToGoVal(&descs[i], syncs)
 		}
 		return val.NewTupleFromOwnedSlice(items)
 	case C.CVM_OBJ_LIST:
-		n := uint32(C.cvm_list_len(cv))
-		items := make([]val.Value, n)
-		for i := range n {
-			items[i] = v.cvmValToGoVal(C.cvm_list_item(cv, C.uint32_t(i)), syncs)
+		descs := v.cvmExportSeq(cv)
+		items := make([]val.Value, len(descs))
+		for i := range descs {
+			items[i] = v.cvmArgDescToGoVal(&descs[i], syncs)
 		}
 		gl := val.NewListFromOwnedSlice(items)
 		if syncs != nil {
@@ -1162,18 +1387,25 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				kind:    C.CVM_OBJ_LIST,
 				cvmVal:  cv,
 				goVal:   gl,
-				origLen: int(n),
+				origLen: len(items),
+				snap:    append([]val.Value(nil), items...),
 			})
 		}
 		return gl
 	case C.CVM_OBJ_DICT:
-		n := uint32(C.cvm_dict_cap(cv))
-		gd := val.NewDictVal(int(n))
+		descs := v.cvmExportDict(cv)
+		gd := val.NewDictVal(len(descs)/2 + 4)
 		d := gd.AsDict()
-		for i := range n {
-			var ck, cval C.CvmValue
-			if C.cvm_dict_entry_at(cv, C.uint32_t(i), &ck, &cval) != 0 {
-				d.Set(v.cvmValToGoVal(ck, syncs), v.cvmValToGoVal(cval, syncs))
+		var snap []val.Value
+		if syncs != nil {
+			snap = make([]val.Value, 0, len(descs))
+		}
+		for i := 0; i+1 < len(descs); i += 2 {
+			gk := v.cvmArgDescToGoVal(&descs[i], syncs)
+			gvv := v.cvmArgDescToGoVal(&descs[i+1], syncs)
+			d.Set(gk, gvv)
+			if syncs != nil {
+				snap = append(snap, gk, gvv)
 			}
 		}
 		if syncs != nil {
@@ -1182,6 +1414,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				cvmVal:  cv,
 				goVal:   gd,
 				origLen: d.Len(),
+				snap:    snap,
 			})
 		}
 		return gd
@@ -2767,7 +3000,9 @@ func (v *VM) cvmArgDescToGoVal(d *C.CvmArgDesc, syncs *[]mutContainerSync) val.V
 			if gv, ok := v.cvmStringCacheLookup(cv); ok {
 				return gv
 			}
-			s := C.GoStringN(d.ptr, C.int(d.len))
+			// Read the borrowed CVM string bytes directly instead of crossing
+			// back into C for every element of a bulk container export.
+			s := string(unsafe.Slice((*byte)(unsafe.Pointer(d.ptr)), int(d.len)))
 			gv := val.NewStringValWithASCII(s, flags&uint8(C.CVM_ARG_FLAG_ASCII) != 0)
 			v.cvmStringCacheStore(cv, gv)
 			return gv

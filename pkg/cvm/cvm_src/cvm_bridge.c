@@ -96,7 +96,6 @@ static inline void cvm_arg_desc_fill(CvmValue v, CvmArgDesc *out) {
         return;
     }
 }
-
 static inline int cvm_proxy_dispatch(CvmVM *vm, CvmGoProxy *p, CvmProxyOp op,
                                      uint8_t sub_op, CvmValue arg1, CvmValue arg2,
                                      const CvmValue *args, uint32_t argc, CvmDict *kwargs,
@@ -497,4 +496,168 @@ CvmValue cvm_call_value_from_go(CvmVM *vm, CvmValue callable, const CvmValue *ar
         cvm_decref(vm, saved_exc_val);
     }
     return res;
+}
+
+/* Grow the VM-owned descriptor scratch to hold at least n entries. Aborts on
+ * allocation failure, matching the rest of the VM's out-of-memory policy. */
+__attribute__((noinline))
+static CvmArgDesc *cvm_bridge_reserve(CvmVM *vm, uint32_t n) {
+    if (n <= vm->bridge_items_cap) {
+        return vm->bridge_items;
+    }
+    uint32_t nc = (vm->bridge_items_cap == 0) ? 64 : vm->bridge_items_cap;
+    while (nc < n) {
+        nc *= 2;
+    }
+    CvmArgDesc *nb = (CvmArgDesc *)realloc(vm->bridge_items, (size_t)nc * sizeof(CvmArgDesc));
+    if (nb == NULL) {
+        abort();
+    }
+    vm->bridge_items = nb;
+    vm->bridge_items_cap = nc;
+    return nb;
+}
+
+/* Flatten every element of a tuple or list into the VM descriptor scratch in
+ * one pass. Returns the element count (0 on allocation failure). */
+__attribute__((noinline))
+uint32_t cvm_bridge_export_seq(CvmVM *vm, CvmValue v) {
+    const CvmObjHeader *hdr = cvm_as_obj(v);
+    uint32_t n = (hdr->kind == CVM_OBJ_TUPLE)
+                     ? ((const CvmTuple *)hdr)->len
+                     : ((const CvmList *)hdr)->len;
+    CvmArgDesc *buf = cvm_bridge_reserve(vm, (n == 0) ? 1 : n);
+    if (hdr->kind == CVM_OBJ_TUPLE) {
+        const CvmTuple *t = (const CvmTuple *)hdr;
+        for (uint32_t i = 0; i < n; i++) {
+            cvm_arg_desc_fill(t->items[i], &buf[i]);
+        }
+    } else {
+        const CvmList *l = (const CvmList *)hdr;
+        for (uint32_t i = 0; i < n; i++) {
+            cvm_arg_desc_fill(l->items[i], &buf[i]);
+        }
+    }
+    return n;
+}
+
+/* Flatten every entry of a dict into the VM descriptor scratch as interleaved
+ * key/value descriptors in insertion order. Returns the descriptor count
+ * (2 * entries; 0 on allocation failure). */
+__attribute__((noinline))
+uint32_t cvm_bridge_export_dict(CvmVM *vm, CvmValue v) {
+    const CvmDict *d = (const CvmDict *)cvm_as_obj(v);
+    uint32_t cap = cvm_dict_nentries(d);
+    CvmArgDesc *buf = cvm_bridge_reserve(vm, (cap == 0) ? 2 : cap * 2);
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        CvmValue ck, cv;
+        if (cvm_dict_entry_at_idx(d, i, &ck, &cv)) {
+            cvm_arg_desc_fill(ck, &buf[k++]);
+            cvm_arg_desc_fill(cv, &buf[k++]);
+        }
+    }
+    return k;
+}
+
+/* Rebuild a plain Go container tree from a postfix CvmBridgeItem stream in a
+ * single crossing. Children precede their parent, so container records pop
+ * their operands off the build stack and take ownership of them. */
+__attribute__((noinline))
+CvmValue cvm_bridge_import(CvmVM *vm, const CvmBridgeItem *items, uint32_t n,
+                           const uint8_t *data, uint32_t data_len) {
+    (void)data_len;
+    CvmValue stack_local[64];
+    CvmValue *stack = stack_local;
+    uint32_t cap = 64;
+    if (n > 64) {
+        stack = (CvmValue *)malloc((size_t)n * sizeof(CvmValue));
+        if (stack == NULL) {
+            abort();
+        }
+        cap = n;
+    }
+    uint32_t sp = 0;
+    CvmValue result = CVM_NONE;
+    for (uint32_t i = 0; i < n; i++) {
+        const CvmBridgeItem *it = &items[i];
+        CvmValue v = CVM_NONE;
+        switch (it->kind) {
+        case CVM_BR_NONE:
+            v = CVM_NONE;
+            break;
+        case CVM_BR_BOOL:
+            v = it->payload ? CVM_TRUE : CVM_FALSE;
+            break;
+        case CVM_BR_INT:
+            v = cvm_int_from_i64(vm, (int64_t)it->payload);
+            break;
+        case CVM_BR_FLOAT: {
+            double d;
+            memcpy(&d, &it->payload, sizeof(d));
+            v = cvm_float_new(vm, d);
+            break;
+        }
+        case CVM_BR_STR:
+            v = cvm_string_new(vm, (const char *)(data + it->data_off), it->len);
+            break;
+        case CVM_BR_BYTES:
+            v = cvm_from_obj(cvm_bytes_new(vm, data + it->data_off, it->len));
+            break;
+        case CVM_BR_TUPLE: {
+            uint32_t c = it->children;
+            CvmTuple *t = cvm_tuple_new(vm, c);
+            for (uint32_t k = 0; k < c; k++) {
+                t->items[k] = stack[sp - c + k];
+            }
+            sp -= c;
+            cvm_tuple_finalize_gc(vm, t);
+            v = cvm_from_obj(t);
+            break;
+        }
+        case CVM_BR_LIST: {
+            uint32_t c = it->children;
+            CvmList *l = cvm_list_new(vm, c ? c : 1);
+            for (uint32_t k = 0; k < c; k++) {
+                CvmValue child = stack[sp - c + k];
+                cvm_list_append(vm, l, child);
+                cvm_decref(vm, child);
+            }
+            sp -= c;
+            v = cvm_from_obj(l);
+            break;
+        }
+        case CVM_BR_DICT: {
+            uint32_t c = it->children;
+            CvmDict *d = cvm_dict_new(vm, c * 2 + 4);
+            for (uint32_t k = 0; k < c; k++) {
+                CvmValue ck = stack[sp - 2 * c + 2 * k];
+                CvmValue cv = stack[sp - 2 * c + 2 * k + 1];
+                cvm_dict_set(vm, d, ck, cv);
+                cvm_decref(vm, ck);
+                cvm_decref(vm, cv);
+            }
+            sp -= 2 * c;
+            v = cvm_from_obj(d);
+            break;
+        }
+        default:
+            v = CVM_NONE;
+            break;
+        }
+        if (sp >= cap) {
+            break;
+        }
+        stack[sp++] = v;
+    }
+    if (sp > 0) {
+        result = stack[sp - 1];
+        for (uint32_t k = 0; k + 1 < sp; k++) {
+            cvm_decref(vm, stack[k]);
+        }
+    }
+    if (stack != stack_local) {
+        free(stack);
+    }
+    return result;
 }

@@ -175,6 +175,9 @@ void cvm_vm_destroy(CvmVM *vm) {
     vm->gc_scratch_objs = NULL;
     vm->gc_scratch_queue = NULL;
     vm->gc_scratch_cap = 0;
+    free(vm->bridge_items);
+    vm->bridge_items = NULL;
+    vm->bridge_items_cap = 0;
     cvm_immortals_free(vm);
     cvm_gen_pool_destroy(vm);
     cvm_str_cp_index_destroy(vm);
