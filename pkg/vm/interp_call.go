@@ -2042,16 +2042,8 @@ func (vm *VM) opCallIsInstanceSlow(st *loopState, inst uint32, ip, sp int) (int,
 		if meta == nil || meta == val.TypeType {
 			res := val.IsSubclass(obj.Type(), tp)
 			if !res && obj.IsInstance() {
-				if spoofedCls, ok := obj.AsInstance().GetAttr(nameClass); ok && spoofedCls.IsType() {
-					res = val.IsSubclass(spoofedCls.AsType(), tp)
-				} else if desc, _, ok := obj.Type().LookupMRO(nameClass); ok && desc.IsProperty() {
-					p := desc.AsProperty()
-					if val.IsCallable(p.FGet) {
-						spoofedCls := vm.execCtx.Invoke1(p.FGet, obj)
-						if spoofedCls.IsType() {
-							res = val.IsSubclass(spoofedCls.AsType(), tp)
-						}
-					}
+				if spoofed, ok := spoofedInstanceClass(&vm.execCtx, obj); ok {
+					res = val.IsSubclass(spoofed, tp)
 				}
 			}
 			stack[sp-3] = val.BoolVal(res)
@@ -3339,16 +3331,8 @@ unwrapCall:
 			if meta == nil || meta == val.TypeType {
 				res := val.IsSubclass(obj.Type(), tp)
 				if !res && obj.IsInstance() {
-					if spoofedCls, ok := obj.AsInstance().GetAttr(nameClass); ok && spoofedCls.IsType() {
-						res = val.IsSubclass(spoofedCls.AsType(), tp)
-					} else if desc, _, ok := obj.Type().LookupMRO(nameClass); ok && desc.IsProperty() {
-						p := desc.AsProperty()
-						if val.IsCallable(p.FGet) {
-							spoofedCls := vm.execCtx.Invoke1(p.FGet, obj)
-							if spoofedCls.IsType() {
-								res = val.IsSubclass(spoofedCls.AsType(), tp)
-							}
-						}
+					if spoofed, ok := spoofedInstanceClass(&vm.execCtx, obj); ok {
+						res = val.IsSubclass(spoofed, tp)
 					}
 				}
 				stack[retSP] = val.BoolVal(res)

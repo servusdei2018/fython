@@ -386,6 +386,12 @@ func AllocCInstanceStub(v Value) unsafe.Pointer {
 	return GetDefaultArena().ToStub(v)
 }
 
+// AllocCInstanceVarStub allocates a variable-sized off-heap PyObject* for v
+// sized to effectiveBasicsize + nitems * effectiveItemsize.
+func AllocCInstanceVarStub(v Value, nitems int64) unsafe.Pointer {
+	return GetDefaultArena().ToVarStub(v, nitems)
+}
+
 // NewInstanceWithShape constructs a new heap-allocated PyInstance belonging to cls
 // with a pre-seeded Shape whose slot count matches len(shape.Attrs). Callers must
 // populate every slot in [0, len(shape.Attrs)) before exposing the instance.

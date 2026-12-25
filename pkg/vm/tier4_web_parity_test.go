@@ -132,3 +132,60 @@ assert w1() is target
 assert w2() is target
 `)
 }
+
+func TestTier4PureGoTailAndArgCountParity(t *testing.T) {
+	runSnippet(t, `
+import io, sys
+
+# dict subclass with custom __hash__ must be usable as dict/set key
+class FrozenLikeDict(dict):
+    def __hash__(self):
+        return hash(tuple(sorted(self.items())))
+
+fd = FrozenLikeDict(a=1, b=2)
+assert len({fd}) == 1
+assert {fd: "ok"}[FrozenLikeDict(a=1, b=2)] == "ok"
+
+# descriptor-based __class__ spoofing (LocalProxy style)
+class ClassProxyDesc:
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return type(obj._val)
+
+class Proxy:
+    __class__ = ClassProxyDesc()
+    def __init__(self, v):
+        self._val = v
+
+assert isinstance(Proxy(42), int)
+assert isinstance(Proxy([]), list)
+assert not isinstance(Proxy("hi"), int)
+
+# int() enforces sys.set_int_max_str_digits
+sys.set_int_max_str_digits(640)
+try:
+    int("1" * 641)
+    raise AssertionError("expected ValueError for 641 digits")
+except ValueError:
+    pass
+assert int("1" * 640) > 0
+sys.set_int_max_str_digits(4300)
+
+# BytesIO.closed and StringIO TextIOBase inheritance
+bio = io.BytesIO(b"abc")
+assert bio.closed is False
+bio.close()
+assert bio.closed is True
+assert issubclass(io.StringIO, io.TextIOBase)
+assert isinstance(io.StringIO("x"), io.TextIOBase)
+
+# co_argcount excludes kwonly args even when **kw is present
+def copy_like(self, *, schema=None, **kw):
+    return self
+co = copy_like.__code__
+assert co.co_argcount == 1
+assert co.co_kwonlyargcount == 1
+assert len(co.co_varnames) == 3
+`)
+}

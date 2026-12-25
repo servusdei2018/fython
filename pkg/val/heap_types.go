@@ -5899,6 +5899,9 @@ func isUnhashableValue(v Value) (string, bool) {
 	case KindList, KindDict, KindByteArray:
 		tp := v.Type()
 		if tp != nil {
+			if tp.dunderHash.ptr != nil && !tp.dunderHash.IsNone() {
+				return "", false
+			}
 			return tp.Name, true
 		}
 		return v.Kind().String(), true
@@ -5911,6 +5914,9 @@ func isUnhashableValue(v Value) (string, bool) {
 			return "", false
 		}
 		if tp != nil {
+			if tp.dunderHash.ptr != nil && !tp.dunderHash.IsNone() {
+				return "", false
+			}
 			return tp.Name, true
 		}
 		return v.Kind().String(), true

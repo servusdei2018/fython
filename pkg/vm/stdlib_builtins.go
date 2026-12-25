@@ -1884,6 +1884,44 @@ func builtinIsInstance(ctx *val.ExecContext, callable val.Value, args []val.Valu
 	return val.BoolVal(checkIsInstance(ctx, args[0], args[1]))
 }
 
+func spoofedInstanceClass(ctx *val.ExecContext, obj val.Value) (*val.PyType, bool) {
+	if !obj.IsInstance() {
+		return nil, false
+	}
+	if spoofedCls, ok := obj.AsInstance().GetAttr(nameClass); ok && spoofedCls.IsType() {
+		return spoofedCls.AsType(), true
+	}
+	desc, _, ok := obj.Type().LookupMRO(nameClass)
+	if !ok {
+		return nil, false
+	}
+	if desc.IsProperty() {
+		p := desc.AsProperty()
+		if val.IsCallable(p.FGet) {
+			spoofedCls := ctx.Invoke1(p.FGet, obj)
+			if ctx.HasException() {
+				ctx.ClearException()
+				return nil, false
+			}
+			if spoofedCls.IsType() {
+				return spoofedCls.AsType(), true
+			}
+		}
+		return nil, false
+	}
+	if getFn, _, hasGet := desc.Type().LookupMRO(val.DunderGet); hasGet && val.IsCallable(getFn) {
+		spoofedCls := ctx.Invoke3(getFn, desc, obj, val.TypeVal(obj.Type()))
+		if ctx.HasException() {
+			ctx.ClearException()
+			return nil, false
+		}
+		if spoofedCls.IsType() {
+			return spoofedCls.AsType(), true
+		}
+	}
+	return nil, false
+}
+
 func checkIsInstance(ctx *val.ExecContext, obj, target val.Value) bool {
 	if target.IsType() {
 		tp := target.AsType()
@@ -1892,19 +1930,8 @@ func checkIsInstance(ctx *val.ExecContext, obj, target val.Value) bool {
 			if obj.Type() == tp || val.IsSubclass(obj.Type(), tp) {
 				return true
 			}
-			if obj.IsInstance() {
-				if spoofedCls, ok := obj.AsInstance().GetAttr(nameClass); ok && spoofedCls.IsType() {
-					return val.IsSubclass(spoofedCls.AsType(), tp)
-				}
-				if desc, _, ok := obj.Type().LookupMRO(nameClass); ok && desc.IsProperty() {
-					p := desc.AsProperty()
-					if val.IsCallable(p.FGet) {
-						spoofedCls := ctx.Invoke1(p.FGet, obj)
-						if spoofedCls.IsType() {
-							return val.IsSubclass(spoofedCls.AsType(), tp)
-						}
-					}
-				}
+			if spoofed, ok := spoofedInstanceClass(ctx, obj); ok {
+				return val.IsSubclass(spoofed, tp)
 			}
 			return false
 		}
@@ -1926,11 +1953,8 @@ func checkIsInstance(ctx *val.ExecContext, obj, target val.Value) bool {
 		if val.IsSubclass(obj.Type(), target.AsType()) {
 			return true
 		}
-		// Support __class__ spoofing (e.g. unittest.mock.Mock)
-		if obj.IsInstance() {
-			if spoofedCls, ok := obj.AsInstance().GetAttr(nameClass); ok && spoofedCls.IsType() {
-				return val.IsSubclass(spoofedCls.AsType(), target.AsType())
-			}
+		if spoofed, ok := spoofedInstanceClass(ctx, obj); ok {
+			return val.IsSubclass(spoofed, target.AsType())
 		}
 		return false
 	}

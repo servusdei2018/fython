@@ -14,6 +14,20 @@ import (
 	"unsafe"
 )
 
+// GetIntMaxStrDigitsHook returns the active VM's sys.get_int_max_str_digits()
+// limit (0 means unlimited). If nil, defaults to 4300.
+var GetIntMaxStrDigitsHook func(ctx *ExecContext) int64
+
+func countBase10Digits(s string) int64 {
+	var n int64
+	for i := range len(s) {
+		if s[i] >= '0' && s[i] <= '9' {
+			n++
+		}
+	}
+	return n
+}
+
 // GenSendBuiltin is the cached PyBuiltinFunc Value for generator.send,
 // enabling O(1) pointer-equality interception in the VM call handlers.
 var GenSendBuiltin Value
@@ -5756,6 +5770,16 @@ func initTypes() {
 					s = s[3:]
 				case strings.HasPrefix(s, "-0x") || strings.HasPrefix(s, "-0X"):
 					s = "-" + s[3:]
+				}
+			}
+			if base == 10 {
+				limit := int64(4300)
+				if GetIntMaxStrDigitsHook != nil {
+					limit = GetIntMaxStrDigitsHook(ctx)
+				}
+				if limit > 0 && int64(len(s)) > limit && countBase10Digits(s) > limit {
+					ctx.Raise(NewException(ValueErrorType, "Exceeds the limit ("+strconv.FormatInt(limit, 10)+" digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"))
+					return NoneVal()
 				}
 			}
 			bi := new(big.Int)

@@ -931,7 +931,7 @@ func PyObject_GetAttr(o unsafe.Pointer, attrName unsafe.Pointer) unsafe.Pointer 
 
 // PyObject_SetAttr sets attribute attrName (str object) on o to valPtr.
 func PyObject_SetAttr(o unsafe.Pointer, attrName unsafe.Pointer, valPtr unsafe.Pointer) int32 {
-	if o == nil || attrName == nil || valPtr == nil {
+	if o == nil || attrName == nil {
 		pyErrSetTypeError("PyObject_SetAttr called with NULL")
 		return -1
 	}
@@ -941,6 +941,21 @@ func PyObject_SetAttr(o unsafe.Pointer, attrName unsafe.Pointer, valPtr unsafe.P
 	if !nv.IsAnyString() {
 		pyErrSetTypeError("attribute name must be string")
 		return -1
+	}
+	if valPtr == nil {
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			val.DelAttrCtx(ctx, v, nv)
+		}()
+		if rec != nil {
+			pyErrSetString(val.RuntimeErrorType, "PyObject_SetAttr(del) panic")
+			return -1
+		}
+		if ctx != nil && ctx.HasException() {
+			return -1
+		}
+		return 0
 	}
 	newVal := val.ArenaFromStub(valPtr)
 	var rec any

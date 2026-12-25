@@ -526,12 +526,17 @@ func BindToShim(shimHandle dynload.Handle) error {
 		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
 		val.SetBuiltinFuncMLPtr(ptr)
 	}
+	if addr, err := dynload.Sym(shimHandle, "PyObject_GenericGetAttr"); err == nil && addr != 0 {
+		genericGetAttrAddr = addr
+	}
 	for _, t := range allBuiltinTypes() {
 		populateShadowTypeCallbacks(t)
 	}
 	bound = true
 	return nil
 }
+
+var genericGetAttrAddr uintptr
 
 func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	// Same layout as val shadow: refcnt @0, type @8, size @16, tp_name @24

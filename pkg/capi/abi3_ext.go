@@ -2508,6 +2508,18 @@ func PyObject_Init(opPtr, tpPtr unsafe.Pointer) unsafe.Pointer {
 	if tpPtr != nil {
 		*(*unsafe.Pointer)(unsafe.Add(opPtr, 8)) = tpPtr
 	}
+	var tp *val.PyType
+	if tpPtr != nil {
+		tp = val.ArenaTypeFromShadow(tpPtr)
+		if tp == nil {
+			if v := val.ArenaFromStub(tpPtr); v.IsType() {
+				tp = v.AsType()
+			}
+		}
+	}
+	if tp != nil {
+		val.RegisterExternalStub(opPtr, tp)
+	}
 	return opPtr
 }
 

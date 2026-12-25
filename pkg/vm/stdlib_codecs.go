@@ -137,6 +137,18 @@ func makeCodecEncodeFunc(codecName string) val.Value {
 	})
 }
 
+var (
+	registeredCodecErrMu       sync.RWMutex
+	registeredCodecErrHandlers = make(map[string]val.Value)
+)
+
+func lookupRegisteredCodecErrHandler(name string) (val.Value, bool) {
+	registeredCodecErrMu.RLock()
+	h, ok := registeredCodecErrHandlers[name]
+	registeredCodecErrMu.RUnlock()
+	return h, ok
+}
+
 func makeCodecDecodeFunc(codecName string) val.Value {
 	return val.NewBuiltinFuncVal(codecName+"_decode", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		pa := posArgs(args, kwnames)
@@ -154,6 +166,78 @@ func makeCodecDecodeFunc(codecName string) val.Value {
 			s, err = val.DecodeBytesWithErrors(b, codecName, errs)
 		}
 		if err != nil {
+			if errs != "" && errs != "strict" && errs != "ignore" && errs != "replace" && errs != "backslashreplace" && errs != "surrogateescape" && errs != "xmlcharrefreplace" && errs != "surrogatepass" {
+				if h, ok := lookupRegisteredCodecErrHandler(errs); ok {
+					// Invoke registered error handler on decode failure chunks.
+					var out strings.Builder
+					pos := 0
+					for pos < len(b) {
+						sPart, hPart, ePart := decodeWTF8ForCodec(b[pos:], codecName, "strict")
+						if !hPart {
+							sPart, ePart = val.DecodeBytesWithErrors(b[pos:], codecName, "strict")
+						}
+						if ePart == nil {
+							out.WriteString(sPart)
+							break
+						}
+						det, isDet := ePart.(*val.UnicodeDecodeDetail)
+						if !isDet {
+							raiseCodecDecodeErr(ctx, ePart)
+							return val.NoneVal()
+						}
+						if det.Start > 0 {
+							okPrefix, hp, _ := decodeWTF8ForCodec(b[pos:pos+det.Start], codecName, "strict")
+							if !hp {
+								okPrefix, _ = val.DecodeBytesWithErrors(b[pos:pos+det.Start], codecName, "strict")
+							}
+							out.WriteString(okPrefix)
+						}
+						excVal := val.NewException(val.UnicodeDecodeErrorType, det.Reason)
+						if excVal.IsInstance() {
+							inst := excVal.AsInstance()
+							objCopy := append([]byte(nil), b...)
+							startIdx := pos + det.Start
+							endIdx := pos + det.End
+							inst.SetAttr(val.InternString("args"), val.NewTupleVal(
+								val.NewStringVal(det.Encoding),
+								val.NewBytesVal(objCopy),
+								val.Int64Val(int64(startIdx)),
+								val.Int64Val(int64(endIdx)),
+								val.NewStringVal(det.Reason),
+							))
+							inst.SetAttr(val.InternString("encoding"), val.NewStringVal(det.Encoding))
+							inst.SetAttr(val.InternString("object"), val.NewBytesVal(objCopy))
+							inst.SetAttr(val.InternString("start"), val.Int64Val(int64(startIdx)))
+							inst.SetAttr(val.InternString("end"), val.Int64Val(int64(endIdx)))
+							inst.SetAttr(val.InternString("reason"), val.NewStringVal(det.Reason))
+						}
+						res := ctx.Invoke1(h, excVal)
+						if ctx.HasException() {
+							return val.NoneVal()
+						}
+						if !res.IsTuple() || len(res.AsTuple().Items) != 2 {
+							ctx.Raise(val.NewException(val.TypeErrorType, "decoding error handler must return (str, int) tuple"))
+							return val.NoneVal()
+						}
+						rep, newPosVal := res.AsTuple().Items[0], res.AsTuple().Items[1]
+						if !rep.IsAnyString() || !newPosVal.IsInt64() {
+							ctx.Raise(val.NewException(val.TypeErrorType, "decoding error handler must return (str, int) tuple"))
+							return val.NoneVal()
+						}
+						out.WriteString(rep.AsString())
+						newPos := int(newPosVal.AsInt64())
+						if newPos < 0 {
+							newPos += len(b)
+						}
+						if newPos < 0 || newPos > len(b) {
+							ctx.Raise(val.NewException(val.IndexErrorType, fmt.Sprintf("position %d from error handler out of bounds", newPos)))
+							return val.NoneVal()
+						}
+						pos = newPos
+					}
+					return val.NewTupleVal(val.NewStringVal(out.String()), val.Int64Val(int64(len(b))))
+				}
+			}
 			raiseCodecDecodeErr(ctx, err)
 			return val.NoneVal()
 		}
@@ -253,6 +337,78 @@ func makeIncrementalDecoderType(codecName string) *val.PyType {
 			s, err = val.DecodeBytesWithErrors(data, codecName, errs)
 		}
 		if err != nil {
+			if errs != "" && errs != "strict" && errs != "ignore" && errs != "replace" && errs != "backslashreplace" && errs != "surrogateescape" && errs != "xmlcharrefreplace" && errs != "surrogatepass" {
+				if h, ok := lookupRegisteredCodecErrHandler(errs); ok {
+					// Invoke registered error handler on decode failure chunks.
+					var out strings.Builder
+					pos := 0
+					for pos < len(b) {
+						sPart, hPart, ePart := decodeWTF8ForCodec(b[pos:], codecName, "strict")
+						if !hPart {
+							sPart, ePart = val.DecodeBytesWithErrors(b[pos:], codecName, "strict")
+						}
+						if ePart == nil {
+							out.WriteString(sPart)
+							break
+						}
+						det, isDet := ePart.(*val.UnicodeDecodeDetail)
+						if !isDet {
+							raiseCodecDecodeErr(ctx, ePart)
+							return val.NoneVal()
+						}
+						if det.Start > 0 {
+							okPrefix, hp, _ := decodeWTF8ForCodec(b[pos:pos+det.Start], codecName, "strict")
+							if !hp {
+								okPrefix, _ = val.DecodeBytesWithErrors(b[pos:pos+det.Start], codecName, "strict")
+							}
+							out.WriteString(okPrefix)
+						}
+						excVal := val.NewException(val.UnicodeDecodeErrorType, det.Reason)
+						if excVal.IsInstance() {
+							inst := excVal.AsInstance()
+							objCopy := append([]byte(nil), b...)
+							startIdx := pos + det.Start
+							endIdx := pos + det.End
+							inst.SetAttr(val.InternString("args"), val.NewTupleVal(
+								val.NewStringVal(det.Encoding),
+								val.NewBytesVal(objCopy),
+								val.Int64Val(int64(startIdx)),
+								val.Int64Val(int64(endIdx)),
+								val.NewStringVal(det.Reason),
+							))
+							inst.SetAttr(val.InternString("encoding"), val.NewStringVal(det.Encoding))
+							inst.SetAttr(val.InternString("object"), val.NewBytesVal(objCopy))
+							inst.SetAttr(val.InternString("start"), val.Int64Val(int64(startIdx)))
+							inst.SetAttr(val.InternString("end"), val.Int64Val(int64(endIdx)))
+							inst.SetAttr(val.InternString("reason"), val.NewStringVal(det.Reason))
+						}
+						res := ctx.Invoke1(h, excVal)
+						if ctx.HasException() {
+							return val.NoneVal()
+						}
+						if !res.IsTuple() || len(res.AsTuple().Items) != 2 {
+							ctx.Raise(val.NewException(val.TypeErrorType, "decoding error handler must return (str, int) tuple"))
+							return val.NoneVal()
+						}
+						rep, newPosVal := res.AsTuple().Items[0], res.AsTuple().Items[1]
+						if !rep.IsAnyString() || !newPosVal.IsInt64() {
+							ctx.Raise(val.NewException(val.TypeErrorType, "decoding error handler must return (str, int) tuple"))
+							return val.NoneVal()
+						}
+						out.WriteString(rep.AsString())
+						newPos := int(newPosVal.AsInt64())
+						if newPos < 0 {
+							newPos += len(b)
+						}
+						if newPos < 0 || newPos > len(b) {
+							ctx.Raise(val.NewException(val.IndexErrorType, fmt.Sprintf("position %d from error handler out of bounds", newPos)))
+							return val.NoneVal()
+						}
+						pos = newPos
+					}
+					return val.NewTupleVal(val.NewStringVal(out.String()), val.Int64Val(int64(len(b))))
+				}
+			}
 			raiseCodecDecodeErr(ctx, err)
 			return val.NoneVal()
 		}
@@ -635,6 +791,9 @@ func (e *Engine) createCodecsModule() val.Value {
 		errorMu.Lock()
 		errorHandlers[name] = args[1]
 		errorMu.Unlock()
+		registeredCodecErrMu.Lock()
+		registeredCodecErrHandlers[name] = args[1]
+		registeredCodecErrMu.Unlock()
 		return val.NoneVal()
 	}))
 

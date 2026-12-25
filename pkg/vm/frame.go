@@ -2053,16 +2053,19 @@ func (defaultCodeInspector) ArgCount(code val.Value) int {
 		return 0
 	}
 	argCount := 0
-	hasStar := false
+	hasVarArgs := false
 	for _, p := range co.ParamNames {
 		s := p.AsString()
+		if strings.HasPrefix(s, "**") {
+			break
+		}
 		if strings.HasPrefix(s, "*") {
-			hasStar = true
+			hasVarArgs = true
 			break
 		}
 		argCount++
 	}
-	if !hasStar && co.KWOnlyArgCount > 0 && argCount >= co.KWOnlyArgCount {
+	if !hasVarArgs && co.KWOnlyArgCount > 0 && argCount >= co.KWOnlyArgCount {
 		argCount -= co.KWOnlyArgCount
 	}
 	return argCount
@@ -2368,6 +2371,14 @@ func init() {
 			return nil, false
 		}
 		return vm.drainGeneratorSlice(ctx, gen)
+	}
+	val.GetIntMaxStrDigitsHook = func(ctx *val.ExecContext) int64 {
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok && vmInst.intMaxStrDigitsSet {
+				return vmInst.intMaxStrDigits
+			}
+		}
+		return 4300
 	}
 	val.AcquireExecContextHook = func() (*val.ExecContext, func()) {
 		v := standaloneVMPool.Get().(*VM)

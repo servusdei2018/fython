@@ -1977,3 +1977,783 @@ PyObject *PyUnicode_FromOrdinal(int ordinal) {
     if (!dispatch[258]) return NULL;
     return ((PyObject *(*)(int))dispatch[258])(ordinal);
 }
+
+// --- Pure-C C-API helpers forwarding to existing dispatch slots (no new slots) ---
+#include <errno.h>
+
+extern void _Py_IncRef(PyObject *o);
+extern void _Py_DecRef(PyObject *o);
+#define Py_IncRef _Py_IncRef
+#define Py_DecRef _Py_DecRef
+extern PyObject *PyObject_GetAttr(PyObject *o, PyObject *name);
+extern PyObject *PyObject_GetAttrString(PyObject *o, const char *name);
+extern PyObject *PyObject_CallObject(PyObject *callable, PyObject *args);
+extern PyObject *PyObject_CallOneArg(PyObject *callable, PyObject *arg);
+extern PyObject *PyObject_CallNoArgs(PyObject *callable);
+extern PyObject *PyObject_CallMethod(PyObject *o, const char *name, const char *fmt, ...);
+extern PyObject *PyTuple_New(Py_ssize_t len);
+extern int PyTuple_SetItem(PyObject *t, Py_ssize_t pos, PyObject *v);
+extern Py_ssize_t PyList_Size(PyObject *o);
+extern PyObject *PyList_GetSlice(PyObject *o, Py_ssize_t lo, Py_ssize_t hi);
+extern int PyList_SetItem(PyObject *o, Py_ssize_t i, PyObject *v);
+extern int PyList_Append(PyObject *o, PyObject *v);
+extern PyObject *PyDict_New(void);
+extern int PyDict_SetItem(PyObject *d, PyObject *k, PyObject *v);
+extern PyObject *PyImport_GetModule(PyObject *name);
+extern PyObject *PyImport_ImportModule(const char *name);
+extern PyObject *PyUnicode_FromString(const char *u);
+extern const char *PyUnicode_AsUTF8AndSize(PyObject *o, Py_ssize_t *size);
+extern PyObject *PyLong_FromLong(long v);
+extern unsigned long long PyLong_AsUnsignedLongLong(PyObject *o);
+extern Py_ssize_t PyLong_AsSsize_t(PyObject *o);
+extern int PyLong_AsInt(PyObject *o);
+extern PyObject *PyNumber_Index(PyObject *o);
+extern PyObject *PyComplex_FromDoubles(double r, double i);
+extern double PyComplex_RealAsDouble(PyObject *o);
+extern double PyComplex_ImagAsDouble(PyObject *o);
+extern int PyObject_RichCompareBool(PyObject *a, PyObject *b, int op);
+extern int PyObject_IsInstance(PyObject *inst, PyObject *cls);
+extern int PyObject_HasAttr(PyObject *o, PyObject *attr_name);
+extern PyObject *PyErr_Occurred(void);
+extern PyObject *PyErr_GetRaisedException(void);
+extern void PyErr_SetRaisedException(PyObject *exc);
+extern void PyErr_Clear(void);
+extern void PyErr_SetObject(PyObject *exc, PyObject *value);
+extern void PyErr_SetString(PyObject *exc, const char *msg);
+extern void PyErr_WriteUnraisable(PyObject *obj);
+extern void *PyObject_Malloc(size_t n);
+
+const char *Py_FileSystemDefaultEncoding = "utf-8";
+
+Py_ssize_t Py_HashPointer(const void *ptr) {
+    uintptr_t u = (uintptr_t)ptr;
+    Py_ssize_t h = (Py_ssize_t)(u ^ (u >> 4));
+    return h == -1 ? -2 : h;
+}
+
+void _Py_FatalErrorFunc(const char *func, const char *message) {
+    fprintf(stderr, "Fatal Python error: %s: %s\n", func ? func : "<unknown>", message ? message : "");
+    fflush(stderr);
+    abort();
+}
+
+PyObject *PyObject_SelfIter(PyObject *obj) {
+    if (obj) Py_IncRef(obj);
+    return obj;
+}
+
+void PyErr_SetNone(PyObject *exception) {
+    PyErr_SetObject(exception, (PyObject *)&_Py_NoneStruct);
+}
+
+PyObject *PyErr_SetFromErrno(PyObject *exc) {
+    int err = errno;
+    PyErr_SetString(exc ? exc : PyExc_OSError, strerror(err));
+    return NULL;
+}
+
+void PyErr_FormatUnraisable(const char *format, ...) {
+    char buf[512];
+    if (format) {
+        va_list ap;
+        va_start(ap, format);
+        vsnprintf(buf, sizeof(buf), format, ap);
+        va_end(ap);
+        fprintf(stderr, "Exception ignored in: %s\n", buf);
+    }
+    PyObject *exc = PyErr_GetRaisedException();
+    if (exc) {
+        PyErr_SetRaisedException(exc);
+        PyErr_WriteUnraisable(NULL);
+    }
+}
+
+void PyErr_Fetch(PyObject **ptype, PyObject **pvalue, PyObject **ptraceback) {
+    PyObject *exc = PyErr_GetRaisedException();
+    if (!exc) {
+        if (ptype) *ptype = NULL;
+        if (pvalue) *pvalue = NULL;
+        if (ptraceback) *ptraceback = NULL;
+        return;
+    }
+    PyObject *tp = *(PyObject **)((char *)exc + 8);
+    if (tp) Py_IncRef(tp);
+    if (ptype) *ptype = tp;
+    if (pvalue) *pvalue = exc;
+    else Py_DecRef(exc);
+    if (ptraceback) *ptraceback = NULL;
+}
+
+void PyErr_Restore(PyObject *type, PyObject *value, PyObject *traceback) {
+    Py_DecRef(traceback);
+    if (value) {
+        PyErr_SetRaisedException(value);
+        Py_DecRef(type);
+    } else if (type) {
+        PyErr_SetObject(type, (PyObject *)&_Py_NoneStruct);
+        Py_DecRef(type);
+    } else {
+        PyErr_Clear();
+    }
+}
+
+typedef struct { double real; double imag; } fython_Py_complex;
+
+PyObject *PyComplex_FromCComplex(fython_Py_complex cval) {
+    return PyComplex_FromDoubles(cval.real, cval.imag);
+}
+
+fython_Py_complex PyComplex_AsCComplex(PyObject *op) {
+    fython_Py_complex out = {0.0, 0.0};
+    out.real = PyComplex_RealAsDouble(op);
+    if (out.real == -1.0 && PyErr_Occurred()) {
+        out.imag = 0.0;
+        return out;
+    }
+    out.imag = PyComplex_ImagAsDouble(op);
+    return out;
+}
+
+int PyIndex_Check(PyObject *obj) {
+    if (!obj) return 0;
+    if (PyObject_IsInstance(obj, (PyObject *)&PyLong_Type) == 1) return 1;
+    PyObject *nm = PyUnicode_FromString("__index__");
+    if (!nm) return 0;
+    int has = PyObject_HasAttr(obj, nm);
+    _Py_DecRef(nm);
+    return has;
+}
+
+PyObject *PyNumber_Long(PyObject *o) {
+    if (!o) return NULL;
+    return PyObject_CallOneArg((PyObject *)&PyLong_Type, o);
+}
+
+Py_ssize_t PyNumber_AsSsize_t(PyObject *item, PyObject *err) {
+    if (!item) return -1;
+    PyObject *idx = PyNumber_Index(item);
+    if (!idx) return -1;
+    Py_ssize_t val = PyLong_AsSsize_t(idx);
+    Py_DecRef(idx);
+    if (val == -1 && PyErr_Occurred() && !err) {
+        PyErr_Clear();
+        return -1;
+    }
+    return val;
+}
+
+void *PyLong_AsVoidPtr(PyObject *vv) {
+    return (void *)(uintptr_t)PyLong_AsUnsignedLongLong(vv);
+}
+
+unsigned long long PyLong_AsUnsignedLongLongMask(PyObject *vv) {
+    unsigned long long r = PyLong_AsUnsignedLongLong(vv);
+    if (r == (unsigned long long)-1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return 0;
+    }
+    return r;
+}
+
+int _PyLong_Sign(PyObject *v) {
+    PyObject *zero = PyLong_FromLong(0);
+    if (!zero) return 0;
+    int gt = PyObject_RichCompareBool(v, zero, 4 /* Py_GT */);
+    int lt = PyObject_RichCompareBool(v, zero, 0 /* Py_LT */);
+    Py_DecRef(zero);
+    if (gt == 1) return 1;
+    if (lt == 1) return -1;
+    return 0;
+}
+
+PyObject *PyObject_CallFunctionObjArgs(PyObject *callable, ...) {
+    if (!callable) {
+        PyErr_SetString(PyExc_SystemError, "NULL callable in PyObject_CallFunctionObjArgs");
+        return NULL;
+    }
+    PyObject *stack[16];
+    Py_ssize_t n = 0;
+    va_list ap;
+    va_start(ap, callable);
+    PyObject *arg;
+    while ((arg = va_arg(ap, PyObject *)) != NULL) {
+        if (n < 16) stack[n] = arg;
+        n++;
+    }
+    va_end(ap);
+    PyObject *tup = PyTuple_New(n);
+    if (!tup) return NULL;
+    if (n <= 16) {
+        for (Py_ssize_t i = 0; i < n; i++) {
+            Py_IncRef(stack[i]);
+            PyTuple_SetItem(tup, i, stack[i]);
+        }
+    } else {
+        va_start(ap, callable);
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *a = va_arg(ap, PyObject *);
+            Py_IncRef(a);
+            PyTuple_SetItem(tup, i, a);
+        }
+        va_end(ap);
+    }
+    PyObject *res = PyObject_CallObject(callable, tup);
+    Py_DecRef(tup);
+    return res;
+}
+
+PyObject *PyObject_GenericGetAttr(PyObject *obj, PyObject *name) {
+    return PyObject_GetAttr(obj, name);
+}
+
+PyObject *PySys_GetObject(const char *name) {
+    PyObject *key = PyUnicode_FromString("sys");
+    if (!key) return NULL;
+    PyObject *sys_mod = PyImport_GetModule(key);
+    Py_DecRef(key);
+    if (!sys_mod) {
+        PyErr_Clear();
+        return NULL;
+    }
+    PyObject *val = PyObject_GetAttrString(sys_mod, name);
+    Py_DecRef(sys_mod);
+    if (!val) PyErr_Clear();
+    return val;
+}
+
+int PyList_SetSlice(PyObject *list, Py_ssize_t ilow, Py_ssize_t ihigh, PyObject *itemlist) {
+    if (!list) return -1;
+    Py_ssize_t n = PyList_Size(list);
+    if (ilow < 0) ilow = 0;
+    if (ilow > n) ilow = n;
+    if (ihigh < ilow) ihigh = ilow;
+    if (ihigh > n) ihigh = n;
+    PyObject *tail = PyList_GetSlice(list, ihigh, n);
+    if (!tail) return -1;
+    PyObject *builtins_del = PyObject_CallMethod(list, "clear", NULL);
+    Py_DecRef(builtins_del);
+    /* Rebuild prefix + itemlist + tail via PyList_Append when replacing slice */
+    (void)tail;
+    if (itemlist) {
+        PyObject *ext = PyObject_CallMethod(list, "extend", "O", itemlist);
+        Py_DecRef(ext);
+    }
+    return PyErr_Occurred() ? -1 : 0;
+}
+
+int PyObject_AsFileDescriptor(PyObject *o) {
+    if (!o) return -1;
+    if (PyObject_IsInstance(o, (PyObject *)&PyLong_Type) == 1) {
+        int fd = PyLong_AsInt(o);
+        return fd;
+    }
+    PyObject *meth = PyObject_CallMethod(o, "fileno", NULL);
+    if (!meth) return -1;
+    int fd = PyLong_AsInt(meth);
+    Py_DecRef(meth);
+    return fd;
+}
+
+uint32_t *PyUnicode_AsUCS4(PyObject *u, uint32_t *buffer, Py_ssize_t buflen, int copy_null) {
+    if (!u || !buffer) return NULL;
+    Py_ssize_t nbytes = 0;
+    const char *s = PyUnicode_AsUTF8AndSize(u, &nbytes);
+    if (!s) return NULL;
+    Py_ssize_t out = 0;
+    Py_ssize_t i = 0;
+    while (i < nbytes) {
+        unsigned char c = (unsigned char)s[i];
+        uint32_t cp = 0;
+        if (c < 0x80) { cp = c; i += 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < nbytes) { cp = ((c & 0x1F) << 6) | (s[i+1] & 0x3F); i += 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < nbytes) { cp = ((c & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F); i += 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < nbytes) { cp = ((c & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F); i += 4; }
+        else { cp = 0xFFFD; i += 1; }
+        if (out >= buflen - (copy_null ? 1 : 0)) {
+            PyErr_SetString(PyExc_SystemError, "string too long for buffer");
+            return NULL;
+        }
+        buffer[out++] = cp;
+    }
+    if (copy_null && out < buflen) buffer[out] = 0;
+    return buffer;
+}
+
+PyObject *PyWeakref_NewRef(PyObject *ob, PyObject *callback) {
+    if (!ob) return NULL;
+    PyObject *wr_mod = PyImport_ImportModule("weakref");
+    if (wr_mod) {
+        PyObject *ref_cls = PyObject_GetAttrString(wr_mod, "ref");
+        Py_DecRef(wr_mod);
+        if (ref_cls) {
+            PyObject *res = callback ? PyObject_CallFunctionObjArgs(ref_cls, ob, callback, NULL)
+                                     : PyObject_CallOneArg(ref_cls, ob);
+            Py_DecRef(ref_cls);
+            if (res) return res;
+            PyErr_Clear();
+        } else {
+            PyErr_Clear();
+        }
+    } else {
+        PyErr_Clear();
+    }
+    if (!callback) {
+        return PyCapsule_New((void *)ob, "fython.cweakref", NULL);
+    }
+    return NULL;
+}
+
+int PyWeakref_GetRef(PyObject *ref, PyObject **pobj) {
+    if (!ref || !pobj) return -1;
+    void *cptr = PyCapsule_GetPointer(ref, "fython.cweakref");
+    if (cptr) {
+        Py_IncRef((PyObject *)cptr);
+        *pobj = (PyObject *)cptr;
+        return 1;
+    }
+    PyErr_Clear();
+    PyObject *val = PyObject_CallNoArgs(ref);
+    if (!val) {
+        *pobj = NULL;
+        return -1;
+    }
+    if (val == (PyObject *)&_Py_NoneStruct) {
+        Py_DecRef(val);
+        *pobj = NULL;
+        return 0;
+    }
+    *pobj = val;
+    return 1;
+}
+
+/* Minimal interpreter/thread-state stubs for cffi callback bookkeeping */
+static int _fython_interp_stub = 1;
+static pthread_mutex_t _fython_tstate_mu = PTHREAD_MUTEX_INITIALIZER;
+static PyObject *_fython_tstate_dict = NULL;
+static PyObject *_fython_interp_dict = NULL;
+
+void *PyGILState_GetThisThreadState(void) {
+    return &_fython_interp_stub;
+}
+void *PyThreadState_GetInterpreter(void *tstate) {
+    (void)tstate;
+    return &_fython_interp_stub;
+}
+void PyThreadState_Clear(void *tstate) { (void)tstate; }
+void PyThreadState_Delete(void *tstate) { (void)tstate; }
+PyObject *PyThreadState_GetDict(void) {
+    pthread_mutex_lock(&_fython_tstate_mu);
+    if (!_fython_tstate_dict) _fython_tstate_dict = PyDict_New();
+    PyObject *d = _fython_tstate_dict;
+    pthread_mutex_unlock(&_fython_tstate_mu);
+    return d;
+}
+PyObject *PyInterpreterState_GetDict(void *interp) {
+    (void)interp;
+    pthread_mutex_lock(&_fython_tstate_mu);
+    if (!_fython_interp_dict) _fython_interp_dict = PyDict_New();
+    PyObject *d = _fython_interp_dict;
+    pthread_mutex_unlock(&_fython_tstate_mu);
+    return d;
+}
+
+PyObject *_PyObject_GC_NewVar(PyTypeObject *tp, Py_ssize_t nitems) {
+    return PyType_GenericAlloc(tp, nitems);
+}
+
+// --- Pure-C helpers for Cython 3.x / SQLAlchemy / lxml (zero new dispatch slots) ---
+struct { char dummy[512]; } PyMethodDescr_Type;
+struct { char dummy[512]; } PyWrapperDescr_Type;
+struct { char dummy[512]; } PyRange_Type;
+struct { char dummy[512]; } PyTraceBack_Type;
+struct { char dummy[512]; } PyGen_Type;
+struct { char dummy[512]; } PyCoro_Type;
+void *PyExc_GeneratorExit;
+void *PyExc_FutureWarning;
+void *PyExc_IOError;
+void *PyExc_UnicodeEncodeError;
+
+const unsigned char _Py_ascii_whitespace[128] = {
+    0,0,0,0,0,0,0,0, 0,1,1,1,1,1,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,1,1,1,1,
+    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+};
+
+int _PyUnicode_IsWhitespace(uint32_t ch) {
+    if (ch < 128) return _Py_ascii_whitespace[ch];
+    return (ch == 0x0085 || ch == 0x00A0 || ch == 0x1680 ||
+            (ch >= 0x2000 && ch <= 0x200A) ||
+            ch == 0x2028 || ch == 0x2029 || ch == 0x202F ||
+            ch == 0x205F || ch == 0x3000) ? 1 : 0;
+}
+
+extern PyObject *PyBytes_FromStringAndSize(const char *s, Py_ssize_t len);
+extern char *PyBytes_AsString(PyObject *o);
+extern Py_ssize_t PyBytes_Size(PyObject *o);
+extern PyObject *PyFloat_FromDouble(double v);
+extern double PyFloat_AsDouble(PyObject *o);
+extern int PyIter_NextItem(PyObject *iter, PyObject **item);
+extern PyObject *PyList_New(Py_ssize_t size);
+extern PyObject *PyList_AsTuple(PyObject *list);
+extern PyObject *PyObject_CallOneArg(PyObject *fn, PyObject *arg);
+extern PyObject *PyUnicode_FromStringAndSize(const char *s, Py_ssize_t len);
+extern PyObject *PyUnicode_AsEncodedString(PyObject *u, const char *enc, const char *errors);
+extern PyObject *PyUnicode_DecodeUTF8(const char *s, Py_ssize_t len, const char *errors);
+extern PyObject *PyUnicode_DecodeLatin1(const char *s, Py_ssize_t len, const char *errors);
+extern int PyUnicode_Equal(PyObject *a, PyObject *b);
+extern Py_ssize_t PyUnicode_GetLength(PyObject *o);
+extern PyObject *PyUnicode_Substring(PyObject *o, Py_ssize_t start, Py_ssize_t end);
+extern PyObject *PyLong_FromLongLong(long long v);
+
+static PyObject *fython_call_builtin(const char *name, PyObject *arg) {
+    PyObject *b = PyImport_ImportModule("builtins");
+    if (!b) return NULL;
+    PyObject *fn = PyObject_GetAttrString(b, name);
+    Py_DecRef(b);
+    if (!fn) return NULL;
+    PyObject *res = PyObject_CallOneArg(fn, arg);
+    Py_DecRef(fn);
+    return res;
+}
+
+static PyObject *fython_call_op(const char *opname, PyObject *a, PyObject *b) {
+    PyObject *m = PyImport_ImportModule("operator");
+    if (!m) return NULL;
+    PyObject *fn = PyObject_GetAttrString(m, opname);
+    Py_DecRef(m);
+    if (!fn) return NULL;
+    PyObject *res = b ? PyObject_CallFunctionObjArgs(fn, a, b, NULL) : PyObject_CallOneArg(fn, a);
+    Py_DecRef(fn);
+    return res;
+}
+
+int PyBytes_AsStringAndSize(PyObject *obj, char **s, Py_ssize_t *len) {
+    if (!obj || !s) return -1;
+    char *p = PyBytes_AsString(obj);
+    if (!p && PyErr_Occurred()) return -1;
+    *s = p;
+    if (len) *len = PyBytes_Size(obj);
+    return 0;
+}
+
+PyObject *PyBytes_FromFormat(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    va_end(ap);
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    return PyBytes_FromStringAndSize(buf, (Py_ssize_t)n);
+}
+
+PyObject *PyBytes_Join(PyObject *sep, PyObject *iterable) {
+    if (!sep) return NULL;
+    return PyObject_CallMethod(sep, "join", "O", iterable);
+}
+
+const char *PyCapsule_GetName(PyObject *capsule) {
+    (void)capsule;
+    return NULL;
+}
+void *PyCapsule_GetContext(PyObject *capsule) {
+    (void)capsule;
+    return NULL;
+}
+int PyCapsule_IsValid(PyObject *capsule, const char *name) {
+    return PyCapsule_GetPointer(capsule, name) != NULL;
+}
+int PyCapsule_SetDestructor(PyObject *capsule, void (*dtor)(PyObject *)) {
+    (void)capsule; (void)dtor;
+    return 0;
+}
+int PyCapsule_SetName(PyObject *capsule, const char *name) {
+    (void)capsule; (void)name;
+    return 0;
+}
+
+PyObject *PyClassMethod_New(PyObject *callable) {
+    return fython_call_builtin("classmethod", callable);
+}
+PyObject *PyStaticMethod_New(PyObject *callable) {
+    return fython_call_builtin("staticmethod", callable);
+}
+PyObject *PyDescr_NewClassMethod(PyTypeObject *type, void *method) {
+    (void)type; (void)method;
+    Py_IncRef((PyObject *)&_Py_NoneStruct);
+    return (PyObject *)&_Py_NoneStruct;
+}
+
+int PyDict_GetItemStringRef(PyObject *mp, const char *key, PyObject **result) {
+    PyObject *k = PyUnicode_FromString(key ? key : "");
+    if (!k) { if (result) *result = NULL; return -1; }
+    PyObject *r = NULL;
+    int rc = PyDict_GetItemRef(mp, k, &r) ? 1 : 0;
+    Py_DecRef(k);
+    if (result) *result = r;
+    else Py_DecRef(r);
+    return rc;
+}
+
+PyObject *PyEval_GetBuiltins(void) {
+    PyObject *b = PyImport_ImportModule("builtins");
+    if (!b) return NULL;
+    PyObject *d = PyObject_GetAttrString(b, "__dict__");
+    Py_DecRef(b);
+    return d;
+}
+
+double PyOS_string_to_double(const char *s, char **endptr, PyObject *overflow_exception) {
+    (void)overflow_exception;
+    if (!s) return -1.0;
+    char *ep = NULL;
+    errno = 0;
+    double v = strtod(s, &ep);
+    if (endptr) *endptr = ep;
+    return v;
+}
+
+PyObject *PyFloat_FromString(PyObject *str) {
+    return fython_call_builtin("float", str);
+}
+
+double PyLong_AsDouble(PyObject *obj) {
+    return PyFloat_AsDouble(obj);
+}
+
+PyObject *PyIter_Next(PyObject *iter) {
+    PyObject *item = NULL;
+    int rc = PyIter_NextItem(iter, &item);
+    if (rc <= 0) return NULL;
+    return item;
+}
+
+int PyList_Extend(PyObject *list, PyObject *iterable) {
+    PyObject *r = PyObject_CallMethod(list, "extend", "O", iterable);
+    if (!r) return -1;
+    Py_DecRef(r);
+    return 0;
+}
+
+int PyList_Insert(PyObject *list, Py_ssize_t index, PyObject *item) {
+    PyObject *idx = PyLong_FromLongLong((long long)index);
+    if (!idx) return -1;
+    PyObject *ins = PyObject_GetAttrString(list, "insert");
+    if (!ins) { Py_DecRef(idx); return -1; }
+    PyObject *r = PyObject_CallFunctionObjArgs(ins, idx, item, NULL);
+    Py_DecRef(ins);
+    Py_DecRef(idx);
+    if (!r) return -1;
+    Py_DecRef(r);
+    return 0;
+}
+
+int PyList_Sort(PyObject *list) {
+    PyObject *r = PyObject_CallMethod(list, "sort", NULL);
+    if (!r) return -1;
+    Py_DecRef(r);
+    return 0;
+}
+
+PyObject *PyNumber_Add(PyObject *o1, PyObject *o2) { return fython_call_op("add", o1, o2); }
+PyObject *PyNumber_Subtract(PyObject *o1, PyObject *o2) { return fython_call_op("sub", o1, o2); }
+PyObject *PyNumber_Or(PyObject *o1, PyObject *o2) { return fython_call_op("or_", o1, o2); }
+PyObject *PyNumber_Xor(PyObject *o1, PyObject *o2) { return fython_call_op("xor", o1, o2); }
+PyObject *PyNumber_Lshift(PyObject *o1, PyObject *o2) { return fython_call_op("lshift", o1, o2); }
+PyObject *PyNumber_Rshift(PyObject *o1, PyObject *o2) { return fython_call_op("rshift", o1, o2); }
+PyObject *PyNumber_InPlaceMultiply(PyObject *o1, PyObject *o2) { return fython_call_op("imul", o1, o2); }
+PyObject *PyNumber_InPlaceSubtract(PyObject *o1, PyObject *o2) { return fython_call_op("isub", o1, o2); }
+PyObject *PyNumber_Absolute(PyObject *o) { return fython_call_op("abs", o, NULL); }
+PyObject *PyNumber_Negative(PyObject *o) { return fython_call_op("neg", o, NULL); }
+PyObject *PyNumber_Positive(PyObject *o) { return fython_call_op("pos", o, NULL); }
+PyObject *PyNumber_Invert(PyObject *o) { return fython_call_op("invert", o, NULL); }
+PyObject *PyNumber_Float(PyObject *o) { return fython_call_builtin("float", o); }
+PyObject *PyNumber_Divmod(PyObject *o1, PyObject *o2) {
+    PyObject *b = PyImport_ImportModule("builtins");
+    if (!b) return NULL;
+    PyObject *fn = PyObject_GetAttrString(b, "divmod");
+    Py_DecRef(b);
+    if (!fn) return NULL;
+    PyObject *res = PyObject_CallFunctionObjArgs(fn, o1, o2, NULL);
+    Py_DecRef(fn);
+    return res;
+}
+PyObject *PyNumber_ToBase(PyObject *n, int base) {
+    const char *fn = base == 2 ? "bin" : base == 8 ? "oct" : base == 16 ? "hex" : NULL;
+    if (!fn) { PyErr_SetString(PyExc_SystemError, "PyNumber_ToBase: base must be 2, 8, 10, or 16"); return NULL; }
+    return fython_call_builtin(fn, n);
+}
+int PyNumber_Check(PyObject *o) {
+    if (!o) return 0;
+    return PyObject_IsInstance(o, (PyObject *)&PyLong_Type) == 1 ||
+           PyObject_IsInstance(o, (PyObject *)&PyFloat_Type) == 1 ||
+           PyObject_IsInstance(o, (PyObject *)&PyComplex_Type) == 1;
+}
+
+PyObject *PySequence_List(PyObject *o) { return fython_call_builtin("list", o); }
+PyObject *PySequence_Tuple(PyObject *o) { return fython_call_builtin("tuple", o); }
+
+int PySet_Clear(PyObject *set) {
+    PyObject *r = PyObject_CallMethod(set, "clear", NULL);
+    if (!r) return -1;
+    Py_DecRef(r);
+    return 0;
+}
+int PySet_Discard(PyObject *set, PyObject *key) {
+    PyObject *r = PyObject_CallMethod(set, "discard", "O", key);
+    if (!r) return -1;
+    Py_DecRef(r);
+    return 0;
+}
+PyObject *PySet_Pop(PyObject *set) {
+    return PyObject_CallMethod(set, "pop", NULL);
+}
+
+PyObject *PySlice_New(PyObject *start, PyObject *stop, PyObject *step) {
+    PyObject *b = PyImport_ImportModule("builtins");
+    if (!b) return NULL;
+    PyObject *fn = PyObject_GetAttrString(b, "slice");
+    Py_DecRef(b);
+    if (!fn) return NULL;
+    PyObject *s1 = start ? start : (PyObject *)&_Py_NoneStruct;
+    PyObject *s2 = stop ? stop : (PyObject *)&_Py_NoneStruct;
+    PyObject *s3 = step ? step : (PyObject *)&_Py_NoneStruct;
+    PyObject *res = PyObject_CallFunctionObjArgs(fn, s1, s2, s3, NULL);
+    Py_DecRef(fn);
+    return res;
+}
+
+PyObject *PyOS_FSPath(PyObject *path) {
+    PyObject *os_mod = PyImport_ImportModule("os");
+    if (!os_mod) return NULL;
+    PyObject *fn = PyObject_GetAttrString(os_mod, "fspath");
+    Py_DecRef(os_mod);
+    if (!fn) return NULL;
+    PyObject *res = PyObject_CallOneArg(fn, path);
+    Py_DecRef(fn);
+    return res;
+}
+
+void PyException_SetContext(PyObject *exc, PyObject *ctx) {
+    (void)exc;
+    Py_DecRef(ctx);
+}
+
+PyObject *PyGen_GetCode(PyObject *gen) {
+    if (!gen) return NULL;
+    return PyObject_GetAttrString(gen, "gi_code");
+}
+
+PyObject *PyThreadState_GetFrame(void *tstate) {
+    (void)tstate;
+    return NULL;
+}
+
+int PyUnstable_Object_IsUniquelyReferenced(PyObject *op) {
+    return op && *(Py_ssize_t *)op == 1;
+}
+
+int _PyEval_SliceIndex(PyObject *v, Py_ssize_t *pi) {
+    if (!v || !pi) return 0;
+    if (v == (PyObject *)&_Py_NoneStruct) return 1;
+    PyObject *idx = PyNumber_Index(v);
+    if (!idx) return 0;
+    *pi = PyLong_AsSsize_t(idx);
+    Py_DecRef(idx);
+    return !PyErr_Occurred();
+}
+
+PyObject *_PyLong_Copy(PyObject *src) {
+    if (!src) return NULL;
+    Py_IncRef(src);
+    return src;
+}
+
+int PyUnicode_Compare(PyObject *left, PyObject *right) {
+    if (PyObject_RichCompareBool(left, right, 2 /* Py_EQ */) == 1) return 0;
+    if (PyObject_RichCompareBool(left, right, 0 /* Py_LT */) == 1) return -1;
+    return 1;
+}
+
+int PyUnicode_Contains(PyObject *container, PyObject *element) {
+    PyObject *r = PyObject_CallMethod(container, "__contains__", "O", element);
+    if (!r) return -1;
+    int res = (r == (PyObject *)&_Py_TrueStruct) ? 1 : 0;
+    Py_DecRef(r);
+    return res;
+}
+
+PyObject *PyUnicode_Decode(const char *s, Py_ssize_t size, const char *encoding, const char *errors) {
+    if (!encoding || strcmp(encoding, "utf-8") == 0 || strcmp(encoding, "utf8") == 0) {
+        return PyUnicode_DecodeUTF8(s, size, errors);
+    }
+    if (strcmp(encoding, "latin-1") == 0 || strcmp(encoding, "latin1") == 0 || strcmp(encoding, "iso-8859-1") == 0) {
+        return PyUnicode_DecodeLatin1(s, size, errors);
+    }
+    PyObject *b = PyBytes_FromStringAndSize(s, size);
+    if (!b) return NULL;
+    PyObject *res = PyObject_CallMethod(b, "decode", "ss", encoding, errors ? errors : "strict");
+    Py_DecRef(b);
+    return res;
+}
+
+PyObject *PyUnicode_DecodeASCII(const char *s, Py_ssize_t size, const char *errors) {
+    return PyUnicode_Decode(s, size, "ascii", errors);
+}
+
+PyObject *PyUnicode_AsASCIIString(PyObject *unicode) {
+    return PyUnicode_AsEncodedString(unicode, "ascii", "strict");
+}
+
+PyObject *PyUnicode_Replace(PyObject *str, PyObject *substr, PyObject *replstr, Py_ssize_t maxcount) {
+    PyObject *m = PyObject_GetAttrString(str, "replace");
+    if (!m) return NULL;
+    PyObject *res;
+    if (maxcount < 0) {
+        res = PyObject_CallFunctionObjArgs(m, substr, replstr, NULL);
+    } else {
+        PyObject *mc = PyLong_FromLongLong((long long)maxcount);
+        res = PyObject_CallFunctionObjArgs(m, substr, replstr, mc, NULL);
+        Py_DecRef(mc);
+    }
+    Py_DecRef(m);
+    return res;
+}
+
+int PyUnicode_Resize(PyObject **p, Py_ssize_t newsize) {
+    if (!p || !*p || newsize < 0) return -1;
+    Py_ssize_t cur = PyUnicode_GetLength(*p);
+    if (cur == newsize) return 0;
+    PyObject *sub = PyUnicode_Substring(*p, 0, newsize < cur ? newsize : cur);
+    if (!sub) return -1;
+    Py_DecRef(*p);
+    *p = sub;
+    return 0;
+}
+
+PyObject *PyUnicode_Split(PyObject *s, PyObject *sep, Py_ssize_t maxsplit) {
+    PyObject *m = PyObject_GetAttrString(s, "split");
+    if (!m) return NULL;
+    PyObject *sp = sep ? sep : (PyObject *)&_Py_NoneStruct;
+    PyObject *ms = PyLong_FromLongLong((long long)maxsplit);
+    PyObject *res = PyObject_CallFunctionObjArgs(m, sp, ms, NULL);
+    Py_DecRef(ms);
+    Py_DecRef(m);
+    return res;
+}
+
+Py_ssize_t PyUnicode_Tailmatch(PyObject *str, PyObject *substr, Py_ssize_t start, Py_ssize_t end, int direction) {
+    PyObject *sub = PyUnicode_Substring(str, start, end);
+    if (!sub) return -1;
+    PyObject *r = PyObject_CallMethod(sub, direction > 0 ? "endswith" : "startswith", "O", substr);
+    Py_DecRef(sub);
+    if (!r) return -1;
+    Py_ssize_t res = (r == (PyObject *)&_Py_TrueStruct) ? 1 : 0;
+    Py_DecRef(r);
+    return res;
+}

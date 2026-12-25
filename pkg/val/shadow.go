@@ -990,18 +990,62 @@ func effectiveBasicsize(tp *PyType) int {
 	return max(best, 16)
 }
 
+func effectiveItemsize(tp *PyType) int {
+	if tp == nil {
+		return 0
+	}
+	best := max(tp.Itemsize, tp.CExtItemsize)
+	for _, b := range tp.MRO {
+		if b == nil {
+			continue
+		}
+		best = max(best, b.Itemsize, b.CExtItemsize)
+	}
+	return max(best, 0)
+}
+
+// ToVarStub returns a PyObject* for v, allocating variable-sized C payload
+// (basicsize + nitems * itemsize) when nitems > 0 and itemsize > 0.
+func (a *ShadowArena) ToVarStub(v Value, nitems int64) unsafe.Pointer {
+	if nitems <= 0 {
+		return a.ToStub(v)
+	}
+	a.mu.Lock()
+	if !needsCustomLocked(v) && effectiveItemsize(v.Type()) <= 0 {
+		a.mu.Unlock()
+		return a.ToStub(v)
+	}
+	stub := a.allocCustomVarLocked(v, nitems)
+	a.mu.Unlock()
+	return stub
+}
+
 func (a *ShadowArena) allocCustomLocked(v Value) unsafe.Pointer {
+	return a.allocCustomVarLocked(v, 0)
+}
+
+func (a *ShadowArena) allocCustomVarLocked(v Value, nitems int64) unsafe.Pointer {
 	tp := v.Type()
 	basicsize := max(effectiveBasicsize(tp), 16)
+	itemsize := effectiveItemsize(tp)
+	extra := 0
+	if nitems > 0 {
+		if itemsize > 0 {
+			extra = int(nitems) * itemsize
+		} else {
+			extra = int(nitems) * 8
+		}
+	}
 	// Align total to 8 for Go/C ABI.
-	total := basicsize + CustomPayloadPrefixSize
+	total := basicsize + extra + CustomPayloadPrefixSize
 	if total%8 != 0 {
 		total += 8 - (total % 8)
 	}
 	// Allocate from customPages (append-only; freed blocks leak as holes — acceptable for MVP,
 	// sizes are small and process lifetime is bounded; alternatively reuse via free list).
 	if len(a.customPages) == 0 || a.customPages[len(a.customPages)-1].next+total > len(a.customPages[len(a.customPages)-1].data) {
-		data, _, err := arenaMmap(256 * 1024)
+		pgSz := max(256*1024, total)
+		data, _, err := arenaMmap(pgSz)
 		if err != nil {
 			panic("val: shadow custom mmap failed: " + err.Error())
 		}
@@ -1017,12 +1061,18 @@ func (a *ShadowArena) allocCustomLocked(v Value) unsafe.Pointer {
 	stub := unsafe.Add(base, CustomPayloadPrefixSize)
 	*stubRefcnt(stub) = 1
 	*stubTypePtr(stub) = a.shadowTypeLocked(v.Type())
+	if nitems > 0 || itemsize > 0 {
+		if basicsize >= 24 {
+			*(*int64)(unsafe.Add(stub, 16)) = nitems
+		}
+	}
 	idx := a.allocHandleLocked(v)
 	*(*uint64)(base) = idx
 	*(*uint64)(unsafe.Add(base, 8)) = CustomPayloadMagic
 	// Keep size + handle in side maps for FromStub/Dealloc (C may overwrite bytes 16..).
 	a.customAlloc[stub] = total
 	a.customHandles[stub] = idx
+	a.reverse[v] = stub
 	if v.ptr != nil && v.ptr.Kind == KindNative {
 		// Remember arena base on the Go object for tp_dealloc access.
 		v.AsCInstance().ArenaPtr = stub
@@ -1034,6 +1084,34 @@ func (a *ShadowArena) allocCustomLocked(v Value) unsafe.Pointer {
 		}
 	}
 	return stub
+}
+
+// AllocCInstanceVarStub is implemented in shape.go; RegisterExternalStub
+// registers a C-malloc'd PyObject* (from PyObject_Malloc + PyObject_Init)
+// so ArenaFromStub and ArenaBorrowStub round-trip it as a PyCInstance.
+func (a *ShadowArena) RegisterExternalStub(stub unsafe.Pointer, tp *PyType) Value {
+	if stub == nil {
+		return NoneVal()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if idx, ok := a.customHandles[stub]; ok && idx < uint64(len(a.handleTable)) {
+		return a.handleTable[idx]
+	}
+	if tp == nil {
+		tp = ObjectType
+	}
+	v := NewCInstanceVal(tp)
+	v.AsCInstance().ArenaPtr = stub
+	idx := a.allocHandleLocked(v)
+	a.customHandles[stub] = idx
+	a.reverse[v] = stub
+	return v
+}
+
+// RegisterExternalStub registers a C-malloc'd PyObject* in the default arena.
+func RegisterExternalStub(stub unsafe.Pointer, tp *PyType) Value {
+	return GetDefaultArena().RegisterExternalStub(stub, tp)
 }
 
 var builtinFuncMLPtr atomic.Uintptr

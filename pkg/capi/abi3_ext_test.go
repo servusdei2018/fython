@@ -1646,3 +1646,45 @@ func TestTypeMetadataAndMethodLayoutZeroLeak(t *testing.T) {
 		t.Fatalf("method layout leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestExternalStubAndSetAttrDeleteNoLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	var fakeObj [8]uint64
+	tpStub := val.ArenaToStub(val.TypeVal(val.ObjectType))
+	op := PyObject_Init(unsafe.Pointer(&fakeObj[0]), tpStub)
+	if op != unsafe.Pointer(&fakeObj[0]) {
+		t.Fatalf("PyObject_Init returned %p, want %p", op, &fakeObj[0])
+	}
+	v := val.ArenaFromStub(op)
+	if v.Kind() != val.KindNative {
+		t.Fatalf("expected KindNative for registered external stub, got %v", v.Kind())
+	}
+	_Py_DecRef(op)
+	_Py_DecRef(tpStub)
+
+	// PyObject_SetAttr with NULL deletes attribute cleanly.
+	modVal := val.NewModuleVal("tmp_del_test", "")
+	modStub := val.ArenaToStub(modVal)
+	keyStub := val.ArenaToStub(val.NewStringVal("x"))
+	valStub := val.ArenaToStub(val.Int64Val(99))
+	if rc := PyObject_SetAttr(modStub, keyStub, valStub); rc != 0 {
+		t.Fatalf("PyObject_SetAttr set rc=%d", rc)
+	}
+	if rc := PyObject_SetAttr(modStub, keyStub, nil); rc != 0 {
+		t.Fatalf("PyObject_SetAttr delete rc=%d", rc)
+	}
+	if _, ok := modVal.AsModule().Dict.Get(val.InternString("x")); ok {
+		t.Fatal("expected attribute x to be deleted")
+	}
+	_Py_DecRef(valStub)
+	_Py_DecRef(keyStub)
+	_Py_DecRef(modStub)
+
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("external stub/setattr leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

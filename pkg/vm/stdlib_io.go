@@ -1407,6 +1407,20 @@ func initIOTypes() {
 			ctx.Raise(val.NewException(ioUnsupportedOperationType, "fileno"))
 			return val.NoneVal()
 		}))
+		BytesIOType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
+			val.NewBuiltinFuncVal("closed", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 1 {
+					return val.BoolVal(false)
+				}
+				bio := (*pyBytesIO)(val.AsPointer(args[0]))
+				bio.mu.RLock()
+				c := bio.isClosed
+				bio.mu.RUnlock()
+				return val.BoolVal(c)
+			}),
+			val.NoneVal(),
+			val.NoneVal(),
+		))
 		BytesIOType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			bio := (*pyBytesIO)(val.AsPointer(args[0]))
 			bio.mu.Lock()
@@ -4447,10 +4461,18 @@ func (e *Engine) createIOModule() val.Value {
 		val.NoneVal(),
 	))
 
+	if StringIOType != nil && len(StringIOType.Bases) == 1 && StringIOType.Bases[0] == val.ObjectType {
+		StringIOType.Bases = []*val.PyType{textIOBaseType}
+		StringIOType.MRO = []*val.PyType{StringIOType, textIOBaseType, ioBaseType, val.ObjectType}
+	}
 	ioMod.Dict.Set(val.InternString("IOBase"), val.TypeVal(ioBaseType))
+	ioMod.Dict.Set(val.InternString("_IOBase"), val.TypeVal(ioBaseType))
 	ioMod.Dict.Set(val.InternString("RawIOBase"), val.TypeVal(rawIOBaseType))
+	ioMod.Dict.Set(val.InternString("_RawIOBase"), val.TypeVal(rawIOBaseType))
 	ioMod.Dict.Set(val.InternString("BufferedIOBase"), val.TypeVal(bufferedIOBaseType))
+	ioMod.Dict.Set(val.InternString("_BufferedIOBase"), val.TypeVal(bufferedIOBaseType))
 	ioMod.Dict.Set(val.InternString("TextIOBase"), val.TypeVal(textIOBaseType))
+	ioMod.Dict.Set(val.InternString("_TextIOBase"), val.TypeVal(textIOBaseType))
 	ioMod.Dict.Set(val.InternString("BufferedReader"), val.TypeVal(bufferedReaderType))
 	ioMod.Dict.Set(val.InternString("BufferedWriter"), val.TypeVal(bufferedWriterType))
 	ioMod.Dict.Set(val.InternString("BufferedRWPair"), val.TypeVal(bufferedRWPairType))
