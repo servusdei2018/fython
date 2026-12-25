@@ -3,6 +3,7 @@ package capi
 import (
 	"errors"
 	"runtime"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -675,8 +676,12 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 			}
 		}
 	}
-	if len(baseTypes) == 0 {
-		if basesVal.IsTuple() {
+	if len(baseTypes) == 0 && bases != nil {
+		if bt := val.ArenaTypeFromShadow(bases); bt != nil {
+			baseTypes = []*val.PyType{bt}
+		} else if basesVal.IsType() {
+			baseTypes = []*val.PyType{basesVal.AsType()}
+		} else if basesVal.IsTuple() {
 			for _, it := range basesVal.AsTuple().Items {
 				if it.IsType() {
 					baseTypes = append(baseTypes, it.AsType())
@@ -697,7 +702,8 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 		return nil
 	}
 	t.Flags |= val.FlagHeapType
-	if basicsize < 0 {
+	switch {
+	case basicsize < 0:
 		// PEP 697 relative basicsize: inline type data follows base basicsize (aligned to 8).
 		baseSize := 16
 		for _, b := range baseTypes {
@@ -710,14 +716,29 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 		t.Basicsize = totalSize
 		t.Flags |= val.FlagHasCExtBase
 		val.ArenaSetTypeDataOffset(t, alignedBase)
-	} else if basicsize > 0 {
+	case basicsize > 0:
 		t.Basicsize = basicsize
 		if basicsize > 16 {
 			t.Flags |= val.FlagHasCExtBase
 		}
+	case len(baseTypes) > 0 && baseTypes[0] != nil:
+		if baseTypes[0] == val.TypeType {
+			t.Basicsize = 944
+			if itemsize == 0 {
+				itemsize = 40
+			}
+			t.Flags |= val.FlagHasCExtBase
+		} else if baseTypes[0].Basicsize > 0 {
+			t.Basicsize = baseTypes[0].Basicsize
+			if t.Basicsize > 16 {
+				t.Flags |= val.FlagHasCExtBase
+			}
+		}
 	}
 	if itemsize > 0 {
 		t.Itemsize = itemsize
+	} else if len(baseTypes) > 0 && baseTypes[0] != nil && baseTypes[0].Itemsize > 0 {
+		t.Itemsize = baseTypes[0].Itemsize
 	}
 	t.Native = &val.NativeTypeInfo{}
 	// Populate from slots.
@@ -772,6 +793,9 @@ func PyType_FromModuleAndSpec(module unsafe.Pointer, spec unsafe.Pointer, dict u
 	// Populate shadow type callbacks again (after extra dict merges).
 	populateShadowTypeCallbacks(t)
 	t.InvalidateVersion()
+	if shadow := val.ArenaShadowType(t); shadow != nil {
+		return shadow
+	}
 	return val.ArenaToStub(val.TypeVal(t))
 }
 
@@ -812,20 +836,25 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			t.Native.CNew = s.pfunc // unused fallback; alloc handled by GenericAlloc wrapper
 		case slot_tp_call:
 			cptr := s.pfunc
-			t.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				_ = callable
+			callFn := func(ctx *val.ExecContext, self val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				// ternaryfunc: (callable, args_tuple, kwargs_dict)
-				selfStub := val.ArenaBorrowStub(callable)
-				tupVal := val.NewTupleVal(args...)
-				tupStub := val.ArenaToStub(tupVal)
+				selfStub := val.ArenaBorrowStub(self)
+				posArgs := args
 				var kwStub unsafe.Pointer
 				if len(kwnames) > 0 {
-					kwDict := val.NewDictVal(len(kwnames)).AsDict()
+					nkw := len(kwnames)
+					npos := max(len(args)-nkw, 0)
+					posArgs = args[:npos]
+					kwDict := val.NewDictVal(nkw).AsDict()
 					for i, kn := range kwnames {
-						kwDict.Set(kn, args[len(args)-len(kwnames)+i])
+						if npos+i < len(args) {
+							kwDict.Set(kn, args[npos+i])
+						}
 					}
 					kwStub = val.ArenaToStub(val.DictVal(kwDict))
 				}
+				tupVal := val.NewTupleVal(posArgs...)
+				tupStub := val.ArenaToStub(tupVal)
 				rel := AcquireGIL(ctx)
 				defer rel()
 				var fn func(a, b, c unsafe.Pointer) unsafe.Pointer
@@ -840,6 +869,13 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				}
 				return val.ArenaFromStub(res)
 			}
+			t.Slots.TpCall = callFn
+			t.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal(t.Name+".__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) == 0 {
+					return val.NoneVal()
+				}
+				return callFn(ctx, args[0], args[1:], kwnames)
+			}))
 		case slot_tp_repr:
 			cptr := s.pfunc
 			t.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal(t.Name+".__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -953,7 +989,38 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}
 		case slot_tp_descr_get:
 			cptr := s.pfunc
-			_ = cptr
+			t.Dict.Set(val.InternString("__get__"), val.NewBuiltinFuncVal(t.Name+".__get__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) < 2 {
+					return val.NoneVal()
+				}
+				var owner val.Value
+				if len(args) >= 3 {
+					owner = args[2]
+				}
+				rel := AcquireGIL(ctx)
+				defer rel()
+				var fn func(a, b, c unsafe.Pointer) unsafe.Pointer
+				dynload.RegisterFunc(&fn, uintptr(cptr))
+				var objStub, ownerStub unsafe.Pointer
+				if !args[1].IsNone() {
+					objStub = val.ArenaBorrowStub(args[1])
+				}
+				if !owner.IsNone() {
+					ownerStub = val.ArenaBorrowStub(owner)
+				}
+				var res unsafe.Pointer
+				func() {
+					defer func() { _ = recover() }()
+					res = fn(val.ArenaBorrowStub(args[0]), objStub, ownerStub)
+				}()
+				if res == nil {
+					if ctx != nil && ctx.HasException() {
+						return val.NoneVal()
+					}
+					return args[0]
+				}
+				return val.ArenaFromStub(res)
+			}))
 		case slot_tp_descr_set:
 			_ = s.pfunc
 		case slot_nb_add:
@@ -1256,10 +1323,9 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 				return val.NoneVal()
 			}
 			rv := val.ArenaFromStub(res)
-			// If C returned a different Go value (e.g. subclass instance), use it.
-			// Else ensure our pre-allocated stub is the one returned (avoid double allocation).
-			// If res != instStub, trust C's allocation (it called tp_alloc).
-			if res != instStub {
+			// If C returned a different registered Go value (e.g. subclass instance), use it.
+			// Otherwise fall back to the pre-allocated instance.
+			if res != instStub && !rv.IsNone() {
 				return rv
 			}
 			return inst
@@ -1306,6 +1372,11 @@ func installCInit(t *val.PyType, cptr unsafe.Pointer) {
 		}()
 		if ret < 0 {
 			return val.NoneVal()
+		}
+		if ctx != nil && ctx.HasException() {
+			// Cython 3.3 may catch and clear tstate->current_exception inline
+			// without calling PyErr_Clear; clear Go's copy when __init__ succeeded.
+			ctx.ClearException()
 		}
 		return val.NoneVal()
 	})
@@ -1495,6 +1566,7 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 		}
 	}
 	val.AliasShadowType(val.GetDefaultArena(), gt, t)
+	populateTypeMetaFields(gt, t)
 	populateShadowTypeCallbacks(gt)
 	gt.InvalidateVersion()
 	return 0
@@ -1777,18 +1849,87 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
 		}
 	}
-	// tp_basicsize/itemsize reflect Go type (effective incl. C bases for Python subclasses).
-	eff := t.Basicsize
+	// tp_basicsize/itemsize reflect Go type (effective incl. C bases for Python subclasses),
+	// preserving any non-zero shadow default already set for builtin types.
+	existingBS := int(*(*int64)(unsafe.Add(blk, 32)))
+	eff := max(t.Basicsize, t.CExtBasicsize)
 	for _, b := range t.MRO {
-		if b != nil && b.Basicsize > eff {
-			eff = b.Basicsize
+		if b == nil {
+			continue
 		}
+		eff = max(eff, b.Basicsize, b.CExtBasicsize)
+	}
+	if t == val.TypeType && eff < 944 {
+		eff = 944
+	}
+	if eff < existingBS {
+		eff = existingBS
 	}
 	if eff == 0 {
 		eff = 16
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = int64(eff)
-	*(*int64)(unsafe.Add(blk, 40)) = int64(t.Itemsize)
+	existingIS := int(*(*int64)(unsafe.Add(blk, 40)))
+	item := t.Itemsize
+	if t == val.TypeType && item == 0 {
+		item = 40
+	}
+	if item < existingIS {
+		item = existingIS
+	}
+	*(*int64)(unsafe.Add(blk, 40)) = int64(item)
+	populateTypeMetaFields(t, blk)
+}
+
+const pyTPFlagsReady uint64 = 1 << 12        // Py_TPFLAGS_READY (0x1000)
+const pyTPFlagsTypeSubclass uint64 = 1 << 31 // Py_TPFLAGS_TYPE_SUBCLASS (0x80000000)
+
+func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
+	if t == nil || blk == nil {
+		return
+	}
+	// tp_dict @264
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 264)) == nil && t.Dict != nil {
+		*(*unsafe.Pointer)(unsafe.Add(blk, 264)) = val.ArenaBorrowStub(val.ObjectVal(&t.Dict.Header))
+	}
+	// tp_base @256
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 256)) == nil && len(t.Bases) > 0 && t.Bases[0] != nil {
+		*(*unsafe.Pointer)(unsafe.Add(blk, 256)) = val.ArenaShadowType(t.Bases[0])
+	}
+	// tp_bases @336
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 336)) == nil {
+		var baseVals []val.Value
+		for _, b := range t.Bases {
+			if b != nil {
+				baseVals = append(baseVals, val.TypeVal(b))
+			}
+		}
+		if len(baseVals) == 0 && t != val.ObjectType && val.ObjectType != nil {
+			baseVals = []val.Value{val.TypeVal(val.ObjectType)}
+		}
+		*(*unsafe.Pointer)(unsafe.Add(blk, 336)) = val.ArenaBorrowStub(val.NewTupleVal(baseVals...))
+	}
+	// tp_mro @344
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 344)) == nil {
+		var mroVals []val.Value
+		for _, m := range t.MRO {
+			if m != nil {
+				mroVals = append(mroVals, val.TypeVal(m))
+			}
+		}
+		if len(mroVals) == 0 {
+			mroVals = []val.Value{val.TypeVal(t)}
+		}
+		*(*unsafe.Pointer)(unsafe.Add(blk, 344)) = val.ArenaBorrowStub(val.NewTupleVal(mroVals...))
+	}
+	// tp_flags @168: ensure Py_TPFLAGS_READY and propagate Py_TPFLAGS_TYPE_SUBCLASS.
+	flags := *(*uint64)(unsafe.Add(blk, 168)) | pyTPFlagsReady
+	if t == val.TypeType {
+		flags |= pyTPFlagsTypeSubclass
+	} else if slices.Contains(t.MRO, val.TypeType) {
+		flags |= pyTPFlagsTypeSubclass
+	}
+	*(*uint64)(unsafe.Add(blk, 168)) = flags
 }
 
 func goTpAlloc(typ unsafe.Pointer, nitems int64) unsafe.Pointer {

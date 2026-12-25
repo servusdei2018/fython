@@ -5050,6 +5050,76 @@ func init() {
 	initTypes()
 }
 
+// parsePyFloatString parses a Python float string literal, supporting optional
+// leading/trailing whitespace, inf/infinity/nan (case-insensitive), and valid
+// Python numeric underscores.
+func parsePyFloatString(raw string) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 {
+		return 0, false
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "inf", "+inf", "infinity", "+infinity":
+		return math.Inf(1), true
+	case "-inf", "-infinity":
+		return math.Inf(-1), true
+	case "nan", "+nan", "-nan":
+		return math.NaN(), true
+	}
+	if strings.ContainsRune(s, '_') {
+		var buf strings.Builder
+		buf.Grow(len(s))
+		for i := range len(s) {
+			ch := s[i]
+			if ch != '_' {
+				buf.WriteByte(ch)
+				continue
+			}
+			if i == 0 || i == len(s)-1 {
+				return 0, false
+			}
+			prev, next := s[i-1], s[i+1]
+			if !isASCIIDigit(prev) || !isASCIIDigit(next) {
+				return 0, false
+			}
+		}
+		s = buf.String()
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil && !math.IsInf(f, 0) {
+		return 0, false
+	}
+	if math.IsInf(f, 0) && err != nil {
+		// strconv.ParseFloat returns ErrRange on overflow to +/-Inf; Python
+		// returns +/-inf for float('1e400').
+		if errorsIsNumRange(err) {
+			return f, true
+		}
+		return 0, false
+	}
+	return f, true
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func errorsIsNumRange(err error) bool {
+	if ne, ok := err.(*strconv.NumError); ok {
+		return ne.Err == strconv.ErrRange
+	}
+	return false
+}
+
+func formatPySingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, "\\", "\\\\"), "'", "\\'") + "'"
+}
+
+func formatPyBytesRepr(b []byte) string {
+	return "b'" + strings.ReplaceAll(strings.ReplaceAll(string(b), "\\", "\\\\"), "'", "\\'") + "'"
+}
+
 // floatFromInstance converts an object that is not a built-in number into a
 // float. It uses the __float__ method when the object has one, and the
 // __index__ method otherwise.
@@ -6219,6 +6289,14 @@ func initTypes() {
 		if a.IsInt64() {
 			return Float64Val(float64(a.AsInt64()))
 		}
+		if a.Kind() == KindBigInt {
+			f, _ := new(big.Float).SetInt(&a.AsBigInt().Val).Float64()
+			if math.IsInf(f, 0) {
+				ctx.Raise(NewException(OverflowErrorType, "int too large to convert to float"))
+				return NoneVal()
+			}
+			return Float64Val(f)
+		}
 		if a.IsBool() {
 			if a.AsBool() {
 				return Float64Val(1.0)
@@ -6226,15 +6304,38 @@ func initTypes() {
 			return Float64Val(0.0)
 		}
 		if a.IsAnyString() {
-			f, err := strconv.ParseFloat(strings.TrimSpace(a.AsString()), 64)
-			if err == nil {
+			raw := a.AsString()
+			if f, ok := parsePyFloatString(raw); ok {
 				return Float64Val(f)
 			}
+			ctx.Raise(NewException(ValueErrorType, "could not convert string to float: "+formatPySingleQuote(raw)))
+			return NoneVal()
+		}
+		if a.IsBytes() {
+			b := a.AsBytes().Data
+			raw := string(b)
+			if f, ok := parsePyFloatString(raw); ok {
+				return Float64Val(f)
+			}
+			ctx.Raise(NewException(ValueErrorType, "could not convert string to float: "+formatPyBytesRepr(b)))
+			return NoneVal()
+		}
+		if a.IsByteArray() {
+			b := a.AsByteArray().Data
+			raw := string(b)
+			if f, ok := parsePyFloatString(raw); ok {
+				return Float64Val(f)
+			}
+			ctx.Raise(NewException(ValueErrorType, "could not convert string to float: bytearray("+formatPyBytesRepr(b)+")"))
+			return NoneVal()
 		}
 		if a.IsInstance() {
 			// A number-like object converts through __float__ or __index__.
 			if f, ok := floatFromInstance(ctx, a); ok {
 				return Float64Val(f)
+			}
+			if ctx != nil && ctx.HasException() {
+				return NoneVal()
 			}
 		}
 		ctx.Raise(NewException(TypeErrorType, "float() argument must be a string or number"))
@@ -12766,6 +12867,22 @@ func initTypes() {
 		}
 		if k := obj.Kind(); k == KindFuture || k == KindTask {
 			AsyncAttrs(obj, true).Set(interned, value)
+			return NoneVal()
+		}
+		if obj.IsCInstance() {
+			ci := obj.AsCInstance()
+			if interned == strDict {
+				if !value.IsDict() {
+					ctx.Raise(NewException(TypeErrorType, "__dict__ must be set to a dictionary, not a '"+value.Type().Name+"'"))
+					return NoneVal()
+				}
+				ci.Dict = value.AsDict()
+				return NoneVal()
+			}
+			if ci.Dict == nil {
+				ci.Dict = NewDictVal(4).AsDict()
+			}
+			ci.Dict.Set(interned, value)
 			return NoneVal()
 		}
 		ctx.Raise(NewAttributeError("'" + tp.Name + "' object cannot set attribute '" + interned.AsString() + "'"))

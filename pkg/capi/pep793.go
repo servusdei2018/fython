@@ -673,6 +673,9 @@ func PyImport_Import(nameObj unsafe.Pointer) unsafe.Pointer {
 	// CPython's PyImport_Import("a.b.c") returns the leaf submodule, whereas
 	// __import__("a.b.c") with empty fromlist returns the top-level package.
 	if strings.ContainsRune(nameStr, '.') && mod.IsModule() && mod.AsModule().Name != nameStr {
+		if leaf := PyImport_GetModule(nameObj); leaf != nil {
+			return leaf
+		}
 		cur := mod
 		parts := strings.Split(nameStr, ".")
 		okSub := true
@@ -683,6 +686,18 @@ func PyImport_Import(nameObj unsafe.Pointer) unsafe.Pointer {
 				defer func() { subRec = recover() }()
 				next = val.GetAttrCtx(ctx, cur, val.NewStringVal(part))
 			}()
+			if (subRec != nil || (ctx != nil && ctx.HasException())) && cur.IsModule() {
+				if getattrFn, ok := cur.AsModule().Dict.Get(val.InternString("__getattr__")); ok && !getattrFn.IsNone() {
+					if ctx != nil && ctx.HasException() {
+						ctx.ClearException()
+					}
+					subRec = nil
+					func() {
+						defer func() { subRec = recover() }()
+						next = ctx.Invoke1(getattrFn, val.NewStringVal(part))
+					}()
+				}
+			}
 			if subRec != nil || (ctx != nil && ctx.HasException()) {
 				if ctx != nil && ctx.HasException() {
 					ctx.ClearException()
@@ -895,9 +910,23 @@ func PyObject_GetAttr(o unsafe.Pointer, attrName unsafe.Pointer) unsafe.Pointer 
 		return nil
 	}
 	if ctx != nil && ctx.HasException() {
+		if v.IsModule() && val.IsInstance(ctx.ActiveException, val.AttributeErrorType) {
+			if getattrFn, ok := v.AsModule().Dict.Get(val.InternString("__getattr__")); ok && !getattrFn.IsNone() {
+				ctx.ClearException()
+				res = ctx.Invoke1(getattrFn, nv)
+				if ctx.HasException() {
+					return nil
+				}
+				st := val.ArenaToStub(res)
+				syncMethodStub(st, res)
+				return st
+			}
+		}
 		return nil
 	}
-	return val.ArenaToStub(res)
+	st := val.ArenaToStub(res)
+	syncMethodStub(st, res)
+	return st
 }
 
 // PyObject_SetAttr sets attribute attrName (str object) on o to valPtr.

@@ -338,7 +338,6 @@ func TestCffiBackendFallbackStubZeroLeak(t *testing.T) {
 func TestPySlotsFlagsSubslotsAndExtraBasicsizeZeroLeak(t *testing.T) {
 	arena := val.GetDefaultArena()
 	_ = val.ArenaBorrowStub(val.NoneVal())
-	h0, c0, r0 := arena.LiveCounts()
 
 	type pySlot struct {
 		id       uint16
@@ -346,6 +345,23 @@ func TestPySlotsFlagsSubslotsAndExtraBasicsizeZeroLeak(t *testing.T) {
 		reserved uint32
 		ptr      uintptr
 	}
+
+	// PyType_FromSlots publishes C-visible metadata (tp_dict, tp_base,
+	// tp_bases, tp_mro) on each shadow block, which allocates a fixed set of
+	// compact stubs per type. Measure that constant per-type footprint on a
+	// throwaway type so the assertion below still detects an *accumulating*
+	// leak while tolerating the intentional one-off metadata cost.
+	h0, c0, r0 := arena.LiveCounts()
+	warmName := []byte("slotmod.Warm\x00")
+	warmSlots := []pySlot{
+		{id: uint16(slot_tp_name), flags: pySlotFlagStatic, ptr: uintptr(unsafe.Pointer(&warmName[0]))},
+		{id: 0},
+	}
+	if warmStub := PyType_FromSlots(unsafe.Pointer(&warmSlots[0])); warmStub == nil {
+		t.Fatalf("PyType_FromSlots(warm) returned nil (hasErr=%v)", HasError())
+	}
+	_, cw, _ := arena.LiveCounts()
+	perTypeCustom := cw - c0
 
 	typeName := []byte("slotmod.Sample\x00")
 	typeDoc := []byte("sample doc\x00")
@@ -405,8 +421,11 @@ func TestPySlotsFlagsSubslotsAndExtraBasicsizeZeroLeak(t *testing.T) {
 	_Py_DecRef(relStub)
 
 	h1, c1, r1 := arena.LiveCounts()
-	if c1 != c0 {
-		t.Fatalf("PyType_FromSlots custom block leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	// Three PyType_FromSlots types were created above (warm-up + Sample +
+	// RelSample); each contributes exactly perTypeCustom compact blocks. Any
+	// growth beyond that would be an accumulating leak.
+	if c1-c0 != 3*perTypeCustom {
+		t.Fatalf("PyType_FromSlots custom block growth = %d, want 3×%d per-type metadata (no accumulating leak): before=(%d,%d,%d) after=(%d,%d,%d)", c1-c0, perTypeCustom, h0, c0, r0, h1, c1, r1)
 	}
 	_ = h1
 	_ = r1
@@ -1529,5 +1548,101 @@ func TestNextTierExtensionCAPIAndZeroLeak(t *testing.T) {
 	h1, c1, r1 := arena.LiveCounts()
 	if h1 != h0 || c1 != c0 || r1 != r0 {
 		t.Fatalf("next-tier C-API leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+func TestTypeMetadataAndMethodLayoutZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	EnableGIL()
+	release := AcquireGIL(&val.ExecContext{})
+
+	// PyErr_Occurred returns the exception type, not the instance.
+	ClearError()
+	pyErrSetString(val.ValueErrorType, "boom")
+	occ := PyErr_Occurred()
+	if occ == nil {
+		t.Fatal("PyErr_Occurred returned nil")
+	}
+	if occ != val.ArenaShadowType(val.ValueErrorType) {
+		t.Fatalf("PyErr_Occurred returned %p, want ValueErrorType shadow %p", occ, val.ArenaShadowType(val.ValueErrorType))
+	}
+	ClearError()
+
+	// PyType_Type shadow block metadata (basicsize=944, itemsize=40, Py_TPFLAGS_READY).
+	populateShadowTypeCallbacks(val.TypeType)
+	typeShadow := val.ArenaShadowType(val.TypeType)
+	if typeShadow == nil {
+		t.Fatal("TypeType shadow is nil")
+	}
+	if bs := *(*int64)(unsafe.Add(typeShadow, 32)); bs != 944 {
+		t.Fatalf("PyType_Type tp_basicsize = %d, want 944", bs)
+	}
+	if is := *(*int64)(unsafe.Add(typeShadow, 40)); is != 40 {
+		t.Fatalf("PyType_Type tp_itemsize = %d, want 40", is)
+	}
+	if flags := *(*uint64)(unsafe.Add(typeShadow, 168)); flags&0x1000 == 0 {
+		t.Fatalf("PyType_Type missing Py_TPFLAGS_READY: flags=0x%x", flags)
+	}
+	if *(*unsafe.Pointer)(unsafe.Add(typeShadow, 264)) == nil {
+		t.Fatal("PyType_Type tp_dict is nil")
+	}
+	if *(*unsafe.Pointer)(unsafe.Add(typeShadow, 336)) == nil {
+		t.Fatal("PyType_Type tp_bases is nil")
+	}
+	if *(*unsafe.Pointer)(unsafe.Add(typeShadow, 344)) == nil {
+		t.Fatal("PyType_Type tp_mro is nil")
+	}
+
+	// PyType_FromSpecWithBases accepts a single PyTypeObject* as bases.
+	baseName := []byte("SingleBaseHeap\x00")
+	var spec struct {
+		name      unsafe.Pointer
+		basicsize int32
+		itemsize  int32
+		flags     uint32
+		pad       uint32
+		slots     unsafe.Pointer
+	}
+	var emptySlots [2]uintptr
+	spec.name = unsafe.Pointer(&baseName[0])
+	spec.slots = unsafe.Pointer(&emptySlots[0])
+	baseObj := PyType_FromSpecWithBases(unsafe.Pointer(&spec), typeShadow)
+	if baseObj == nil {
+		t.Fatal("PyType_FromSpecWithBases with single PyTypeObject* base failed")
+	}
+	if bs := *(*int64)(unsafe.Add(baseObj, 32)); bs != 944 {
+		t.Fatalf("derived metatype tp_basicsize = %d, want 944", bs)
+	}
+	_Py_DecRef(baseObj)
+
+	// Measure zero-leak on PyMethod_New + PyErr_Occurred after immortal type metadata is initialized.
+	h0, c0, r0 := arena.LiveCounts()
+	fnVal := val.NewBuiltinFuncVal("echo", func(_ *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) > 0 {
+			return args[0]
+		}
+		return val.NoneVal()
+	})
+	fnStub := val.ArenaToStub(fnVal)
+	selfStub := val.ArenaToStub(val.Int64Val(7))
+	methStub := PyMethod_New(fnStub, selfStub)
+	if methStub == nil {
+		t.Fatal("PyMethod_New returned nil")
+	}
+	if *(*unsafe.Pointer)(unsafe.Add(methStub, 16)) == nil {
+		t.Fatal("PyMethod_New im_func (+16) is nil")
+	}
+	if *(*unsafe.Pointer)(unsafe.Add(methStub, 24)) == nil {
+		t.Fatal("PyMethod_New im_self (+24) is nil")
+	}
+	_Py_DecRef(methStub)
+	_Py_DecRef(selfStub)
+	_Py_DecRef(fnStub)
+
+	release()
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("method layout leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }

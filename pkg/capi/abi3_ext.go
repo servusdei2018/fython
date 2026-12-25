@@ -355,6 +355,14 @@ func PyObject_GetItem(oPtr, kPtr unsafe.Pointer) unsafe.Pointer {
 	ctx := CurrentContext()
 	o := val.ArenaFromStub(oPtr)
 	k := val.ArenaFromStub(kPtr)
+	if o.IsDict() {
+		got, ok := o.AsDict().Get(k)
+		if !ok {
+			pyErrSetString(val.KeyErrorType, k.String())
+			return nil
+		}
+		return val.ArenaToStub(got)
+	}
 	var res val.Value
 	var rec any
 	func() {
@@ -2374,26 +2382,71 @@ func PyObject_GetOptionalAttr(oPtr, namePtr unsafe.Pointer, resultPtr unsafe.Poi
 		defer func() { rec = recover() }()
 		res = val.GetAttrCtx(ctx, o, val.InternString(name.AsString()))
 	}()
+	tryModuleGetAttr := func() int32 {
+		if !o.IsModule() {
+			return 0
+		}
+		getattrFn, ok := o.AsModule().Dict.Get(val.InternString("__getattr__"))
+		if !ok || getattrFn.IsNone() {
+			return 0
+		}
+		if ctx != nil && ctx.HasException() {
+			ctx.ClearException()
+		}
+		var mres val.Value
+		var mrec any
+		func() {
+			defer func() { mrec = recover() }()
+			mres = ctx.Invoke1(getattrFn, val.InternString(name.AsString()))
+		}()
+		if mrec != nil {
+			if ev, ok := mrec.(val.Value); ok {
+				if ev.IsInstance() && val.IsSubclass(ev.Type(), val.AttributeErrorType) {
+					return 0
+				}
+				SetError(ev)
+				return -1
+			}
+			pyErrSetString(val.AttributeErrorType, "attribute error")
+			return 0
+		}
+		if ctx != nil && ctx.HasException() {
+			exc := ErrOccurred()
+			if exc.IsInstance() && val.IsSubclass(exc.Type(), val.AttributeErrorType) {
+				ctx.ClearException()
+				return 0
+			}
+			return -1
+		}
+		if resultPtr != nil {
+			st := val.ArenaToStub(mres)
+			syncMethodStub(st, mres)
+			*(*unsafe.Pointer)(resultPtr) = st
+		}
+		return 1
+	}
 	if rec != nil {
 		if ev, ok := rec.(val.Value); ok {
 			if ev.IsInstance() && val.IsSubclass(ev.Type(), val.AttributeErrorType) {
-				return 0
+				return tryModuleGetAttr()
 			}
 			SetError(ev)
 			return -1
 		}
-		return 0
+		return tryModuleGetAttr()
 	}
 	if ctx != nil && ctx.HasException() {
 		exc := ErrOccurred()
 		if exc.IsInstance() && val.IsSubclass(exc.Type(), val.AttributeErrorType) {
 			ctx.ClearException()
-			return 0
+			return tryModuleGetAttr()
 		}
 		return -1
 	}
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(res)
+		st := val.ArenaToStub(res)
+		syncMethodStub(st, res)
+		*(*unsafe.Pointer)(resultPtr) = st
 	}
 	return 1
 }
@@ -2668,14 +2721,43 @@ func PyImport_ImportModuleLevelObject(namePtr, globalsPtr, localsPtr, fromlistPt
 	return PyImport_Import(fullStub)
 }
 
+func syncMethodStub(stub unsafe.Pointer, v val.Value) {
+	if stub == nil || v.Kind() != val.KindBoundMethod {
+		return
+	}
+	bm := v.AsBoundMethod()
+	if bm == nil {
+		return
+	}
+	if val.BoundMethodType.Basicsize < 48 {
+		val.BoundMethodType.Basicsize = 48
+	}
+	// Only write im_func/im_self when the stub has a custom payload (prefix
+	// holds the handle, leaving offsets +16 and +24 free for PyMethodObject).
+	if *(*unsafe.Pointer)(unsafe.Add(stub, 16)) == nil && !bm.Func.IsNone() {
+		*(*unsafe.Pointer)(unsafe.Add(stub, 16)) = val.ArenaToStub(bm.Func)
+	}
+	if *(*unsafe.Pointer)(unsafe.Add(stub, 24)) == nil && !bm.Self.IsNone() {
+		*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = val.ArenaToStub(bm.Self)
+	}
+}
+
 func PyMethod_New(funcPtr, selfPtr unsafe.Pointer) unsafe.Pointer {
 	if funcPtr == nil || selfPtr == nil {
 		pyErrSetTypeError("PyMethod_New called with NULL")
 		return nil
 	}
+	if val.BoundMethodType.Basicsize < 48 {
+		val.BoundMethodType.Basicsize = 48
+	}
 	fn := val.ArenaFromStub(funcPtr)
 	self := val.ArenaFromStub(selfPtr)
-	return val.ArenaToStub(val.NewBoundMethodVal(fn, self))
+	stub := val.ArenaToStub(val.NewBoundMethodVal(self, fn))
+	// Populate CPython PyMethodObject fields (im_func @ +16, im_self @ +24)
+	// so inline PyMethod_GET_FUNCTION / PyMethod_GET_SELF read valid pointers.
+	*(*unsafe.Pointer)(unsafe.Add(stub, 16)) = funcPtr
+	*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = selfPtr
+	return stub
 }
 
 func PyModule_GetName(modPtr unsafe.Pointer) unsafe.Pointer {
@@ -2756,7 +2838,7 @@ func PyObject_GetDictPtr(objPtr unsafe.Pointer) unsafe.Pointer {
 	return nil
 }
 
-func PyType_FromMetaclass(_ unsafe.Pointer, modulePtr, specPtr, basesPtr unsafe.Pointer) unsafe.Pointer {
+func PyType_FromMetaclass(metaclassPtr, modulePtr, specPtr, basesPtr unsafe.Pointer) unsafe.Pointer {
 	var res unsafe.Pointer
 	switch {
 	case basesPtr != nil:
@@ -2766,29 +2848,45 @@ func PyType_FromMetaclass(_ unsafe.Pointer, modulePtr, specPtr, basesPtr unsafe.
 	default:
 		res = PyType_FromSpec(specPtr)
 	}
-	if res != nil && *(*unsafe.Pointer)(unsafe.Add(res, 8)) == nil {
+	if res == nil {
+		return nil
+	}
+	if metaclassPtr != nil {
+		*(*unsafe.Pointer)(unsafe.Add(res, 8)) = metaclassPtr
+	} else if *(*unsafe.Pointer)(unsafe.Add(res, 8)) == nil {
 		if mt := val.ArenaShadowType(val.TypeType); mt != nil {
 			*(*unsafe.Pointer)(unsafe.Add(res, 8)) = mt
 		}
 	}
-	if res != nil {
-		t := val.ArenaTypeFromShadow(res)
-		if t == nil {
-			if v := val.ArenaFromStub(res); v.IsType() {
-				t = v.AsType()
+	t := val.ArenaTypeFromShadow(res)
+	if t == nil {
+		if v := val.ArenaFromStub(res); v.IsType() {
+			t = v.AsType()
+		}
+	}
+	if t != nil {
+		// When both basesPtr and modulePtr were supplied, PyType_FromSpecWithBases
+		// did not register the type on modulePtr's dict; do so now.
+		if basesPtr != nil && modulePtr != nil {
+			mv := val.ArenaFromStub(modulePtr)
+			if mv.IsModule() {
+				short := t.Name
+				for i := len(short) - 1; i >= 0; i-- {
+					if short[i] == '.' {
+						short = short[i+1:]
+						break
+					}
+				}
+				mv.AsModule().Dict.Set(val.InternString(short), val.TypeVal(t))
 			}
 		}
-		if t != nil {
-			if *(*int64)(unsafe.Add(res, 32)) == 0 && t.Basicsize > 0 {
-				*(*int64)(unsafe.Add(res, 32)) = int64(t.Basicsize)
-			}
-			if *(*int64)(unsafe.Add(res, 40)) == 0 && t.Itemsize > 0 {
-				*(*int64)(unsafe.Add(res, 40)) = int64(t.Itemsize)
-			}
-			if *(*unsafe.Pointer)(unsafe.Add(res, 264)) == nil && t.Dict != nil {
-				*(*unsafe.Pointer)(unsafe.Add(res, 264)) = val.ArenaBorrowStub(val.ObjectVal(&t.Dict.Header))
-			}
+		if *(*int64)(unsafe.Add(res, 32)) == 0 && t.Basicsize > 0 {
+			*(*int64)(unsafe.Add(res, 32)) = int64(t.Basicsize)
 		}
+		if *(*int64)(unsafe.Add(res, 40)) == 0 && t.Itemsize > 0 {
+			*(*int64)(unsafe.Add(res, 40)) = int64(t.Itemsize)
+		}
+		populateTypeMetaFields(t, res)
 	}
 	return res
 }

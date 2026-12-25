@@ -30,10 +30,22 @@ struct _fython_typeobject { char dummy[512]; };
 // Dispatch table
 static void *dispatch[FYTHON_SLOT_COUNT] = {0};
 
+Py_ssize_t PyDict_Size(PyObject *o);
+PyObject *PyObject_GetItem(PyObject *o, PyObject *k);
+int PyObject_SetItem(PyObject *o, PyObject *k, PyObject *v);
+static struct {
+    Py_ssize_t (*mp_length)(PyObject *);
+    PyObject *(*mp_subscript)(PyObject *, PyObject *);
+    int (*mp_ass_subscript)(PyObject *, PyObject *, PyObject *);
+} _fython_dict_as_mapping = { PyDict_Size, PyObject_GetItem, PyObject_SetItem };
+struct _fython_typeobject PyDict_Type;
+
 int fython_abi3_bind(void **table, int n) {
     if (!table || n <= 0) return -1;
     if (n > FYTHON_SLOT_COUNT) n = FYTHON_SLOT_COUNT;
     for (int i = 0; i < n; i++) dispatch[i] = table[i];
+    // Cython 3.3 checks Py_TYPE(dict)->tp_as_mapping->mp_subscript directly.
+    *(void **)(PyDict_Type.dummy + 112) = &_fython_dict_as_mapping;
     return 0;
 }
 
@@ -50,7 +62,6 @@ struct { char dummy[512]; } PyUnicode_Type;
 struct { char dummy[512]; } PyBytes_Type;
 struct { char dummy[512]; } PyTuple_Type;
 struct { char dummy[512]; } PyList_Type;
-struct { char dummy[512]; } PyDict_Type;
 struct { char dummy[512]; } PyCFunction_Type;
 struct { char dummy[512]; } PyComplex_Type;
 struct { char dummy[512]; } PyBool_Type;
@@ -276,6 +287,15 @@ PyObject *PyObject_Call(PyObject *c, PyObject *a, PyObject *k) {
     if (!dispatch[34]) return NULL;
     return ((PyObject *(*)(PyObject *, PyObject *, PyObject *))dispatch[34])(c, a, k);
 }
+static PyObject *_fython_builtin_trampoline(PyObject *self, PyObject *args, PyObject *kwargs) {
+    return PyObject_Call(self, args, kwargs);
+}
+struct {
+    const char *ml_name;
+    void *ml_meth;
+    int ml_flags;
+    const char *ml_doc;
+} _fython_builtin_ml = { "builtin", (void *)_fython_builtin_trampoline, 0x0001 | 0x0002, NULL };
 PyObject *PyObject_CallNoArgs(PyObject *c) {
     if (!dispatch[35]) return NULL;
     return ((PyObject *(*)(PyObject *))dispatch[35])(c);
@@ -603,7 +623,10 @@ PyObject *PyErr_Occurred(void) {
     if (!dispatch[55]) return NULL;
     return ((PyObject *(*)(void))dispatch[55])();
 }
+static struct { char dummy[1024]; } _fython_dummy_tstate;
+static struct { uint64_t refcnt; void *ob_type; } _fython_tstate_exc_stub = { 0xFFFFFFFFULL, NULL };
 void PyErr_Clear(void) {
+    *(void **)(_fython_dummy_tstate.dummy + 0x88) = NULL;
     if (!dispatch[56]) return;
     ((void (*)(void))dispatch[56])();
 }
@@ -839,7 +862,15 @@ PyObject *PyNumber_Index(PyObject *o) {
 }
 PyObject *PyObject_GetAttr(PyObject *o, PyObject *attr_name) {
     if (!dispatch[105]) return NULL;
-    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[105])(o, attr_name);
+    PyObject *r = ((PyObject *(*)(PyObject *, PyObject *))dispatch[105])(o, attr_name);
+    if (!r) {
+        PyObject *et = PyErr_Occurred();
+        if (et) {
+            _fython_tstate_exc_stub.ob_type = et;
+            *(void **)(_fython_dummy_tstate.dummy + 0x88) = &_fython_tstate_exc_stub;
+        }
+    }
+    return r;
 }
 int PyObject_SetAttr(PyObject *o, PyObject *attr_name, PyObject *v) {
     if (!dispatch[106]) return -1;
@@ -1795,13 +1826,24 @@ int PyErr_WarnFormat(PyObject *cat, Py_ssize_t stacklevel, const char *fmt, ...)
     return 0;
 }
 
-// Inert Cython __Pyx_AddTraceback / __Pyx_CreateCodeObjects stubs.
+// Inert Cython __Pyx_AddTraceback / __Pyx_CreateCodeObjects / exc_info stubs.
 // Immortal refcnt (0xFFFFFFFF) prevents CPython 3.15 inline Py_DECREF from calling _Py_Dealloc.
-static struct { char dummy[512]; } _fython_dummy_tstate;
+typedef struct _fython_err_stackitem {
+    PyObject *exc_value;
+    struct _fython_err_stackitem *previous_item;
+} _fython_err_stackitem;
+static _fython_err_stackitem _fython_dummy_exc_state = { NULL, NULL };
 static struct { uint64_t refcnt; void *ob_type; char pad[496]; } _fython_dummy_code = { 0xFFFFFFFFULL, &PyBaseObject_Type, {0} };
 static struct { uint64_t refcnt; void *ob_type; char pad[496]; } _fython_dummy_frame = { 0xFFFFFFFFULL, &PyBaseObject_Type, {0} };
-void *PyThreadState_Get(void) { return &_fython_dummy_tstate; }
-void *PyThreadState_GetUnchecked(void) { return &_fython_dummy_tstate; }
+static void *_fython_ensure_tstate(void) {
+    // offsetof(PyThreadState, current_exception) == 0x88, exc_info == 0x90 on CPython 3.15 (darwin/arm64).
+    if (*(void **)(_fython_dummy_tstate.dummy + 0x90) == NULL) {
+        *(void **)(_fython_dummy_tstate.dummy + 0x90) = &_fython_dummy_exc_state;
+    }
+    return &_fython_dummy_tstate;
+}
+void *PyThreadState_Get(void) { return _fython_ensure_tstate(); }
+void *PyThreadState_GetUnchecked(void) { return _fython_ensure_tstate(); }
 PyObject *PyCode_NewEmpty(const char *filename, const char *funcname, int firstlineno) {
     (void)filename; (void)funcname; (void)firstlineno;
     return (PyObject *)&_fython_dummy_code;

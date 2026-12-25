@@ -1403,6 +1403,23 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 		return val.NoneVal(), false
 	}
 	cv, ok := v.lookupCachedModule(name)
+	if !ok && strings.ContainsRune(name, '.') {
+		parent := name[:strings.LastIndexByte(name, '.')]
+		if pv, hasParent := v.lookupCachedModule(parent); hasParent {
+			C.cvm_decref(v.cvm, pv)
+			cn := v.newCvmString(name)
+			impFn := C.cvm_importlib_import_module_fn(v.cvm)
+			top := C.cvm_call_value(v.cvm, impFn, &cn, 1, nil)
+			C.cvm_decref(v.cvm, impFn)
+			C.cvm_decref(v.cvm, cn)
+			if top != C.cvm_val_unbound() {
+				cv = top
+				ok = true
+			} else if C.cvm_vm_has_exc(v.cvm) != 0 {
+				C.cvm_clear_exception(v.cvm)
+			}
+		}
+	}
 	if !ok {
 		return val.NoneVal(), false
 	}
@@ -1412,7 +1429,10 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 		return val.NoneVal(), false
 	}
 	// Hold the CVM module for the lifetime of the live view; released at Close.
-	cvModule := cv
+	return v.wrapCvmModuleForGo(name, cv), true
+}
+
+func (v *VM) wrapCvmModuleForGo(name string, cvModule C.CvmValue) val.Value {
 	v.pendingMu.Lock()
 	v.hostImportRefs = append(v.hostImportRefs, cvModule)
 	v.pendingMu.Unlock()
@@ -1441,9 +1461,13 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 		if int(C.cvm_val_kind_go(av)) == int(C.CVM_OBJ_TYPE) {
 			return val.TypeVal(v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(av))))
 		}
+		if int(C.cvm_val_kind_go(av)) == int(C.CVM_OBJ_MODULE) {
+			C.cvm_incref(av)
+			return v.wrapCvmModuleForGo(name+"."+attr, av)
+		}
 		return v.cvmValToGoVal(av, nil)
 	}))
-	return goMod, true
+	return goMod
 }
 
 func (v *VM) materializeNativeExtensionDirect(name, filePath string) (C.CvmValue, error) {

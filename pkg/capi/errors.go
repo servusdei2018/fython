@@ -89,7 +89,13 @@ func PyErr_Occurred() unsafe.Pointer {
 		return nil
 	}
 	exc := ErrOccurred()
-	// Return borrowed reference to exception type
+	// CPython returns a borrowed reference to the exception type so callers
+	// can compare PyErr_Occurred() == PyExc_* directly.
+	if exc.IsInstance() && exc.Type() != nil {
+		if st := val.ArenaShadowType(exc.Type()); st != nil {
+			return st
+		}
+	}
 	return val.ArenaBorrowStub(exc)
 }
 

@@ -224,7 +224,14 @@ func PyDict_SetItemString(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Po
 		return -1
 	}
 	k := GoString(key)
-	v.AsDict().Set(val.NewStringVal(k), val.ArenaFromStub(valPtr))
+	valObj := val.ArenaFromStub(valPtr)
+	if valObj.Kind() == val.KindNative {
+		rc := *(*int64)(valPtr)
+		if rc > 0 && rc < val.ImmortalRefcnt {
+			*(*int64)(valPtr) = rc + 1
+		}
+	}
+	v.AsDict().Set(val.NewStringVal(k), valObj)
 	val.ArenaSyncDictLen(o)
 	return 0
 }
@@ -253,7 +260,14 @@ func PyDict_SetItem(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Pointer)
 		pyErrSetTypeError("PyDict_SetItem argument must be dict")
 		return -1
 	}
-	v.AsDict().Set(val.ArenaFromStub(key), val.ArenaFromStub(valPtr))
+	valObj := val.ArenaFromStub(valPtr)
+	if valObj.Kind() == val.KindNative {
+		rc := *(*int64)(valPtr)
+		if rc > 0 && rc < val.ImmortalRefcnt {
+			*(*int64)(valPtr) = rc + 1
+		}
+	}
+	v.AsDict().Set(val.ArenaFromStub(key), valObj)
 	val.ArenaSyncDictLen(o)
 	return 0
 }
@@ -678,9 +692,23 @@ func PyObject_GetAttrString(o unsafe.Pointer, name unsafe.Pointer) unsafe.Pointe
 		return nil
 	}
 	if ctx != nil && ctx.HasException() {
+		if v.IsModule() && val.IsInstance(ctx.ActiveException, val.AttributeErrorType) {
+			if getattrFn, ok := v.AsModule().Dict.Get(val.InternString("__getattr__")); ok && !getattrFn.IsNone() {
+				ctx.ClearException()
+				res = ctx.Invoke1(getattrFn, val.NewStringVal(attrName))
+				if ctx.HasException() {
+					return nil
+				}
+				st := val.ArenaToStub(res)
+				syncMethodStub(st, res)
+				return st
+			}
+		}
 		return nil
 	}
-	return val.ArenaToStub(res)
+	st := val.ArenaToStub(res)
+	syncMethodStub(st, res)
+	return st
 }
 
 func PyObject_SetAttrString(o unsafe.Pointer, name unsafe.Pointer, valPtr unsafe.Pointer) int32 {

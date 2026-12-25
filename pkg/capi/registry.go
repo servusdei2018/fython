@@ -516,6 +516,16 @@ func BindToShim(shimHandle dynload.Handle) error {
 		}
 	}
 	// Pre-create shadow types for all builtin types to populate typeMap.
+	if val.BoundMethodType != nil && val.BoundMethodType.Basicsize < 48 {
+		val.BoundMethodType.Basicsize = 48
+	}
+	if val.BuiltinFuncType != nil && val.BuiltinFuncType.Basicsize < 48 {
+		val.BuiltinFuncType.Basicsize = 48
+	}
+	if addr, err := dynload.Sym(shimHandle, "_fython_builtin_ml"); err == nil && addr != 0 {
+		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+		val.SetBuiltinFuncMLPtr(ptr)
+	}
 	for _, t := range allBuiltinTypes() {
 		populateShadowTypeCallbacks(t)
 	}

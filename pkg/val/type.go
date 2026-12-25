@@ -527,6 +527,13 @@ type PyType struct {
 	// Zero for pure-Python types. Basicsize includes PyObject header.
 	Basicsize int
 	Itemsize  int
+	// CExtBasicsize/CExtItemsize carry the C payload layout inherited from a
+	// C-extension base without advertising the type as C-owned: effectiveBasicsize
+	// uses them to size the on-demand C stub, while RefreshInstanceFlags (which
+	// keys off Basicsize) keeps the instance a shape-backed Go object so attribute
+	// dispatch keeps forwarding to the CVM source.
+	CExtBasicsize int
+	CExtItemsize  int
 	// CImports tracks raw C slot function pointers for bridging.
 	Native *NativeTypeInfo
 

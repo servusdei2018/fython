@@ -980,16 +980,14 @@ func effectiveBasicsize(tp *PyType) int {
 	if tp == nil {
 		return 16
 	}
-	best := tp.Basicsize
+	best := max(tp.Basicsize, tp.CExtBasicsize)
 	for _, b := range tp.MRO {
-		if b != nil && b.Basicsize > best {
-			best = b.Basicsize
+		if b == nil {
+			continue
 		}
+		best = max(best, b.Basicsize, b.CExtBasicsize)
 	}
-	if best < 16 {
-		best = 16
-	}
-	return best
+	return max(best, 16)
 }
 
 func (a *ShadowArena) allocCustomLocked(v Value) unsafe.Pointer {
@@ -1029,7 +1027,21 @@ func (a *ShadowArena) allocCustomLocked(v Value) unsafe.Pointer {
 		// Remember arena base on the Go object for tp_dealloc access.
 		v.AsCInstance().ArenaPtr = stub
 	}
+	if v.ptr != nil && v.ptr.Kind == KindBuiltinFunc {
+		if ml := builtinFuncMLPtr.Load(); ml != 0 {
+			*(*uintptr)(unsafe.Add(stub, 16)) = ml
+			*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = stub
+		}
+	}
 	return stub
+}
+
+var builtinFuncMLPtr atomic.Uintptr
+
+// SetBuiltinFuncMLPtr registers the C shim's fallback PyMethodDef pointer
+// populated on PyCFunctionObject shadow stubs (offset +16).
+func SetBuiltinFuncMLPtr(p unsafe.Pointer) {
+	builtinFuncMLPtr.Store(uintptr(p))
 }
 
 func (a *ShadowArena) allocHandleLocked(v Value) uint64 {
@@ -1132,15 +1144,21 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = nptr
 	// tp_basicsize at 32: plausible size per kind
 	bs := int64(32)
+	is := int64(0)
 	switch t.Name {
 	case "str", "bytes", "bytearray":
 		bs = 64
-	case "int", "float", "complex":
+	case "int", "bool", "float", "complex":
 		bs = 32
 	case "list", "dict", "tuple", "set":
 		bs = 64
+	case "method", "builtin_function_or_method":
+		bs = 48
 	case "module":
 		bs = 64
+	case "type":
+		bs = 944
+		is = 40
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = bs
 	// tp_flags @168 for FastSubclass checks; propagate from MRO bases so int subclasses pass PyLong_Check.
@@ -1187,7 +1205,7 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	cflags |= 1 << 10
 	*(*uint64)(unsafe.Add(blk, 168)) = cflags
 	// tp_itemsize at 40
-	*(*int64)(unsafe.Add(blk, 40)) = 0
+	*(*int64)(unsafe.Add(blk, 40)) = is
 	if cb := ShadowDefaultTpDealloc.Load(); cb != 0 {
 		*(*uintptr)(unsafe.Add(blk, 48)) = cb
 	}
@@ -1215,6 +1233,11 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 	}
 	a.mu.Lock()
 	a.ensureImmortalsLocked()
+	if v.IsType() {
+		blk := a.shadowTypeLocked(v.AsType())
+		a.mu.Unlock()
+		return blk
+	}
 	if stub, ok := a.reverse[v]; ok {
 		rc := *stubRefcnt(stub)
 		if rc < ImmortalRefcnt {
@@ -1222,11 +1245,6 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		}
 		a.mu.Unlock()
 		return stub
-	}
-	if v.IsType() {
-		blk := a.shadowTypeLocked(v.AsType())
-		a.mu.Unlock()
-		return blk
 	}
 	if v.IsInt64() || v.Kind() == KindBigInt {
 		stub := a.allocCompactLongLocked(v)
@@ -1305,14 +1323,14 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 	}
 	a.mu.Lock()
 	a.ensureImmortalsLocked()
-	if stub, ok := a.reverse[v]; ok {
-		a.mu.Unlock()
-		return stub
-	}
 	if v.IsType() {
 		blk := a.shadowTypeLocked(v.AsType())
 		a.mu.Unlock()
 		return blk
+	}
+	if stub, ok := a.reverse[v]; ok {
+		a.mu.Unlock()
+		return stub
 	}
 	if v.IsInt64() || v.Kind() == KindBigInt {
 		stub := a.allocCompactLongLocked(v)

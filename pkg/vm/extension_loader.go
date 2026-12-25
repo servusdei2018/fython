@@ -356,6 +356,23 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 		for _, it := range src.Dict.Items() {
 			mod.Dict.Set(it.Key, it.Value)
 		}
+		// Ensure PEP 489 exec sees the loader-provided module metadata
+		// (__name__, __package__, __file__, __spec__, __loader__).
+		if mod.Name != "" {
+			src.Name = mod.Name
+		}
+		if mod.Package != "" {
+			src.Package = mod.Package
+		}
+		if mod.File != "" {
+			src.File = mod.File
+		}
+		for _, key := range []string{"__name__", "__package__", "__file__", "__spec__", "__loader__"} {
+			ik := val.InternString(key)
+			if mv, ok := mod.Dict.Get(ik); ok {
+				src.Dict.Set(ik, mv)
+			}
+		}
 		if slots != nil {
 			// Py_mod_exec signature is int (*)(PyObject *module) — one arg.
 			execFn := findExecSlot(slots)
@@ -369,7 +386,10 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 				if vm != nil {
 					vm.checkLimitsContext()
 				}
-				if ret != 0 {
+				if ret != 0 || (ctx != nil && ctx.HasException()) {
+					if ctx != nil && ctx.HasException() {
+						return errors.New("exception during import")
+					}
 					return errors.New("ImportError: module exec failed")
 				}
 				// exec may have added attributes to modStub (createdVal's dict).
@@ -384,6 +404,28 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 		return nil
 	}
 	return errors.New("ImportError: PyInit returned non-module/invalid def")
+}
+
+func formatExceptionError(exc val.Value) error {
+	excType := "RuntimeError"
+	if tp := exc.Type(); tp != nil && tp.Name != "" {
+		excType = tp.Name
+	}
+	var msg string
+	if exc.IsInstance() {
+		if argsVal, ok := exc.AsInstance().GetAttr(val.InternString("args")); ok && argsVal.IsTuple() {
+			items := argsVal.AsTuple().Items
+			if len(items) == 1 && items[0].IsAnyString() {
+				msg = items[0].AsString()
+			} else if len(items) > 0 {
+				msg = argsVal.String()
+			}
+		}
+	}
+	if msg == "" {
+		msg = exc.String()
+	}
+	return fmt.Errorf("%s: %s", excType, msg)
 }
 
 func findExecSlot(slots unsafe.Pointer) unsafe.Pointer {
@@ -423,13 +465,18 @@ func (vm *VM) ImportNativeExtensionDirect(name, filePath string) (val.Value, map
 	vm.modules.Set(internedName, modVal)
 	if err := execExtensionModule(&vm.execCtx, modVal, filePath); err != nil {
 		vm.modules.Delete(internedName)
+		if vm.execCtx.HasException() {
+			exc := vm.execCtx.ActiveException
+			vm.execCtx.ClearException()
+			return val.NoneVal(), nil, formatExceptionError(exc)
+		}
 		return val.NoneVal(), nil, err
 	}
 	if !vm.unhandledException.IsNone() && vm.unhandledException.HeaderPtr() != nil {
 		exc := vm.unhandledException
 		vm.unhandledException = val.NoneVal()
 		vm.modules.Delete(internedName)
-		return val.NoneVal(), nil, fmt.Errorf("ImportError: %v", exc)
+		return val.NoneVal(), nil, formatExceptionError(exc)
 	}
 	if replaced, ok := vm.modules.Get(internedName); ok && !replaced.IsNone() {
 		modVal = replaced

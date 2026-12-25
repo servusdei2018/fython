@@ -653,7 +653,7 @@ func (v Value) IsCInstance() bool {
 	if v.ptr.Type == nil {
 		return false
 	}
-	return v.ptr.Type.Basicsize > 16 || v.ptr.Type.Native != nil
+	return v.ptr.Type.Basicsize > 16 || v.ptr.Type.Native != nil || (v.ptr.Type.Flags&FlagHasCExtBase) != 0
 }
 
 // IsSlice reports whether v is a heap-allocated PySlice.

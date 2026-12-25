@@ -262,6 +262,17 @@ static inline CvmType *cvm_instance_type_of(CvmValue v) {
     return NULL;
 }
 
+/* Returns the shadow CvmType cached on a Go-proxy value (the materialized
+ * CVM type created for a Go-proxy base), or CVM_UNBOUND when v is not a proxy
+ * or has no shadow yet. Lets the Go bridge recover the owning Go type for a
+ * shadow CvmType that appears in a subclass MRO. */
+static inline CvmValue cvm_go_proxy_cached_shadow(CvmValue v) {
+    if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_GO_PROXY) {
+        return ((const CvmGoProxy *)cvm_as_obj(v))->cached_shadow;
+    }
+    return CVM_UNBOUND;
+}
+
 static inline uint32_t cvm_type_name_copy(CvmType *t, char *buf, uint32_t cap) {
     if (t == NULL) return 0;
     char tmp[8];

@@ -1575,12 +1575,46 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 							}
 						}
 					}
+					if gv.IsCInstance() {
+						v.linkCInstanceSubclass(gv, cv)
+					}
 					return gv
 				}
 				if bk == 100 || bk == 101 || bk == int(C.CVM_OBJ_STRING) ||
 					bk == int(C.CVM_OBJ_BIGINT) || bk == int(C.CVM_OBJ_FLOAT) ||
 					bk == int(C.CVM_OBJ_BYTES) {
 					return v.cvmValToGoVal(bv, syncs)
+				}
+			} else if v.extOwnedAny.Load() {
+				if tp := C.cvm_instance_type_of(cv); tp != nil {
+					if cBase := v.cExtBaseForCvmType(tp); cBase != nil {
+						v.pendingMu.Lock()
+						if existing, ok := v.cinstByCv[uintptr(cv)]; ok {
+							v.pendingMu.Unlock()
+							return existing
+						}
+						v.pendingMu.Unlock()
+						var gv val.Value
+						newFn, _, ok := cBase.LookupMRO(val.DunderNew)
+						if ok && newFn.HeaderPtr() != val.ObjectNewBuiltin.HeaderPtr() {
+							_, goCtx := v.ensureGoHost()
+							gv = goCtx.Call(newFn, []val.Value{val.TypeVal(cBase)}, nil)
+							if goCtx.HasException() {
+								goCtx.ClearException()
+								gv = val.NewInstanceOfType(cBase)
+							}
+						} else {
+							gv = val.NewInstanceOfType(cBase)
+						}
+						v.pendingMu.Lock()
+						if v.cinstByCv == nil {
+							v.cinstByCv = make(map[uintptr]val.Value)
+						}
+						v.cinstByCv[uintptr(cv)] = gv
+						v.pendingMu.Unlock()
+						v.linkCInstanceSubclass(gv, cv)
+						return gv
+					}
 				}
 			}
 		}
@@ -1644,6 +1678,11 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
 					return mr
 				}
+			}
+		}
+		if v.extOwnedAny.Load() {
+			if mr, ok := v.mirroredInstanceForGoOpt(cv, syncs, false); ok {
+				return mr
 			}
 		}
 		return v.wrapCvmCallableForGo(cv)
@@ -1756,11 +1795,176 @@ func (v *VM) wrapCvmIterator(iterCv C.CvmValue) val.Value {
 	})
 }
 
+func (v *VM) cExtBaseForCvmType(tp *C.CvmType) *val.PyType {
+	if tp == nil {
+		return nil
+	}
+	v.pendingMu.Lock()
+	if base, ok := v.cinstBaseByType[unsafe.Pointer(tp)]; ok {
+		v.pendingMu.Unlock()
+		return base
+	}
+	v.pendingMu.Unlock()
+	var found *val.PyType
+	checkBaseVal := func(e C.CvmValue) *val.PyType {
+		if int(C.cvm_val_kind_go(e)) == int(C.CVM_OBJ_GO_PROXY) &&
+			(C.cvm_go_proxy_flags(e)&C.CVM_PROXY_FLAG_VAL) != 0 {
+			hid := uint64(C.cvm_go_proxy_handle_id(e))
+			if pv, _, _, ok := v.lookupGoValHandle(hid); ok && pv.Kind() == val.KindType {
+				bt := pv.AsType()
+				if (bt.Flags&val.FlagHasCExtBase) != 0 || bt.Basicsize > 16 {
+					return bt
+				}
+				if nf, _, ok := bt.LookupMRO(val.DunderNew); ok && nf.HeaderPtr() != val.ObjectNewBuiltin.HeaderPtr() {
+					return bt
+				}
+			}
+		}
+		return nil
+	}
+	if tp.mro != nil {
+		mroV := C.cvm_from_obj(unsafe.Pointer(tp.mro))
+		n := uint32(C.cvm_tuple_len(mroV))
+		for i := uint32(1); i < n && found == nil; i++ {
+			e := C.cvm_tuple_item(mroV, C.uint32_t(i))
+			if bt := checkBaseVal(e); bt != nil {
+				found = bt
+				break
+			}
+			if int(C.cvm_val_kind_go(e)) == int(C.CVM_OBJ_TYPE) {
+				mt := (*C.CvmType)(unsafe.Pointer(uintptr(e)))
+				if mt != nil && mt.bases != nil {
+					basesV := C.cvm_from_obj(unsafe.Pointer(mt.bases))
+					nb := uint32(C.cvm_tuple_len(basesV))
+					for j := range nb {
+						if bt := checkBaseVal(C.cvm_tuple_item(basesV, C.uint32_t(j))); bt != nil {
+							found = bt
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	v.pendingMu.Lock()
+	if v.cinstBaseByType == nil {
+		v.cinstBaseByType = make(map[unsafe.Pointer]*val.PyType)
+	}
+	v.cinstBaseByType[unsafe.Pointer(tp)] = found
+	v.pendingMu.Unlock()
+	return found
+}
+
+func (v *VM) linkCInstanceSubclass(gv val.Value, cv C.CvmValue) {
+	ip := instPtrOf(gv)
+	tp := gv.Type()
+	if ip == nil || tp == nil {
+		return
+	}
+	v.pendingMu.Lock()
+	if v.mirrorBackrefs == nil {
+		v.mirrorBackrefs = make(map[unsafe.Pointer]C.CvmValue)
+	}
+	if _, exists := v.mirrorBackrefs[ip]; !exists {
+		C.cvm_incref(cv)
+		v.mirrorBackrefs[ip] = cv
+		v.mirrorActive.Store(true)
+	}
+	if v.cinstOrigGetAttr == nil {
+		v.cinstOrigGetAttr = make(map[*val.PyType]func(*val.ExecContext, val.Value, val.Value) val.Value)
+	}
+	if _, wrapped := v.cinstOrigGetAttr[tp]; !wrapped {
+		orig := tp.Slots.TpGetAttr
+		v.cinstOrigGetAttr[tp] = orig
+		vmSelf := v
+		tp.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, nameVal val.Value) val.Value {
+			var res val.Value
+			if orig != nil {
+				res = orig(ctx, obj, nameVal)
+			} else {
+				res = val.ObjectType.Slots.TpGetAttr(ctx, obj, nameVal)
+			}
+			if ctx == nil || !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.AttributeErrorType) {
+				return res
+			}
+			vmSelf.pendingMu.Lock()
+			src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+			closed := vmSelf.closed || vmSelf.cvm == nil
+			vmSelf.pendingMu.Unlock()
+			if !hasSrc || closed {
+				return res
+			}
+			origExc := ctx.ActiveException
+			ctx.ClearException()
+			cn := vmSelf.newCvmString(nameVal.AsString())
+			cres := C.cvm_getattr(vmSelf.cvm, src, cn)
+			C.cvm_decref(vmSelf.cvm, cn)
+			if cres != C.cvm_val_unbound() {
+				out := vmSelf.cvmValToGoVal(cres, nil)
+				C.cvm_decref(vmSelf.cvm, cres)
+				return out
+			}
+			if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
+				C.cvm_clear_exception(vmSelf.cvm)
+			}
+			ctx.Raise(origExc)
+			return val.NoneVal()
+		}
+	}
+	v.pendingMu.Unlock()
+}
+
 func instPtrOf(v val.Value) unsafe.Pointer {
 	if v.HeaderPtr() == nil {
 		return nil
 	}
 	return unsafe.Pointer(v.HeaderPtr())
+}
+
+// goTypeForCvmShadow returns the canonical Go type whose CVM Go-proxy base was
+// materialized as the shadow CvmType ct, or nil when ct is not such a shadow.
+// CVM creates a distinct CvmType for a Go-proxy base when a CVM class
+// subclasses a host type (cvm_go_base_shadow); that shadow carries no
+// tp_basicsize, so mapping it back to the owning Go type preserves the C
+// payload size for extension subclasses.
+func (v *VM) goTypeForCvmShadow(ct unsafe.Pointer) *val.PyType {
+	if ct == nil {
+		return nil
+	}
+	v.pendingMu.Lock()
+	if v.shadowGoType != nil {
+		if gt, ok := v.shadowGoType[ct]; ok {
+			v.pendingMu.Unlock()
+			return gt
+		}
+	}
+	v.pendingMu.Unlock()
+	var found *val.PyType
+	v.handleMu.Lock()
+	for _, ent := range v.typeHandleCache {
+		idx := uint32(ent.hid)
+		gen := uint32(ent.hid >> 32)
+		if int(idx) >= len(v.handles) {
+			continue
+		}
+		slot := &v.handles[idx]
+		if !slot.live || slot.gen != gen || !slot.isVal || !slot.pyVal.IsType() {
+			continue
+		}
+		sh := C.cvm_go_proxy_cached_shadow(ent.cv)
+		if sh != C.cvm_val_unbound() && unsafe.Pointer(uintptr(sh)) == ct {
+			found = slot.pyVal.AsType()
+			break
+		}
+	}
+	v.handleMu.Unlock()
+	v.pendingMu.Lock()
+	if v.shadowGoType == nil {
+		v.shadowGoType = make(map[unsafe.Pointer]*val.PyType)
+	}
+	v.shadowGoType[ct] = found
+	v.pendingMu.Unlock()
+	return found
 }
 
 func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
@@ -1770,6 +1974,13 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	if pt != nil {
 		return pt
 	}
+	// A shadow CVM type materialized for a Go-proxy base (e.g. a Python
+	// subclass of a native extension type) has a canonical Go type whose
+	// tp_basicsize/tp_itemsize describe the C payload layout. The mirror keeps
+	// its own dict/method table (so CVM-side attribute dispatch is intact) but
+	// must inherit that size, otherwise allocating a mirror instance
+	// under-allocates and the extension's tp_new writes past the object.
+	shadowGoType := v.goTypeForCvmShadow(ct)
 	nameBuf := make([]byte, 128)
 	n := C.cvm_type_name_copy((*C.CvmType)(ct), (*C.char)(unsafe.Pointer(&nameBuf[0])), C.uint32_t(cap(nameBuf)))
 	name := string(nameBuf[:n])
@@ -1779,6 +1990,22 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		name = string(full[:n2])
 	}
 	pt = val.MustNewType(name, v.mirrorBasesForCvmType(ct), val.NewDictVal(4).AsDict())
+	pt.RefreshInstanceFlags()
+	// Record the owning Go type's C payload size as a *payload hint* only:
+	// effectiveBasicsize uses it to size the C stub (tp_alloc /
+	// AllocCInstanceStub), while leaving Basicsize at 0 keeps the mirror a
+	// shape-backed Go instance whose attribute dispatch forwards to the CVM
+	// source. Writing Basicsize here would flip FlagHasCExtBase (directly and
+	// through the MRO) and turn every subclass mirror into an opaque
+	// PyCInstance with no shape.
+	if shadowGoType != nil {
+		if shadowGoType.Basicsize > pt.CExtBasicsize {
+			pt.CExtBasicsize = shadowGoType.Basicsize
+		}
+		if shadowGoType.Itemsize > pt.CExtItemsize {
+			pt.CExtItemsize = shadowGoType.Itemsize
+		}
+	}
 	if mod := v.cvmTypeModuleName((*C.CvmType)(ct)); mod != "" {
 		pt.Dict.Set(val.InternString("__module__"), val.NewStringVal(mod))
 	}
@@ -1926,6 +2153,23 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	}
 	pt.Slots.TpRepr = func(ctx *val.ExecContext, obj val.Value) val.Value {
 		return val.NewStringVal("<" + pt.Name + " object>")
+	}
+	ctVal := C.CvmValue(uintptr(ct))
+	if !val.IsSubclass(pt, val.BaseExceptionType) {
+		pt.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("__new__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if vmSelf.closed || vmSelf.cvm == nil {
+				return val.NoneVal()
+			}
+			// args[0] is cls; forward remaining args to the CVM class constructor.
+			callArgs := args
+			if len(callArgs) > 0 {
+				callArgs = callArgs[1:]
+			}
+			return vmSelf.invokeCvmValueForGo(ctx, ctVal, callArgs, kwnames)
+		}))
+		pt.Dict.Set(val.DunderInit, val.NewBuiltinFuncVal("__init__", func(ctx *val.ExecContext, _ val.Value, _ []val.Value, _ []val.Value) val.Value {
+			return val.NoneVal()
+		}))
 	}
 	// Expose numeric-protocol dunders on the mirror type's method table so
 	// Go stdlib helpers that look them up via LookupMRO (e.g. math.floor/
@@ -2163,6 +2407,14 @@ func (v *VM) cvmTypeStrAttr(tp *C.CvmType, attr string) string {
 }
 
 func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (val.Value, bool) {
+	return v.mirroredInstanceForGoOpt(cv, syncs, true)
+}
+
+// mirroredInstanceForGoOpt builds (or returns the cached) Go mirror of a CVM
+// instance. With snapshot=false the instance dict is not materialized: every
+// attribute read and write is forwarded to the CVM source through
+// mirrorBackrefs, which keeps the CVM instance layout untouched.
+func (v *VM) mirroredInstanceForGoOpt(cv C.CvmValue, syncs *[]mutContainerSync, snapshot bool) (val.Value, bool) {
 	v.pendingMu.Lock()
 	if v.mirrorByCv != nil {
 		if cached, ok := v.mirrorByCv[uintptr(cv)]; ok {
@@ -2181,7 +2433,26 @@ func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (va
 	if pi == nil || pi.Shape == nil {
 		return val.NoneVal(), false
 	}
-	srcDict := C.cvm_instance_dict_val(v.cvm, cv)
+	// Register the mirror before materializing the dict so cyclic instances
+	// (e.g. a dict that contains itself, as the libyaml emitter walks on
+	// anchors/aliases) resolve to this same mirror instead of recursing
+	// forever through cvmValToGoVal -> mirroredInstanceForGoOpt.
+	C.cvm_incref(cv)
+	v.pendingMu.Lock()
+	if v.mirrorBackrefs == nil {
+		v.mirrorBackrefs = make(map[unsafe.Pointer]C.CvmValue)
+	}
+	if v.mirrorByCv == nil {
+		v.mirrorByCv = make(map[uintptr]val.Value)
+	}
+	v.mirrorBackrefs[instPtrOf(inst)] = cv
+	v.mirrorByCv[uintptr(cv)] = inst
+	v.mirrorActive.Store(true)
+	v.pendingMu.Unlock()
+	srcDict := C.cvm_val_unbound()
+	if snapshot {
+		srcDict = C.cvm_instance_dict_val(v.cvm, cv)
+	}
 	if srcDict != C.cvm_val_unbound() {
 		n := uint32(C.cvm_dict_cap(srcDict))
 		for i := range n {
@@ -2215,18 +2486,6 @@ func (v *VM) mirroredInstanceForGo(cv C.CvmValue, syncs *[]mutContainerSync) (va
 			}
 		}
 	}
-	C.cvm_incref(cv)
-	v.pendingMu.Lock()
-	if v.mirrorBackrefs == nil {
-		v.mirrorBackrefs = make(map[unsafe.Pointer]C.CvmValue)
-	}
-	if v.mirrorByCv == nil {
-		v.mirrorByCv = make(map[uintptr]val.Value)
-	}
-	v.mirrorBackrefs[instPtrOf(inst)] = cv
-	v.mirrorByCv[uintptr(cv)] = inst
-	v.mirrorActive.Store(true)
-	v.pendingMu.Unlock()
 	return inst, true
 }
 
@@ -2445,6 +2704,34 @@ func (v *VM) invokeCvmValueForGo(ctx *val.ExecContext, cv C.CvmValue, args []val
 			cArgs[i] = v.goValToCvm(args[i], "", "")
 			if args[i].Kind() == val.KindByteArray {
 				baArgs = append(baArgs, cvmByteArrayArg{goBA: args[i].AsByteArray(), cvm: cArgs[i]})
+			} else if v.extOwnedAny.Load() && (args[i].Kind() == val.KindList || args[i].Kind() == val.KindDict) {
+				C.cvm_incref(cArgs[i])
+				if args[i].Kind() == val.KindList {
+					items := args[i].AsList().Items
+					snap := make([]val.Value, len(items))
+					copy(snap, items)
+					v.pendingGoToCvmSyncs = append(v.pendingGoToCvmSyncs, mutContainerSync{
+						kind:    C.CVM_OBJ_LIST,
+						cvmVal:  cArgs[i],
+						goVal:   args[i],
+						origLen: len(items),
+						snap:    snap,
+					})
+				} else {
+					ditems := args[i].AsDict().Items()
+					snap := make([]val.Value, len(ditems)*2)
+					for j, it := range ditems {
+						snap[j*2] = it.Key
+						snap[j*2+1] = it.Value
+					}
+					v.pendingGoToCvmSyncs = append(v.pendingGoToCvmSyncs, mutContainerSync{
+						kind:    C.CVM_OBJ_DICT,
+						cvmVal:  cArgs[i],
+						goVal:   args[i],
+						origLen: len(ditems),
+						snap:    snap,
+					})
+				}
 			}
 		}
 		cArgsPtr = &cArgs[0]
@@ -2460,7 +2747,6 @@ func (v *VM) invokeCvmValueForGo(ctx *val.ExecContext, cv C.CvmValue, args []val
 	}
 
 	res := C.cvm_call_value_from_go(v.cvm, cv, cArgsPtr, C.uint32_t(npos), kwDict)
-
 	for _, ba := range baArgs {
 		var ptr *C.uint8_t
 		var n C.uint32_t
@@ -3353,8 +3639,17 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		}
 		copy(goArgs[npos:], kwVals)
 
+		goSyncMark := len(v.pendingGoToCvmSyncs)
 		res := ctx.Call(pv, goArgs, kwNames)
 		v.flushMutSyncs(syncs)
+		if len(v.pendingGoToCvmSyncs) > goSyncMark {
+			tail := append([]mutContainerSync(nil), v.pendingGoToCvmSyncs[goSyncMark:]...)
+			v.pendingGoToCvmSyncs = v.pendingGoToCvmSyncs[:goSyncMark]
+			v.flushMutSyncs(tail)
+			for _, s := range tail {
+				C.cvm_decref(v.cvm, s.cvmVal)
+			}
+		}
 		if ctx.HasException() {
 			propagateGoCtxExcToCvm(v.cvm, ctx)
 			rc = -1

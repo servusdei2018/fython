@@ -160,7 +160,12 @@ type VM struct {
 	cvmExcBackrefs       map[unsafe.Pointer]C.CvmValue
 	mirrorTypeCache      map[unsafe.Pointer]*val.PyType
 	mirrorTypeByGo       map[*val.PyType]unsafe.Pointer
+	shadowGoType         map[unsafe.Pointer]*val.PyType
 	mirrorBackrefs       map[unsafe.Pointer]C.CvmValue
+	cinstOrigGetAttr     map[*val.PyType]func(*val.ExecContext, val.Value, val.Value) val.Value
+	cinstByCv            map[uintptr]val.Value
+	cinstBaseByType      map[unsafe.Pointer]*val.PyType
+	pendingGoToCvmSyncs  []mutContainerSync
 	extOwned             map[string]bool
 	hostImportRefs       []C.CvmValue
 	mirrorByCv           map[uintptr]val.Value
@@ -275,12 +280,22 @@ func (v *VM) Close() {
 	v.valueProxyCache = nil
 	v.handleMu.Unlock()
 
+	for _, s := range v.pendingGoToCvmSyncs {
+		C.cvm_decref(v.cvm, s.cvmVal)
+	}
+	v.pendingGoToCvmSyncs = nil
 	v.pendingMu.Lock()
 	for _, src := range v.mirrorBackrefs {
 		C.cvm_decref(v.cvm, src)
 	}
 	v.mirrorBackrefs = nil
 	v.mirrorByCv = nil
+	v.cinstByCv = nil
+	v.cinstBaseByType = nil
+	for tp, orig := range v.cinstOrigGetAttr {
+		tp.Slots.TpGetAttr = orig
+	}
+	v.cinstOrigGetAttr = nil
 	for _, src := range v.cvmExcBackrefs {
 		C.cvm_decref(v.cvm, src)
 	}

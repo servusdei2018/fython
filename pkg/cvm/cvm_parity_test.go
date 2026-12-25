@@ -6016,3 +6016,32 @@ print(len(s), s.find("f"), s[1:3], "-".join([s, "\u03a9"]))
 print(f"{255:x}", "n=%d" % 7)
 `)
 }
+
+func TestFloatConversionParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+for s in ("3.14", "1_000.25", "inf", "-inf", "nan", b" 2.5 ", bytearray(b"-0.5")):
+    print("ok", repr(s), repr(float(s)))
+
+for bad in ("not-a-float", "", b"xyz", bytearray(b"abc")):
+    try:
+        float(bad)
+        print("bad_no_err", repr(bad))
+    except ValueError as e:
+        print("bad_val", type(e).__name__, repr(bad))
+
+class CustomFloatErr:
+    def __float__(self):
+        raise RuntimeError("custom float failure")
+
+class CustomIndexErr:
+    def __index__(self):
+        raise KeyError("custom index failure")
+
+for obj in (CustomFloatErr(), CustomIndexErr()):
+    try:
+        float(obj)
+        print("custom_no_err", type(obj).__name__)
+    except Exception as e:
+        print("custom_err", type(e).__name__, str(e))
+`)
+}
