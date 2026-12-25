@@ -540,6 +540,7 @@ func PyObject_Call(callable unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.P
 	ChargeNative(nil)
 	defer CheckLimitsContext(nil)
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	fn := val.ArenaFromStub(callable)
 	var argVals []val.Value
 	if args != nil {
@@ -648,6 +649,7 @@ func PyObject_Vectorcall(callable unsafe.Pointer, args unsafe.Pointer, nargsf in
 		}
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	fn := val.ArenaFromStub(callable)
 	var result val.Value
 	var recovered any
@@ -675,6 +677,7 @@ func PyObject_GetAttrString(o unsafe.Pointer, name unsafe.Pointer) unsafe.Pointe
 		return nil
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	v := val.ArenaFromStub(o)
 	attrName := GoString(name)
 	var res val.Value
@@ -717,6 +720,7 @@ func PyObject_SetAttrString(o unsafe.Pointer, name unsafe.Pointer, valPtr unsafe
 		return -1
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	v := val.ArenaFromStub(o)
 	attrName := GoString(name)
 	newVal := val.ArenaFromStub(valPtr)

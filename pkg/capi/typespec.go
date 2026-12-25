@@ -408,6 +408,7 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 			pyErrSetString(val.RuntimeErrorType, "C method returned NULL")
 			return val.NoneVal()
 		}
+		syncErrorFromTstate()
 		return val.ArenaFromStub(resultStub)
 	}
 	return val.NewBuiltinFuncVal(name, wrapper)
@@ -868,10 +869,18 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				}()
 				if res == nil {
 					if ctx == nil || !ctx.HasException() {
+						if getTstateExcFn != nil {
+							if te := getTstateExcFn(); te != nil {
+								SetError(val.ArenaFromStub(te))
+							}
+						}
+					}
+					if ctx == nil || !ctx.HasException() {
 						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
 					}
 					return val.NoneVal()
 				}
+				syncErrorFromTstate()
 				return val.ArenaFromStub(res)
 			}
 			t.Slots.TpCall = callFn
@@ -1087,10 +1096,18 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				res := fn(val.ArenaBorrowStub(a), b.AsInt64())
 				if res == nil {
 					if ctx == nil || !ctx.HasException() {
+						if getTstateExcFn != nil {
+							if te := getTstateExcFn(); te != nil {
+								SetError(val.ArenaFromStub(te))
+							}
+						}
+					}
+					if ctx == nil || !ctx.HasException() {
 						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
 					}
 					return val.NoneVal()
 				}
+				syncErrorFromTstate()
 				return val.ArenaFromStub(res)
 			}
 			t.Slots.SqItem = itemFn
@@ -1331,6 +1348,7 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 				return val.NoneVal()
 			}
 			rv := val.ArenaFromStub(res)
+			syncErrorFromTstate()
 			// If C returned a different registered Go value (e.g. subclass instance), use it.
 			// Otherwise fall back to the pre-allocated instance.
 			if res != instStub && !rv.IsNone() {
@@ -1382,6 +1400,9 @@ func installCInit(t *val.PyType, cptr unsafe.Pointer) {
 			ret = fn(selfStub, tupStub, kwStub)
 		}()
 		if ret < 0 {
+			if ctx != nil && !ctx.HasException() {
+				ctx.Raise(val.NewException(val.SystemErrorType, t.Name+".__init__ returned -1 without setting an exception"))
+			}
 			return val.NoneVal()
 		}
 		if ctx != nil && ctx.HasException() {
@@ -1540,6 +1561,8 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 		for _, bt := range gt.MRO[1:] {
 			if bt != nil && bt.Native != nil && bt.Native.CInit != nil {
 				gt.Native.CInit = bt.Native.CInit
+				*(*unsafe.Pointer)(unsafe.Add(t, 296)) = bt.Native.CInit
+				installCInit(gt, bt.Native.CInit)
 				break
 			}
 		}
@@ -1548,17 +1571,34 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	if cp := *(*unsafe.Pointer)(unsafe.Add(t, 128)); cp != nil {
 		cptr := cp
 		gt.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			// reuse FromSpec bridge logic via helper.
 			selfStub := val.ArenaBorrowStub(callable)
-			tupStub := val.ArenaToStub(val.NewTupleVal(args...))
+			posArgs := args
+			var kwStub unsafe.Pointer
+			if len(kwnames) > 0 {
+				nkw := len(kwnames)
+				npos := max(len(args)-nkw, 0)
+				posArgs = args[:npos]
+				kwDict := val.NewDictVal(nkw).AsDict()
+				for i, kn := range kwnames {
+					if npos+i < len(args) {
+						kwDict.Set(kn, args[npos+i])
+					}
+				}
+				kwStub = val.ArenaToStub(val.DictVal(kwDict))
+			}
+			tupStub := val.ArenaToStub(val.NewTupleVal(posArgs...))
 			rel := AcquireGIL(ctx)
 			defer rel()
 			var fn func(a, b, c unsafe.Pointer) unsafe.Pointer
 			dynload.RegisterFunc(&fn, uintptr(cptr))
-			res := fn(selfStub, tupStub, nil)
+			res := fn(selfStub, tupStub, kwStub)
 			if res == nil {
+				if ctx == nil || !ctx.HasException() {
+					pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
+				}
 				return val.NoneVal()
 			}
+			syncErrorFromTstate()
 			return val.ArenaFromStub(res)
 		}
 	}
@@ -1937,6 +1977,7 @@ var (
 	genericTpDeallocCb     uintptr
 	genericTpReprCb        uintptr
 	genericTpStrCb         uintptr
+	genericTpIterNextCb    uintptr
 )
 
 func ensureGenericTpCallbacks() {
@@ -1948,12 +1989,21 @@ func ensureGenericTpCallbacks() {
 		genericTpDeallocCb = dynload.NewCallback(goTpDealloc)
 		genericTpReprCb = dynload.NewCallback(PyObject_Repr)
 		genericTpStrCb = dynload.NewCallback(PyObject_Str)
+		genericTpIterNextCb = dynload.NewCallback(goTpIterNext)
 		val.ShadowDefaultTpAlloc.Store(genericTpAllocCb)
 		val.ShadowDefaultTpFree.Store(genericTpFreeCb)
 		val.ShadowDefaultTpNew.Store(genericTpNewCb)
 		val.ShadowDefaultTpInit.Store(genericTpInitCb)
 		val.ShadowDefaultTpDealloc.Store(genericTpDeallocCb)
 	})
+}
+
+func goTpIterNext(iter unsafe.Pointer) unsafe.Pointer {
+	var item unsafe.Pointer
+	if PyIter_NextItem(iter, unsafe.Pointer(&item)) == 1 {
+		return item
+	}
+	return nil
 }
 
 func populateShadowTypeCallbacks(t *val.PyType) {
@@ -1975,8 +2025,31 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	setIfNil(136, genericTpStrCb)
 	setIfNil(320, genericTpFreeCb)
 	setIfNil(312, genericTpNewCb)
+	if *(*uintptr)(unsafe.Add(blk, 296)) == 0 {
+		var inhInit unsafe.Pointer
+		if t.Native != nil && t.Native.CInit != nil {
+			inhInit = t.Native.CInit
+		} else if _, hasPyInit := t.Dict.Get(val.DunderInit); !hasPyInit {
+			for _, b := range t.MRO[1:] {
+				if b != nil && b.Native != nil && b.Native.CInit != nil {
+					inhInit = b.Native.CInit
+					break
+				}
+			}
+		}
+		if inhInit != nil {
+			*(*unsafe.Pointer)(unsafe.Add(blk, 296)) = inhInit
+		}
+	}
 	setIfNil(296, genericTpInitCb)
 	setIfNil(48, genericTpDeallocCb)
+	if t.Slots.TpIterNext != nil || t == val.IterType {
+		setIfNil(224, genericTpIterNextCb)
+	} else if t.Dict != nil {
+		if _, ok := t.Dict.Get(val.InternString("__next__")); ok {
+			setIfNil(224, genericTpIterNextCb)
+		}
+	}
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 8)) == nil {
 		if mt := val.ArenaShadowType(val.TypeType); mt != nil && t != val.TypeType {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
@@ -2014,8 +2087,9 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	populateTypeMetaFields(t, blk)
 }
 
-const pyTPFlagsReady uint64 = 1 << 12        // Py_TPFLAGS_READY (0x1000)
-const pyTPFlagsTypeSubclass uint64 = 1 << 31 // Py_TPFLAGS_TYPE_SUBCLASS (0x80000000)
+const pyTPFlagsReady uint64 = 1 << 12           // Py_TPFLAGS_READY (0x1000)
+const pyTPFlagsBaseExcSubclass uint64 = 1 << 30 // Py_TPFLAGS_BASE_EXC_SUBCLASS (0x40000000)
+const pyTPFlagsTypeSubclass uint64 = 1 << 31    // Py_TPFLAGS_TYPE_SUBCLASS (0x80000000)
 
 func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 	if t == nil || blk == nil {
@@ -2067,11 +2141,12 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 		}
 		*(*unsafe.Pointer)(unsafe.Add(blk, 344)) = val.ArenaBorrowStub(val.NewTupleVal(mroVals...))
 	}
-	// tp_flags @168: ensure Py_TPFLAGS_READY and propagate Py_TPFLAGS_TYPE_SUBCLASS.
+	// tp_flags @168: ensure Py_TPFLAGS_READY and propagate subclass flags.
 	flags := *(*uint64)(unsafe.Add(blk, 168)) | pyTPFlagsReady
-	if t == val.TypeType {
-		flags |= pyTPFlagsTypeSubclass
-	} else if slices.Contains(t.MRO, val.TypeType) {
+	if t == val.BaseExceptionType || slices.Contains(t.MRO, val.BaseExceptionType) {
+		flags |= pyTPFlagsBaseExcSubclass
+	}
+	if t == val.TypeType || slices.Contains(t.MRO, val.TypeType) {
 		flags |= pyTPFlagsTypeSubclass
 	}
 	*(*uint64)(unsafe.Add(blk, 168)) = flags

@@ -1899,6 +1899,89 @@ func TestShadowTypeMROAndTstateExcSyncZeroLeak(t *testing.T) {
 	_Py_DecRef(d)
 }
 
+func TestInitInheritanceIterNextAndExcFlagZeroLeak(t *testing.T) {
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	defer release()
+	arena := val.GetDefaultArena()
+
+	// 1. Inherited tp_init (+296) must not be overwritten by genericTpInitCb.
+	sentinel := val.ArenaShadowType(val.ObjectType)
+	if sentinel == nil {
+		t.Fatal("object shadow type is nil")
+	}
+	base, err := val.NewType("test_init_base", []*val.PyType{val.ObjectType}, val.NewDictVal(4).AsDict())
+	if err != nil {
+		t.Fatalf("NewType base: %v", err)
+	}
+	base.Native = &val.NativeTypeInfo{CInit: sentinel}
+	sub, err := val.NewType("test_init_sub", []*val.PyType{base}, val.NewDictVal(4).AsDict())
+	if err != nil {
+		t.Fatalf("NewType sub: %v", err)
+	}
+	subBlk := val.ArenaShadowType(sub)
+	if subBlk == nil {
+		t.Fatal("sub shadow type is nil")
+	}
+	*(*uintptr)(unsafe.Add(subBlk, 296)) = 0
+	populateShadowTypeCallbacks(sub)
+	if got := *(*unsafe.Pointer)(unsafe.Add(subBlk, 296)); got != sentinel {
+		t.Fatalf("sub shadow tp_init = %p, want inherited %p", got, sentinel)
+	}
+
+	// 2. populateTypeMetaFields propagates Py_TPFLAGS_BASE_EXC_SUBCLASS (1<<30).
+	excSub, err := val.NewType("test_exc_sub", []*val.PyType{val.ValueErrorType}, val.NewDictVal(2).AsDict())
+	if err != nil {
+		t.Fatalf("NewType excSub: %v", err)
+	}
+	excBlk := val.ArenaShadowType(excSub)
+	*(*uint64)(unsafe.Add(excBlk, 168)) = 0
+	populateTypeMetaFields(excSub, excBlk)
+	if PyType_GetFlags(excBlk)&pyTPFlagsBaseExcSubclass == 0 {
+		t.Fatal("expected Py_TPFLAGS_BASE_EXC_SUBCLASS (1<<30) on Exception subclass shadow")
+	}
+
+	// 3. PyObject_GetIter populates tp_iternext (+224) on iterator shadow types.
+	// Snapshot LiveCounts after immortal shadow metadata creation above.
+	h0, c0, r0 := arena.LiveCounts()
+	d := val.NewDictVal(2)
+	d.AsDict().Set(val.InternString("a"), val.Int64Val(1))
+	dStub := val.ArenaToStub(d)
+	itStub := PyObject_GetIter(dStub)
+	if itStub == nil {
+		t.Fatal("PyObject_GetIter(dict) returned nil")
+	}
+	itType := *(*unsafe.Pointer)(unsafe.Add(itStub, 8))
+	if itType == nil || *(*uintptr)(unsafe.Add(itType, 224)) == 0 {
+		t.Fatal("expected non-zero tp_iternext (+224) on iterator shadow type")
+	}
+	_Py_DecRef(itStub)
+	_Py_DecRef(dStub)
+
+	// 4. PyIter_NextItem clears StopIteration raised via ctx.Raise and returns 0.
+	stopType, err := val.NewType("test_stop_iter", []*val.PyType{val.ObjectType}, val.NewDictVal(2).AsDict())
+	if err != nil {
+		t.Fatalf("NewType stopType: %v", err)
+	}
+	stopType.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal("test_stop_iter.__next__", func(c *val.ExecContext, _ val.Value, _ []val.Value, _ []val.Value) val.Value {
+		c.Raise(val.NewException(val.StopIterationType, ""))
+		return val.NoneVal()
+	}))
+	stopStub := val.ArenaToStub(val.NewInstanceOfType(stopType))
+	var item unsafe.Pointer
+	rc := PyIter_NextItem(stopStub, unsafe.Pointer(&item))
+	if rc != 0 || ctx.HasException() {
+		t.Fatalf("PyIter_NextItem with ctx.Raise(StopIteration): rc=%d hasExc=%v, want 0/false", rc, ctx.HasException())
+	}
+	_Py_DecRef(stopStub)
+
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
 type errSimple string
 
 func (e errSimple) Error() string { return string(e) }

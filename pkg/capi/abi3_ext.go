@@ -424,6 +424,9 @@ func PyObject_GetIter(oPtr unsafe.Pointer) unsafe.Pointer {
 	if HasError() {
 		return nil
 	}
+	if rt := res.Type(); rt != nil {
+		populateShadowTypeCallbacks(rt)
+	}
 	return val.ArenaToStub(res)
 }
 
@@ -1394,6 +1397,11 @@ func PyIter_NextItem(iterPtr, itemPtr unsafe.Pointer) int32 {
 		return -1
 	}
 	if ctx != nil && ctx.HasException() {
+		ev := ctx.ActiveException
+		if ev.Type() == val.StopIterationType || (ev.IsInstance() && val.IsSubclass(ev.Type(), val.StopIterationType)) {
+			ctx.ClearException()
+			return 0
+		}
 		return -1
 	}
 	if !ok {
@@ -2378,6 +2386,7 @@ func PyObject_GetOptionalAttr(oPtr, namePtr unsafe.Pointer, resultPtr unsafe.Poi
 		return -1
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	var res val.Value
 	var rec any
 	func() {

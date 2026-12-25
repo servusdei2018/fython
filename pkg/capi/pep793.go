@@ -904,6 +904,7 @@ func PyObject_GetAttr(o unsafe.Pointer, attrName unsafe.Pointer) unsafe.Pointer 
 		return nil
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	v := val.ArenaFromStub(o)
 	nv := val.ArenaFromStub(attrName)
 	if !nv.IsAnyString() {
@@ -951,6 +952,7 @@ func PyObject_SetAttr(o unsafe.Pointer, attrName unsafe.Pointer, valPtr unsafe.P
 		return -1
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	v := val.ArenaFromStub(o)
 	nv := val.ArenaFromStub(attrName)
 	if !nv.IsAnyString() {
@@ -1093,6 +1095,7 @@ func PyObject_Repr(o unsafe.Pointer) unsafe.Pointer {
 		return val.ArenaToStub(val.NewStringVal("<NULL>"))
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	v := val.ArenaFromStub(o)
 	var res val.Value
 	var rec any
@@ -1126,6 +1129,7 @@ func PyObject_Str(o unsafe.Pointer) unsafe.Pointer {
 		return val.ArenaToStub(val.NewStringVal("<NULL>"))
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	v := val.ArenaFromStub(o)
 	var res val.Value
 	var rec any
