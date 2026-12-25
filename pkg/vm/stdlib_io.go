@@ -22,6 +22,10 @@ var (
 	StringIOType               *val.PyType
 	FileType                   *val.PyType
 	ioUnsupportedOperationType *val.PyType
+	ioBaseType                 *val.PyType
+	rawIOBaseType              *val.PyType
+	bufferedIOBaseType         *val.PyType
+	textIOBaseType             *val.PyType
 	ioInitOnce                 sync.Once
 )
 
@@ -1226,6 +1230,7 @@ func initIOTypes() {
 	ioInitOnce.Do(func() {
 		ioUnsupportedOperationType = val.MustNewType("UnsupportedOperation", []*val.PyType{val.OSErrorType, val.ValueErrorType}, nil)
 		ioUnsupportedOperationType.Dict.Set(val.InternString("__module__"), val.InternString("io"))
+		initIOBaseTypes()
 		// BytesIO
 		BytesIOType = val.MustNewType("BytesIO", []*val.PyType{val.ObjectType}, nil)
 		BytesIOType.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1692,7 +1697,7 @@ func initIOTypes() {
 		BytesIOType.InvalidateVersion()
 
 		// StringIO
-		StringIOType = val.MustNewType("StringIO", []*val.PyType{val.ObjectType}, nil)
+		StringIOType = val.MustNewType("StringIO", []*val.PyType{textIOBaseType}, nil)
 		StringIOType.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			sio := (*pyStringIO)(val.AsPointer(args[0]))
 			isMT := val.IsMultiThreaded()
@@ -3020,21 +3025,8 @@ func newStdStream(f *os.File, name string, writable bool) val.Value {
 	return val.ObjectVal(&pf.inst.Header)
 }
 
-func (e *Engine) createIOModule() val.Value {
-	initIOTypes()
-	ioModVal := val.NewModuleVal("io", "")
-	ioMod := ioModVal.AsModule()
-
-	ioMod.Dict.Set(val.InternString("BytesIO"), val.TypeVal(BytesIOType))
-	ioMod.Dict.Set(val.InternString("StringIO"), val.TypeVal(StringIOType))
-
-	initIOTypes()
-	ioMod.Dict.Set(val.InternString("TextIOWrapper"), val.TypeVal(FileType))
-	ioMod.Dict.Set(val.InternString("BufferedReader"), val.TypeVal(FileType))
-	ioMod.Dict.Set(val.InternString("BufferedWriter"), val.TypeVal(FileType))
-	ioMod.Dict.Set(val.InternString("BufferedRandom"), val.TypeVal(FileType))
-	ioMod.Dict.Set(val.InternString("FileIO"), val.TypeVal(FileType))
-	ioBaseType := val.MustNewType("IOBase", []*val.PyType{val.ObjectType}, nil)
+func initIOBaseTypes() {
+	ioBaseType = val.MustNewType("IOBase", []*val.PyType{val.ObjectType}, nil)
 	ioBaseType.Dict.Set(val.InternString("closed"), val.NewPropertyVal(
 		val.NewBuiltinFuncVal("closed", ioClosedGetter),
 		val.NoneVal(),
@@ -3239,45 +3231,9 @@ func (e *Engine) createIOModule() val.Value {
 		return v
 	}))
 
-	invokeIOSeek := func(ctx *val.ExecContext, rawVal val.Value, args []val.Value) val.Value {
-		seekFn, needsSelf := ioLookupRaw(ctx, rawVal, nameSeek)
-		if seekFn.HeaderPtr() == nil {
-			ctx.Raise(val.NewException(ioUnsupportedOperationType, "seek"))
-			return val.NoneVal()
-		}
-		var callArgs []val.Value
-		if len(args) > 1 {
-			callArgs = args[1:]
-		}
-		if needsSelf {
-			if descrGet := seekFn.Type().Slots.TpDescrGet; descrGet != nil {
-				bound := descrGet(ctx, seekFn, rawVal, rawVal.Type())
-				return ioInvokeRaw(ctx, rawVal, bound, false, callArgs...)
-			}
-			return ioInvokeRaw(ctx, rawVal, seekFn, true, callArgs...)
-		}
-		return ioInvokeRaw(ctx, rawVal, seekFn, false, callArgs...)
-	}
-
-	invokeIOTell := func(ctx *val.ExecContext, rawVal val.Value) val.Value {
-		tellFn, needsSelf := ioLookupRaw(ctx, rawVal, nameTell)
-		if tellFn.HeaderPtr() == nil {
-			ctx.Raise(val.NewException(ioUnsupportedOperationType, "tell"))
-			return val.NoneVal()
-		}
-		if needsSelf {
-			if descrGet := tellFn.Type().Slots.TpDescrGet; descrGet != nil {
-				bound := descrGet(ctx, tellFn, rawVal, rawVal.Type())
-				return ioInvokeRaw(ctx, rawVal, bound, false)
-			}
-			return ioInvokeRaw(ctx, rawVal, tellFn, true)
-		}
-		return ioInvokeRaw(ctx, rawVal, tellFn, false)
-	}
-
-	rawIOBaseType := val.MustNewType("RawIOBase", []*val.PyType{ioBaseType}, nil)
-	bufferedIOBaseType := val.MustNewType("BufferedIOBase", []*val.PyType{ioBaseType}, nil)
-	textIOBaseType := val.MustNewType("TextIOBase", []*val.PyType{ioBaseType}, nil)
+	rawIOBaseType = val.MustNewType("RawIOBase", []*val.PyType{ioBaseType}, nil)
+	bufferedIOBaseType = val.MustNewType("BufferedIOBase", []*val.PyType{ioBaseType}, nil)
+	textIOBaseType = val.MustNewType("TextIOBase", []*val.PyType{ioBaseType}, nil)
 	// RawIOBase, BufferedIOBase, and TextIOBase inherit readline, readlines,
 	// __iter__, and __next__ from ioBaseType so subclass readline() overrides
 	// (such as TextIOWrapper.readline) are honored via MRO dispatch.
@@ -3394,6 +3350,58 @@ func (e *Engine) createIOModule() val.Value {
 		}
 		return val.NewBytesVal(nil)
 	}))
+}
+
+func (e *Engine) createIOModule() val.Value {
+	initIOTypes()
+	ioModVal := val.NewModuleVal("io", "")
+	ioMod := ioModVal.AsModule()
+
+	ioMod.Dict.Set(val.InternString("BytesIO"), val.TypeVal(BytesIOType))
+	ioMod.Dict.Set(val.InternString("StringIO"), val.TypeVal(StringIOType))
+
+	initIOTypes()
+	ioMod.Dict.Set(val.InternString("TextIOWrapper"), val.TypeVal(FileType))
+	ioMod.Dict.Set(val.InternString("BufferedReader"), val.TypeVal(FileType))
+	ioMod.Dict.Set(val.InternString("BufferedWriter"), val.TypeVal(FileType))
+	ioMod.Dict.Set(val.InternString("BufferedRandom"), val.TypeVal(FileType))
+	ioMod.Dict.Set(val.InternString("FileIO"), val.TypeVal(FileType))
+
+	invokeIOSeek := func(ctx *val.ExecContext, rawVal val.Value, args []val.Value) val.Value {
+		seekFn, needsSelf := ioLookupRaw(ctx, rawVal, nameSeek)
+		if seekFn.HeaderPtr() == nil {
+			ctx.Raise(val.NewException(ioUnsupportedOperationType, "seek"))
+			return val.NoneVal()
+		}
+		var callArgs []val.Value
+		if len(args) > 1 {
+			callArgs = args[1:]
+		}
+		if needsSelf {
+			if descrGet := seekFn.Type().Slots.TpDescrGet; descrGet != nil {
+				bound := descrGet(ctx, seekFn, rawVal, rawVal.Type())
+				return ioInvokeRaw(ctx, rawVal, bound, false, callArgs...)
+			}
+			return ioInvokeRaw(ctx, rawVal, seekFn, true, callArgs...)
+		}
+		return ioInvokeRaw(ctx, rawVal, seekFn, false, callArgs...)
+	}
+
+	invokeIOTell := func(ctx *val.ExecContext, rawVal val.Value) val.Value {
+		tellFn, needsSelf := ioLookupRaw(ctx, rawVal, nameTell)
+		if tellFn.HeaderPtr() == nil {
+			ctx.Raise(val.NewException(ioUnsupportedOperationType, "tell"))
+			return val.NoneVal()
+		}
+		if needsSelf {
+			if descrGet := tellFn.Type().Slots.TpDescrGet; descrGet != nil {
+				bound := descrGet(ctx, tellFn, rawVal, rawVal.Type())
+				return ioInvokeRaw(ctx, rawVal, bound, false)
+			}
+			return ioInvokeRaw(ctx, rawVal, tellFn, true)
+		}
+		return ioInvokeRaw(ctx, rawVal, tellFn, false)
+	}
 
 	// BufferedReader
 	bufferedReaderType := val.MustNewType("BufferedReader", []*val.PyType{bufferedIOBaseType}, nil)
@@ -4461,10 +4469,6 @@ func (e *Engine) createIOModule() val.Value {
 		val.NoneVal(),
 	))
 
-	if StringIOType != nil && len(StringIOType.Bases) == 1 && StringIOType.Bases[0] == val.ObjectType {
-		StringIOType.Bases = []*val.PyType{textIOBaseType}
-		StringIOType.MRO = []*val.PyType{StringIOType, textIOBaseType, ioBaseType, val.ObjectType}
-	}
 	ioMod.Dict.Set(val.InternString("IOBase"), val.TypeVal(ioBaseType))
 	ioMod.Dict.Set(val.InternString("_IOBase"), val.TypeVal(ioBaseType))
 	ioMod.Dict.Set(val.InternString("RawIOBase"), val.TypeVal(rawIOBaseType))
