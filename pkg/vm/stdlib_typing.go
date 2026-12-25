@@ -1079,7 +1079,14 @@ func genericAliasRepr(ctx *val.ExecContext, ga *pyGenericAlias) string {
 	for i, a := range ga.Args {
 		parts[i] = unionArgRepr(ctx, a)
 	}
-	res := origin + "[" + strings.Join(parts, ", ") + "]"
+	// CPython renders an alias with no arguments as `origin[()]` (e.g.
+	// `tuple[()]`, `list[()]`) so the repr stays eval-able; an empty argument
+	// list is not the same as an empty parameter list.
+	inner := strings.Join(parts, ", ")
+	if len(ga.Args) == 0 {
+		inner = "()"
+	}
+	res := origin + "[" + inner + "]"
 	if ga.Unpacked {
 		return "*" + res
 	}

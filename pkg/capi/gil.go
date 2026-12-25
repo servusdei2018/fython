@@ -86,7 +86,9 @@ func CurrentContext() *val.ExecContext {
 	return nil
 }
 
-// SetError stores exc on the current context (PyErr_*).
+// SetError stores exc on the current context (PyErr_*). Raising on the
+// ExecContext also fires val.ExceptionSyncHook, which mirrors the exception
+// into the shim's dummy PyThreadState (see BindToShim).
 func SetError(exc val.Value) {
 	if ctx := CurrentContext(); ctx != nil {
 		ctx.Raise(exc)

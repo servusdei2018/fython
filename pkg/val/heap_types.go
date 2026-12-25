@@ -5210,6 +5210,11 @@ type PySet struct {
 	mask    uint32
 	ver     uint32
 	mu      sync.Mutex
+	// Attrs holds attributes set on a set/frozenset subclass instance
+	// (e.g. `class S(set): __slots__ = ('_m',)`). CPython gives such
+	// subclasses a __dict__/slot area; the base set/frozenset storage is
+	// external, so attributes live here, mirroring PyList/PyDict/PyTuple.
+	Attrs *PyDict
 }
 
 type setKeyHash struct {

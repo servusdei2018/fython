@@ -1882,10 +1882,29 @@ CvmDict *cvm_frame_locals_dict(CvmVM *vm) {
         }
     }
     if (f->cells != NULL) {
+        /* Cell variables live in f->cells[0 .. cellvars_len); CPython's
+         * function-scope locals() exposes them (e.g. a closure variable that
+         * is referenced by a nested function). Each cell is a boxed CvmCell,
+         * so unwrap cell->val rather than inserting the cell object. */
+        for (uint32_t i = 0; i < code->cellvars_len; i++) {
+            if (i >= f->num_cells) break;
+            CvmValue cv = f->cells[i];
+            if (!cvm_is_obj(cv) || cvm_as_obj(cv)->kind != CVM_OBJ_CELL) continue;
+            CvmValue v = ((CvmCell *)cvm_as_obj(cv))->val;
+            if (v == CVM_UNBOUND) continue;
+            cvm_dict_set(vm, d, code->cellvars[i], v);
+            if (vm->exc_pending) {
+                cvm_clear_exception(vm);
+                break;
+            }
+        }
         for (uint32_t j = 0; j < code->freevars_len; j++) {
             uint32_t idx = code->cellvars_len + j;
             if (idx >= f->num_cells) break;
-            CvmValue v = f->cells[idx];
+            CvmValue cv = f->cells[idx];
+            CvmValue v = cvm_is_obj(cv) && cvm_as_obj(cv)->kind == CVM_OBJ_CELL
+                             ? ((CvmCell *)cvm_as_obj(cv))->val
+                             : cv;
             if (v == CVM_UNBOUND) continue;
             cvm_dict_set(vm, d, code->freevars[j], v);
             if (vm->exc_pending) {
@@ -4424,6 +4443,17 @@ static CvmValue make_frame_obj(CvmVM *vm, uint32_t idx) {
                 if (cvm_str_view(f->code->varnames[i], tt, &tp2, &tl2) &&
                     tl2 >= 6 && memcmp(tp2, ".temp_", 6) == 0) continue;
                 cvm_dict_set(vm, snap, f->code->varnames[i], v);
+            }
+            /* Closure/cell variables are part of CPython's f_locals too. */
+            if (f->cells != NULL) {
+                for (uint32_t ci = 0; ci < f->code->cellvars_len; ci++) {
+                    if (ci >= f->num_cells) break;
+                    CvmValue cv = f->cells[ci];
+                    if (!cvm_is_obj(cv) || cvm_as_obj(cv)->kind != CVM_OBJ_CELL) continue;
+                    CvmValue v = ((CvmCell *)cvm_as_obj(cv))->val;
+                    if (v == CVM_UNBOUND) continue;
+                    cvm_dict_set(vm, snap, f->code->cellvars[ci], v);
+                }
             }
             if (!vm->exc_pending) {
                 locals_v = cvm_from_obj(snap);

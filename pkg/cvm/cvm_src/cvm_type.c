@@ -698,7 +698,8 @@ static void type_refresh_flags(CvmVM *vm, CvmType *t) {
             CvmType *c = (CvmType *)cvm_as_obj(t->mro->items[i]);
             if (c == vm->type_object) continue;
             if (c == vm->type_str || c == vm->type_int || c == vm->type_tuple ||
-                c == vm->type_bytes || c == vm->type_list || c == vm->type_dict) {
+                c == vm->type_bytes || c == vm->type_list || c == vm->type_dict ||
+                c == vm->type_set || c == vm->type_frozenset) {
                 builtin_base = true;
             }
             if (c->dict == NULL) continue;
@@ -5593,6 +5594,14 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
             CvmValue bv = vm->type_dict->tp_call(vm, cvm_from_obj(vm->type_dict), args, argc, kwargs);
             if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
             inst->base_val = bv;
+        } else if (cvm_type_is_subclass(t, vm->type_set) && t != vm->type_set) {
+            CvmValue bv = vm->type_set->tp_call(vm, cvm_from_obj(vm->type_set), args, argc, kwargs);
+            if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
+            inst->base_val = bv;
+        } else if (cvm_type_is_subclass(t, vm->type_frozenset) && t != vm->type_frozenset) {
+            CvmValue bv = vm->type_frozenset->tp_call(vm, cvm_from_obj(vm->type_frozenset), args, argc, kwargs);
+            if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
+            inst->base_val = bv;
         } else if (cvm_type_is_subclass(t, vm->type_property) && t != vm->type_property) {
             CvmValue bv = vm->type_property->tp_call(vm, cvm_from_obj(vm->type_property), args, argc, kwargs);
             if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
@@ -7072,6 +7081,17 @@ static CvmValue builtin_dict_new(CvmVM *vm, const CvmValue *args, uint32_t argc,
     CvmInstance *inst = cvm_instance_new(vm, cls);
     inst->base_val = bv;
     return cvm_from_obj(inst);
+}
+static CvmValue builtin_set_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    /* set/frozenset expose no __new__ of their own, so a set subclass would
+     * otherwise resolve __new__ to object.__new__ and never materialize its
+     * underlying CvmSet (base_val stays CVM_UNBOUND), which makes every
+     * inherited set operation recurse. Mirror list/dict: build the base
+     * container through its constructor and wrap it for subclasses. */
+    return builtin_subclass_new(vm, vm->type_set, args, argc, kw);
+}
+static CvmValue builtin_frozenset_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return builtin_subclass_new(vm, vm->type_frozenset, args, argc, kw);
 }
 static CvmValue builtin_list_init(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
@@ -10880,6 +10900,8 @@ void cvm_types_init(CvmVM *vm) {
     reg_type_new(vm, vm->type_bytes, builtin_bytes_new);
     reg_type_new(vm, vm->type_list, builtin_list_new);
     reg_type_new(vm, vm->type_dict, builtin_dict_new);
+    reg_type_new(vm, vm->type_set, builtin_set_new);
+    reg_type_new(vm, vm->type_frozenset, builtin_frozenset_new);
     reg_type_new(vm, vm->type_defaultdict, builtin_dict_new);
     reg_type_new(vm, vm->type_deque, builtin_deque_new);
     reg_type_new(vm, vm->type_stringio, builtin_stringio_new);

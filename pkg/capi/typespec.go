@@ -202,7 +202,7 @@ func readSlotArray(p unsafe.Pointer) []typeSlotEntry {
 // init registers the GC finalizer hook for C instances.
 func init() {
 	val.CDeallocHook = func(v val.Value) {
-		if v.HeaderPtr() == nil {
+		if v.HeaderPtr() == nil || v.Kind() != val.KindNative {
 			return
 		}
 		ci := v.AsCInstance()

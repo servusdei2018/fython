@@ -34,16 +34,25 @@ Py_ssize_t PyDict_Size(PyObject *o);
 Py_ssize_t PyObject_Size(PyObject *o);
 PyObject *PyObject_GetItem(PyObject *o, PyObject *k);
 int PyObject_SetItem(PyObject *o, PyObject *k, PyObject *v);
+int PyObject_DelItem(PyObject *o, PyObject *k);
+// CPython's mp_ass_subscript convention: a NULL value deletes the item.
+// Cython 3.x calls tp_as_mapping->mp_ass_subscript directly (CYTHON_USE_TYPE_SLOTS)
+// for `del obj[k]` and `del obj[:]`, so NULL must route to deletion instead of
+// raising the PyObject_SetItem NULL-argument error.
+static int _fython_ass_subscript(PyObject *o, PyObject *k, PyObject *v) {
+    if (v == NULL) return PyObject_DelItem(o, k);
+    return PyObject_SetItem(o, k, v);
+}
 static struct {
     Py_ssize_t (*mp_length)(PyObject *);
     PyObject *(*mp_subscript)(PyObject *, PyObject *);
     int (*mp_ass_subscript)(PyObject *, PyObject *, PyObject *);
-} _fython_dict_as_mapping = { PyDict_Size, PyObject_GetItem, PyObject_SetItem };
+} _fython_dict_as_mapping = { PyDict_Size, PyObject_GetItem, _fython_ass_subscript };
 static struct {
     Py_ssize_t (*mp_length)(PyObject *);
     PyObject *(*mp_subscript)(PyObject *, PyObject *);
     int (*mp_ass_subscript)(PyObject *, PyObject *, PyObject *);
-} _fython_seq_as_mapping = { PyObject_Size, PyObject_GetItem, PyObject_SetItem };
+} _fython_seq_as_mapping = { PyObject_Size, PyObject_GetItem, _fython_ass_subscript };
 struct _fython_typeobject PyDict_Type;
 struct _fython_typeobject PyList_Type;
 struct _fython_typeobject PyTuple_Type;
@@ -635,10 +644,24 @@ PyObject *PyErr_Occurred(void) {
     return ((PyObject *(*)(void))dispatch[55])();
 }
 static struct { char dummy[1024]; } _fython_dummy_tstate;
-static struct { uint64_t refcnt; void *ob_type; } _fython_tstate_exc_stub = { 0xFFFFFFFFULL, NULL };
+extern void _Py_DecRef(PyObject *o);
+// fython_abi3_sync_exc stores exc (a real exception object stub, reference
+// stolen) in the dummy thread state's current_exception slot (offset 0x88 on
+// CPython 3.15 darwin/arm64), or clears it when exc is NULL. Cython 3.x reads
+// that slot directly (__Pyx_PyErr_Occurred / __Pyx_ErrFetchInState) instead of
+// calling the error C-API, so the Go runtime mirrors every error set/clear
+// here; otherwise an `except ImportError` clause never matches.
+void fython_abi3_sync_exc(PyObject *exc) {
+    void **slot = (void **)(_fython_dummy_tstate.dummy + 0x88);
+    PyObject *prev = (PyObject *)*slot;
+    *slot = exc;
+    if (prev) _Py_DecRef(prev);
+}
 void PyErr_Clear(void) {
-    *(void **)(_fython_dummy_tstate.dummy + 0x88) = NULL;
-    if (!dispatch[56]) return;
+    if (!dispatch[56]) {
+        *(void **)(_fython_dummy_tstate.dummy + 0x88) = NULL;
+        return;
+    }
     ((void (*)(void))dispatch[56])();
 }
 // CPython signature: PyObject *PyErr_Format(PyObject *exception,
@@ -873,15 +896,7 @@ PyObject *PyNumber_Index(PyObject *o) {
 }
 PyObject *PyObject_GetAttr(PyObject *o, PyObject *attr_name) {
     if (!dispatch[105]) return NULL;
-    PyObject *r = ((PyObject *(*)(PyObject *, PyObject *))dispatch[105])(o, attr_name);
-    if (!r) {
-        PyObject *et = PyErr_Occurred();
-        if (et) {
-            _fython_tstate_exc_stub.ob_type = et;
-            *(void **)(_fython_dummy_tstate.dummy + 0x88) = &_fython_tstate_exc_stub;
-        }
-    }
-    return r;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[105])(o, attr_name);
 }
 int PyObject_SetAttr(PyObject *o, PyObject *attr_name, PyObject *v) {
     if (!dispatch[106]) return -1;

@@ -1295,12 +1295,20 @@ static CvmSet *expect_set_any(CvmVM *vm, const CvmValue *args, uint32_t argc, bo
         cvm_set_exception(vm, "TypeError", "descriptor requires a 'set' object");
         return NULL;
     }
-    uint8_t k = cvm_as_obj(args[0])->kind;
+    CvmValue self = args[0];
+    /* A set/frozenset subclass instance keeps its contents in base_val; the
+     * inherited set methods must operate on that storage, exactly like
+     * builtin_val_iter/builtin_val_len already do. */
+    if (cvm_as_obj(self)->kind == CVM_OBJ_INSTANCE) {
+        CvmValue bv = ((const CvmInstance *)cvm_as_obj(self))->base_val;
+        if (bv != CVM_UNBOUND) self = bv;
+    }
+    uint8_t k = cvm_as_obj(self)->kind;
     if (mut_only ? (k != CVM_OBJ_SET) : (k != CVM_OBJ_SET && k != CVM_OBJ_FROZENSET)) {
         cvm_set_exception(vm, "TypeError", "descriptor requires a 'set' object");
         return NULL;
     }
-    return (CvmSet *)cvm_as_obj(args[0]);
+    return (CvmSet *)cvm_as_obj(self);
 }
 
 static bool set_update_from_iter(CvmVM *vm, CvmSet *dst, CvmValue other) {

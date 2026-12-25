@@ -133,6 +133,9 @@ type VM struct {
 	goCtx         *val.ExecContext
 	runtimeCfg    vm.RuntimeConfig
 	hasRuntimeCfg bool
+	// inHostImportHook guards hostImportModuleForGo against re-entering the
+	// Go-host import path while it probes whether the host can supply a module.
+	inHostImportHook bool
 
 	sysGoExtrasOnce sync.Once
 

@@ -1119,10 +1119,43 @@ static CvmValue ga_item_repr(CvmVM *vm, CvmValue v) {
     }
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_TYPE) {
         CvmType *t = (CvmType *)cvm_as_obj(v);
-        if (t->name != CVM_UNBOUND && t->name != 0) {
-            cvm_incref(t->name);
-            return t->name;
+        /* Mirror CPython typing._type_repr: render a type argument as
+         * "module.qualname", dropping a builtins/__main__ module prefix. This
+         * keeps e.g. `list[typing.Any]` (Any lives in `typing`) identical to
+         * CPython instead of the bare `list[Any]`. */
+        CvmValue qv = t->qualname;
+        if (qv == CVM_UNBOUND || qv == CVM_NONE || qv == 0) qv = t->name;
+        char qtmp[8], mtmp[8];
+        const char *qp = NULL, *mp = NULL;
+        uint32_t ql = 0, ml = 0;
+        if (qv == CVM_UNBOUND || qv == 0 || !cvm_str_view(qv, qtmp, &qp, &ql) || qp == NULL) {
+            qp = "object";
+            ql = 6;
         }
+        bool use_mod = false;
+        if (t->dict != NULL) {
+            CvmValue mv = CVM_UNBOUND;
+            if (dict_get_cstr(vm, t->dict, "__module__", &mv) &&
+                cvm_str_view(mv, mtmp, &mp, &ml) && ml > 0 &&
+                !(ml == 8 && memcmp(mp, "builtins", 8) == 0) &&
+                !(ml == 8 && memcmp(mp, "__main__", 8) == 0)) {
+                use_mod = true;
+            }
+        }
+        if (use_mod) {
+            CvmValue mpv = cvm_string_new(vm, mp, ml);
+            CvmValue dot = cvm_string_new(vm, ".", 1);
+            CvmValue a = cvm_string_concat(vm, mpv, dot);
+            cvm_decref(vm, mpv);
+            cvm_decref(vm, dot);
+            if (a == CVM_UNBOUND) return CVM_UNBOUND;
+            CvmValue qpv = cvm_string_new(vm, qp, ql);
+            CvmValue res = cvm_string_concat(vm, a, qpv);
+            cvm_decref(vm, a);
+            cvm_decref(vm, qpv);
+            return res;
+        }
+        return cvm_string_new(vm, qp, ql);
     }
     return cvm_val_to_repr(vm, v);
 }
@@ -1154,6 +1187,7 @@ static CvmValue ga_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
     cvm_decref(vm, lb);
     cvm_decref(vm, head);
     if (acc == CVM_UNBOUND) return CVM_UNBOUND;
+    bool any_args = false;
     if (cvm_is_obj(av) && cvm_as_obj(av)->kind == CVM_OBJ_TUPLE) {
         const CvmTuple *ta = (const CvmTuple *)cvm_as_obj(av);
         for (uint32_t i = 0; i < ta->len; i++) {
@@ -1172,7 +1206,18 @@ static CvmValue ga_m_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
             cvm_decref(vm, acc);
             if (next == CVM_UNBOUND) return CVM_UNBOUND;
             acc = next;
+            any_args = true;
         }
+    }
+    /* CPython renders an alias with no arguments as `origin[()]` so the repr
+     * stays eval-able (e.g. `tuple[()]`, `list[()]`). */
+    if (!any_args) {
+        CvmValue par = cvm_string_new(vm, "()", 2);
+        CvmValue mid = cvm_string_concat(vm, acc, par);
+        cvm_decref(vm, par);
+        cvm_decref(vm, acc);
+        if (mid == CVM_UNBOUND) return CVM_UNBOUND;
+        acc = mid;
     }
     CvmValue rb = cvm_string_new(vm, "]", 1);
     CvmValue res = cvm_string_concat(vm, acc, rb);

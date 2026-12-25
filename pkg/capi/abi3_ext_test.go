@@ -1689,6 +1689,41 @@ func TestExternalStubAndSetAttrDeleteNoLeak(t *testing.T) {
 	}
 }
 
+func TestCDeallocHookSkipsNonNativeCustomStub(t *testing.T) {
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	// Ensure BoundMethodType uses a custom payload stub (basicsize >= 48).
+	if val.BoundMethodType.Basicsize < 48 {
+		val.BoundMethodType.Basicsize = 48
+	}
+	target := val.NewDictVal(4)
+	fn := val.NewBuiltinFuncVal("echo_self", func(_ *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		return args[0]
+	})
+	bm := val.NewBoundMethodVal(target, fn)
+	origSelf := bm.AsBoundMethod().Self
+
+	stub := val.ArenaToStub(bm)
+	if stub == nil {
+		t.Fatal("ArenaToStub(boundMethod) returned nil")
+	}
+	// Dropping the custom stub triggers DeallocStub -> CDeallocHook.
+	// Before the KindNative guard, CDeallocHook wrote DeallocCalled=true (0x01)
+	// at offset +24, corrupting the low byte of bm.Self.ptr.
+	_Py_DecRef(stub)
+
+	gotSelf := bm.AsBoundMethod().Self
+	if gotSelf.HeaderPtr() != origSelf.HeaderPtr() {
+		t.Fatalf("bm.Self.ptr corrupted after custom stub dealloc: got %p, want %p", gotSelf.HeaderPtr(), origSelf.HeaderPtr())
+	}
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("bound method custom stub leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
 func TestTypeShadowMROTupleAndModuleNotFoundZeroLeak(t *testing.T) {
 	_ = val.ArenaBorrowStub(val.NoneVal())
 	arena := val.GetDefaultArena()

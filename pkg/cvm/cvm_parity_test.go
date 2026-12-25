@@ -6242,3 +6242,56 @@ print("row_params_len:", len(Row.__parameters__))
 print("res_params_len:", len(Result.__parameters__))
 `)
 }
+
+func TestSetAndFrozenSetSubclassNoRecursionParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class MySet(set):
+    __slots__ = ("_tag",)
+    def __init__(self, iterable=()):
+        super().__init__(iterable)
+        self._tag = len(self)
+
+s = MySet([1, 2, 3])
+s.add(4)
+print("set:", len(s), 2 in s, sorted(s), s._tag, sorted(s | {9}))
+
+class MyFrozen(frozenset):
+    __slots__ = ("_tag",)
+    def __new__(cls, iterable=()):
+        obj = super().__new__(cls, iterable)
+        obj._tag = "ok"
+        return obj
+
+fs = MyFrozen([5, 6])
+print("frozenset:", len(fs), 5 in fs, sorted(fs), fs._tag, sorted(fs | {7}))
+`)
+}
+
+func TestGenericAliasEmptyArgsAndModuleReprParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import types, typing
+print("tuple_empty:", repr(tuple[()]))
+print("list_empty:", repr(list[()]))
+print("ga_empty:", repr(types.GenericAlias(tuple, ())))
+print("list_any:", repr(list[typing.Any]))
+print("typing_tuple_empty:", repr(typing.Tuple[()]))
+print("union:", repr(typing.Union[typing.Tuple[()], typing.List[typing.Any]]))
+`)
+}
+
+func TestFunctionLocalsExposesCellVarsParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+def outer():
+    def _helper():
+        return 1
+    def append(x):
+        return _helper() + x
+    def real(x):
+        return x * 2
+    snap = locals().copy()
+    snap.pop("_helper")
+    print(sorted(k for k in snap if k != "snap"), append(2), real(3))
+
+outer()
+`)
+}

@@ -8,8 +8,10 @@ import (
 )
 
 func TestFrozenSetLayoutAndSingleton(t *testing.T) {
-	if got := unsafe.Sizeof(PySet{}); got != 64 {
-		t.Fatalf("unsafe.Sizeof(PySet{}) = %d, want 64", got)
+	// 72 = 64-byte set body + Attrs *PyDict (set/frozenset subclass attribute
+	// storage, mirroring PyList/PyDict/PyTuple).
+	if got := unsafe.Sizeof(PySet{}); got != 72 {
+		t.Fatalf("unsafe.Sizeof(PySet{}) = %d, want 72", got)
 	}
 	if off := unsafe.Offsetof(PySet{}.Header); off != 0 {
 		t.Fatalf("unsafe.Offsetof(PySet{}.Header) = %d, want 0", off)
@@ -121,5 +123,44 @@ func TestFrozenSetCrossEqualityAndReceiverType(t *testing.T) {
 	}
 	if res := BitOr(nil, subVal, other); res.Type() != FrozenSetType {
 		t.Fatalf("MyFS | set type = %v, want base frozenset", res.Type())
+	}
+}
+
+func TestSetAndFrozenSetSubclassSlotsDescriptor(t *testing.T) {
+	slotName := InternString("_tag")
+	for _, base := range []*PyType{SetType, FrozenSetType} {
+		sub := MustNewType("Slotted_"+base.Name, []*PyType{base}, nil)
+		md := NewMemberDescr(sub, slotName, 0)
+		sub.Dict.Set(slotName, md)
+
+		var inst Value
+		if base == SetType {
+			inst = NewSetVal(Int64Val(1), Int64Val(2))
+			inst.HeaderPtr().Type = sub
+		} else {
+			var ok bool
+			inst, ok = NewFrozenSetValChecked(nil, sub, Int64Val(1), Int64Val(2))
+			if !ok {
+				t.Fatalf("failed to construct %s subclass instance", base.Name)
+			}
+		}
+
+		ctx := &ExecContext{}
+		memberDescrTpDescrSet(ctx, md, inst, InternString("ok"))
+		if ctx.HasException() {
+			t.Fatalf("%s slot set raised %v", base.Name, ctx.ActiveException)
+		}
+		got := memberDescrTpDescrGet(ctx, md, inst, sub)
+		if ctx.HasException() || !got.StringEquals("ok") {
+			t.Fatalf("%s slot get = %v (exc=%v), want \"ok\"", base.Name, got, ctx.ActiveException)
+		}
+		memberDescrTpDescrSet(ctx, md, inst, UnboundVal())
+		if ctx.HasException() {
+			t.Fatalf("%s slot delete raised %v", base.Name, ctx.ActiveException)
+		}
+		_ = memberDescrTpDescrGet(ctx, md, inst, sub)
+		if !ctx.HasException() {
+			t.Fatalf("%s slot get after delete should raise AttributeError", base.Name)
+		}
 	}
 }

@@ -68,11 +68,22 @@ var JoinGeneratorHook func(ctx *ExecContext, sep string, gen *PyGenerator) (Valu
 // ctx or fallback is required.
 var DrainGeneratorHook func(ctx *ExecContext, gen *PyGenerator) ([]Value, bool)
 
+// ExceptionSyncHook, when set, is invoked whenever the active exception is set
+// or cleared. The C-API shim uses it to keep the dummy PyThreadState's
+// current_exception slot in sync: Cython 3.x reads that slot directly (via
+// __Pyx_PyErr_Occurred / __Pyx_ErrFetchInState) instead of calling the error
+// C-API, so a real exception object (not just PyErr_Occurred's type) must be
+// reflected there. It receives NoneVal() on clear.
+var ExceptionSyncHook func(exc Value)
+
 func (ctx *ExecContext) Raise(exc Value) {
 	if ctx == nil {
 		panic(exc)
 	}
 	ctx.ActiveException = exc
+	if ExceptionSyncHook != nil {
+		ExceptionSyncHook(exc)
+	}
 }
 
 func (ctx *ExecContext) HasException() bool {
@@ -82,6 +93,9 @@ func (ctx *ExecContext) HasException() bool {
 func (ctx *ExecContext) ClearException() {
 	if ctx != nil {
 		ctx.ActiveException = NoneVal()
+		if ExceptionSyncHook != nil {
+			ExceptionSyncHook(NoneVal())
+		}
 	}
 }
 
@@ -2414,6 +2428,14 @@ func defaultObjectGetAttrCore(ctx *ExecContext, obj, name Value, allowGetattr bo
 		}
 	}
 
+	if obj.IsSet() && tp != SetType {
+		if s := obj.AsSet(); s.Attrs != nil {
+			if val, ok := s.Attrs.Get(interned); ok {
+				return val, true
+			}
+		}
+	}
+
 	if obj.IsProperty() {
 		p := obj.AsProperty()
 		switch {
@@ -2658,6 +2680,15 @@ func objectSetAttrCore(ctx *ExecContext, obj, name, value Value, allowCustom boo
 			t.Attrs = NewDictVal(4).AsDict()
 		}
 		t.Attrs.Set(interned, value)
+		return NoneVal()
+	}
+
+	if obj.IsSet() && tp != SetType {
+		s := obj.AsSet()
+		if s.Attrs == nil {
+			s.Attrs = NewDictVal(4).AsDict()
+		}
+		s.Attrs.Set(interned, value)
 		return NoneVal()
 	}
 

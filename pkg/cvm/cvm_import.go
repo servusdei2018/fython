@@ -1402,6 +1402,24 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 	if v.cvm == nil || name == "sys" {
 		return val.NoneVal(), false
 	}
+	// If the Go host can import this module natively, hand the native
+	// extension the real module instead of a synthetic live view. A live view
+	// mirrors CVM classes as Go mirror types and only carries the attributes
+	// the CVM module materialized so far; extensions that inspect module
+	// metadata or class registration during PyInit (e.g. an ABC `register`
+	// call on a mirrored collections.abc type) fail on the view but succeed on
+	// the real module, exactly as on the pure-Go engine. The live view is kept
+	// for modules that exist only in the CVM (no Go-host counterpart), where
+	// the extension must observe the CVM instance (monkeypatches, sys.modules
+	// writes).
+	if v.goVM != nil && !v.inHostImportHook {
+		v.inHostImportHook = true
+		hv, err := v.goVM.ImportModule(name, 0, true, nil)
+		v.inHostImportHook = false
+		if err == nil && hv.IsModule() {
+			return val.NoneVal(), false
+		}
+	}
 	cv, ok := v.lookupCachedModule(name)
 	if !ok && strings.ContainsRune(name, '.') {
 		parent := name[:strings.LastIndexByte(name, '.')]
@@ -1440,6 +1458,45 @@ func (v *VM) wrapCvmModuleForGo(name string, cvModule C.CvmValue) val.Value {
 	goMod := val.NewModuleVal(name, "")
 	gd := goMod.AsModule().Dict
 	gd.Set(val.InternString("__name__"), val.NewStringVal(name))
+
+	// Eagerly mirror the CVM module's attributes into the Go view. A PEP 562
+	// __getattr__ alone only covers attribute access; `from <mod> import *`
+	// and `from <mod> import name` resolve through the module dict, so a view
+	// carrying only __name__ breaks native extensions that import an
+	// already-loaded CVM module during PyInit (e.g. a Cython/Rust extension
+	// that pulls in collections.abc). Module-valued attributes are left lazy
+	// to avoid recursive eager wrapping.
+	if pm := C.cvm_val_as_module(cvModule); pm != nil {
+		cDict := C.cvm_mod_dict(pm)
+		n := int(C.cvm_dict_nentries(cDict))
+		for i := 0; i < n; i++ {
+			var ck, cval C.CvmValue
+			if !bool(C.cvm_dict_entry_at_idx(cDict, C.uint32_t(i), &ck, &cval)) {
+				continue
+			}
+			if C.cvm_val_kind_go(ck) != C.CVM_OBJ_STRING {
+				continue
+			}
+			k := v.cvmStringValFromC(ck, int(C.CVM_OBJ_STRING)).AsString()
+			if k == "__builtins__" || k == "__name__" {
+				continue
+			}
+			kind := int(C.cvm_val_kind_go(cval))
+			if kind == int(C.CVM_OBJ_MODULE) {
+				continue
+			}
+			interned := val.InternString(k)
+			if _, exists := gd.Get(interned); exists {
+				continue
+			}
+			if kind == int(C.CVM_OBJ_TYPE) {
+				gd.Set(interned, val.TypeVal(v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(cval)))))
+			} else {
+				gd.Set(interned, v.cvmValToGoVal(cval, nil))
+			}
+		}
+	}
+
 	gd.Set(val.InternString("__getattr__"), val.NewBuiltinFuncVal("__getattr__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
 		if len(args) < 1 || v.cvm == nil {
 			return val.NoneVal()

@@ -1000,6 +1000,16 @@ func memberDescrTpDescrGet(ctx *ExecContext, descr, obj Value, owner *PyType) Va
 		ctx.Raise(NewException(AttributeErrorType, "'"+md.Owner.Name+"' object has no attribute '"+md.Name.AsString()+"'"))
 		return NoneVal()
 	}
+	if obj.IsSet() && IsSubclass(obj.Type(), md.Owner) {
+		s := obj.AsSet()
+		if s.Attrs != nil {
+			if v, ok := s.Attrs.Get(md.Name); ok && !v.IsUnbound() {
+				return v
+			}
+		}
+		ctx.Raise(NewException(AttributeErrorType, "'"+md.Owner.Name+"' object has no attribute '"+md.Name.AsString()+"'"))
+		return NoneVal()
+	}
 	if obj.IsModule() && IsSubclass(obj.Type(), md.Owner) {
 		m := obj.AsModule()
 		if m.Dict != nil {
@@ -1063,6 +1073,18 @@ func memberDescrTpDescrSet(ctx *ExecContext, descr, obj, value Value) {
 			return
 		}
 		l.Attrs.Set(md.Name, value)
+		return
+	}
+	if obj.IsSet() && IsSubclass(obj.Type(), md.Owner) {
+		s := obj.AsSet()
+		if s.Attrs == nil {
+			s.Attrs = NewDictVal(4).AsDict()
+		}
+		if value.IsUnbound() {
+			s.Attrs.Delete(md.Name)
+			return
+		}
+		s.Attrs.Set(md.Name, value)
 		return
 	}
 	if obj.IsModule() && IsSubclass(obj.Type(), md.Owner) {
@@ -7807,6 +7829,32 @@ func initTypes() {
 			return NoneVal()
 		}
 		list := args[0].AsList()
+		if args[1].IsSlice() {
+			// `del lst[a:b:c]` deletes a (possibly strided) slice, matching
+			// CPython's list.__delitem__ slice semantics.
+			sl := args[1].AsSlice()
+			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(list.Items))
+			if err != nil {
+				panic(err.Error())
+			}
+			list.mu.Lock()
+			defer list.mu.Unlock()
+			if step == 1 {
+				list.Items = append(list.Items[:start], list.Items[stop:]...)
+				return NoneVal()
+			}
+			keep := make([]Value, 0, len(list.Items)-sliceLen)
+			del := start
+			for i := range len(list.Items) {
+				if i == del {
+					del += step
+					continue
+				}
+				keep = append(keep, list.Items[i])
+			}
+			list.Items = keep
+			return NoneVal()
+		}
 		if !args[1].IsInt64() {
 			ctx.Raise(NewException(TypeErrorType, "list indices must be integers"))
 			return NoneVal()
