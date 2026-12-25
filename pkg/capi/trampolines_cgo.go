@@ -199,6 +199,36 @@ func fython_tramp_object_get_typedata(objPtr unsafe.Pointer, clsPtr unsafe.Point
 	return PyObject_GetTypeData(objPtr, clsPtr)
 }
 
+//export fython_tramp_object_richcompare_bool
+func fython_tramp_object_richcompare_bool(aPtr unsafe.Pointer, bPtr unsafe.Pointer, op int32) int32 {
+	return PyObject_RichCompareBool(aPtr, bPtr, op)
+}
+
+//export fython_tramp_dict_getitem
+func fython_tramp_dict_getitem(dPtr unsafe.Pointer, kPtr unsafe.Pointer) unsafe.Pointer {
+	return PyDict_GetItem(dPtr, kPtr)
+}
+
+//export fython_tramp_unicode_from_kind_and_data
+func fython_tramp_unicode_from_kind_and_data(kind int32, buf unsafe.Pointer, size int64) unsafe.Pointer {
+	return PyUnicode_FromKindAndData(kind, buf, size)
+}
+
+//export fython_tramp_unicode_get_length
+func fython_tramp_unicode_get_length(o unsafe.Pointer) int64 {
+	return PyUnicode_GetLength(o)
+}
+
+//export fython_tramp_dict_setdefault_ref
+func fython_tramp_dict_setdefault_ref(mp, key, defVal, result unsafe.Pointer) int32 {
+	return PyDict_SetDefaultRef(mp, key, defVal, result)
+}
+
+//export fython_tramp_dict_getitem_knownhash
+func fython_tramp_dict_getitem_knownhash(mp, key unsafe.Pointer, hash int64) unsafe.Pointer {
+	return PyDict_GetItemKnownHash(mp, key, hash)
+}
+
 //export fython_tramp_set_new
 func fython_tramp_set_new(iterPtr unsafe.Pointer) unsafe.Pointer {
 	return PySet_New(iterPtr)

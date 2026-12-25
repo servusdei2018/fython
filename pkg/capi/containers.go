@@ -102,6 +102,41 @@ func PyTuple_Size(o unsafe.Pointer) int64 {
 	return int64(len(v.AsTuple().Items))
 }
 
+func PyTuple_GetSlice(o unsafe.Pointer, low, high int64) unsafe.Pointer {
+	if o == nil {
+		pyErrSetTypeError("PyTuple_GetSlice called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(o)
+	if !v.IsTuple() {
+		pyErrSetTypeError("PyTuple_GetSlice argument must be tuple")
+		return nil
+	}
+	items := v.AsTuple().Items
+	n := int64(len(items))
+	if low < 0 {
+		low = 0
+	}
+	if low > n {
+		low = n
+	}
+	if high < low {
+		high = low
+	}
+	if high > n {
+		high = n
+	}
+	if low == 0 && high == n {
+		return val.ArenaToStub(v)
+	}
+	if low == high {
+		return val.ArenaToStub(val.EmptyTupleVal())
+	}
+	sliced := make([]val.Value, high-low)
+	copy(sliced, items[low:high])
+	return val.ArenaToStub(val.NewTupleVal(sliced...))
+}
+
 // List
 func PyList_New(size int64) unsafe.Pointer {
 	if size < 0 {
@@ -237,6 +272,226 @@ func PyDict_GetItemWithError(o unsafe.Pointer, key unsafe.Pointer) unsafe.Pointe
 		return nil
 	}
 	return val.ArenaBorrowStub(got)
+}
+
+func PyDict_GetItem(o unsafe.Pointer, key unsafe.Pointer) unsafe.Pointer {
+	if o == nil || key == nil {
+		return nil
+	}
+	v := val.ArenaFromStub(o)
+	if !v.IsDict() {
+		return nil
+	}
+	got, ok := v.AsDict().Get(val.ArenaFromStub(key))
+	if !ok {
+		return nil
+	}
+	return val.ArenaBorrowStub(got)
+}
+
+func PyList_Reverse(o unsafe.Pointer) int32 {
+	if o == nil {
+		pyErrSetTypeError("PyList_Reverse called with NULL")
+		return -1
+	}
+	v := val.ArenaFromStub(o)
+	if !v.IsList() {
+		pyErrSetTypeError("PyList_Reverse argument must be list")
+		return -1
+	}
+	l := v.AsList()
+	n := l.Len()
+	for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+		a, _ := l.Get(i)
+		b, _ := l.Get(j)
+		l.Set(i, b)
+		l.Set(j, a)
+	}
+	return 0
+}
+
+func PyMapping_Keys(o unsafe.Pointer) unsafe.Pointer {
+	if o == nil {
+		pyErrSetTypeError("PyMapping_Keys called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(o)
+	if v.IsDict() {
+		items := v.AsDict().Items()
+		out := make([]val.Value, len(items))
+		for i, it := range items {
+			out[i] = it.Key
+		}
+		return val.ArenaToStub(val.NewListVal(out...))
+	}
+	ctx := CurrentContext()
+	if ctx != nil {
+		m := val.GetAttrCtx(ctx, v, val.InternString("keys"))
+		if !ctx.HasException() {
+			res := ctx.Call(m, nil, nil)
+			if !ctx.HasException() {
+				out := ctx.Call(val.TypeVal(val.ListType), []val.Value{res}, nil)
+				if !ctx.HasException() {
+					return val.ArenaToStub(out)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func PyMapping_Values(o unsafe.Pointer) unsafe.Pointer {
+	if o == nil {
+		pyErrSetTypeError("PyMapping_Values called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(o)
+	if v.IsDict() {
+		items := v.AsDict().Items()
+		out := make([]val.Value, len(items))
+		for i, it := range items {
+			out[i] = it.Value
+		}
+		return val.ArenaToStub(val.NewListVal(out...))
+	}
+	ctx := CurrentContext()
+	if ctx != nil {
+		m := val.GetAttrCtx(ctx, v, val.InternString("values"))
+		if !ctx.HasException() {
+			res := ctx.Call(m, nil, nil)
+			if !ctx.HasException() {
+				out := ctx.Call(val.TypeVal(val.ListType), []val.Value{res}, nil)
+				if !ctx.HasException() {
+					return val.ArenaToStub(out)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func PyObject_CallObject(callable unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer {
+	return PyObject_Call(callable, args, nil)
+}
+
+func PyArg_ValidateKeywordArguments(kw unsafe.Pointer) int32 {
+	if kw == nil {
+		pyErrSetTypeError("keywords must be dict")
+		return 0
+	}
+	v := val.ArenaFromStub(kw)
+	if !v.IsDict() {
+		pyErrSetTypeError("keywords must be dict")
+		return 0
+	}
+	for _, it := range v.AsDict().Items() {
+		if !it.Key.IsAnyString() {
+			pyErrSetTypeError("keywords must be strings")
+			return 0
+		}
+	}
+	return 1
+}
+
+// PyDict_Pop implements CPython 3.13+ PyDict_Pop:
+// returns 1 if key existed (storing a new ref in *result if non-NULL),
+// 0 if missing (storing NULL in *result if non-NULL), or -1 on error.
+func PyDict_Pop(dictPtr, keyPtr, resultPtr unsafe.Pointer) int32 {
+	if resultPtr != nil {
+		*(*unsafe.Pointer)(resultPtr) = nil
+	}
+	if dictPtr == nil || keyPtr == nil {
+		pyErrSetTypeError("PyDict_Pop called with NULL")
+		return -1
+	}
+	v := val.ArenaFromStub(dictPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_Pop argument must be dict")
+		return -1
+	}
+	d := v.AsDict()
+	k := val.ArenaFromStub(keyPtr)
+	got, ok := d.Get(k)
+	if !ok {
+		return 0
+	}
+	d.Delete(k)
+	val.ArenaSyncDictLen(dictPtr)
+	if resultPtr != nil {
+		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(got)
+	}
+	return 1
+}
+
+// PyDict_SetDefault returns a borrowed reference to mp[key], inserting defaultobj if absent.
+func PyDict_SetDefault(mpPtr, keyPtr, defPtr unsafe.Pointer) unsafe.Pointer {
+	if mpPtr == nil || keyPtr == nil || defPtr == nil {
+		pyErrSetTypeError("PyDict_SetDefault called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_SetDefault argument must be dict")
+		return nil
+	}
+	d := v.AsDict()
+	k := val.ArenaFromStub(keyPtr)
+	if got, ok := d.Get(k); ok {
+		return val.ArenaBorrowStub(got)
+	}
+	defVal := val.ArenaFromStub(defPtr)
+	d.Set(k, defVal)
+	val.ArenaSyncDictLen(mpPtr)
+	return val.ArenaBorrowStub(defVal)
+}
+
+// PyDict_SetDefaultRef returns 1 if key existed, 0 if inserted, -1 on error,
+// storing a new reference in *result when result is non-NULL.
+func PyDict_SetDefaultRef(mpPtr, keyPtr, defPtr, resultPtr unsafe.Pointer) int32 {
+	if resultPtr != nil {
+		*(*unsafe.Pointer)(resultPtr) = nil
+	}
+	if mpPtr == nil || keyPtr == nil || defPtr == nil {
+		pyErrSetTypeError("PyDict_SetDefaultRef called with NULL")
+		return -1
+	}
+	v := val.ArenaFromStub(mpPtr)
+	if !v.IsDict() {
+		pyErrSetTypeError("PyDict_SetDefaultRef argument must be dict")
+		return -1
+	}
+	d := v.AsDict()
+	k := val.ArenaFromStub(keyPtr)
+	if got, ok := d.Get(k); ok {
+		if resultPtr != nil {
+			if got.IsType() {
+				if sh := val.ArenaShadowType(got.AsType()); sh != nil {
+					*(*unsafe.Pointer)(resultPtr) = sh
+					return 1
+				}
+			}
+			*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(got)
+		}
+		return 1
+	}
+	defVal := val.ArenaFromStub(defPtr)
+	d.Set(k, defVal)
+	val.ArenaSyncDictLen(mpPtr)
+	if resultPtr != nil {
+		if defVal.IsType() {
+			if sh := val.ArenaShadowType(defVal.AsType()); sh != nil {
+				*(*unsafe.Pointer)(resultPtr) = sh
+				return 0
+			}
+		}
+		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(defVal)
+	}
+	return 0
+}
+
+// PyDict_GetItemKnownHash returns a borrowed reference without setting an exception.
+func PyDict_GetItemKnownHash(mpPtr, keyPtr unsafe.Pointer, _ int64) unsafe.Pointer {
+	return PyDict_GetItem(mpPtr, keyPtr)
 }
 func PyDict_Next(o unsafe.Pointer, pos unsafe.Pointer, keyPtr unsafe.Pointer, valPtr unsafe.Pointer) int32 {
 	if o == nil || pos == nil || keyPtr == nil || valPtr == nil {

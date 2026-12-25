@@ -43,6 +43,12 @@ extern int32_t fython_tramp_object_generic_setattr(void *oPtr, void *namePtr, vo
 extern int32_t fython_tramp_object_hasattr(void *oPtr, void *namePtr);
 extern int32_t fython_tramp_bytes_resize(void *pvPtr, int64_t newSize);
 extern int32_t fython_tramp_dict_setitem_knownhash_lh(void *mp, void *key, void *item, int64_t hash);
+extern int32_t fython_tramp_object_richcompare_bool(void *aPtr, void *bPtr, int32_t op);
+extern void *fython_tramp_dict_getitem(void *dPtr, void *kPtr);
+extern void *fython_tramp_unicode_from_kind_and_data(int32_t kind, void *buf, int64_t size);
+extern int64_t fython_tramp_unicode_get_length(void *o);
+extern int32_t fython_tramp_dict_setdefault_ref(void *mp, void *key, void *defVal, void *result);
+extern void *fython_tramp_dict_getitem_knownhash(void *mp, void *key, int64_t hash);
 */
 import "C"
 
@@ -99,4 +105,10 @@ func overrideHotDispatchSlots(table []uintptr) {
 	set(206, C.fython_tramp_object_hasattr)
 	set(210, C.fython_tramp_bytes_resize)
 	set(212, C.fython_tramp_dict_setitem_knownhash_lh)
+	set(215, C.fython_tramp_object_richcompare_bool)
+	set(218, C.fython_tramp_dict_getitem)
+	set(227, C.fython_tramp_unicode_from_kind_and_data)
+	set(229, C.fython_tramp_unicode_get_length)
+	set(235, C.fython_tramp_dict_setdefault_ref)
+	set(236, C.fython_tramp_dict_getitem_knownhash)
 }

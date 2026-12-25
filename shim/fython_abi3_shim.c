@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include "fython_abi3_shim.h"
 
 // Opaque stubs for PyObject / PyTypeObject (stable layout: refcnt+type).
@@ -60,6 +61,7 @@ struct { char dummy[512]; } PySlice_Type;
 struct { char dummy[512]; } PySet_Type;
 struct { char dummy[512]; } PyFrozenSet_Type;
 struct { char dummy[512]; } PyFunction_Type;
+struct { char dummy[512]; } PyMethod_Type;
 struct { char dummy[512]; } PyFrozenDict_Type;
 struct { char dummy[512]; } _Py_NoneStruct;
 struct { char dummy[512]; } _Py_TrueStruct;
@@ -103,6 +105,8 @@ void *PyExc_Warning;
 void *PyExc_UserWarning;
 void *PyExc_DeprecationWarning;
 void *PyExc_BaseExceptionGroup;
+void *PyExc_TimeoutError;
+void *PyExc_RuntimeWarning;
 
 // Helper cast macros for handler types.
 #define CALL0(ret_ft, idx) (((ret_ft)dispatch[idx]))
@@ -1622,4 +1626,312 @@ int _PyDict_SetItem_KnownHash_LockHeld(PyObject *mp, PyObject *key, PyObject *va
 int _PyLong_AsByteArray(PyObject *v, unsigned char *bytes, size_t n, int little_endian, int is_signed, int with_exceptions) {
     if (!dispatch[213]) return -1;
     return ((int (*)(PyObject *, unsigned char *, size_t, int, int, int))dispatch[213])(v, bytes, n, little_endian, is_signed, with_exceptions);
+}
+int PyObject_RichCompareBool(PyObject *v, PyObject *w, int op) {
+    if (!dispatch[215]) return -1;
+    return ((int (*)(PyObject *, PyObject *, int))dispatch[215])(v, w, op);
+}
+PyObject *PyTuple_GetSlice(PyObject *p, Py_ssize_t low, Py_ssize_t high) {
+    if (!dispatch[216]) return NULL;
+    return ((PyObject *(*)(PyObject *, Py_ssize_t, Py_ssize_t))dispatch[216])(p, low, high);
+}
+
+// --- regex / pure-C helpers ---
+void *PyThread_allocate_lock(void) {
+    pthread_mutex_t *m = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if (!m) return NULL;
+    if (pthread_mutex_init(m, NULL) != 0) {
+        free(m);
+        return NULL;
+    }
+    return (void *)m;
+}
+void PyThread_free_lock(void *lock) {
+    if (!lock) return;
+    pthread_mutex_t *m = (pthread_mutex_t *)lock;
+    pthread_mutex_destroy(m);
+    free(m);
+}
+int PyThread_acquire_lock(void *lock, int waitflag) {
+    if (!lock) return 0;
+    pthread_mutex_t *m = (pthread_mutex_t *)lock;
+    int rc = waitflag ? pthread_mutex_lock(m) : pthread_mutex_trylock(m);
+    return rc == 0 ? 1 : 0;
+}
+void PyThread_release_lock(void *lock) {
+    if (!lock) return;
+    pthread_mutex_unlock((pthread_mutex_t *)lock);
+}
+PyObject *PyBytes_FromString(const char *v) {
+    return PyBytes_FromStringAndSize(v, v ? (Py_ssize_t)strlen(v) : 0);
+}
+PyObject *PyLong_FromSize_t(size_t v) {
+    return PyLong_FromUnsignedLongLong((unsigned long long)v);
+}
+int PyErr_CheckSignals(void) {
+    return 0;
+}
+void PyObject_ClearWeakRefs(PyObject *op) {
+    (void)op;
+}
+PyObject *_PyObject_New(PyTypeObject *tp) {
+    return PyType_GenericAlloc(tp, 0);
+}
+
+// --- slots 217..231 ---
+PyObject *PyBytes_FromObject(PyObject *o) {
+    if (!dispatch[217]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[217])(o);
+}
+PyObject *PyDict_GetItem(PyObject *mp, PyObject *key) {
+    if (!dispatch[218]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[218])(mp, key);
+}
+int PyList_Reverse(PyObject *list) {
+    if (!dispatch[219]) return -1;
+    return ((int (*)(PyObject *))dispatch[219])(list);
+}
+size_t PyLong_AsSize_t(PyObject *pylong) {
+    if (!dispatch[220]) return (size_t)-1;
+    return ((size_t (*)(PyObject *))dispatch[220])(pylong);
+}
+unsigned long PyLong_AsUnsignedLong(PyObject *pylong) {
+    if (!dispatch[221]) return (unsigned long)-1;
+    return ((unsigned long (*)(PyObject *))dispatch[221])(pylong);
+}
+PyObject *PyLong_FromString(const char *str, char **pend, int base) {
+    if (!dispatch[222]) return NULL;
+    return ((PyObject *(*)(const char *, char **, int))dispatch[222])(str, pend, base);
+}
+PyObject *PyLong_FromUnicodeObject(PyObject *u, int base) {
+    if (!dispatch[223]) return NULL;
+    return ((PyObject *(*)(PyObject *, int))dispatch[223])(u, base);
+}
+PyObject *PyMapping_Keys(PyObject *o) {
+    if (!dispatch[224]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[224])(o);
+}
+PyObject *PyMapping_Values(PyObject *o) {
+    if (!dispatch[225]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[225])(o);
+}
+PyObject *PyObject_CallObject(PyObject *callable, PyObject *args) {
+    if (!dispatch[226]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[226])(callable, args);
+}
+PyObject *PyUnicode_FromKindAndData(int kind, const void *buffer, Py_ssize_t size) {
+    if (!dispatch[227]) return NULL;
+    return ((PyObject *(*)(int, const void *, Py_ssize_t))dispatch[227])(kind, buffer, size);
+}
+PyObject *PyUnicode_FromObject(PyObject *obj) {
+    if (!dispatch[228]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[228])(obj);
+}
+Py_ssize_t PyUnicode_GetLength(PyObject *unicode) {
+    if (!dispatch[229]) return -1;
+    return ((Py_ssize_t (*)(PyObject *))dispatch[229])(unicode);
+}
+PyObject *PyUnicode_Join(PyObject *separator, PyObject *seq) {
+    if (!dispatch[230]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[230])(separator, seq);
+}
+PyObject *PyUnicode_Substring(PyObject *str, Py_ssize_t start, Py_ssize_t end) {
+    if (!dispatch[231]) return NULL;
+    return ((PyObject *(*)(PyObject *, Py_ssize_t, Py_ssize_t))dispatch[231])(str, start, end);
+}
+
+// --- Cython 3.x pure-C helpers ---
+const unsigned long Py_Version = 0x030F03F0UL;
+
+int PyOS_snprintf(char *str, size_t size, const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(str, size, format, ap);
+    va_end(ap);
+    return n;
+}
+int PyUnstable_Object_EnableDeferredRefcount(PyObject *op) {
+    (void)op;
+    return 0;
+}
+int PyGC_Disable(void) { return 1; }
+int PyGC_Enable(void) { return 1; }
+void PyObject_GC_Track(void *op) { (void)op; }
+void PyType_Modified(PyTypeObject *t) { (void)t; }
+int PyObject_GC_IsFinalized(PyObject *op) { (void)op; return 0; }
+int PyObject_CallFinalizerFromDealloc(PyObject *op) { (void)op; return 0; }
+int Py_EnterRecursiveCall(const char *where) { (void)where; return 0; }
+void Py_LeaveRecursiveCall(void) {}
+PyObject *_PyObject_GC_New(PyTypeObject *tp) {
+    return PyType_GenericAlloc(tp, 0);
+}
+PyObject *PyTuple_FromArray(PyObject *const *arr, Py_ssize_t n) {
+    if (n < 0) return NULL;
+    PyObject *t = PyTuple_New(n);
+    if (!t) return NULL;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        _Py_IncRef(arr[i]);
+        PyTuple_SetItem(t, i, arr[i]);
+    }
+    return t;
+}
+int PyObject_Not(PyObject *o) {
+    if (!dispatch[138]) return -1;
+    int r = ((int (*)(PyObject *))dispatch[138])(o);
+    if (r < 0) return -1;
+    return r ? 0 : 1;
+}
+int PyUnicode_Equal(PyObject *s1, PyObject *s2) {
+    return PyObject_RichCompareBool(s1, s2, 2);
+}
+int PyErr_ExceptionMatches(PyObject *exc) {
+    PyObject *cur = PyErr_Occurred();
+    if (!cur) return 0;
+    if (!dispatch[83]) return 0;
+    return ((int (*)(PyObject *, PyObject *))dispatch[83])(cur, exc);
+}
+int PyErr_WarnFormat(PyObject *cat, Py_ssize_t stacklevel, const char *fmt, ...) {
+    (void)cat; (void)stacklevel; (void)fmt;
+    return 0;
+}
+
+// Inert Cython __Pyx_AddTraceback / __Pyx_CreateCodeObjects stubs.
+// Immortal refcnt (0xFFFFFFFF) prevents CPython 3.15 inline Py_DECREF from calling _Py_Dealloc.
+static struct { char dummy[512]; } _fython_dummy_tstate;
+static struct { uint64_t refcnt; void *ob_type; char pad[496]; } _fython_dummy_code = { 0xFFFFFFFFULL, &PyBaseObject_Type, {0} };
+static struct { uint64_t refcnt; void *ob_type; char pad[496]; } _fython_dummy_frame = { 0xFFFFFFFFULL, &PyBaseObject_Type, {0} };
+void *PyThreadState_Get(void) { return &_fython_dummy_tstate; }
+void *PyThreadState_GetUnchecked(void) { return &_fython_dummy_tstate; }
+PyObject *PyCode_NewEmpty(const char *filename, const char *funcname, int firstlineno) {
+    (void)filename; (void)funcname; (void)firstlineno;
+    return (PyObject *)&_fython_dummy_code;
+}
+PyObject *PyUnstable_Code_NewWithPosOnlyArgs(
+    int a1, int a2, int a3, int a4, int a5, int a6,
+    PyObject *p1, PyObject *p2, PyObject *p3, PyObject *p4,
+    PyObject *p5, PyObject *p6, PyObject *p7, PyObject *p8,
+    PyObject *p9, int a7, PyObject *p10, PyObject *p11) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    (void)p1; (void)p2; (void)p3; (void)p4; (void)p5; (void)p6;
+    (void)p7; (void)p8; (void)p9; (void)a7; (void)p10; (void)p11;
+    return (PyObject *)&_fython_dummy_code;
+}
+PyObject *PyFrame_New(void *tstate, PyObject *code, PyObject *globals, PyObject *locals) {
+    (void)tstate; (void)code; (void)globals; (void)locals;
+    return (PyObject *)&_fython_dummy_frame;
+}
+int PyTraceBack_Here(PyObject *frame) {
+    (void)frame;
+    return 0;
+}
+
+// --- slots 232..252 ---
+int PyArg_ValidateKeywordArguments(PyObject *kw) {
+    if (!dispatch[232]) return 0;
+    return ((int (*)(PyObject *))dispatch[232])(kw);
+}
+int PyDict_Pop(PyObject *dict, PyObject *key, PyObject **result) {
+    if (!dispatch[233]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject **))dispatch[233])(dict, key, result);
+}
+PyObject *PyDict_SetDefault(PyObject *mp, PyObject *key, PyObject *defaultobj) {
+    if (!dispatch[234]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *, PyObject *))dispatch[234])(mp, key, defaultobj);
+}
+int PyDict_SetDefaultRef(PyObject *mp, PyObject *key, PyObject *default_value, PyObject **result) {
+    if (!dispatch[235]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject *, PyObject **))dispatch[235])(mp, key, default_value, result);
+}
+PyObject *_PyDict_GetItem_KnownHash(PyObject *mp, PyObject *key, Py_ssize_t hash) {
+    if (!dispatch[236]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *, Py_ssize_t))dispatch[236])(mp, key, hash);
+}
+PyObject *PyImport_AddModuleRef(const char *name) {
+    if (!dispatch[237]) return NULL;
+    return ((PyObject *(*)(const char *))dispatch[237])(name);
+}
+PyObject *PyImport_GetModule(PyObject *name) {
+    if (!dispatch[238]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[238])(name);
+}
+PyObject *PyImport_GetModuleDict(void) {
+    if (!dispatch[239]) return NULL;
+    return ((PyObject *(*)(void))dispatch[239])();
+}
+PyObject *PyImport_ImportModuleLevelObject(PyObject *name, PyObject *globals, PyObject *locals, PyObject *fromlist, int level) {
+    if (!dispatch[240]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *, PyObject *, PyObject *, int))dispatch[240])(name, globals, locals, fromlist, level);
+}
+PyObject *PyMethod_New(PyObject *func, PyObject *self) {
+    if (!dispatch[241]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[241])(func, self);
+}
+const char *PyModule_GetName(PyObject *m) {
+    if (!dispatch[242]) return NULL;
+    return ((const char *(*)(PyObject *))dispatch[242])(m);
+}
+PyObject *PyModule_NewObject(PyObject *name) {
+    if (!dispatch[243]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[243])(name);
+}
+PyObject *PyNumber_InPlaceAdd(PyObject *o1, PyObject *o2) {
+    if (!dispatch[244]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[244])(o1, o2);
+}
+void PyObject_ClearManagedDict(PyObject *obj) {
+    if (dispatch[245]) ((void (*)(PyObject *))dispatch[245])(obj);
+}
+int PyObject_VisitManagedDict(PyObject *obj, void *visit, void *arg) {
+    if (!dispatch[246]) return 0;
+    return ((int (*)(PyObject *, void *, void *))dispatch[246])(obj, visit, arg);
+}
+PyObject **_PyObject_GetDictPtr(PyObject *obj) {
+    if (!dispatch[247]) return NULL;
+    return ((PyObject **(*)(PyObject *))dispatch[247])(obj);
+}
+PyObject *PyType_FromMetaclass(PyTypeObject *metaclass, PyObject *module, void *spec, PyObject *bases) {
+    if (!dispatch[248]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *, PyObject *, void *, PyObject *))dispatch[248])(metaclass, module, spec, bases);
+}
+PyObject *_PyType_Lookup(PyTypeObject *tp, PyObject *name) {
+    if (!dispatch[249]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *, PyObject *))dispatch[249])(tp, name);
+}
+PyObject *PyUnicode_Concat(PyObject *left, PyObject *right) {
+    if (!dispatch[250]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[250])(left, right);
+}
+PyObject *PyUnicode_DecodeLatin1(const char *s, Py_ssize_t length, const char *errors) {
+    if (!dispatch[251]) return NULL;
+    return ((PyObject *(*)(const char *, Py_ssize_t, const char *))dispatch[251])(s, length, errors);
+}
+PyObject *PyUnicode_DecodeUTF8(const char *s, Py_ssize_t length, const char *errors) {
+    if (!dispatch[252]) return NULL;
+    return ((PyObject *(*)(const char *, Py_ssize_t, const char *))dispatch[252])(s, length, errors);
+}
+
+// --- PyYAML incremental slots 253..258 ---
+int PyLong_AsInt(PyObject *o) {
+    if (!dispatch[253]) return -1;
+    return ((int (*)(PyObject *))dispatch[253])(o);
+}
+PyObject *PyObject_Format(PyObject *obj, PyObject *format_spec) {
+    if (!dispatch[254]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[254])(obj, format_spec);
+}
+Py_ssize_t PyUnicode_CopyCharacters(PyObject *to, Py_ssize_t to_start, PyObject *from, Py_ssize_t from_start, Py_ssize_t how_many) {
+    if (!dispatch[255]) return -1;
+    return ((Py_ssize_t (*)(PyObject *, Py_ssize_t, PyObject *, Py_ssize_t, Py_ssize_t))dispatch[255])(to, to_start, from, from_start, how_many);
+}
+Py_ssize_t PyUnicode_FindChar(PyObject *str, uint32_t ch, Py_ssize_t start, Py_ssize_t end, int direction) {
+    if (!dispatch[256]) return -1;
+    return ((Py_ssize_t (*)(PyObject *, uint32_t, Py_ssize_t, Py_ssize_t, int))dispatch[256])(str, ch, start, end, direction);
+}
+PyObject *PyUnicode_Format(PyObject *format, PyObject *args) {
+    if (!dispatch[257]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[257])(format, args);
+}
+PyObject *PyUnicode_FromOrdinal(int ordinal) {
+    if (!dispatch[258]) return NULL;
+    return ((PyObject *(*)(int))dispatch[258])(ordinal);
 }

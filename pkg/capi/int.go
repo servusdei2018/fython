@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"strings"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
@@ -82,6 +83,103 @@ func PyLong_AsLong(o unsafe.Pointer) int64 {
 }
 func PyLong_AsLongLong(o unsafe.Pointer) int64 { return PyLong_AsLong(o) }
 func PyLong_AsSsize_t(o unsafe.Pointer) int64  { return PyLong_AsLong(o) }
+
+func PyLong_AsSize_t(o unsafe.Pointer) uint64 {
+	if o == nil {
+		pyErrSetTypeError("PyLong_AsSize_t called with NULL")
+		return math.MaxUint64
+	}
+	v := val.ArenaFromStub(o)
+	if v.IsInt64() || v.IsBool() {
+		n := v.AsInt64()
+		if n < 0 {
+			pyErrSetOverflow("can't convert negative int to unsigned")
+			return math.MaxUint64
+		}
+		return uint64(n)
+	}
+	if v.Kind() == val.KindBigInt {
+		bi := &v.AsBigInt().Val
+		if bi.Sign() < 0 {
+			pyErrSetOverflow("can't convert negative int to unsigned")
+			return math.MaxUint64
+		}
+		if !bi.IsUint64() {
+			pyErrSetOverflow("Python int too large to convert to C size_t")
+			return math.MaxUint64
+		}
+		return bi.Uint64()
+	}
+	pyErrSetTypeError("'int' object expected")
+	return math.MaxUint64
+}
+
+func PyLong_AsUnsignedLong(o unsafe.Pointer) uint64 {
+	return PyLong_AsSize_t(o)
+}
+
+func PyLong_AsInt(o unsafe.Pointer) int32 {
+	v := PyLong_AsLong(o)
+	if v == -1 && HasError() {
+		return -1
+	}
+	if v < math.MinInt32 || v > math.MaxInt32 {
+		pyErrSetOverflow("Python int too large to convert to C int")
+		return -1
+	}
+	return int32(v)
+}
+
+func PyLong_FromString(strPtr unsafe.Pointer, pendPtr unsafe.Pointer, base int32) unsafe.Pointer {
+	if strPtr == nil {
+		pyErrSetTypeError("PyLong_FromString called with NULL")
+		return nil
+	}
+	raw := GoString(strPtr)
+	trimmed := strings.TrimSpace(raw)
+	if base == 0 || (base >= 2 && base <= 36) {
+		bi, ok := new(big.Int).SetString(strings.ReplaceAll(trimmed, "_", ""), int(base))
+		if !ok {
+			pyErrSetValueError("invalid literal for int()")
+			return nil
+		}
+		if pendPtr != nil {
+			*(*uintptr)(pendPtr) = uintptr(strPtr) + uintptr(len(raw))
+		}
+		if bi.IsInt64() {
+			return val.ArenaToStub(val.Int64Val(bi.Int64()))
+		}
+		return val.ArenaToStub(val.NewBigIntVal(bi))
+	}
+	pyErrSetValueError("int() base must be >= 2 and <= 36, or 0")
+	return nil
+}
+
+func PyLong_FromUnicodeObject(uPtr unsafe.Pointer, base int32) unsafe.Pointer {
+	if uPtr == nil {
+		pyErrSetTypeError("PyLong_FromUnicodeObject called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(uPtr)
+	if !v.IsAnyString() {
+		pyErrSetTypeError("PyLong_FromUnicodeObject argument must be str")
+		return nil
+	}
+	raw := strings.TrimSpace(strings.ReplaceAll(v.AsString(), "_", ""))
+	if base != 0 && (base < 2 || base > 36) {
+		pyErrSetValueError("int() base must be >= 2 and <= 36, or 0")
+		return nil
+	}
+	bi, ok := new(big.Int).SetString(raw, int(base))
+	if !ok {
+		pyErrSetValueError("invalid literal for int()")
+		return nil
+	}
+	if bi.IsInt64() {
+		return val.ArenaToStub(val.Int64Val(bi.Int64()))
+	}
+	return val.ArenaToStub(val.NewBigIntVal(bi))
+}
 
 func PyBool_FromLong(v int64) unsafe.Pointer {
 	if v != 0 {

@@ -1256,16 +1256,16 @@ func TestUnicodeFromFormatAndDirectTrampolinesNoLeak(t *testing.T) {
 	_ = val.ArenaToStub(val.TypeVal(val.StrType))
 	h0, c0, r0 := arena.LiveCounts()
 
-	// Verify dispatch table length includes PyUnicode_FromFormat (slot 214).
+	// Verify dispatch table length includes PyUnicode_FromFormat (slot 214) and new slots.
 	table := BuildDispatchTable()
-	if len(table) != 215 {
-		t.Fatalf("BuildDispatchTable len = %d, want 215", len(table))
+	if len(table) != 259 {
+		t.Fatalf("BuildDispatchTable len = %d, want 259", len(table))
 	}
 	if table[214] == 0 {
 		t.Fatal("slot 214 (PyUnicode_FromFormat) is 0")
 	}
 	if hasDirectCgoTrampolines {
-		for _, slot := range []int{0, 2, 4, 8, 12, 14, 15, 16, 17, 18, 22, 23, 24, 28, 31, 33, 60, 61, 62, 89, 91, 92, 98, 105, 106, 110, 114, 117, 136, 145, 156, 160, 166, 181, 197, 206, 210, 212} {
+		for _, slot := range []int{0, 2, 4, 8, 12, 14, 15, 16, 17, 18, 22, 23, 24, 28, 31, 33, 60, 61, 62, 89, 91, 92, 98, 105, 106, 110, 114, 117, 136, 145, 156, 160, 166, 181, 197, 206, 210, 212, 215, 218, 227, 229, 235, 236} {
 			if table[slot] == 0 {
 				t.Fatalf("hot trampoline slot %d is 0", slot)
 			}
@@ -1336,5 +1336,198 @@ func TestUnicodeFromFormatAndDirectTrampolinesNoLeak(t *testing.T) {
 	h1, c1, r1 := arena.LiveCounts()
 	if h1 != h0 || c1 != c0 || r1 != r0 {
 		t.Fatalf("PyUnicode_FromFormat/trampoline leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestNextTierExtensionCAPIAndZeroLeak verifies the C-API slots added for
+// rpds-py, jsonschema, regex, and shared Cython extensions with zero arena leaks.
+func TestNextTierExtensionCAPIAndZeroLeak(t *testing.T) {
+	arena := val.GetDefaultArena()
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	_ = val.ArenaToStub(val.TypeVal(val.StrType))
+	h0, c0, r0 := arena.LiveCounts()
+
+	// PyObject_RichCompareBool
+	a := val.ArenaToStub(val.Int64Val(10))
+	b := val.ArenaToStub(val.Int64Val(10))
+	c := val.ArenaToStub(val.Int64Val(20))
+	if PyObject_RichCompareBool(a, b, 2) != 1 || PyObject_RichCompareBool(a, c, 2) != 0 || PyObject_RichCompareBool(a, c, 0) != 1 {
+		t.Fatal("PyObject_RichCompareBool mismatch")
+	}
+	_Py_DecRef(a)
+	_Py_DecRef(b)
+	_Py_DecRef(c)
+
+	// PyTuple_GetSlice
+	tup := PyTuple_New(4)
+	for i := range int64(4) {
+		it := val.ArenaToStub(val.Int64Val(i + 1))
+		PyTuple_SetItem(tup, i, it)
+	}
+	sl := PyTuple_GetSlice(tup, 1, 3)
+	if PyTuple_Size(sl) != 2 {
+		t.Fatalf("PyTuple_GetSlice size = %d, want 2", PyTuple_Size(sl))
+	}
+	_Py_DecRef(sl)
+	_Py_DecRef(tup)
+
+	// PyUnicode_FromKindAndData (kinds 1, 2, 4), GetLength, Substring, Concat, Join, FindChar, FromOrdinal
+	u1buf := []byte{'c', 'a', 'f', 0xE9}
+	u1 := PyUnicode_FromKindAndData(1, unsafe.Pointer(&u1buf[0]), int64(len(u1buf)))
+	if PyUnicode_GetLength(u1) != 4 || val.ArenaFromStub(u1).AsString() != "café" {
+		t.Fatalf("kind 1 mismatch: %q", val.ArenaFromStub(u1).AsString())
+	}
+	u2buf := []uint16{'a', 0x03B1, 'z'}
+	u2 := PyUnicode_FromKindAndData(2, unsafe.Pointer(&u2buf[0]), int64(len(u2buf)))
+	if PyUnicode_GetLength(u2) != 3 || val.ArenaFromStub(u2).AsString() != "aαz" {
+		t.Fatalf("kind 2 mismatch: %q", val.ArenaFromStub(u2).AsString())
+	}
+	u4buf := []uint32{'x', 0x1F600, 'y'}
+	u4 := PyUnicode_FromKindAndData(4, unsafe.Pointer(&u4buf[0]), int64(len(u4buf)))
+	if PyUnicode_GetLength(u4) != 3 || val.ArenaFromStub(u4).AsString() != "x😀y" {
+		t.Fatalf("kind 4 mismatch: %q", val.ArenaFromStub(u4).AsString())
+	}
+	sub := PyUnicode_Substring(u4, 1, 2)
+	if val.ArenaFromStub(sub).AsString() != "😀" {
+		t.Fatalf("PyUnicode_Substring mismatch: %q", val.ArenaFromStub(sub).AsString())
+	}
+	if PyUnicode_FindChar(u4, 0x1F600, 0, 3, 1) != 1 || PyUnicode_FindChar(u4, 'z', 0, 3, 1) != -1 {
+		t.Fatal("PyUnicode_FindChar mismatch")
+	}
+	ord := PyUnicode_FromOrdinal('Ω')
+	if val.ArenaFromStub(ord).AsString() != "Ω" {
+		t.Fatal("PyUnicode_FromOrdinal mismatch")
+	}
+	cat := PyUnicode_Concat(u1, ord)
+	if val.ArenaFromStub(cat).AsString() != "caféΩ" {
+		t.Fatal("PyUnicode_Concat mismatch")
+	}
+	sep := val.ArenaToStub(val.NewStringVal("-"))
+	seq := PyList_New(2)
+	PyList_SetItem(seq, 0, u1)
+	PyList_SetItem(seq, 1, ord)
+	joined := PyUnicode_Join(sep, seq)
+	if val.ArenaFromStub(joined).AsString() != "café-Ω" {
+		t.Fatalf("PyUnicode_Join mismatch: %q", val.ArenaFromStub(joined).AsString())
+	}
+	if PyList_Reverse(seq) != 0 {
+		t.Fatal("PyList_Reverse failed")
+	}
+	_Py_DecRef(joined)
+	_Py_DecRef(seq)
+	_Py_DecRef(sep)
+	_Py_DecRef(cat)
+	_Py_DecRef(sub)
+	_Py_DecRef(u4)
+	_Py_DecRef(u2)
+	_Py_DecRef(u1)
+
+	// PyUnicode_DecodeLatin1, DecodeUTF8, Format, PyObject_Format
+	l1 := []byte{0xE9}
+	dl1 := PyUnicode_DecodeLatin1(unsafe.Pointer(&l1[0]), 1, nil)
+	if val.ArenaFromStub(dl1).AsString() != "é" {
+		t.Fatal("PyUnicode_DecodeLatin1 mismatch")
+	}
+	badUTF8 := []byte{0xFF}
+	rep := []byte("replace\x00")
+	du8 := PyUnicode_DecodeUTF8(unsafe.Pointer(&badUTF8[0]), 1, unsafe.Pointer(&rep[0]))
+	if val.ArenaFromStub(du8).AsString() != "\uFFFD" {
+		t.Fatal("PyUnicode_DecodeUTF8 replace mismatch")
+	}
+	fmtStr := val.ArenaToStub(val.NewStringVal("n=%d"))
+	arg := val.ArenaToStub(val.Int64Val(7))
+	fmtd := PyUnicode_Format(fmtStr, arg)
+	if val.ArenaFromStub(fmtd).AsString() != "n=7" {
+		t.Fatalf("PyUnicode_Format mismatch: %q", val.ArenaFromStub(fmtd).AsString())
+	}
+	ofmt := PyObject_Format(arg, nil)
+	if val.ArenaFromStub(ofmt).AsString() != "7" {
+		t.Fatal("PyObject_Format mismatch")
+	}
+	_Py_DecRef(ofmt)
+	_Py_DecRef(fmtd)
+	_Py_DecRef(arg)
+	_Py_DecRef(fmtStr)
+	_Py_DecRef(du8)
+	_Py_DecRef(dl1)
+
+	// PyLong_AsSize_t, AsUnsignedLong, AsInt, FromString, FromUnicodeObject
+	numCStr := []byte("12345\x00")
+	li := PyLong_FromString(unsafe.Pointer(&numCStr[0]), nil, 10)
+	if PyLong_AsSize_t(li) != 12345 || PyLong_AsUnsignedLong(li) != 12345 || PyLong_AsInt(li) != 12345 {
+		t.Fatal("PyLong conversions mismatch")
+	}
+	us := val.ArenaToStub(val.NewStringVal("ff"))
+	lhex := PyLong_FromUnicodeObject(us, 16)
+	if PyLong_AsInt(lhex) != 255 {
+		t.Fatal("PyLong_FromUnicodeObject mismatch")
+	}
+	_Py_DecRef(lhex)
+	_Py_DecRef(us)
+	_Py_DecRef(li)
+
+	// PyBytes_FromObject
+	ba := val.ArenaToStub(val.NewBytesVal([]byte("ok")))
+	bcopy := PyBytes_FromObject(ba)
+	if PyBytes_Size(bcopy) != 2 {
+		t.Fatal("PyBytes_FromObject mismatch")
+	}
+	_Py_DecRef(bcopy)
+	_Py_DecRef(ba)
+
+	// Dict helpers: PyDict_GetItem, KnownHash, SetDefault, SetDefaultRef, Pop, Arg_Validate, Mapping_Keys/Values
+	d := PyDict_New()
+	k := val.ArenaToStub(val.NewStringVal("k"))
+	v := val.ArenaToStub(val.Int64Val(42))
+	if PyArg_ValidateKeywordArguments(d) != 1 {
+		t.Fatal("PyArg_ValidateKeywordArguments empty failed")
+	}
+	var res unsafe.Pointer
+	if rc := PyDict_SetDefaultRef(d, k, v, unsafe.Pointer(&res)); rc != 0 || PyLong_AsInt(res) != 42 {
+		t.Fatalf("PyDict_SetDefaultRef insert failed: rc=%d", rc)
+	}
+	_Py_DecRef(res)
+	if PyDict_GetItem(d, k) == nil || PyDict_GetItemKnownHash(d, k, 0) == nil {
+		t.Fatal("PyDict_GetItem/KnownHash missed key")
+	}
+	if PyDict_SetDefault(d, k, v) == nil {
+		t.Fatal("PyDict_SetDefault returned nil")
+	}
+	keys := PyMapping_Keys(d)
+	vals := PyMapping_Values(d)
+	if PyList_Size(keys) != 1 || PyList_Size(vals) != 1 {
+		t.Fatal("PyMapping_Keys/Values mismatch")
+	}
+	_Py_DecRef(vals)
+	_Py_DecRef(keys)
+	if rc := PyDict_Pop(d, k, unsafe.Pointer(&res)); rc != 1 || PyLong_AsInt(res) != 42 {
+		t.Fatalf("PyDict_Pop failed: rc=%d", rc)
+	}
+	_Py_DecRef(res)
+	if rc := PyDict_Pop(d, k, unsafe.Pointer(&res)); rc != 0 || res != nil {
+		t.Fatalf("PyDict_Pop missing failed: rc=%d res=%p", rc, res)
+	}
+	_Py_DecRef(v)
+	_Py_DecRef(k)
+	_Py_DecRef(d)
+
+	// PyNumber_InPlaceAdd
+	x := val.ArenaToStub(val.Int64Val(3))
+	y := val.ArenaToStub(val.Int64Val(4))
+	sum := PyNumber_InPlaceAdd(x, y)
+	if PyLong_AsInt(sum) != 7 {
+		t.Fatal("PyNumber_InPlaceAdd mismatch")
+	}
+	_Py_DecRef(sum)
+	_Py_DecRef(y)
+	_Py_DecRef(x)
+
+	release()
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("next-tier C-API leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }

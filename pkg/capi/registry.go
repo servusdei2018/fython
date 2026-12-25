@@ -322,6 +322,50 @@ func BuildDispatchTable() []uintptr {
 		cb(PyDict_SetItemKnownHashLockHeld),
 		cb(PyLong_AsByteArray),
 		cb(PyUnicode_FromFormat),
+		cb(PyObject_RichCompareBool),
+		cb(PyTuple_GetSlice),
+		cb(PyBytes_FromObject),
+		cb(PyDict_GetItem),
+		cb(PyList_Reverse),
+		cb(PyLong_AsSize_t),
+		cb(PyLong_AsUnsignedLong),
+		cb(PyLong_FromString),
+		cb(PyLong_FromUnicodeObject),
+		cb(PyMapping_Keys),
+		cb(PyMapping_Values),
+		cb(PyObject_CallObject),
+		cb(PyUnicode_FromKindAndData),
+		cb(PyUnicode_FromObject),
+		cb(PyUnicode_GetLength),
+		cb(PyUnicode_Join),
+		cb(PyUnicode_Substring),
+		cb(PyArg_ValidateKeywordArguments),
+		cb(PyDict_Pop),
+		cb(PyDict_SetDefault),
+		cb(PyDict_SetDefaultRef),
+		cb(PyDict_GetItemKnownHash),
+		cb(PyImport_AddModuleRef),
+		cb(PyImport_GetModule),
+		cb(PyImport_GetModuleDict),
+		cb(PyImport_ImportModuleLevelObject),
+		cb(PyMethod_New),
+		cb(PyModule_GetName),
+		cb(PyModule_NewObject),
+		cb(PyNumber_InPlaceAdd),
+		cb(PyObject_ClearManagedDict),
+		cb(PyObject_VisitManagedDict),
+		cb(PyObject_GetDictPtr),
+		cb(PyType_FromMetaclass),
+		cb(PyType_Lookup),
+		cb(PyUnicode_Concat),
+		cb(PyUnicode_DecodeLatin1),
+		cb(PyUnicode_DecodeUTF8),
+		cb(PyLong_AsInt),
+		cb(PyObject_Format),
+		cb(PyUnicode_CopyCharacters),
+		cb(PyUnicode_FindChar),
+		cb(PyUnicode_Format),
+		cb(PyUnicode_FromOrdinal),
 	}
 	overrideHotDispatchSlots(table)
 	return table
@@ -383,6 +427,8 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyExc_UserWarning":         val.UserWarningType,
 		"PyExc_DeprecationWarning":  val.DeprecationWarningType,
 		"PyExc_BaseExceptionGroup":  val.BaseExceptionGroupType,
+		"PyExc_TimeoutError":        val.TimeoutErrorType,
+		"PyExc_RuntimeWarning":      val.RuntimeWarningType,
 	}
 	for name, t := range excMap {
 		if t == nil {
@@ -421,10 +467,18 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PySet_Type":        val.SetType,
 		"PyFrozenSet_Type":  val.FrozenSetType,
 		"PyFunction_Type":   val.FunctionType,
+		"PyMethod_Type":     val.BoundMethodType,
 		"PyFrozenDict_Type": val.FrozenDictType,
 	}
+	// Initialize PyType_Type first so all other shim type blocks receive a non-NULL ob_type.
+	if addr, err := dynload.Sym(shimHandle, "PyType_Type"); err == nil && addr != 0 {
+		arena := val.GetDefaultArena()
+		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+		val.AliasShadowType(arena, val.TypeType, ptr)
+		initShimTypeBlock(val.TypeType, ptr)
+	}
 	for name, t := range typeAlias {
-		if t == nil {
+		if t == nil || name == "PyType_Type" {
 			continue
 		}
 		addr, err := dynload.Sym(shimHandle, name)

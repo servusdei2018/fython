@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"strings"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
@@ -195,6 +196,10 @@ func runBinaryOp(aPtr, bPtr unsafe.Pointer, op string) unsafe.Pointer {
 	func() {
 		defer func() { rec = recover() }()
 		switch op {
+		case "+":
+			res = val.AddCtx(ctx, a, b)
+		case "%":
+			res = val.ModCtx(ctx, a, b)
 		case "&":
 			res = val.BitAnd(ctx, a, b)
 		case "//":
@@ -842,6 +847,21 @@ func PyObject_IsTrue(oPtr unsafe.Pointer) int32 {
 		return 0
 	}
 	return 1
+}
+
+// PyObject_RichCompareBool compares two objects and returns 1 (true), 0 (false), or -1 (error).
+func PyObject_RichCompareBool(aPtr, bPtr unsafe.Pointer, op int32) int32 {
+	if aPtr == nil || bPtr == nil {
+		pyErrSetTypeError("PyObject_RichCompareBool called with NULL")
+		return -1
+	}
+	res := PyObject_RichCompare(aPtr, bPtr, op)
+	if res == nil {
+		return -1
+	}
+	truth := PyObject_IsTrue(res)
+	_Py_DecRef(res)
+	return truth
 }
 
 // PyObject_RichCompare implements rich comparison returning a new reference.
@@ -2493,4 +2513,356 @@ func Py_HashBuffer(ptr unsafe.Pointer, length int64) int64 {
 		return -2
 	}
 	return res
+}
+
+var (
+	pyImportModulesFallback = val.NewDictVal(16)
+	pyModuleNameCache       = map[unsafe.Pointer][]byte{}
+)
+
+func PyImport_GetModuleDict() unsafe.Pointer {
+	sysStub := PyImport_ImportModule(unsafe.Pointer(&sysCStr[0]))
+	if sysStub != nil {
+		modsStub := PyObject_GetAttrString(sysStub, unsafe.Pointer(&modulesCStr[0]))
+		_Py_DecRef(sysStub)
+		if modsStub != nil {
+			v := val.ArenaFromStub(modsStub)
+			_Py_DecRef(modsStub)
+			if v.IsDict() {
+				return val.ArenaBorrowStub(v)
+			}
+		}
+	}
+	PyErr_Clear()
+	return val.ArenaBorrowStub(pyImportModulesFallback)
+}
+
+var (
+	sysCStr     = []byte{'s', 'y', 's', 0}
+	modulesCStr = []byte{'m', 'o', 'd', 'u', 'l', 'e', 's', 0}
+)
+
+func PyImport_GetModule(namePtr unsafe.Pointer) unsafe.Pointer {
+	if namePtr == nil {
+		return nil
+	}
+	mods := PyImport_GetModuleDict()
+	if mods == nil {
+		return nil
+	}
+	got := PyDict_GetItem(mods, namePtr)
+	if got == nil {
+		return nil
+	}
+	return val.ArenaToStub(val.ArenaFromStub(got))
+}
+
+func PyImport_AddModuleRef(namePtr unsafe.Pointer) unsafe.Pointer {
+	if namePtr == nil {
+		pyErrSetTypeError("PyImport_AddModuleRef called with NULL")
+		return nil
+	}
+	nameObj := PyUnicode_FromString(namePtr)
+	if nameObj == nil {
+		return nil
+	}
+	defer _Py_DecRef(nameObj)
+	if existing := PyImport_GetModule(nameObj); existing != nil {
+		return existing
+	}
+	if GoString(namePtr) == "builtins" {
+		if bmod := PyImport_Import(nameObj); bmod != nil {
+			if mods := PyImport_GetModuleDict(); mods != nil {
+				PyDict_SetItem(mods, nameObj, bmod)
+			}
+			return bmod
+		}
+		PyErr_Clear()
+	}
+	mod := PyModule_NewObject(nameObj)
+	if mod == nil {
+		return nil
+	}
+	mods := PyImport_GetModuleDict()
+	if mods != nil {
+		PyDict_SetItem(mods, nameObj, mod)
+	}
+	return mod
+}
+
+func PyImport_ImportModuleLevelObject(namePtr, globalsPtr, localsPtr, fromlistPtr unsafe.Pointer, level int32) unsafe.Pointer {
+	_ = localsPtr
+	_ = fromlistPtr
+	if namePtr == nil {
+		pyErrSetTypeError("PyImport_ImportModuleLevelObject called with NULL")
+		return nil
+	}
+	if level < 0 {
+		pyErrSetValueError("level must be >= 0")
+		return nil
+	}
+	nv := val.ArenaFromStub(namePtr)
+	if !nv.IsAnyString() {
+		pyErrSetTypeError("module name must be a string")
+		return nil
+	}
+	nameStr := nv.AsString()
+	fullName := nameStr
+	if level > 0 {
+		var pkg string
+		if globalsPtr != nil {
+			gv := val.ArenaFromStub(globalsPtr)
+			if gv.IsDict() {
+				if pv, ok := gv.AsDict().Get(val.InternString("__package__")); ok && pv.IsAnyString() && pv.AsString() != "" {
+					pkg = pv.AsString()
+				} else if nm, ok := gv.AsDict().Get(val.InternString("__name__")); ok && nm.IsAnyString() {
+					n := nm.AsString()
+					if idx := strings.LastIndexByte(n, '.'); idx >= 0 {
+						pkg = n[:idx]
+					} else if n != "" {
+						// Fallback for multi-phase Cython modules whose PyModuleDef.m_name
+						// is a short leaf name (e.g. "parser") while sys.modules holds the
+						// full dotted name ("httptools.parser.parser").
+						modsPtr := PyImport_GetModuleDict()
+						if modsPtr != nil {
+							mv := val.ArenaFromStub(modsPtr)
+							if mv.IsDict() {
+								suffix := "." + n
+								for _, it := range mv.AsDict().Items() {
+									if it.Key.IsAnyString() && strings.HasSuffix(it.Key.AsString(), suffix) {
+										k := it.Key.AsString()
+										if it.Value.IsModule() {
+											if _, isPkg := it.Value.AsModule().Dict.Get(val.InternString("__path__")); isPkg {
+												pkg = k
+												break
+											}
+										}
+										pkg = k[:strings.LastIndexByte(k, '.')]
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if pkg == "" {
+			pyErrSetString(val.ImportErrorType, "attempted relative import with no known parent package")
+			return nil
+		}
+		parts := strings.Split(pkg, ".")
+		if int(level)-1 > len(parts) {
+			pyErrSetString(val.ImportErrorType, "attempted relative import beyond top-level package")
+			return nil
+		}
+		base := strings.Join(parts[:len(parts)-(int(level)-1)], ".")
+		if nameStr != "" {
+			fullName = base + "." + nameStr
+		} else {
+			fullName = base
+		}
+	}
+	fullStub := val.ArenaToStub(val.NewStringVal(fullName))
+	defer _Py_DecRef(fullStub)
+	return PyImport_Import(fullStub)
+}
+
+func PyMethod_New(funcPtr, selfPtr unsafe.Pointer) unsafe.Pointer {
+	if funcPtr == nil || selfPtr == nil {
+		pyErrSetTypeError("PyMethod_New called with NULL")
+		return nil
+	}
+	fn := val.ArenaFromStub(funcPtr)
+	self := val.ArenaFromStub(selfPtr)
+	return val.ArenaToStub(val.NewBoundMethodVal(fn, self))
+}
+
+func PyModule_GetName(modPtr unsafe.Pointer) unsafe.Pointer {
+	if modPtr == nil {
+		pyErrSetTypeError("PyModule_GetName called with NULL")
+		return nil
+	}
+	nameObj := PyModule_GetNameObject(modPtr)
+	if nameObj == nil {
+		return nil
+	}
+	defer _Py_DecRef(nameObj)
+	v := val.ArenaFromStub(nameObj)
+	if !v.IsAnyString() {
+		return nil
+	}
+	s := v.AsString()
+	b := append([]byte(s), 0)
+	pyModuleNameCache[modPtr] = b
+	shimTypeNamePinner.Pin(&b[0])
+	return unsafe.Pointer(&b[0])
+}
+
+func PyModule_NewObject(namePtr unsafe.Pointer) unsafe.Pointer {
+	if namePtr == nil {
+		pyErrSetTypeError("PyModule_NewObject called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(namePtr)
+	if !v.IsAnyString() {
+		pyErrSetTypeError("PyModule_NewObject argument must be str")
+		return nil
+	}
+	return val.ArenaToStub(val.NewModuleVal(v.AsString(), ""))
+}
+
+func PyNumber_InPlaceAdd(aPtr, bPtr unsafe.Pointer) unsafe.Pointer {
+	if aPtr == nil || bPtr == nil {
+		pyErrSetTypeError("PyNumber_InPlaceAdd called with NULL")
+		return nil
+	}
+	return runBinaryOp(aPtr, bPtr, "+")
+}
+
+func PyObject_ClearManagedDict(objPtr unsafe.Pointer) {
+	if objPtr == nil {
+		return
+	}
+	dStub := PyObject_GenericGetDict(objPtr, nil)
+	if dStub == nil {
+		PyErr_Clear()
+		return
+	}
+	defer _Py_DecRef(dStub)
+	dv := val.ArenaFromStub(dStub)
+	if dv.IsDict() {
+		dv.AsDict().Clear()
+	}
+}
+
+func PyObject_VisitManagedDict(_ unsafe.Pointer, _ unsafe.Pointer, _ unsafe.Pointer) int32 {
+	return 0
+}
+
+func PyObject_GetDictPtr(objPtr unsafe.Pointer) unsafe.Pointer {
+	if objPtr == nil {
+		return nil
+	}
+	tp := *(*unsafe.Pointer)(unsafe.Add(objPtr, 8))
+	if tp == nil {
+		return nil
+	}
+	const tpDictOffset = 288 // offsetof(PyTypeObject, tp_dictoffset) on CPython 3.15
+	dictOff := *(*int64)(unsafe.Add(tp, tpDictOffset))
+	if dictOff > 0 {
+		return unsafe.Add(objPtr, int(dictOff))
+	}
+	return nil
+}
+
+func PyType_FromMetaclass(_ unsafe.Pointer, modulePtr, specPtr, basesPtr unsafe.Pointer) unsafe.Pointer {
+	var res unsafe.Pointer
+	switch {
+	case basesPtr != nil:
+		res = PyType_FromSpecWithBases(specPtr, basesPtr)
+	case modulePtr != nil:
+		res = PyType_FromModuleAndSpec(modulePtr, specPtr, nil)
+	default:
+		res = PyType_FromSpec(specPtr)
+	}
+	if res != nil && *(*unsafe.Pointer)(unsafe.Add(res, 8)) == nil {
+		if mt := val.ArenaShadowType(val.TypeType); mt != nil {
+			*(*unsafe.Pointer)(unsafe.Add(res, 8)) = mt
+		}
+	}
+	if res != nil {
+		t := val.ArenaTypeFromShadow(res)
+		if t == nil {
+			if v := val.ArenaFromStub(res); v.IsType() {
+				t = v.AsType()
+			}
+		}
+		if t != nil {
+			if *(*int64)(unsafe.Add(res, 32)) == 0 && t.Basicsize > 0 {
+				*(*int64)(unsafe.Add(res, 32)) = int64(t.Basicsize)
+			}
+			if *(*int64)(unsafe.Add(res, 40)) == 0 && t.Itemsize > 0 {
+				*(*int64)(unsafe.Add(res, 40)) = int64(t.Itemsize)
+			}
+			if *(*unsafe.Pointer)(unsafe.Add(res, 264)) == nil && t.Dict != nil {
+				*(*unsafe.Pointer)(unsafe.Add(res, 264)) = val.ArenaBorrowStub(val.ObjectVal(&t.Dict.Header))
+			}
+		}
+	}
+	return res
+}
+
+func PyType_Lookup(tpPtr, namePtr unsafe.Pointer) unsafe.Pointer {
+	if tpPtr == nil || namePtr == nil {
+		return nil
+	}
+	tp := val.ArenaTypeFromShadow(tpPtr)
+	if tp == nil {
+		v := val.ArenaFromStub(tpPtr)
+		if v.IsType() {
+			tp = v.AsType()
+		}
+	}
+	if tp == nil {
+		return nil
+	}
+	name := val.ArenaFromStub(namePtr)
+	if !name.IsAnyString() {
+		return nil
+	}
+	if got, _, ok := tp.LookupMRO(val.InternString(name.AsString())); ok {
+		return val.ArenaBorrowStub(got)
+	}
+	return nil
+}
+
+func PyObject_Format(objPtr, specPtr unsafe.Pointer) unsafe.Pointer {
+	if objPtr == nil {
+		pyErrSetTypeError("PyObject_Format called with NULL")
+		return nil
+	}
+	spec := ""
+	if specPtr != nil {
+		sv := val.ArenaFromStub(specPtr)
+		if !sv.IsAnyString() {
+			pyErrSetTypeError("format() argument 2 must be str")
+			return nil
+		}
+		spec = sv.AsString()
+	}
+	if spec == "" {
+		return PyObject_Str(objPtr)
+	}
+	ctx := CurrentContext()
+	obj := val.ArenaFromStub(objPtr)
+	if fn, _, ok := obj.Type().LookupMRO(val.InternString("__format__")); ok {
+		var res val.Value
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			res = ctx.Call(fn, []val.Value{obj, val.NewStringVal(spec)}, nil)
+		}()
+		if rec != nil {
+			if ev, ok := rec.(val.Value); ok {
+				SetError(ev)
+			} else {
+				pyErrSetTypeError("__format__ failed")
+			}
+			return nil
+		}
+		if ctx != nil && ctx.HasException() {
+			return nil
+		}
+		return val.ArenaToStub(res)
+	}
+	return PyObject_Str(objPtr)
+}
+
+func PyUnicode_Format(fmtPtr, argsPtr unsafe.Pointer) unsafe.Pointer {
+	if fmtPtr == nil || argsPtr == nil {
+		pyErrSetTypeError("PyUnicode_Format called with NULL")
+		return nil
+	}
+	return runBinaryOp(fmtPtr, argsPtr, "%")
 }

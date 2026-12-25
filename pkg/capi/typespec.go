@@ -725,6 +725,9 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 	// Ensure shadow fields for C interop (tp_alloc/new/init/dealloc in block).
 	populateShadowTypeCallbacks(t)
 	t.InvalidateVersion()
+	if shadow := val.ArenaShadowType(t); shadow != nil {
+		return shadow
+	}
 	return val.ArenaToStub(val.TypeVal(t))
 }
 
@@ -878,21 +881,56 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}))
 		case slot_tp_iternext:
 			cptr := s.pfunc
-			t.Slots.TpIterNext = func(ctx *val.ExecContext, o val.Value) (val.Value, val.IterStatus) {
-				v := callCUnary(ctx, cptr, o)
-				if ctx != nil && ctx.HasException() {
-					exc := ctx.ActiveException
-					ctx.ClearException()
-					if val.IsInstance(exc, val.StopIterationType) {
-						return val.NoneVal(), val.IterExhausted
+			iterNextFn := func(ctx *val.ExecContext, o val.Value) (val.Value, val.IterStatus) {
+				rel := AcquireGIL(ctx)
+				defer rel()
+				var fn func(a unsafe.Pointer) unsafe.Pointer
+				dynload.RegisterFunc(&fn, uintptr(cptr))
+				aStub := val.ArenaBorrowStub(o)
+				var result unsafe.Pointer
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					result = fn(aStub)
+				}()
+				if recovered != nil {
+					if ev, ok := recovered.(val.Value); ok {
+						if val.IsInstance(ev, val.StopIterationType) {
+							return val.NoneVal(), val.IterExhausted
+						}
+						SetError(ev)
+						return val.NoneVal(), val.IterError
 					}
-					ctx.Raise(exc)
 					return val.NoneVal(), val.IterError
 				}
-				return v, val.IterYielded
+				if result == nil {
+					cur := CurrentContext()
+					if cur != nil && cur.HasException() {
+						exc := cur.ActiveException
+						cur.ClearException()
+						if val.IsInstance(exc, val.StopIterationType) {
+							return val.NoneVal(), val.IterExhausted
+						}
+						cur.Raise(exc)
+						return val.NoneVal(), val.IterError
+					}
+					return val.NoneVal(), val.IterExhausted
+				}
+				return val.ArenaFromStub(result), val.IterYielded
 			}
+			t.Slots.TpIterNext = iterNextFn
 			t.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal(t.Name+".__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				return callCUnary(ctx, cptr, args[0])
+				v, st := iterNextFn(ctx, args[0])
+				if st == val.IterExhausted {
+					if ctx != nil {
+						ctx.Raise(val.NewStopIteration(val.NoneVal()))
+					}
+					return val.NoneVal()
+				}
+				if st == val.IterError {
+					return val.NoneVal()
+				}
+				return v
 			}))
 		case slot_tp_getattro:
 			cptr := s.pfunc
@@ -955,21 +993,21 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}))
 		case slot_sq_length:
 			cptr := s.pfunc
-			t.Slots.SqLen = func(ctx *val.ExecContext, a val.Value) int64 {
+			lenFn := func(ctx *val.ExecContext, a val.Value) int64 {
 				rel := AcquireGIL(ctx)
 				defer rel()
 				var fn func(a unsafe.Pointer) int64
 				dynload.RegisterFunc(&fn, uintptr(cptr))
-				v := fn(val.ArenaBorrowStub(a))
-				return v
+				return fn(val.ArenaBorrowStub(a))
 			}
+			t.Slots.SqLen = lenFn
 			t.Dict.Set(val.InternString("__len__"), val.NewBuiltinFuncVal(t.Name+".__len__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				return val.Int64Val(t.Slots.SqLen(ctx, args[0]))
+				return val.Int64Val(lenFn(ctx, args[0]))
 			}))
 		case slot_sq_item:
 			cptr := s.pfunc
 			// ssizeargfunc: (obj, idx)
-			t.Slots.SqItem = func(ctx *val.ExecContext, a, b val.Value) val.Value {
+			itemFn := func(ctx *val.ExecContext, a, b val.Value) val.Value {
 				rel := AcquireGIL(ctx)
 				defer rel()
 				var fn func(a unsafe.Pointer, idx int64) unsafe.Pointer
@@ -980,13 +1018,14 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				}
 				return val.ArenaFromStub(res)
 			}
+			t.Slots.SqItem = itemFn
 			t.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal(t.Name+".__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				// __getitem__ takes (self, index) but C sq_item takes ssize; handle both slice/int by multiplexing via MpSubscript if present.
-				return t.Slots.SqItem(ctx, args[0], args[1])
+				return itemFn(ctx, args[0], args[1])
 			}))
 		case slot_sq_ass_item:
 			cptr := s.pfunc
-			t.Slots.SqAssItem = func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
+			assItemFn := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 				rel := AcquireGIL(ctx)
 				defer rel()
 				var fn func(a unsafe.Pointer, idx int64, v unsafe.Pointer) int32
@@ -1001,8 +1040,9 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				}
 				return val.NoneVal()
 			}
+			t.Slots.SqAssItem = assItemFn
 			t.Dict.Set(val.InternString("__setitem__"), val.NewBuiltinFuncVal(t.Name+".__setitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				t.Slots.SqAssItem(ctx, args[0], args[1], args[2])
+				assItemFn(ctx, args[0], args[1], args[2])
 				return val.NoneVal()
 			}))
 		case slot_sq_concat:
@@ -1028,7 +1068,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}))
 		case slot_mp_ass_subscript:
 			cptr := s.pfunc
-			t.Slots.MpAssSubscript = func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
+			assSubFn := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 				rel := AcquireGIL(ctx)
 				defer rel()
 				var fn func(a, b, c unsafe.Pointer) int32
@@ -1043,21 +1083,23 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				}
 				return val.NoneVal()
 			}
+			t.Slots.MpAssSubscript = assSubFn
 			t.Dict.Set(val.InternString("__setitem__"), val.NewBuiltinFuncVal(t.Name+".__setitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				t.Slots.MpAssSubscript(ctx, args[0], args[1], args[2])
+				assSubFn(ctx, args[0], args[1], args[2])
 				return val.NoneVal()
 			}))
 		case slot_mp_length:
 			cptr := s.pfunc
-			t.Slots.SqLen = func(ctx *val.ExecContext, a val.Value) int64 {
+			lenFn := func(ctx *val.ExecContext, a val.Value) int64 {
 				rel := AcquireGIL(ctx)
 				defer rel()
 				var fn func(a unsafe.Pointer) int64
 				dynload.RegisterFunc(&fn, uintptr(cptr))
 				return fn(val.ArenaBorrowStub(a))
 			}
+			t.Slots.SqLen = lenFn
 			t.Dict.Set(val.InternString("__len__"), val.NewBuiltinFuncVal(t.Name+".__len__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				return val.Int64Val(t.Slots.SqLen(ctx, args[0]))
+				return val.Int64Val(lenFn(ctx, args[0]))
 			}))
 		case slot_bf_getbuffer:
 			cptr := s.pfunc
@@ -1730,6 +1772,11 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	setIfNil(312, genericTpNewCb)
 	setIfNil(296, genericTpInitCb)
 	setIfNil(48, genericTpDeallocCb)
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 8)) == nil {
+		if mt := val.ArenaShadowType(val.TypeType); mt != nil && t != val.TypeType {
+			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
+		}
+	}
 	// tp_basicsize/itemsize reflect Go type (effective incl. C bases for Python subclasses).
 	eff := t.Basicsize
 	for _, b := range t.MRO {
@@ -1745,16 +1792,26 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 }
 
 func goTpAlloc(typ unsafe.Pointer, nitems int64) unsafe.Pointer {
+	if typ == nil {
+		return nil
+	}
 	t := val.ArenaTypeFromShadow(typ)
+	if t == nil {
+		if v := val.ArenaFromStub(typ); v.IsType() {
+			t = v.AsType()
+		}
+	}
+	if t == nil {
+		if PyType_Ready(typ) == 0 {
+			t = val.ArenaTypeFromShadow(typ)
+		}
+	}
 	if t == nil {
 		return nil
 	}
 	// Allocate a new instance; for heap types this allocates the arena payload eagerly.
 	// For C types with Python subclass, NewInstanceOfType returns PyCInstance.
 	v := val.NewInstanceOfType(t)
-	// If t has itemsize, nitems scales payload; our arena alloc uses fixed basicsize for MVP
-	// (variable-length objects like tuples need itemsize handling in Val layer; C types
-	// with tp_itemsize are rare and will need Val support).
 	_ = nitems
 	return val.AllocCInstanceStub(v)
 }

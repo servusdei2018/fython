@@ -6003,3 +6003,16 @@ p_ci = re.compile(r"[a-z]+", re.IGNORECASE)
 print("rep_ci_uni", p_ci.findall("AbC \u00e9 Def"))
 `)
 }
+
+func TestCapiNewSlotsParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+a = (1, 2, 3, 4)
+print(len(a), a[1], a[2], a == (1, 2, 3, 4))
+d = {"k": 42}
+print(d.setdefault("k", 99), d.setdefault("m", 7), d.pop("k"))
+print(list(d.keys()), list(d.values()))
+s = "caf\u00e9"
+print(len(s), s.find("f"), s[1:3], "-".join([s, "\u03a9"]))
+print(f"{255:x}", "n=%d" % 7)
+`)
+}
