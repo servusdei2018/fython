@@ -106,6 +106,10 @@ func (c *Compiler) isFutureAnnotations() bool {
 // by unparsing the AST. It matches CPython ast.unparse normalization
 // (e.g. list[ int ] -> list[int]) instead of using the raw source slice.
 func (c *Compiler) annotationString(id ExprID) string {
+	return c.annotationStringMode(id, false)
+}
+
+func (c *Compiler) annotationStringMode(id ExprID, subscriptSlice bool) string {
 	if id == ExprNone {
 		return ""
 	}
@@ -120,7 +124,7 @@ func (c *Compiler) annotationString(id ExprID) string {
 		}
 		return ""
 	case ExprKindAttribute:
-		left := c.annotationString(expr.Left)
+		left := c.annotationStringMode(expr.Left, false)
 		attr := ""
 		if int(expr.Start) <= len(c.src) && int(expr.End) <= len(c.src) && expr.Start < expr.End {
 			attr = string(c.src[expr.Start:expr.End])
@@ -130,28 +134,42 @@ func (c *Compiler) annotationString(id ExprID) string {
 		}
 		return left + "." + attr
 	case ExprKindSubscript:
-		left := c.annotationString(expr.Left)
-		idx := c.annotationString(expr.Right)
+		left := c.annotationStringMode(expr.Left, false)
+		idx := c.annotationStringMode(expr.Right, true)
 		return left + "[" + idx + "]"
 	case ExprKindTuple:
 		slice := c.arena.ExprSlices[expr.Extra]
 		elems := c.arena.GetExprSlice(slice)
+		if len(elems) == 0 {
+			return "()"
+		}
+		if len(elems) == 1 {
+			elem := c.annotationStringMode(elems[0], false)
+			if subscriptSlice {
+				return elem + ","
+			}
+			return "(" + elem + ",)"
+		}
 		parts := make([]string, 0, len(elems))
 		for _, e := range elems {
-			parts = append(parts, c.annotationString(e))
+			parts = append(parts, c.annotationStringMode(e, false))
 		}
-		return strings.Join(parts, ", ")
+		joined := strings.Join(parts, ", ")
+		if subscriptSlice {
+			return joined
+		}
+		return "(" + joined + ")"
 	case ExprKindList:
 		slice := c.arena.ExprSlices[expr.Extra]
 		elems := c.arena.GetExprSlice(slice)
 		parts := make([]string, 0, len(elems))
 		for _, e := range elems {
-			parts = append(parts, c.annotationString(e))
+			parts = append(parts, c.annotationStringMode(e, false))
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case ExprKindBinary:
-		left := c.annotationString(expr.Left)
-		right := c.annotationString(expr.Right)
+		left := c.annotationStringMode(expr.Left, false)
+		right := c.annotationStringMode(expr.Right, false)
 		op := "|"
 		if TokenType(expr.Op) != TOKEN_PIPE {
 			// Fallback to raw slice for non-union operators.
@@ -162,24 +180,24 @@ func (c *Compiler) annotationString(id ExprID) string {
 		return left + " " + op + " " + right
 	case ExprKindCall:
 		call := &c.arena.Calls[expr.Extra]
-		fn := c.annotationString(call.Func)
+		fn := c.annotationStringMode(call.Func, false)
 		posArgs := c.arena.GetExprSlice(call.PosArgs)
 		kwNames := c.arena.GetIdentSlice(call.KWNames)
 		kwArgs := c.arena.GetExprSlice(call.KWArgs)
 		var parts []string
 		for _, a := range posArgs {
-			parts = append(parts, c.annotationString(a))
+			parts = append(parts, c.annotationStringMode(a, false))
 		}
 		for i, kw := range kwArgs {
 			if i < len(kwNames) {
-				parts = append(parts, kwNames[i]+"="+c.annotationString(kw))
+				parts = append(parts, kwNames[i]+"="+c.annotationStringMode(kw, false))
 			} else {
-				parts = append(parts, c.annotationString(kw))
+				parts = append(parts, c.annotationStringMode(kw, false))
 			}
 		}
 		return fn + "(" + strings.Join(parts, ", ") + ")"
 	case ExprKindUnary:
-		operand := c.annotationString(expr.Left)
+		operand := c.annotationStringMode(expr.Left, false)
 		if TokenType(expr.Op) == TOKEN_NOT {
 			return "not " + operand
 		}

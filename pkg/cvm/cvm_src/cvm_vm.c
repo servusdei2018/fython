@@ -333,12 +333,21 @@ CVM_COLD_HELPER static CvmValue cvm_instance_richcmp(CvmVM *vm, CvmValue a, CvmV
     return CVM_NOT_IMPL;
 }
 
+static inline bool cvm_is_binop_target(CvmValue v) {
+    if (!cvm_is_obj(v)) return false;
+    uint8_t k = cvm_as_obj(v)->kind;
+    return k == CVM_OBJ_INSTANCE ||
+           (k == CVM_OBJ_TYPE && ((const CvmType *)cvm_as_obj(v))->metaclass != NULL);
+}
+
 CVM_COLD_HELPER static CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmValue b,
                                                    const char *dunder, const char *rdunder) {
-    if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) {
-        CvmInstance *ia = (CvmInstance *)cvm_as_obj(a);
+    if (cvm_is_binop_target(a)) {
+        CvmType *ta = cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE
+            ? ((CvmInstance *)cvm_as_obj(a))->type
+            : ((CvmType *)cvm_as_obj(a))->metaclass;
         CvmValue k = cvm_string_new(vm, dunder, (uint32_t)strlen(dunder));
-        CvmValue fn = cvm_type_lookup_mro(ia->type, k);
+        CvmValue fn = cvm_type_lookup_mro(ta, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
             CvmValue r = cvm_call_type_dunder(vm, a, fn, &b, 1);
@@ -346,10 +355,12 @@ CVM_COLD_HELPER static CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmVal
             cvm_decref(vm, r);
         }
     }
-    if (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE) {
-        CvmInstance *ib = (CvmInstance *)cvm_as_obj(b);
+    if (cvm_is_binop_target(b)) {
+        CvmType *tb = cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE
+            ? ((CvmInstance *)cvm_as_obj(b))->type
+            : ((CvmType *)cvm_as_obj(b))->metaclass;
         CvmValue k = cvm_string_new(vm, rdunder, (uint32_t)strlen(rdunder));
-        CvmValue fn = cvm_type_lookup_mro(ib->type, k);
+        CvmValue fn = cvm_type_lookup_mro(tb, k);
         cvm_decref(vm, k);
         if (fn != CVM_UNBOUND) {
             CvmValue r = cvm_call_type_dunder(vm, b, fn, &a, 1);
@@ -394,8 +405,7 @@ CVM_COLD_HELPER CvmValue cvm_add_slow(CvmVM *vm, CvmValue a, CvmValue b) {
             return r;
         }
     }
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__add__", "__radd__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -507,8 +517,7 @@ static CvmValue cvm_proxy_binop_try(CvmVM *vm, CvmValue a, CvmValue b, uint8_t o
 }
 
 CVM_COLD_HELPER static CvmValue cvm_sub_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__sub__", "__rsub__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -628,8 +637,7 @@ CVM_COLD_HELPER static CvmValue cvm_mul_slow(CvmVM *vm, CvmValue a, CvmValue b) 
             return r;
         }
     }
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__mul__", "__rmul__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -652,8 +660,7 @@ CVM_COLD_HELPER static CvmValue cvm_mul_slow(CvmVM *vm, CvmValue a, CvmValue b) 
 }
 
 CVM_COLD_HELPER static CvmValue cvm_truediv_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__truediv__", "__rtruediv__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -689,8 +696,7 @@ CVM_COLD_HELPER static CvmValue cvm_truediv_slow(CvmVM *vm, CvmValue a, CvmValue
 }
 
 CVM_COLD_HELPER static CvmValue cvm_floordiv_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__floordiv__", "__rfloordiv__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -735,8 +741,7 @@ CVM_COLD_HELPER static CvmValue cvm_floordiv_slow(CvmVM *vm, CvmValue a, CvmValu
 }
 
 CVM_COLD_HELPER static CvmValue cvm_mod_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__mod__", "__rmod__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -793,8 +798,7 @@ CVM_COLD_HELPER static CvmValue cvm_mod_slow(CvmVM *vm, CvmValue a, CvmValue b) 
 }
 
 CVM_COLD_HELPER CvmValue cvm_pow_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__pow__", "__rpow__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -859,8 +863,7 @@ CVM_COLD_HELPER CvmValue cvm_pow_slow(CvmVM *vm, CvmValue a, CvmValue b) {
 }
 
 CVM_COLD_HELPER static CvmValue cvm_lshift_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__lshift__", "__rlshift__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -889,8 +892,7 @@ CVM_COLD_HELPER static CvmValue cvm_lshift_slow(CvmVM *vm, CvmValue a, CvmValue 
 }
 
 CVM_COLD_HELPER static CvmValue cvm_rshift_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__rshift__", "__rrshift__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -919,8 +921,7 @@ CVM_COLD_HELPER static CvmValue cvm_rshift_slow(CvmVM *vm, CvmValue a, CvmValue 
 }
 
 CVM_COLD_HELPER static CvmValue cvm_and_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__and__", "__rand__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -999,8 +1000,7 @@ CVM_COLD_HELPER static bool cvm_is_native_unionable(CvmVM *vm, CvmValue v) {
 }
 
 CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__or__", "__ror__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);
@@ -1165,8 +1165,7 @@ CVM_COLD_HELPER static CvmValue cvm_or_slow(CvmVM *vm, CvmValue a, CvmValue b) {
 }
 
 CVM_COLD_HELPER static CvmValue cvm_xor_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) ||
-        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE)) {
+    if (cvm_is_binop_target(a) || cvm_is_binop_target(b)) {
         CvmValue r = cvm_instance_binop(vm, a, b, "__xor__", "__rxor__");
         if (r != CVM_NOT_IMPL) {
             cvm_decref(vm, a);

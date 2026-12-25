@@ -6295,3 +6295,31 @@ def outer():
 outer()
 `)
 }
+
+func TestMetaclassBinopAndSlotGetAttrParity(t *testing.T) {
+	runParityCaseNoLeak(t, `
+class Meta(type):
+    def __add__(cls, other):
+        return ("add", cls.__name__, other)
+    def __radd__(cls, other):
+        return ("radd", other, cls.__name__)
+    def __sub__(cls, other):
+        return ("sub", cls.__name__, other)
+
+class Opts(metaclass=Meta):
+    pass
+
+print(repr(Opts + {"a": 1}))
+print(repr({"b": 2} + Opts))
+print(repr(Opts - 3))
+
+class SlotGA:
+    __slots__ = ("x",)
+    def __getattr__(self, name):
+        return lambda *a: ("ga", name, a)
+
+s = SlotGA()
+print(repr(s.x(1, 2)))
+print(repr(s.x("hi")))
+`)
+}

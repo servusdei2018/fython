@@ -1,13 +1,94 @@
 package capi
 
 import (
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
 )
+
+func TestPyThreadStateAndTpCallInvariants(t *testing.T) {
+	shimPath := "../../shim/libfython_abi3.so"
+	if runtime.GOOS == "darwin" {
+		shimPath = "../../shim/libfython_abi3.dylib"
+	}
+	h, err := dynload.Open(shimPath)
+	if err != nil {
+		t.Skipf("shim not available: %v", err)
+	}
+	if err := BindToShim(h); err != nil {
+		t.Fatalf("BindToShim: %v", err)
+	}
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	// 1. PyLong_Type.tp_repr (offset 0x58) and tp_str (offset 0x88) must be non-NULL.
+	longSym, err := dynload.Sym(h, "PyLong_Type")
+	if err != nil || longSym == 0 {
+		t.Fatalf("PyLong_Type symbol missing: %v", err)
+	}
+	longTypePtr := *(*unsafe.Pointer)(unsafe.Pointer(&longSym))
+	tpRepr := *(*uintptr)(unsafe.Add(longTypePtr, 0x58))
+	tpStr := *(*uintptr)(unsafe.Add(longTypePtr, 0x88))
+	if tpRepr == 0 || tpStr == 0 {
+		t.Fatalf("PyLong_Type callbacks missing: tp_repr=%#x tp_str=%#x", tpRepr, tpStr)
+	}
+
+	// 2. Missing dict key sets KeyError and matches PyExc_KeyError via PyErr_GivenExceptionMatches.
+	d := PyDict_New()
+	missing := val.ArenaToStub(val.NewStringVal("__missing_key__"))
+	res := PyObject_GetItem(d, missing)
+	if res != nil {
+		t.Fatalf("PyObject_GetItem on missing key returned %p, want nil", res)
+	}
+	if !HasError() {
+		t.Fatal("PyObject_GetItem on missing key did not set error")
+	}
+	// Check tstate->current_exception (offset 0x88) was synced.
+	tsSym, err := dynload.Sym(h, "PyThreadState_GetUnchecked")
+	if err != nil || tsSym == 0 {
+		t.Fatalf("PyThreadState_GetUnchecked missing: %v", err)
+	}
+	var tsFn func() unsafe.Pointer
+	dynload.RegisterFunc(&tsFn, tsSym)
+	ts := tsFn()
+	curExc := *(*unsafe.Pointer)(unsafe.Add(ts, 0x88))
+	if curExc == nil {
+		t.Fatal("tstate->current_exception (offset 0x88) is NULL after KeyError")
+	}
+	keyErrSym, err := dynload.Sym(h, "PyExc_KeyError")
+	if err != nil || keyErrSym == 0 {
+		t.Fatalf("PyExc_KeyError missing: %v", err)
+	}
+	pyExcKeyError := **(**unsafe.Pointer)(unsafe.Pointer(&keyErrSym))
+	if got := PyErr_GivenExceptionMatches(curExc, pyExcKeyError); got != 1 {
+		t.Fatalf("PyErr_GivenExceptionMatches(tstate->current_exception, PyExc_KeyError) = %d, want 1", got)
+	}
+	excType := *(*unsafe.Pointer)(unsafe.Add(curExc, 0x8))
+	if excType != pyExcKeyError {
+		t.Fatalf("Py_TYPE(curExc)=%p != PyExc_KeyError=%p", excType, pyExcKeyError)
+	}
+	exc := PyErr_GetRaisedException()
+	if exc == nil {
+		t.Fatal("PyErr_GetRaisedException returned nil")
+	}
+	_Py_DecRef(exc)
+	_Py_DecRef(d)
+	_Py_DecRef(missing)
+
+	// 3. installCInit with nil cptr must be a safe no-op.
+	dummyType, _ := val.NewType("DummyNilInit", []*val.PyType{val.ObjectType}, val.NewDictVal(4).AsDict())
+	installCInit(dummyType, nil)
+	if _, hasInit := dummyType.Dict.Get(val.InternString("__init__")); hasInit {
+		t.Fatal("installCInit(t, nil) unexpectedly installed __init__")
+	}
+}
 
 func TestCompactUnicodeNewAndRoundTrip(t *testing.T) {
 	arena := val.GetDefaultArena()

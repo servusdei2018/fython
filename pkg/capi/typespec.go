@@ -830,7 +830,9 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			installCNew(t, s.pfunc)
 		case slot_tp_init:
 			t.Native.CInit = s.pfunc
-			installCInit(t, s.pfunc)
+			if s.pfunc != nil {
+				installCInit(t, s.pfunc)
+			}
 		case slot_tp_alloc:
 			// Store for shadow block (see populateShadowTypeCallbacks).
 			t.Native.CNew = s.pfunc // unused fallback; alloc handled by GenericAlloc wrapper
@@ -865,6 +867,9 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					res = fn(selfStub, tupStub, kwStub)
 				}()
 				if res == nil {
+					if ctx == nil || !ctx.HasException() {
+						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
+					}
 					return val.NoneVal()
 				}
 				return val.ArenaFromStub(res)
@@ -1081,6 +1086,9 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				dynload.RegisterFunc(&fn, uintptr(cptr))
 				res := fn(val.ArenaBorrowStub(a), b.AsInt64())
 				if res == nil {
+					if ctx == nil || !ctx.HasException() {
+						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
+					}
 					return val.NoneVal()
 				}
 				return val.ArenaFromStub(res)
@@ -1338,6 +1346,9 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 }
 
 func installCInit(t *val.PyType, cptr unsafe.Pointer) {
+	if t == nil || cptr == nil {
+		return
+	}
 	initFn := val.NewBuiltinFuncVal(t.Name+".__init__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		self := args[0]
 		posArgs := args[1:]
@@ -1525,6 +1536,13 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	if ip := *(*unsafe.Pointer)(unsafe.Add(t, 296)); ip != nil {
 		gt.Native.CInit = ip
 		installCInit(gt, ip)
+	} else {
+		for _, bt := range gt.MRO[1:] {
+			if bt != nil && bt.Native != nil && bt.Native.CInit != nil {
+				gt.Native.CInit = bt.Native.CInit
+				break
+			}
+		}
 	}
 	// tp_call @128
 	if cp := *(*unsafe.Pointer)(unsafe.Add(t, 128)); cp != nil {
@@ -1646,6 +1664,9 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 			dynload.RegisterFunc(&fn, uintptr(cptr))
 			res := fn(val.ArenaBorrowStub(callable), tupStub, kwStub)
 			if res == nil {
+				if ctx == nil || !ctx.HasException() {
+					pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
+				}
 				return val.NoneVal()
 			}
 			v := val.ArenaFromStub(res)
@@ -1914,6 +1935,8 @@ var (
 	genericTpNewCb         uintptr
 	genericTpInitCb        uintptr
 	genericTpDeallocCb     uintptr
+	genericTpReprCb        uintptr
+	genericTpStrCb         uintptr
 )
 
 func ensureGenericTpCallbacks() {
@@ -1923,6 +1946,8 @@ func ensureGenericTpCallbacks() {
 		genericTpNewCb = dynload.NewCallback(goTpNew)
 		genericTpInitCb = dynload.NewCallback(goTpInit)
 		genericTpDeallocCb = dynload.NewCallback(goTpDealloc)
+		genericTpReprCb = dynload.NewCallback(PyObject_Repr)
+		genericTpStrCb = dynload.NewCallback(PyObject_Str)
 		val.ShadowDefaultTpAlloc.Store(genericTpAllocCb)
 		val.ShadowDefaultTpFree.Store(genericTpFreeCb)
 		val.ShadowDefaultTpNew.Store(genericTpNewCb)
@@ -1937,8 +1962,8 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 		return
 	}
 	ensureGenericTpCallbacks()
-	// Ensure tp_alloc/tp_free/tp_new/tp_init/tp_dealloc in shadow block point at Go callbacks.
-	// Offsets: tp_alloc 304, tp_free 320, tp_new 312, tp_init 296, tp_dealloc 48.
+	// Ensure tp_alloc/tp_free/tp_new/tp_init/tp_dealloc/tp_repr/tp_str in shadow block point at Go callbacks.
+	// Offsets: tp_alloc 304, tp_free 320, tp_new 312, tp_init 296, tp_dealloc 48, tp_repr 88, tp_str 136.
 	// Only set if currently nil (preserve C-provided values).
 	setIfNil := func(off int, cb uintptr) {
 		if *(*uintptr)(unsafe.Add(blk, off)) == 0 {
@@ -1946,6 +1971,8 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 		}
 	}
 	setIfNil(304, genericTpAllocCb)
+	setIfNil(88, genericTpReprCb)
+	setIfNil(136, genericTpStrCb)
 	setIfNil(320, genericTpFreeCb)
 	setIfNil(312, genericTpNewCb)
 	setIfNil(296, genericTpInitCb)

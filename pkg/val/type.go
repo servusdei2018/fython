@@ -2947,6 +2947,25 @@ func LoadMethodNoBind(ctx *ExecContext, obj, name Value) (Value, Value) {
 				if descr.IsDataDescriptor() || (descrType.Slots.TpDescrGet != nil && descrType.Slots.TpDescrSet != nil) {
 					if descrType.Slots.TpDescrGet != nil {
 						res := descrType.Slots.TpDescrGet(ctx, descr, obj, tp)
+						if ctx != nil && ctx.HasException() {
+							if IsInstance(ctx.ActiveException, AttributeErrorType) {
+								if getAttrFn := tp.DunderGetAttrVal(); getAttrFn.HeaderPtr() != nil {
+									exc := ctx.ActiveException
+									ctx.ClearException()
+									ReleaseLazyAttributeErrorCtx(ctx, exc)
+									res = ctx.Invoke2(getAttrFn, obj, interned)
+									if ctx.HasException() {
+										return UnboundVal(), NoneVal()
+									}
+									if res.IsBoundMethod() {
+										bm := res.AsBoundMethod()
+										return bm.Self, bm.Func
+									}
+									return UnboundVal(), res
+								}
+							}
+							return UnboundVal(), NoneVal()
+						}
 						if res.IsBoundMethod() {
 							bm := res.AsBoundMethod()
 							return bm.Self, bm.Func

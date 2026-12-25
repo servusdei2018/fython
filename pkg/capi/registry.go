@@ -606,6 +606,7 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 		bs = 64
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = bs
+	populateShadowTypeCallbacks(t)
 }
 
 var shimTypeNamePool [][]byte
