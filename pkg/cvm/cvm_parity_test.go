@@ -6170,3 +6170,56 @@ time.sleep(0.01)
 print("daemon-started")
 `)
 }
+
+// TestCVMWebCLIParityAndNoLeak covers namespace package ModuleSpec search
+// locations, open() TextIOBase membership, and cooperative threading.Barrier
+// synchronization with zero leaked CVM objects or Go handles.
+func TestCVMWebCLIParityAndNoLeak(t *testing.T) {
+	nsRoot := t.TempDir()
+	pkgDir := filepath.Join(nsRoot, "ns_demo", "sub_pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "__init__.py"), []byte("VALUE = 7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runParityCaseNoLeak(t, fmt.Sprintf(`
+import importlib.util, io, sys, threading
+
+sys.path.insert(0, %q)
+import ns_demo.sub_pkg
+spec = importlib.util.find_spec("ns_demo")
+print("ns-origin-none:", spec.origin is None)
+print("ns-locs-nonempty:", len(list(spec.submodule_search_locations)) == 1)
+print("ns-loc-ends:", list(spec.submodule_search_locations)[0].endswith("ns_demo"))
+sys.path.remove(%q)
+
+f = open("/dev/null", "r")
+try:
+    print("open-text-io:", isinstance(f, io.TextIOBase))
+finally:
+    f.close()
+
+b = threading.Barrier(4)
+out = []
+lk = threading.Lock()
+def worker(i):
+    idx = b.wait(timeout=2.0)
+    with lk:
+        out.append(idx)
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+for th in threads:
+    th.start()
+for th in threads:
+    th.join()
+print("barrier:", sorted(out))
+
+b2 = threading.Barrier(2)
+try:
+    b2.wait(timeout=0.05)
+    print("barrier-timeout: no-exc")
+except threading.BrokenBarrierError:
+    print("barrier-timeout: broken", b2.broken)
+`, nsRoot, nsRoot))
+}

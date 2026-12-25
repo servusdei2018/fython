@@ -3757,7 +3757,7 @@ unwrapCall:
 				}
 			}
 		}
-		isBuiltinTypeCall := (tp.Flags&val.FlagHeapType) == 0 && tp.Slots.TpCall != nil && (tp.Header.Type == nil || tp.Header.Type == val.TypeType)
+		isBuiltinTypeCall := (tp.Flags&val.FlagHeapType) == 0 && tp.Slots.TpCall != nil && tp != val.WeakRefType && tp != val.CallableWeakProxyType && (tp.Header.Type == nil || tp.Header.Type == val.TypeType)
 		if canQuicken && isBuiltinTypeCall {
 			st.cache.ic[ip] = ICSlot{CachedVal: target, NativeFn: tp.Slots.TpCall}
 			st.codePtr = st.cache.quickenAt(ip, ReplaceOpcode(inst, OP_CALL_BUILTIN_FAST))

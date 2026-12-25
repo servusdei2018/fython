@@ -64,3 +64,71 @@ async def main():
 asyncio.run(main())
 `)
 }
+
+// TestTier4SysIntMaxStrDigitsAndOperatorParity covers pure-Go
+// sys.get_int_max_str_digits / set_int_max_str_digits validation, operator
+// dunder dispatch (including __length_hint__), and indirect weakref.ref calls.
+func TestTier4SysIntMaxStrDigitsAndOperatorParity(t *testing.T) {
+	runSnippet(t, `
+import operator, sys, weakref
+
+assert sys.get_int_max_str_digits() == 4300
+sys.set_int_max_str_digits(0)
+assert sys.get_int_max_str_digits() == 0
+sys.set_int_max_str_digits(1000)
+assert sys.get_int_max_str_digits() == 1000
+for bad in (-1, 1, 639):
+    try:
+        sys.set_int_max_str_digits(bad)
+        raise AssertionError(f"expected ValueError for {bad}")
+    except ValueError:
+        pass
+try:
+    sys.set_int_max_str_digits(10 ** 10)
+    raise AssertionError("expected OverflowError")
+except OverflowError:
+    pass
+try:
+    sys.set_int_max_str_digits("bad")
+    raise AssertionError("expected TypeError")
+except TypeError:
+    pass
+sys.set_int_max_str_digits(4300)
+
+class CustomOps:
+    def __truediv__(self, other):
+        return ("truediv", other)
+    def __floordiv__(self, other):
+        return ("floordiv", other)
+    def __mod__(self, other):
+        return ("mod", other)
+    def __pow__(self, other):
+        return ("pow", other)
+    def __invert__(self):
+        return "invert"
+    def __length_hint__(self):
+        return 7
+
+class CustomLen:
+    def __len__(self):
+        return 5
+
+c = CustomOps()
+assert operator.truediv(c, 3) == ("truediv", 3)
+assert operator.floordiv(c, 3) == ("floordiv", 3)
+assert operator.mod(c, 3) == ("mod", 3)
+assert operator.pow(c, 2) == ("pow", 2)
+assert operator.invert(c) == "invert"
+assert operator.length_hint(c, 0) == 7
+assert operator.length_hint(CustomLen(), 0) == 5
+
+def target():
+    return 42
+
+r = weakref.ref
+w1 = weakref.ref(target, None)
+w2 = r(target, None)
+assert w1() is target
+assert w2() is target
+`)
+}

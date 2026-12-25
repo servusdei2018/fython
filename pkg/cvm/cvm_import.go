@@ -2272,6 +2272,97 @@ class Thread:
         else:
             state = 'initial'
         return '<Thread(%s, %s)>' % (self.name, state)
+
+class BrokenBarrierError(RuntimeError):
+    pass
+
+class Barrier:
+    def __init__(self, parties, action=None, timeout=None):
+        self._cond = Condition(Lock())
+        self._action = action
+        self._timeout = timeout
+        self._parties = parties
+        self._state = 0  # 0=filling, 1=draining, -1=resetting, -2=broken
+        self._count = 0
+
+    def wait(self, timeout=None):
+        import time as _time
+        timeout = self._timeout if timeout is None else timeout
+        with self._cond:
+            self._enter()
+            index = self._count
+            self._count += 1
+            try:
+                if index + 1 == self._parties:
+                    self._release()
+                else:
+                    self._wait(timeout)
+                return index
+            finally:
+                self._count -= 1
+                self._exit()
+
+    def _enter(self):
+        while self._state in (-1, 1):
+            self._cond.wait()
+        if self._state < 0:
+            raise BrokenBarrierError('Barrier is broken')
+
+    def _release(self):
+        try:
+            if self._action:
+                self._action()
+            self._state = 1
+            self._cond.notify_all()
+        except BaseException:
+            self._break()
+            raise
+
+    def _wait(self, timeout):
+        if not self._cond.wait_for(lambda: self._state != 0, timeout):
+            self._break()
+            raise BrokenBarrierError('Barrier wait timed out')
+        if self._state < 0:
+            raise BrokenBarrierError('Barrier is broken')
+
+    def _exit(self):
+        if self._count == 0:
+            if self._state in (-1, 1):
+                self._state = 0
+                self._cond.notify_all()
+
+    def reset(self):
+        with self._cond:
+            if self._count > 0:
+                if self._state == 0:
+                    self._state = -1
+                elif self._state == -2:
+                    self._state = -1
+            else:
+                self._state = 0
+            self._cond.notify_all()
+
+    def abort(self):
+        with self._cond:
+            self._break()
+
+    def _break(self):
+        self._state = -2
+        self._cond.notify_all()
+
+    @property
+    def parties(self):
+        return self._parties
+
+    @property
+    def n_waiting(self):
+        if self._state == 0:
+            return self._count
+        return 0
+
+    @property
+    def broken(self):
+        return self._state == -2
 `
 		if thCo, err := compiler.CompileString(threadSrc); err == nil {
 			if cCode, err := v.lowerCodeObject(thCo); err == nil {
@@ -3496,9 +3587,53 @@ func (v *VM) execNamespacePackage(currName string, dirs []string) C.CvmValue {
 		C.cvm_decref(v.cvm, dv)
 	}
 	kPath := C.CString("__path__")
-	C.cvm_dict_set_cstr(v.cvm, cDict, kPath, 8, C.cvm_from_obj(unsafe.Pointer(pathLst)))
+	pathVal := C.cvm_from_obj(unsafe.Pointer(pathLst))
+	C.cvm_dict_set_cstr(v.cvm, cDict, kPath, 8, pathVal)
 	C.free(unsafe.Pointer(kPath))
-	C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(pathLst)))
+	// Populate __spec__ with origin=None and submodule_search_locations=__path__
+	// so lazy spec synthesis does not leave namespace locations empty.
+	machName := v.newCvmString("importlib.machinery")
+	var machMod C.CvmValue
+	machRC := cvmGoImportModule(C.uint64_t(v.vmID), machName, 0, 1, nil, &machMod)
+	C.cvm_decref(v.cvm, machName)
+	if machRC == 0 && machMod != C.cvm_val_unbound() && C.cvm_vm_has_exc(v.cvm) == 0 {
+		msKey := v.newCvmString("ModuleSpec")
+		msCls := C.cvm_getattr(v.cvm, machMod, msKey)
+		C.cvm_decref(v.cvm, msKey)
+		C.cvm_decref(v.cvm, machMod)
+		if msCls != C.cvm_val_unbound() && C.cvm_vm_has_exc(v.cvm) == 0 {
+			kw := C.cvm_dict_new(v.cvm, 2)
+			ko := v.newCvmString("origin")
+			C.cvm_dict_set(v.cvm, kw, ko, C.cvm_val_none())
+			C.cvm_decref(v.cvm, ko)
+			kp := v.newCvmString("is_package")
+			C.cvm_dict_set(v.cvm, kw, kp, C.cvm_from_bool(true))
+			C.cvm_decref(v.cvm, kp)
+			sargs := [2]C.CvmValue{cName, C.cvm_val_none()}
+			spec := C.cvm_call_value(v.cvm, msCls, &sargs[0], 2, kw)
+			C.cvm_decref(v.cvm, C.cvm_from_obj(unsafe.Pointer(kw)))
+			C.cvm_decref(v.cvm, msCls)
+			if spec != C.cvm_val_unbound() && C.cvm_vm_has_exc(v.cvm) == 0 {
+				kLocs := v.newCvmString("submodule_search_locations")
+				C.cvm_setattr(v.cvm, spec, kLocs, pathVal)
+				C.cvm_decref(v.cvm, kLocs)
+				if C.cvm_vm_has_exc(v.cvm) != 0 {
+					C.cvm_clear_exception(v.cvm)
+				}
+				kSpec := C.CString("__spec__")
+				C.cvm_dict_set_cstr(v.cvm, cDict, kSpec, 8, spec)
+				C.free(unsafe.Pointer(kSpec))
+				C.cvm_decref(v.cvm, spec)
+			} else if C.cvm_vm_has_exc(v.cvm) != 0 {
+				C.cvm_clear_exception(v.cvm)
+			}
+		} else if C.cvm_vm_has_exc(v.cvm) != 0 {
+			C.cvm_clear_exception(v.cvm)
+		}
+	} else if C.cvm_vm_has_exc(v.cvm) != 0 {
+		C.cvm_clear_exception(v.cvm)
+	}
+	C.cvm_decref(v.cvm, pathVal)
 	C.cvm_decref(v.cvm, cName)
 	return C.cvm_module_as_val(cMod)
 }

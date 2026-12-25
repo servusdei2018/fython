@@ -359,6 +359,51 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 		}
 		return val.NoneVal()
 	}))
+	sysMod.Dict.Set(val.InternString("get_int_max_str_digits"), val.NewBuiltinFuncVal("get_int_max_str_digits", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 0 || len(kwnames) != 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "get_int_max_str_digits() takes no arguments"))
+			return val.NoneVal()
+		}
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok && vmInst.intMaxStrDigitsSet {
+				return val.Int64Val(vmInst.intMaxStrDigits)
+			}
+		}
+		return val.Int64Val(4300)
+	}))
+	sysMod.Dict.Set(val.InternString("set_int_max_str_digits"), val.NewBuiltinFuncVal("set_int_max_str_digits", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 || len(kwnames) != 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "set_int_max_str_digits() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		var v int64
+		switch {
+		case args[0].IsInt64():
+			v = args[0].AsInt64()
+		case args[0].IsBool():
+			if args[0].AsBool() {
+				v = 1
+			}
+		default:
+			ctx.Raise(val.NewException(val.TypeErrorType, "set_int_max_str_digits() argument must be an integer"))
+			return val.NoneVal()
+		}
+		if v > 2147483647 {
+			ctx.Raise(val.NewException(val.OverflowErrorType, "int_max_str_digits is too large"))
+			return val.NoneVal()
+		}
+		if v < 0 || (v != 0 && v < 640) {
+			ctx.Raise(val.NewException(val.ValueErrorType, "int_max_str_digits must be either 0 or >= 640"))
+			return val.NoneVal()
+		}
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok {
+				vmInst.intMaxStrDigits = v
+				vmInst.intMaxStrDigitsSet = true
+			}
+		}
+		return val.NoneVal()
+	}))
 
 	// PEP 451 / 302 import hooks
 	sysMod.Dict.Set(nameMetaPath, val.NewListVal(

@@ -201,16 +201,16 @@ func (e *Engine) createOperatorModule() val.Value {
 		return val.MatMul(ctx, args[0], args[1])
 	})
 	set("truediv", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.TrueDiv(args[0], args[1])
+		return val.TrueDivCtx(ctx, args[0], args[1])
 	})
 	set("floordiv", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.FloorDiv(args[0], args[1])
+		return val.FloorDivCtx(ctx, args[0], args[1])
 	})
 	set("mod", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.Mod(args[0], args[1])
+		return val.ModCtx(ctx, args[0], args[1])
 	})
 	set("pow", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.Pow(args[0], args[1])
+		return val.PowCtx(ctx, args[0], args[1])
 	})
 	set("neg", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.SubCtx(ctx, val.Int64Val(0), args[0])
@@ -231,7 +231,7 @@ func (e *Engine) createOperatorModule() val.Value {
 		return val.BitXor(ctx, args[0], args[1])
 	}))
 	mod.Dict.Set(val.InternString("invert"), val.NewBuiltinFuncVal("invert", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		return val.Int64Val(^args[0].AsInt64())
+		return val.Invert(ctx, args[0])
 	}))
 	mod.Dict.Set(val.InternString("inv"), mod.Dict.Entries[len(mod.Dict.Entries)-1].Value)
 	mod.Dict.Set(val.InternString("lshift"), val.NewBuiltinFuncVal("lshift", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -428,12 +428,64 @@ func (e *Engine) createOperatorModule() val.Value {
 	}))
 
 	mod.Dict.Set(val.InternString("length_hint"), val.NewBuiltinFuncVal("length_hint", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		defVal := int64(0)
-		if len(args) > 1 && args[1].IsInt64() {
-			defVal = args[1].AsInt64()
+		if len(args) < 1 || len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "length_hint expected 1 or 2 arguments"))
+			return val.NoneVal()
 		}
-		if sqLen := args[0].Type().Slots.SqLen; sqLen != nil {
-			return val.Int64Val(sqLen(ctx, args[0]))
+		defVal := int64(0)
+		if len(args) > 1 {
+			switch {
+			case args[1].IsInt64():
+				defVal = args[1].AsInt64()
+			case args[1].IsBool():
+				if args[1].AsBool() {
+					defVal = 1
+				}
+			default:
+				ctx.Raise(val.NewException(val.TypeErrorType, "'"+args[1].Type().Name+"' object cannot be interpreted as an integer"))
+				return val.NoneVal()
+			}
+		}
+		obj := args[0]
+		tp := obj.Type()
+		if tp != nil && tp.Slots.SqLen != nil && !obj.IsInstance() {
+			return val.Int64Val(tp.Slots.SqLen(ctx, obj))
+		}
+		if fn, _, ok := tp.LookupMRO(val.DunderLen); ok {
+			res := ctx.Invoke1(fn, obj)
+			if ctx.HasException() {
+				if !ctx.ActiveException.IsNone() && val.IsSubclass(ctx.ActiveException.Type(), val.TypeErrorType) {
+					ctx.ClearException()
+				} else {
+					return val.NoneVal()
+				}
+			} else if res.IsInt64() {
+				return res
+			}
+		}
+		if fn, _, ok := tp.LookupMRO(val.InternString("__length_hint__")); ok {
+			res := ctx.Invoke1(fn, obj)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if res.IsNotImplemented() {
+				return val.Int64Val(defVal)
+			}
+			if res.IsInt64() {
+				if res.AsInt64() < 0 {
+					ctx.Raise(val.NewException(val.ValueErrorType, "__length_hint__() should return >= 0"))
+					return val.NoneVal()
+				}
+				return res
+			}
+			if res.IsBool() {
+				if res.AsBool() {
+					return val.Int64Val(1)
+				}
+				return val.Int64Val(0)
+			}
+			ctx.Raise(val.NewException(val.TypeErrorType, "__length_hint__ must be an integer, not "+res.Type().Name))
+			return val.NoneVal()
 		}
 		return val.Int64Val(defVal)
 	}))

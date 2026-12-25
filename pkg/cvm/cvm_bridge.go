@@ -4020,8 +4020,9 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 				matched = val.IsInstance(pv, gt)
 			} else if mt := v.mirrorGoTypeForCvmType(arg1); mt != nil {
 				// The CVM class has a Go mirror type: a Go value whose type
-				// is that mirror (or a subclass of it) is an instance.
-				matched = val.IsInstance(pv, mt)
+				// is that mirror (or a subclass of it) is an instance; also
+				// check native IO bases (e.g. TextIOWrapper -> TextIOBase).
+				matched = val.IsInstance(pv, mt) || goNativeIOMatch(v.cvm, pv, arg1)
 			} else {
 				matched = goNativeIOMatch(v.cvm, pv, arg1)
 			}

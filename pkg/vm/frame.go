@@ -1160,6 +1160,8 @@ type VM struct {
 	bindingOSPath        bool
 	pendingVirtualenvPth bool
 	lazyImportsMode      string
+	intMaxStrDigits      int64
+	intMaxStrDigitsSet   bool
 	coroFreeList         []*val.PyCoroutine
 	genFreeList          []*val.PyGenerator
 	iterFreeList         []*val.PyIter

@@ -3899,6 +3899,21 @@ func localsProxyRepr(o Value) string {
 }
 
 func weakRefTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+	if !callable.IsWeakRef() {
+		if callable.IsType() {
+			tp := callable.AsType()
+			if newFn, _, ok := tp.LookupMRO(DunderNew); ok && ctx != nil {
+				newArgs := make([]Value, len(args)+1)
+				newArgs[0] = callable
+				copy(newArgs[1:], args)
+				return ctx.Call(newFn, newArgs, kwnames)
+			}
+		}
+		if ctx != nil {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__call__' for 'ReferenceType' objects doesn't apply to a '"+callable.Type().Name+"' object"))
+		}
+		return NoneVal()
+	}
 	ref := callable.AsWeakRef()
 	if ref.IsDead.Load() {
 		return NoneVal()
