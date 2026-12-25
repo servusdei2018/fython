@@ -666,10 +666,25 @@ func PyImport_Import(nameObj unsafe.Pointer) unsafe.Pointer {
 		if v.AsString() == "_cffi_backend" {
 			return newCffiBackendFallbackStub()
 		}
-		pyErrSetString(val.ImportErrorType, impErr.Error())
+		excType := val.ImportErrorType
+		msg := impErr.Error()
+		if strings.HasPrefix(msg, "ModuleNotFoundError:") && val.ModuleNotFoundErrorType != nil {
+			excType = val.ModuleNotFoundErrorType
+			msg = strings.TrimSpace(strings.TrimPrefix(msg, "ModuleNotFoundError:"))
+		}
+		pyErrSetString(excType, msg)
 		return nil
 	}
 	nameStr := v.AsString()
+	// If the import hook returned a non-module (e.g. None for an in-progress
+	// or already-registered submodule), resolve it directly from sys.modules.
+	if !mod.IsModule() {
+		if leaf := PyImport_GetModule(nameObj); leaf != nil {
+			return leaf
+		}
+		pyErrSetString(val.ImportErrorType, "No module named '"+nameStr+"'")
+		return nil
+	}
 	// CPython's PyImport_Import("a.b.c") returns the leaf submodule, whereas
 	// __import__("a.b.c") with empty fromlist returns the top-level package.
 	if strings.ContainsRune(nameStr, '.') && mod.IsModule() && mod.AsModule().Name != nameStr {

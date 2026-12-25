@@ -1688,3 +1688,54 @@ func TestExternalStubAndSetAttrDeleteNoLeak(t *testing.T) {
 		t.Fatalf("external stub/setattr leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestTypeShadowMROTupleAndModuleNotFoundZeroLeak(t *testing.T) {
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	base := val.MustNewType("mro_base_test", []*val.PyType{val.ObjectType}, nil)
+	sub := val.MustNewType("mro_sub_test", []*val.PyType{base}, nil)
+	baseShadow := val.ArenaShadowType(base)
+	mroTuple := val.ArenaToStub(val.NewTupleVal(val.TypeVal(sub), val.TypeVal(base), val.TypeVal(val.ObjectType)))
+	gotBase := *(*unsafe.Pointer)(unsafe.Add(mroTuple, 0x20+8))
+	if gotBase != baseShadow {
+		t.Fatalf("tp_mro tuple item[1] = %p, want shadow type %p", gotBase, baseShadow)
+	}
+	_Py_DecRef(mroTuple)
+
+	// PyImport_Import must preserve ModuleNotFoundError prefix.
+	prevImport := importFunc
+	importFuncMu.Lock()
+	importFunc = func(ctx *val.ExecContext, name string) (val.Value, error) {
+		return val.NoneVal(), errSimple("ModuleNotFoundError: No module named '" + name + "'")
+	}
+	importFuncMu.Unlock()
+	defer func() {
+		importFuncMu.Lock()
+		importFunc = prevImport
+		importFuncMu.Unlock()
+	}()
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	missingName := val.ArenaToStub(val.NewStringVal("definitely_missing_ext_mod"))
+	res := PyImport_Import(missingName)
+	_Py_DecRef(missingName)
+	if res != nil {
+		t.Fatal("expected nil from PyImport_Import for missing module")
+	}
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.ModuleNotFoundErrorType) {
+		t.Fatalf("expected ModuleNotFoundError, got %v", ctx.ActiveException)
+	}
+	ctx.ClearException()
+	release()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("type shadow MRO / ModuleNotFoundError leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+type errSimple string
+
+func (e errSimple) Error() string { return string(e) }

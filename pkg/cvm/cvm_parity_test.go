@@ -6223,3 +6223,22 @@ except threading.BrokenBarrierError:
     print("barrier-timeout: broken", b2.broken)
 `, nsRoot, nsRoot))
 }
+
+func TestTypeVarTupleUnpackGenericSpecialization(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import typing
+Ts = typing.TypeVarTuple("Ts")
+u = typing.Unpack[Ts]
+print("u_params_len:", len(u.__parameters__))
+class Row(typing.Generic[typing.Unpack[Ts]]):
+    pass
+class Internal(typing.Generic[typing.TypeVar("T")]):
+    pass
+class _WithKeys:
+    pass
+class Result(_WithKeys, Internal[Row[typing.Unpack[Ts]]]):
+    pass
+print("row_params_len:", len(Row.__parameters__))
+print("res_params_len:", len(Result.__parameters__))
+`)
+}

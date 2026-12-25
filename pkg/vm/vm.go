@@ -5662,7 +5662,8 @@ func (vm *VM) loadAttrInstanceSlow(instObj *val.PyInstance, obj, attrName val.Va
 			}
 			vm.execCtx.SP = sp
 			vm.activeFrameIdx = frameIdx
-			return descr.Type().Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
+			v := descr.Type().Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
+			return vm.fallbackToGetAttr(instType, obj, attrName, v)
 		}
 		if descr.IsProperty() && descr.Type() == val.PropertyType {
 			prop := descr.AsProperty()
@@ -5709,7 +5710,8 @@ func (vm *VM) loadAttrInstanceSlow(instObj *val.PyInstance, obj, attrName val.Va
 			vm.execCtx.SP = sp
 			vm.activeFrameIdx = frameIdx
 			if descrType.Slots.TpDescrGet != nil {
-				return descrType.Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
+				v := descrType.Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
+				return vm.fallbackToGetAttr(instType, obj, attrName, v)
 			}
 			return descr
 		}
@@ -6077,6 +6079,20 @@ func (vm *VM) descrGetSafe(descr, obj val.Value, owner *val.PyType) val.Value {
 
 func (vm *VM) loadAttrInstanceSlowSafe(instObj *val.PyInstance, obj, attrName val.Value, ip, sp, frameIdx int, curIC []ICSlot, curAttrPIC [][4]AttrPICEntry) val.Value {
 	return vm.loadAttrInstanceSlow(instObj, obj, attrName, ip, sp, frameIdx, curIC, curAttrPIC)
+}
+
+func (vm *VM) fallbackToGetAttr(instType *val.PyType, obj, attrName, res val.Value) val.Value {
+	if !vm.execCtx.HasException() {
+		return res
+	}
+	getAttrFn := instType.DunderGetAttrVal()
+	if getAttrFn.HeaderPtr() == nil || !val.IsInstance(vm.execCtx.ActiveException, val.AttributeErrorType) {
+		return res
+	}
+	exc := vm.execCtx.ActiveException
+	vm.execCtx.ClearException()
+	val.ReleaseLazyAttributeErrorCtx(&vm.execCtx, exc)
+	return vm.execCtx.Invoke2(getAttrFn, obj, attrName)
 }
 
 func (vm *VM) setAttrSafe(obj, attrName, v val.Value) {

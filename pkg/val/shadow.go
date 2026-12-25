@@ -725,6 +725,9 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
 	}
+	if v.IsType() {
+		return a.shadowTypeLocked(v.AsType())
+	}
 	if stub, ok := a.reverse[v]; ok {
 		if a.customKind[stub] == customKindDict && v.IsDict() {
 			*(*int64)(unsafe.Add(stub, 16)) = int64(v.AsDict().Len())

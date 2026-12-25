@@ -2657,7 +2657,6 @@ func PyImport_AddModuleRef(namePtr unsafe.Pointer) unsafe.Pointer {
 
 func PyImport_ImportModuleLevelObject(namePtr, globalsPtr, localsPtr, fromlistPtr unsafe.Pointer, level int32) unsafe.Pointer {
 	_ = localsPtr
-	_ = fromlistPtr
 	if namePtr == nil {
 		pyErrSetTypeError("PyImport_ImportModuleLevelObject called with NULL")
 		return nil
@@ -2730,7 +2729,76 @@ func PyImport_ImportModuleLevelObject(namePtr, globalsPtr, localsPtr, fromlistPt
 	}
 	fullStub := val.ArenaToStub(val.NewStringVal(fullName))
 	defer _Py_DecRef(fullStub)
-	return PyImport_Import(fullStub)
+	leafMod := PyImport_Import(fullStub)
+	if leafMod == nil {
+		return nil
+	}
+
+	var fromItems []val.Value
+	if fromlistPtr != nil {
+		fv := val.ArenaFromStub(fromlistPtr)
+		if !fv.IsNone() {
+			switch {
+			case fv.IsTuple():
+				fromItems = fv.AsTuple().Items
+			case fv.IsList():
+				fromItems = fv.AsList().Items
+			}
+		}
+	}
+	if len(fromItems) > 0 {
+		mv := val.ArenaFromStub(leafMod)
+		var modDict *val.PyDict
+		isPkg := false
+		if mv.IsModule() {
+			modDict = mv.AsModule().Dict
+			_, isPkg = modDict.Get(val.InternString("__path__"))
+		}
+		if isPkg {
+			for _, item := range fromItems {
+				if !item.IsAnyString() {
+					continue
+				}
+				attr := item.AsString()
+				if attr == "" || attr == "*" {
+					continue
+				}
+				if modDict != nil {
+					if _, ok := modDict.Get(val.InternString(attr)); ok {
+						continue
+					}
+				}
+				subName := fullName + "." + attr
+				subStub := val.ArenaToStub(val.NewStringVal(subName))
+				subMod := PyImport_Import(subStub)
+				_Py_DecRef(subStub)
+				if subMod != nil {
+					if modDict != nil {
+						modDict.Set(val.InternString(attr), val.ArenaFromStub(subMod))
+					}
+					_Py_DecRef(subMod)
+				} else {
+					PyErr_Clear()
+				}
+			}
+		}
+		return leafMod
+	}
+
+	if level == 0 {
+		if dot := strings.IndexByte(fullName, '.'); dot >= 0 {
+			topName := fullName[:dot]
+			topStub := val.ArenaToStub(val.NewStringVal(topName))
+			defer _Py_DecRef(topStub)
+			topMod := PyImport_Import(topStub)
+			if topMod != nil {
+				_Py_DecRef(leafMod)
+				return topMod
+			}
+			PyErr_Clear()
+		}
+	}
+	return leafMod
 }
 
 func syncMethodStub(stub unsafe.Pointer, v val.Value) {

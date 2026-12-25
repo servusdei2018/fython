@@ -31,6 +31,7 @@ struct _fython_typeobject { char dummy[512]; };
 static void *dispatch[FYTHON_SLOT_COUNT] = {0};
 
 Py_ssize_t PyDict_Size(PyObject *o);
+Py_ssize_t PyObject_Size(PyObject *o);
 PyObject *PyObject_GetItem(PyObject *o, PyObject *k);
 int PyObject_SetItem(PyObject *o, PyObject *k, PyObject *v);
 static struct {
@@ -38,14 +39,29 @@ static struct {
     PyObject *(*mp_subscript)(PyObject *, PyObject *);
     int (*mp_ass_subscript)(PyObject *, PyObject *, PyObject *);
 } _fython_dict_as_mapping = { PyDict_Size, PyObject_GetItem, PyObject_SetItem };
+static struct {
+    Py_ssize_t (*mp_length)(PyObject *);
+    PyObject *(*mp_subscript)(PyObject *, PyObject *);
+    int (*mp_ass_subscript)(PyObject *, PyObject *, PyObject *);
+} _fython_seq_as_mapping = { PyObject_Size, PyObject_GetItem, PyObject_SetItem };
 struct _fython_typeobject PyDict_Type;
+struct _fython_typeobject PyList_Type;
+struct _fython_typeobject PyTuple_Type;
+struct _fython_typeobject PyUnicode_Type;
+struct _fython_typeobject PyBytes_Type;
+struct _fython_typeobject PyByteArray_Type;
 
 int fython_abi3_bind(void **table, int n) {
     if (!table || n <= 0) return -1;
     if (n > FYTHON_SLOT_COUNT) n = FYTHON_SLOT_COUNT;
     for (int i = 0; i < n; i++) dispatch[i] = table[i];
-    // Cython 3.3 checks Py_TYPE(dict)->tp_as_mapping->mp_subscript directly.
+    // Cython 3.x checks tp_as_mapping->mp_subscript directly on dicts and sequences.
     *(void **)(PyDict_Type.dummy + 112) = &_fython_dict_as_mapping;
+    *(void **)(PyList_Type.dummy + 112) = &_fython_seq_as_mapping;
+    *(void **)(PyTuple_Type.dummy + 112) = &_fython_seq_as_mapping;
+    *(void **)(PyUnicode_Type.dummy + 112) = &_fython_seq_as_mapping;
+    *(void **)(PyBytes_Type.dummy + 112) = &_fython_seq_as_mapping;
+    *(void **)(PyByteArray_Type.dummy + 112) = &_fython_seq_as_mapping;
     return 0;
 }
 
@@ -58,15 +74,10 @@ struct { char dummy[512]; } PyModule_Type;
 struct { char dummy[512]; } PyType_Type;
 struct { char dummy[512]; } PyLong_Type;
 struct { char dummy[512]; } PyFloat_Type;
-struct { char dummy[512]; } PyUnicode_Type;
-struct { char dummy[512]; } PyBytes_Type;
-struct { char dummy[512]; } PyTuple_Type;
-struct { char dummy[512]; } PyList_Type;
 struct { char dummy[512]; } PyCFunction_Type;
 struct { char dummy[512]; } PyComplex_Type;
 struct { char dummy[512]; } PyBool_Type;
 struct { char dummy[512]; } PyBaseObject_Type;
-struct { char dummy[512]; } PyByteArray_Type;
 struct { char dummy[512]; } PyMemoryView_Type;
 struct { char dummy[512]; } PySlice_Type;
 struct { char dummy[512]; } PySet_Type;

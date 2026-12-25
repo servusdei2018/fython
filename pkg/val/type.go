@@ -2014,6 +2014,7 @@ func (t *PyType) DunderIAndVal() Value      { return t.dunderIAnd }
 func (t *PyType) DunderIXorVal() Value      { return t.dunderIXor }
 func (t *PyType) DunderIOrVal() Value       { return t.dunderIOr }
 
+func (t *PyType) DunderGetAttrVal() Value      { return t.dunderGetAttr }
 func (t *PyType) DunderGetAttributeVal() Value { return t.dunderGetAttribute }
 func (t *PyType) DunderDelAttrVal() Value      { return t.dunderDelAttr }
 func (t *PyType) DunderDirVal() Value          { return t.dunderDir }
@@ -2303,7 +2304,17 @@ func defaultObjectGetAttrCore(ctx *ExecContext, obj, name Value, allowGetattr bo
 		descrType := descr.Type()
 		if descr.IsDataDescriptor() || (descrType.Slots.TpDescrGet != nil && descrType.Slots.TpDescrSet != nil) {
 			if descrType.Slots.TpDescrGet != nil {
-				return descrType.Slots.TpDescrGet(ctx, descr, obj, tp), true
+				v := descrType.Slots.TpDescrGet(ctx, descr, obj, tp)
+				if ctx != nil && ctx.HasException() {
+					if allowGetattr && tp.dunderGetAttr.ptr != nil && IsInstance(ctx.ActiveException, AttributeErrorType) {
+						exc := ctx.ActiveException
+						ctx.ClearException()
+						ReleaseLazyAttributeErrorCtx(ctx, exc)
+						return ctx.Invoke2(tp.dunderGetAttr, obj, interned), true
+					}
+					return NoneVal(), false
+				}
+				return v, true
 			}
 		}
 	} else if tp == StrType || tp == IntType || tp == DictType || tp == ListType ||
@@ -3103,7 +3114,17 @@ func defaultModuleGetAttrOptional(ctx *ExecContext, obj, interned Value) (Value,
 		descrType := descr.Type()
 		if descr.IsDataDescriptor() || (descrType.Slots.TpDescrGet != nil && descrType.Slots.TpDescrSet != nil) {
 			if descrType.Slots.TpDescrGet != nil {
-				return descrType.Slots.TpDescrGet(ctx, descr, obj, tp), true
+				v := descrType.Slots.TpDescrGet(ctx, descr, obj, tp)
+				if ctx != nil && ctx.HasException() {
+					if tp.dunderGetAttr.ptr != nil && IsInstance(ctx.ActiveException, AttributeErrorType) {
+						exc := ctx.ActiveException
+						ctx.ClearException()
+						ReleaseLazyAttributeErrorCtx(ctx, exc)
+						return ctx.Invoke2(tp.dunderGetAttr, obj, interned), true
+					}
+					return NoneVal(), false
+				}
+				return v, true
 			}
 		}
 	}

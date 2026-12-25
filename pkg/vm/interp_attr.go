@@ -425,7 +425,10 @@ func (vm *VM) opLoadAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						recordICSlowHit(ICKindNativeDescr)
 						attrRes = descrType.Slots.TpDescrGet(&vm.execCtx, descr, obj, instType)
 						if vm.execCtx.HasException() {
-							goto loadAttrCheckExc
+							attrRes = vm.fallbackToGetAttr(instType, obj, val.InternValue(consts[uint16(inst)]), attrRes)
+							if vm.execCtx.HasException() {
+								goto loadAttrCheckExc
+							}
 						}
 						stack[sp-1] = attrRes
 						return ip + 1, sp, ctlNext

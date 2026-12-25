@@ -27,7 +27,6 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 		name = GoString(namePtr)
 	}
 	cAddr := cfn
-	selfStub := val.ArenaBorrowStub(selfVal)
 
 	// Register the purego trampoline once per method wrapper instead of on every call.
 	var (
@@ -61,6 +60,19 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 		// Take the Virtual GIL and bind ctx so C-API handlers (SetError etc.) operate on the correct ExecContext.
 		release := AcquireGIL(ctx)
 		defer release()
+
+		// Cython's CythonUnboundCMethod wraps an unbound method (such as
+		// dict.items) and strips args[0] when dispatching to a PyCFunction_Type
+		// target. Dispatch directly through ctx.Call so args[0] (the instance)
+		// is preserved for descriptor/builtin methods.
+		if name == "CythonUnboundCMethod" && len(args) >= 1 && !selfVal.IsNone() && ctx != nil {
+			return ctx.Call(selfVal, args, kwnames)
+		}
+
+		// Borrow selfStub on demand from the Go-retained selfVal so it stays
+		// valid even after C callers Py_DECREF their original self reference
+		// without permanently pinning a shadow arena refcount.
+		selfStub := val.ArenaBorrowStub(selfVal)
 
 		var resultStub unsafe.Pointer
 		var recovered any

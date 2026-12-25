@@ -1466,11 +1466,29 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	// tp_base @256
 	var baseTypes []*val.PyType
 	basePtr := *(*unsafe.Pointer)(unsafe.Add(t, 256))
-	if basePtr != nil {
-		if bt := val.ArenaTypeFromShadow(basePtr); bt != nil {
+	if basePtr != nil && basePtr != t {
+		bt := val.ArenaTypeFromShadow(basePtr)
+		if bt == nil {
+			if PyType_Ready(basePtr) == 0 {
+				bt = val.ArenaTypeFromShadow(basePtr)
+			}
+		}
+		if bt != nil {
 			baseTypes = []*val.PyType{bt}
 		} else if v := val.ArenaFromStub(basePtr); v.IsType() {
 			baseTypes = []*val.PyType{v.AsType()}
+		}
+	}
+	if len(baseTypes) == 0 {
+		if basesPtr := *(*unsafe.Pointer)(unsafe.Add(t, 336)); basesPtr != nil {
+			bv := val.ArenaFromStub(basesPtr)
+			if bv.IsTuple() {
+				for _, item := range bv.AsTuple().Items {
+					if item.IsType() {
+						baseTypes = append(baseTypes, item.AsType())
+					}
+				}
+			}
 		}
 	}
 	if len(baseTypes) == 0 {
@@ -1996,6 +2014,18 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 			baseVals = []val.Value{val.TypeVal(val.ObjectType)}
 		}
 		*(*unsafe.Pointer)(unsafe.Add(blk, 336)) = val.ArenaBorrowStub(val.NewTupleVal(baseVals...))
+	}
+	// tp_base @256
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 256)) == nil && t != val.ObjectType {
+		var base *val.PyType
+		if len(t.Bases) > 0 && t.Bases[0] != nil {
+			base = t.Bases[0]
+		} else if val.ObjectType != nil {
+			base = val.ObjectType
+		}
+		if base != nil {
+			*(*unsafe.Pointer)(unsafe.Add(blk, 256)) = val.ArenaShadowType(base)
+		}
 	}
 	// tp_mro @344
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 344)) == nil {

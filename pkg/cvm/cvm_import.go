@@ -4194,6 +4194,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			v.patchAnyioToThread(loaded)
 		}
 		if currName == "typing" {
+			v.patchTypingTypeVarTupleCollect(loaded)
 			v.syncGoTypingModule(loaded)
 		}
 		if currName == "pdb" {
@@ -4810,4 +4811,69 @@ func cvmGoExecModuleFile(vmID C.uint64_t, mod C.CvmValue, origin C.CvmValue, loa
 		C.cvm_decref(v.cvm, res)
 	}
 	return 1
+}
+
+const cvmTypingTypeVarTupleCollectPatchSrc = `
+_orig_collect_type_parameters = _collect_type_parameters
+def _collect_type_parameters(args, *, enforce_default_ordering=True, validate_all=False):
+    parameters = []
+    default_encountered = False
+    type_var_tuple_encountered = False
+    for t in args:
+        if isinstance(t, type):
+            pass
+        elif isinstance(t, tuple):
+            for x in t:
+                for collected in _collect_type_parameters([x], enforce_default_ordering=enforce_default_ordering, validate_all=validate_all):
+                    if collected not in parameters:
+                        parameters.append(collected)
+        elif hasattr(t, '__typing_subst__') or isinstance(t, TypeVarTuple):
+            if t not in parameters:
+                if enforce_default_ordering:
+                    if type_var_tuple_encountered and t.has_default():
+                        raise TypeError('Type parameter with a default follows TypeVarTuple')
+                    if t.has_default():
+                        default_encountered = True
+                    elif default_encountered:
+                        raise TypeError(f'Type parameter {t!r} without a default follows type parameter with a default')
+                if isinstance(t, TypeVarTuple):
+                    type_var_tuple_encountered = True
+                parameters.append(t)
+        elif (not validate_all and isinstance(t, _GenericAlias) and t.__origin__ in (Generic, Protocol)):
+            parameters = t.__parameters__
+        else:
+            if _is_unpacked_typevartuple(t):
+                type_var_tuple_encountered = True
+            tp = getattr(t, '__parameters__', ())
+            if not tp and hasattr(t, '__args__') and hasattr(t, '__origin__'):
+                tp = _collect_type_parameters(t.__args__, enforce_default_ordering=enforce_default_ordering, validate_all=validate_all)
+            for x in tp:
+                if x not in parameters:
+                    parameters.append(x)
+    return tuple(parameters)
+`
+
+func (v *VM) patchTypingTypeVarTupleCollect(loaded C.CvmValue) {
+	cMod := C.cvm_val_as_module(loaded)
+	if cMod == nil {
+		return
+	}
+	cDict := C.cvm_mod_dict(cMod)
+	if cDict == nil {
+		return
+	}
+	co, err := compiler.CompileString(cvmTypingTypeVarTupleCollectPatchSrc)
+	if err != nil {
+		return
+	}
+	cCode, err := v.lowerCodeObject(co)
+	if err != nil {
+		return
+	}
+	res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+	if res != C.cvm_val_unbound() {
+		C.cvm_decref(v.cvm, res)
+	}
+	C.cvm_clear_exception(v.cvm)
+	C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
 }
