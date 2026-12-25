@@ -6323,3 +6323,40 @@ print(repr(s.x(1, 2)))
 print(repr(s.x("hi")))
 `)
 }
+
+func TestRuntimeInvariantsAndNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import sqlite3
+import weakref
+from itertools import zip_longest
+
+class MySet(set):
+    pass
+print(sorted(MySet([3, 1, 2])))
+
+class Mixin:
+    __slots__ = ()
+class MyStr(Mixin, str):
+    pass
+print(len(MyStr("abc")))
+
+print(list(weakref.WeakKeyDictionary()))
+
+d = {"k": 1}
+for (_, d2), _ in zip_longest([(0, d)], [1]):
+    print(d2 is d)
+
+con = sqlite3.connect(":memory:")
+con.create_function("double", 1, lambda x: x * 2, deterministic=True)
+con.create_function("double", -1, lambda *a: len(a))
+print(con.execute("SELECT DOUBLE(21)").fetchone()[0])
+print(con.execute("SELECT double(10, 20)").fetchone()[0])
+con.create_function("triple", 1, lambda x: x * 3)
+print(con.execute("SELECT TRIPLE(7)").fetchone()[0])
+con.create_function("triple", 1, None)
+try:
+    con.execute("SELECT triple(7)")
+except sqlite3.OperationalError:
+    print("removed")
+`)
+}

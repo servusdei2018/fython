@@ -1128,6 +1128,46 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 		t.Slots = bases[0].Slots
 		t.Slots.TpCall = nil
 	}
+	// Inherit remaining unfilled slots along the MRO so multiple-inheritance
+	// builtin subclasses (e.g. class MyStr(Mixin, str)) retain C-level slots.
+	for _, b := range t.MRO[1:] {
+		if b == nil {
+			continue
+		}
+		if t.Slots.SqLen == nil && b.Slots.SqLen != nil {
+			t.Slots.SqLen = b.Slots.SqLen
+		}
+		if t.Slots.SqItem == nil && b.Slots.SqItem != nil {
+			t.Slots.SqItem = b.Slots.SqItem
+		}
+		if t.Slots.SqAssItem == nil && b.Slots.SqAssItem != nil {
+			t.Slots.SqAssItem = b.Slots.SqAssItem
+		}
+		if t.Slots.MpSubscript == nil && b.Slots.MpSubscript != nil {
+			t.Slots.MpSubscript = b.Slots.MpSubscript
+		}
+		if t.Slots.MpAssSubscript == nil && b.Slots.MpAssSubscript != nil {
+			t.Slots.MpAssSubscript = b.Slots.MpAssSubscript
+		}
+		if t.Slots.TpIter == nil && b.Slots.TpIter != nil {
+			t.Slots.TpIter = b.Slots.TpIter
+		}
+		if t.Slots.TpIterNext == nil && b.Slots.TpIterNext != nil {
+			t.Slots.TpIterNext = b.Slots.TpIterNext
+		}
+		if t.Slots.NbAdd == nil && b.Slots.NbAdd != nil {
+			t.Slots.NbAdd = b.Slots.NbAdd
+		}
+		if t.Slots.NbSub == nil && b.Slots.NbSub != nil {
+			t.Slots.NbSub = b.Slots.NbSub
+		}
+		if t.Slots.NbMul == nil && b.Slots.NbMul != nil {
+			t.Slots.NbMul = b.Slots.NbMul
+		}
+		if t.Slots.NbAbs == nil && b.Slots.NbAbs != nil {
+			t.Slots.NbAbs = b.Slots.NbAbs
+		}
+	}
 
 	isTypeSubclass := slices.Contains(t.MRO, TypeType)
 	if isTypeSubclass {

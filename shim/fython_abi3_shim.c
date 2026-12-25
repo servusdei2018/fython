@@ -657,6 +657,9 @@ void fython_abi3_sync_exc(PyObject *exc) {
     *slot = exc;
     if (prev) _Py_DecRef(prev);
 }
+PyObject *fython_abi3_get_tstate_exc(void) {
+    return *(PyObject **)(_fython_dummy_tstate.dummy + 0x88);
+}
 void PyErr_Clear(void) {
     if (!dispatch[56]) {
         *(void **)(_fython_dummy_tstate.dummy + 0x88) = NULL;

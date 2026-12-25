@@ -1552,6 +1552,7 @@ func PyObject_CallFunction(callablePtr, formatPtr, argsPtr unsafe.Pointer, count
 
 func invokeCallableValues(callablePtr unsafe.Pointer, argVals []val.Value) unsafe.Pointer {
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	fn := val.ArenaFromStub(callablePtr)
 	var res val.Value
 	var rec any
@@ -2287,6 +2288,7 @@ func PyObject_VectorcallDict(callablePtr unsafe.Pointer, argsPtr unsafe.Pointer,
 		}
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	fn := val.ArenaFromStub(callablePtr)
 	var res val.Value
 	var rec any

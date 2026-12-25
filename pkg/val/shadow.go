@@ -1304,6 +1304,54 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	}
 	a.typeMap[t] = blk
 	a.typeReverse[blk] = t
+	if t != ObjectType && len(t.Bases) > 0 {
+		// Mirror CPython's solid-base choice: prefer the first base with a C
+		// layout so inline tp_base walks reach C-extension ancestors.
+		base := t.Bases[0]
+		for _, b := range t.Bases {
+			if b != nil && (b.Flags&FlagHasCExtBase) != 0 {
+				base = b
+				break
+			}
+		}
+		if base != nil {
+			*(*unsafe.Pointer)(unsafe.Add(blk, 256)) = a.shadowTypeLocked(base)
+		}
+	}
+	if len(t.MRO) > 1 {
+		mroBlks := make([]unsafe.Pointer, 0, len(t.MRO))
+		for _, m := range t.MRO {
+			if m != nil {
+				mroBlks = append(mroBlks, a.shadowTypeLocked(m))
+			}
+		}
+		if len(mroBlks) > 0 {
+			// Allocate immortal compact PyTupleObject directly from customPages
+			// so shadow type metadata never perturbs LiveCounts() or handleTable.
+			sz := (pyTupleItemsOff + len(mroBlks)*8 + 7) &^ 7
+			if len(a.customPages) == 0 || a.customPages[len(a.customPages)-1].next+sz > len(a.customPages[len(a.customPages)-1].data) {
+				pgSz := max(256*1024, sz)
+				data, _, err := arenaMmap(pgSz)
+				if err != nil {
+					panic("val: shadow tp_mro mmap failed: " + err.Error())
+				}
+				a.customPages = append(a.customPages, arenaPage{data: data, next: 0})
+			}
+			mpg := &a.customPages[len(a.customPages)-1]
+			mroStub := unsafe.Pointer(&mpg.data[mpg.next])
+			mpg.next += sz
+			clear(mpg.data[mpg.next-sz : mpg.next])
+			*stubRefcnt(mroStub) = ImmortalRefcnt
+			if TupleType != nil {
+				*stubTypePtr(mroStub) = a.shadowTypeLocked(TupleType)
+			}
+			*(*int64)(unsafe.Add(mroStub, pyTupleSizeOff)) = int64(len(mroBlks))
+			for i, mb := range mroBlks {
+				*(*unsafe.Pointer)(unsafe.Add(mroStub, pyTupleItemsOff+i*8)) = mb
+			}
+			*(*unsafe.Pointer)(unsafe.Add(blk, 344)) = mroStub
+		}
+	}
 	return blk
 }
 

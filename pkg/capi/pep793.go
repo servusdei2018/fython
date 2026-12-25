@@ -1044,6 +1044,7 @@ func PyObject_VectorcallMethod(nameObj unsafe.Pointer, argsPtr unsafe.Pointer, n
 		return nil
 	}
 	ctx := CurrentContext()
+	syncErrorFromTstate()
 	nv := val.ArenaFromStub(nameObj)
 	selfPtr := *(*unsafe.Pointer)(argsPtr)
 	selfVal := val.ArenaFromStub(selfPtr)

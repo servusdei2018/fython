@@ -11142,6 +11142,42 @@ func initTypes() {
 	SetType.Dict.Set(DunderNew, setNewBuiltin)
 	SetType.dunderNew = setNewBuiltin
 
+	setInitBuiltin := NewBuiltinFuncVal("set.__init__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) == 0 {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__init__' of 'set' object needs an argument"))
+			return NoneVal()
+		}
+		self := args[0]
+		if !self.IsSet() || self.AsSet().isFrozen() {
+			ctx.Raise(NewException(TypeErrorType, "descriptor '__init__' for 'set' objects doesn't apply to a '"+self.Type().Name+"' object"))
+			return NoneVal()
+		}
+		if len(kwnames) > 0 {
+			ctx.Raise(NewException(TypeErrorType, "set() takes no keyword arguments"))
+			return NoneVal()
+		}
+		if len(args) > 2 {
+			ctx.Raise(NewException(TypeErrorType, fmt.Sprintf("set expected at most 1 argument, got %d", len(args)-1)))
+			return NoneVal()
+		}
+		s := self.AsSet()
+		s.Clear()
+		if len(args) == 2 {
+			items := ExtractIterableItems(ctx, args[1])
+			if ctx != nil && ctx.HasException() {
+				return NoneVal()
+			}
+			for _, item := range items {
+				if exc, ok := s.AddChecked(item); !ok {
+					ctx.Raise(exc)
+					return NoneVal()
+				}
+			}
+		}
+		return NoneVal()
+	})
+	SetType.Dict.Set(DunderInit, setInitBuiltin)
+
 	SetType.Slots.TpCall = func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) == 0 {
 			return NewSetVal()

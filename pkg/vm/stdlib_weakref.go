@@ -1919,7 +1919,7 @@ func initWeakrefTypes(e *Engine) {
 		WeakSetType.InvalidateVersion()
 
 		// WeakKeyDictionary extras
-		WeakKeyDictionaryType.Dict.Set(val.InternString("keys"), val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		wkdKeysFn := val.NewBuiltinFuncVal("keys", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) < 1 {
 				return val.NewListVal()
 			}
@@ -1941,6 +1941,13 @@ func initWeakrefTypes(e *Engine) {
 				}
 			}
 			return val.NewListVal(out...)
+		})
+		WeakKeyDictionaryType.Dict.Set(val.InternString("keys"), wkdKeysFn)
+		WeakKeyDictionaryType.Dict.Set(val.DunderIter, val.NewBuiltinFuncVal("__iter__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				return val.NewIterVal(val.NewListVal())
+			}
+			return val.NewIterVal(wkdKeysFn.AsBuiltinFunc().Fn(ctx, wkdKeysFn, args[:1], nil))
 		}))
 		WeakKeyDictionaryType.Dict.Set(val.InternString("values"), val.NewBuiltinFuncVal("values", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) < 1 {

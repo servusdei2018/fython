@@ -462,6 +462,33 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 			idx++
 			continue
 		}
+		// Table-level PRIMARY KEY (col, ...) constraint: mark the columns.
+		if strings.ToUpper(tokens[idx]) == "PRIMARY" && idx+1 < len(tokens) && strings.ToUpper(tokens[idx+1]) == "KEY" {
+			idx += 2
+			var pkCols []int
+			if idx < len(tokens) && tokens[idx] == "(" {
+				idx++
+				for idx < len(tokens) && tokens[idx] != ")" {
+					if tokens[idx] == "," {
+						idx++
+						continue
+					}
+					pName := cleanIdentifier(tokens[idx])
+					idx++
+					if ci, ok := colIdx[strings.ToLower(pName)]; ok {
+						cols[ci].PrimaryKey = true
+						pkCols = append(pkCols, ci)
+					}
+				}
+				if idx < len(tokens) && tokens[idx] == ")" {
+					idx++
+				}
+			}
+			if len(pkCols) == 1 && strings.Contains(strings.ToUpper(cols[pkCols[0]].Type), "INT") {
+				cols[pkCols[0]].AutoInc = true
+			}
+			continue
+		}
 		// Table-level UNIQUE (col, ...) constraint: mark the columns.
 		if strings.ToUpper(tokens[idx]) == "UNIQUE" {
 			idx++
@@ -505,6 +532,18 @@ func (db *DB) execCreateTable(tokens []string) (*Result, error) {
 				idx++
 			case u == "NOT" && idx+1 < len(tokens) && strings.ToUpper(tokens[idx+1]) == "NULL":
 				idx += 2
+			case tokens[idx] == "(":
+				depth := 1
+				idx++
+				for idx < len(tokens) && depth > 0 {
+					switch tokens[idx] {
+					case "(":
+						depth++
+					case ")":
+						depth--
+					}
+					idx++
+				}
 			default:
 				cType = u
 				idx++
@@ -631,77 +670,113 @@ func (db *DB) execInsert(tokens []string, params []Value, named map[string]Value
 	}
 
 	paramIdx := 0
-	var valTokens []string
-	for idx < len(tokens) && tokens[idx] != ")" {
-		if tokens[idx] == "," {
+	var allRows [][]Value
+	for {
+		var valTokens []string
+		for idx < len(tokens) && tokens[idx] != ")" {
+			if tokens[idx] == "," {
+				idx++
+				continue
+			}
+			valTokens = append(valTokens, tokens[idx])
 			idx++
+		}
+		if idx < len(tokens) && tokens[idx] == ")" {
+			idx++
+		}
+
+		rowVals := make([]Value, len(tbl.Columns))
+		for i, cName := range colNames {
+			targetColIdx, found := tbl.ColIndex[strings.ToLower(cName)]
+			if !found {
+				return nil, fmt.Errorf("OperationalError: table %s has no column named %s", tblName, cName)
+			}
+			if i >= len(valTokens) {
+				break
+			}
+			val, err := resolveValue(valTokens[i], params, named, &paramIdx)
+			if err != nil {
+				return nil, err
+			}
+			rowVals[targetColIdx] = val
+		}
+		allRows = append(allRows, rowVals)
+
+		if idx+1 < len(tokens) && tokens[idx] == "," && tokens[idx+1] == "(" {
+			idx += 2
 			continue
 		}
-		valTokens = append(valTokens, tokens[idx])
-		idx++
+		break
 	}
 
-	rowVals := make([]Value, len(tbl.Columns))
-	// Initialize default values (nil)
-	for i := range rowVals {
-		rowVals[i] = nil
+	var retTokens []string
+	if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "RETURNING" {
+		retTokens = tokens[idx+1:]
 	}
 
-	for i, cName := range colNames {
-		targetColIdx, found := tbl.ColIndex[strings.ToLower(cName)]
-		if !found {
-			return nil, fmt.Errorf("OperationalError: table %s has no column named %s", tblName, cName)
-		}
-		if i >= len(valTokens) {
-			break
-		}
-		token := valTokens[i]
-		val, err := resolveValue(token, params, named, &paramIdx)
-		if err != nil {
-			return nil, err
-		}
-		rowVals[targetColIdx] = val
-	}
-
-	// Handle autoincrement / primary key
 	var lastID int64
-	idAssigned := false
-	for i, c := range tbl.Columns {
-		if c.AutoInc {
-			if rowVals[i] == nil {
-				rowVals[i] = tbl.NextAutoInc
-				lastID = tbl.NextAutoInc
-				tbl.NextAutoInc++
-			} else {
-				if id, ok := toInt64(rowVals[i]); ok {
+	db.ensureImplicitTx()
+	for _, rowVals := range allRows {
+		idAssigned := false
+		for i, c := range tbl.Columns {
+			if c.AutoInc {
+				if rowVals[i] == nil {
+					rowVals[i] = tbl.NextAutoInc
+					lastID = tbl.NextAutoInc
+					tbl.NextAutoInc++
+				} else if id, ok := toInt64(rowVals[i]); ok {
 					lastID = id
 					if id >= tbl.NextAutoInc {
 						tbl.NextAutoInc = id + 1
 					}
 				}
+				idAssigned = true
 			}
-			idAssigned = true
 		}
-	}
-	if !idAssigned {
-		// Rowid tables without an INTEGER PRIMARY KEY still advance the rowid.
-		lastID = int64(len(tbl.Rows) + 1)
+		if !idAssigned {
+			lastID = int64(len(tbl.Rows) + 1)
+		}
+		if err := checkUnique(tbl, -1, rowVals); err != nil {
+			return nil, err
+		}
+		tbl.Rows = append(tbl.Rows, rowVals)
+		tbl.addRowToIndices(len(tbl.Rows)-1, rowVals)
+		db.lastInsertID = lastID
+		db.rowsAffected = int64(len(allRows))
+		db.totalChanges++
 	}
 
-	db.ensureImplicitTx()
-	if err := checkUnique(tbl, -1, rowVals); err != nil {
-		return nil, err
+	if len(retTokens) > 0 {
+		retItems := splitProjection(retTokens)
+		retCols, retIndices, isStar := resolveProjections(retItems, tbl)
+		retRows := make([][]Value, 0, len(allRows))
+		for _, r := range allRows {
+			if isStar {
+				retRows = append(retRows, append([]Value(nil), r...))
+				continue
+			}
+			out := make([]Value, len(retIndices))
+			for i, ci := range retIndices {
+				if ci >= 0 && ci < len(r) {
+					out[i] = r[ci]
+				}
+			}
+			retRows = append(retRows, out)
+		}
+		return &Result{
+			Columns:      retCols,
+			Rows:         retRows,
+			LastInsertID: lastID,
+			RowsAffected: int64(len(allRows)),
+			IsSelect:     true,
+			IsInsert:     true,
+			IsDML:        true,
+		}, nil
 	}
-
-	tbl.Rows = append(tbl.Rows, rowVals)
-	tbl.addRowToIndices(len(tbl.Rows)-1, rowVals)
-	db.lastInsertID = lastID
-	db.rowsAffected = 1
-	db.totalChanges++
 
 	return &Result{
 		LastInsertID: lastID,
-		RowsAffected: 1,
+		RowsAffected: int64(len(allRows)),
 		IsInsert:     true,
 		IsDML:        true,
 	}, nil
@@ -920,7 +995,7 @@ func (db *DB) execSelect(tokens []string, params []Value, named map[string]Value
 
 	// Sort by ORDER BY
 	if orderCol != "" {
-		cIdx, found := tbl.ColIndex[strings.ToLower(orderCol)]
+		cIdx, found := lookupColIndex(tbl, orderCol)
 		if found {
 			filtered = sortRows(filtered, cIdx, orderDesc)
 		}
@@ -942,6 +1017,17 @@ func (db *DB) execSelect(tokens []string, params []Value, named map[string]Value
 		return db.evalAggregates(projItems, tbl, filtered)
 	}
 
+	// Check whether any projection item is a registered scalar UDF.
+	hasUDFProj := false
+	for _, item := range projItems {
+		if fnName, fnArgs, ok := parseFuncCallExpr(item); ok {
+			if _, found := db.lookupUDF(fnName, len(fnArgs)); found {
+				hasUDFProj = true
+				break
+			}
+		}
+	}
+
 	// Project columns
 	colHeaders, projColIndices, isStar := resolveProjections(projItems, tbl)
 	var resultRows [][]Value
@@ -954,9 +1040,27 @@ func (db *DB) execSelect(tokens []string, params []Value, named map[string]Value
 			break
 		}
 		var outRow []Value
-		if isStar {
+		switch {
+		case isStar:
 			outRow = append([]Value(nil), row...)
-		} else {
+		case hasUDFProj:
+			for pi, item := range projItems {
+				pIdx := 0
+				if uVal, handled, err := db.evalScalarUDF(item, tbl, row, params, named, &pIdx); handled {
+					if err != nil {
+						return nil, err
+					}
+					outRow = append(outRow, uVal)
+					continue
+				}
+				ci := projColIndices[pi]
+				if ci >= 0 && ci < len(row) {
+					outRow = append(outRow, row[ci])
+				} else {
+					outRow = append(outRow, nil)
+				}
+			}
+		default:
 			for _, ci := range projColIndices {
 				if ci >= 0 && ci < len(row) {
 					outRow = append(outRow, row[ci])
@@ -987,6 +1091,17 @@ func (db *DB) evalSelectExprs(tokens []string, params []Value, named map[string]
 	var vals []Value
 	pIdx := 0
 	for _, it := range items {
+		if val, handled, err := db.evalScalarUDF(it, nil, nil, params, named, &pIdx); handled {
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, it)
+			vals = append(vals, val)
+			continue
+		}
+		if fnName, _, isCall := parseFuncCallExpr(it); isCall {
+			return nil, fmt.Errorf("OperationalError: no such function: %s", fnName)
+		}
 		val, err := resolveValue(it, params, named, &pIdx)
 		if err != nil {
 			return nil, err
@@ -1364,6 +1479,26 @@ func splitProjection(tokens []string) []string {
 	return items
 }
 
+func lookupColIndex(tbl *Table, name string) (int, bool) {
+	if tbl == nil {
+		return -1, false
+	}
+	clean := cleanIdentifier(name)
+	if ci, ok := tbl.ColIndex[strings.ToLower(clean)]; ok {
+		return ci, true
+	}
+	if dot := strings.LastIndexByte(clean, '.'); dot >= 0 {
+		prefix := cleanIdentifier(clean[:dot])
+		if strings.EqualFold(prefix, tbl.Name) {
+			suffix := cleanIdentifier(clean[dot+1:])
+			if ci, ok := tbl.ColIndex[strings.ToLower(suffix)]; ok {
+				return ci, true
+			}
+		}
+	}
+	return -1, false
+}
+
 func resolveProjections(items []string, tbl *Table) ([]string, []int, bool) {
 	if len(items) == 1 && items[0] == "*" {
 		var cols []string
@@ -1387,6 +1522,12 @@ func resolveProjections(items []string, tbl *Table) ([]string, []int, bool) {
 		it = cleanIdentifier(it)
 		cIdx, found := tbl.ColIndex[strings.ToLower(it)]
 		if !found {
+			if dot := strings.LastIndexByte(it, '.'); dot >= 0 {
+				it = cleanIdentifier(it[dot+1:])
+				cIdx, found = tbl.ColIndex[strings.ToLower(it)]
+			}
+		}
+		if !found {
 			cIdx = -1
 		}
 		if alias != "" {
@@ -1397,6 +1538,107 @@ func resolveProjections(items []string, tbl *Table) ([]string, []int, bool) {
 		indices = append(indices, cIdx)
 	}
 	return cols, indices, false
+}
+
+func parseFuncCallExpr(expr string) (name string, args []string, ok bool) {
+	s := strings.TrimSpace(expr)
+	openIdx := strings.IndexByte(s, '(')
+	if openIdx <= 0 || !strings.HasSuffix(s, ")") {
+		return "", nil, false
+	}
+	name = strings.TrimSpace(s[:openIdx])
+	if name == "" {
+		return "", nil, false
+	}
+	for i := range len(name) {
+		c := name[i]
+		isAlpha := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if i == 0 && !isAlpha {
+			return "", nil, false
+		}
+		if !isAlpha && (c < '0' || c > '9') {
+			return "", nil, false
+		}
+	}
+	inner := strings.TrimSpace(s[openIdx+1 : len(s)-1])
+	if inner == "" {
+		return name, nil, true
+	}
+	// Split top-level comma-separated arguments respecting parens and quotes.
+	depth := 0
+	var quote byte
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(inner) && inner[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return "", nil, false
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if depth != 0 || quote != 0 {
+		return "", nil, false
+	}
+	args = append(args, strings.TrimSpace(inner[start:]))
+	return name, args, true
+}
+
+func (db *DB) evalScalarUDF(expr string, tbl *Table, row []Value, params []Value, named map[string]Value, paramIdx *int) (Value, bool, error) {
+	fnName, argExprs, ok := parseFuncCallExpr(expr)
+	if !ok {
+		return nil, false, nil
+	}
+	entry, found := db.lookupUDF(fnName, len(argExprs))
+	if !found {
+		return nil, false, nil
+	}
+	evalArgs := make([]Value, len(argExprs))
+	for i, ae := range argExprs {
+		if v, handled, err := db.evalScalarUDF(ae, tbl, row, params, named, paramIdx); handled {
+			if err != nil {
+				return nil, true, err
+			}
+			evalArgs[i] = v
+			continue
+		}
+		if tbl != nil && row != nil {
+			if ci, colOk := tbl.ColIndex[strings.ToLower(cleanIdentifier(ae))]; colOk && ci >= 0 && ci < len(row) {
+				evalArgs[i] = row[ci]
+				continue
+			}
+		}
+		v, err := resolveValue(ae, params, named, paramIdx)
+		if err != nil {
+			return nil, true, err
+		}
+		evalArgs[i] = v
+	}
+	res, err := entry.fn(evalArgs)
+	if err != nil {
+		return nil, true, errors.New("OperationalError: user-defined function raised exception")
+	}
+	return res, true, nil
 }
 
 func resolveValue(tok string, params []Value, named map[string]Value, paramIdx *int) (Value, error) {
@@ -1525,7 +1767,7 @@ func evalSingleCondition(tokens []string, tbl *Table, row []Value, params []Valu
 
 	var leftVal Value
 	colName := cleanIdentifier(leftTok)
-	if ci, found := tbl.ColIndex[strings.ToLower(colName)]; found {
+	if ci, found := lookupColIndex(tbl, colName); found {
 		leftVal = row[ci]
 	} else {
 		var err error
@@ -1537,7 +1779,7 @@ func evalSingleCondition(tokens []string, tbl *Table, row []Value, params []Valu
 
 	var rightVal Value
 	rightColName := cleanIdentifier(rightTok)
-	if ci, found := tbl.ColIndex[strings.ToLower(rightColName)]; found {
+	if ci, found := lookupColIndex(tbl, rightColName); found {
 		rightVal = row[ci]
 	} else {
 		var err error
@@ -1992,7 +2234,7 @@ func operandFromToken(tok string, tbl *Table, posCounter *int) (whereOperand, bo
 	if len(tok) > 1 && (tok[0] == ':' || tok[0] == '@' || tok[0] == '$') {
 		return whereOperand{kind: whereKindNamedParam, name: tok[1:]}, true
 	}
-	if ci, ok := tbl.ColIndex[strings.ToLower(cleanIdentifier(tok))]; ok {
+	if ci, ok := lookupColIndex(tbl, tok); ok {
 		// Distinguish "col" from a string literal that happens to match a
 		// column name only when the raw token is the bare identifier.
 		if cleanIdentifier(tok) != "" && strings.EqualFold(cleanIdentifier(tok), tok) {

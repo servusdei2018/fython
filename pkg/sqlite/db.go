@@ -71,6 +71,57 @@ type DB struct {
 	// FIFO eviction so repeated parameterized statements skip re-tokenizing.
 	stmtCache map[string]*stmtPlan
 	stmtOrder []string
+	// udfs stores connection-registered scalar user-defined functions keyed by
+	// lower-cased SQL name and arity (exact narg >= 0 or variadic -1).
+	udfs map[udfKey]udfEntry
+}
+
+// ScalarFunc is a pure-Go scalar SQL user-defined function callback.
+type ScalarFunc func(args []Value) (Value, error)
+
+type udfKey struct {
+	name string
+	narg int
+}
+
+type udfEntry struct {
+	fn            ScalarFunc
+	deterministic bool
+}
+
+// CreateFunction registers, overwrites, or removes (fn == nil) a scalar SQL UDF.
+// Name matching is ASCII case-insensitive. narg must be in [-1, 127], where -1
+// denotes a variadic function matching any arity when no exact entry exists.
+func (db *DB) CreateFunction(name string, narg int, fn ScalarFunc, deterministic bool) error {
+	if narg < -1 || narg > 127 {
+		return errors.New("NotSupportedError: number of arguments must be between -1 and 127")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	key := udfKey{name: strings.ToLower(name), narg: narg}
+	if fn == nil {
+		delete(db.udfs, key)
+		return nil
+	}
+	if db.udfs == nil {
+		db.udfs = make(map[udfKey]udfEntry)
+	}
+	db.udfs[key] = udfEntry{fn: fn, deterministic: deterministic}
+	return nil
+}
+
+func (db *DB) lookupUDF(name string, argc int) (udfEntry, bool) {
+	if len(db.udfs) == 0 {
+		return udfEntry{}, false
+	}
+	lower := strings.ToLower(name)
+	if entry, ok := db.udfs[udfKey{name: lower, narg: argc}]; ok {
+		return entry, true
+	}
+	if entry, ok := db.udfs[udfKey{name: lower, narg: -1}]; ok {
+		return entry, true
+	}
+	return udfEntry{}, false
 }
 
 // Result represents the outcome of an executed SQL query or command.

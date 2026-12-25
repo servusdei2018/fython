@@ -409,6 +409,11 @@ func BindToShim(shimHandle dynload.Handle) error {
 			syncFn(val.ArenaToStub(exc))
 		}
 	}
+	if getExcSym, err := dynload.Sym(shimHandle, "fython_abi3_get_tstate_exc"); err == nil {
+		var getFn func() unsafe.Pointer
+		dynload.RegisterFunc(&getFn, getExcSym)
+		getTstateExcFn = getFn
+	}
 
 	// Initialize shim's PyExc_* data variables to shadow exception types.
 	excMap := map[string]*val.PyType{

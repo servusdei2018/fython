@@ -1852,6 +1852,53 @@ func TestTypeShadowMROTupleAndModuleNotFoundZeroLeak(t *testing.T) {
 	}
 }
 
+func TestShadowTypeMROAndTstateExcSyncZeroLeak(t *testing.T) {
+	ctx := &val.ExecContext{}
+	release := AcquireGIL(ctx)
+	defer release()
+
+	// Python subclass of a C-extension base with a pure-Python mixin ahead in bases
+	// must populate tp_base (solid base) and tp_mro (+0x158) on its shadow PyTypeObject.
+	mixin := val.MustNewType("Mixin", []*val.PyType{val.ObjectType}, val.NewDictVal(2).AsDict())
+	cBase := val.MustNewType("CBase", []*val.PyType{val.ObjectType}, val.NewDictVal(2).AsDict())
+	cBase.Basicsize = 64
+	cBase.Flags |= val.FlagHasCExtBase
+	sub := val.MustNewType("Sub", []*val.PyType{mixin, cBase}, val.NewDictVal(2).AsDict())
+
+	subBlk := val.ArenaShadowType(sub)
+	cBaseBlk := val.ArenaShadowType(cBase)
+	if subBlk == nil || cBaseBlk == nil {
+		t.Fatal("shadow type block is nil")
+	}
+	tpBase := *(*unsafe.Pointer)(unsafe.Add(subBlk, 256))
+	if tpBase != cBaseBlk {
+		t.Fatalf("shadow tp_base = %p, want solid C base %p", tpBase, cBaseBlk)
+	}
+	tpMRO := *(*unsafe.Pointer)(unsafe.Add(subBlk, 344))
+	if tpMRO == nil {
+		t.Fatal("shadow tp_mro (+0x158) is NULL")
+	}
+	if PyType_IsSubtype(subBlk, cBaseBlk) != 1 {
+		t.Fatal("PyType_IsSubtype(sub, cBase) = 0, want 1")
+	}
+
+	// Clearing tstate->current_exception inline must reconcile Go's HasError() to false.
+	d := val.ArenaToStub(val.NewDictVal(2))
+	k := val.ArenaToStub(val.NewStringVal("missing"))
+	if got := PyObject_GetItem(d, k); got != nil {
+		t.Fatalf("expected NULL for missing key, got %p", got)
+	}
+	if !HasError() {
+		t.Fatal("expected HasError() == true after missing PyObject_GetItem")
+	}
+	PyErr_Clear()
+	if HasError() {
+		t.Fatal("expected HasError() == false after PyErr_Clear")
+	}
+	_Py_DecRef(k)
+	_Py_DecRef(d)
+}
+
 type errSimple string
 
 func (e errSimple) Error() string { return string(e) }

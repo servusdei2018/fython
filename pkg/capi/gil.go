@@ -3,6 +3,7 @@ package capi
 import (
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
 )
@@ -95,6 +96,20 @@ func SetError(exc val.Value) {
 	}
 }
 
+var getTstateExcFn func() unsafe.Pointer
+
+// syncErrorFromTstate reconciles Go's ActiveException when Cython 3.x catches
+// and clears tstate->current_exception inline without calling PyErr_Clear().
+func syncErrorFromTstate() {
+	ctx := CurrentContext()
+	if ctx == nil || !ctx.HasException() || getTstateExcFn == nil {
+		return
+	}
+	if getTstateExcFn() == nil {
+		ctx.ClearException()
+	}
+}
+
 // ClearError clears the current context error indicator.
 func ClearError() {
 	if ctx := CurrentContext(); ctx != nil {
@@ -105,7 +120,14 @@ func ClearError() {
 // HasError reports whether an error is set on the current context.
 func HasError() bool {
 	if ctx := CurrentContext(); ctx != nil {
-		return ctx.HasException()
+		if !ctx.HasException() {
+			return false
+		}
+		if getTstateExcFn != nil && getTstateExcFn() == nil {
+			ctx.ClearException()
+			return false
+		}
+		return true
 	}
 	return false
 }

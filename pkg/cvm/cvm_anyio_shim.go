@@ -393,6 +393,33 @@ _grouped.__qualname__ = _symbol
 globals()[_symbol] = _grouped
 del _grouped
 del _symbol
+
+def _zip_longest(*iterables, fillvalue=None):
+    iterators = [iter(it) for it in iterables]
+    num_active = len(iterators)
+    if not num_active:
+        return
+    while True:
+        values = []
+        for i, it in enumerate(iterators):
+            if it is None:
+                values.append(fillvalue)
+                continue
+            try:
+                value = next(it)
+            except StopIteration:
+                num_active -= 1
+                if not num_active:
+                    return
+                iterators[i] = None
+                values.append(fillvalue)
+            else:
+                values.append(value)
+        yield tuple(values)
+_zip_longest.__name__ = 'zip_longest'
+_zip_longest.__qualname__ = 'zip_longest'
+globals()['zip_longest'] = _zip_longest
+del _zip_longest
 `
 
 func (v *VM) patchItertoolsGrouped(loaded C.CvmValue) {

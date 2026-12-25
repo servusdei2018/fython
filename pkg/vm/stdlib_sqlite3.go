@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -463,6 +464,118 @@ func initSqliteTypes() {
 		}
 		curArgs := append([]val.Value{curVal}, args[1:]...)
 		return cursorExecScriptFn.AsBuiltinFunc().Fn(ctx, cursorExecScriptFn, curArgs, kwnames)
+	}))
+
+	sqliteConnType.Dict.Set(val.InternString("create_function"), val.NewBuiltinFuncVal("create_function", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		self := args[0]
+		st, ok := getConnState(self)
+		if !ok || st.isClosed() {
+			ctx.Raise(val.NewException(sqliteProgrammingErrorType, "Cannot operate on a closed database."))
+			return val.NoneVal()
+		}
+		posCount := max(len(args)-1-len(kwnames), 0)
+		posArgs := args[1 : 1+posCount]
+		kwVals := args[1+posCount:]
+
+		var nameVal, nargVal, funcVal val.Value
+		hasName, hasNarg, hasFunc := false, false, false
+		deterministic := false
+
+		if len(posArgs) > 3 {
+			ctx.Raise(val.NewException(val.TypeErrorType, fmt.Sprintf("create_function() takes at most 3 positional arguments (%d given)", len(posArgs))))
+			return val.NoneVal()
+		}
+		if len(posArgs) >= 1 {
+			nameVal, hasName = posArgs[0], true
+		}
+		if len(posArgs) >= 2 {
+			nargVal, hasNarg = posArgs[1], true
+		}
+		if len(posArgs) >= 3 {
+			funcVal, hasFunc = posArgs[2], true
+		}
+		for i, kn := range kwnames {
+			kname := kn.AsString()
+			kv := kwVals[i]
+			switch kname {
+			case "name":
+				if hasName {
+					ctx.Raise(val.NewException(val.TypeErrorType, "create_function() got multiple values for argument 'name'"))
+					return val.NoneVal()
+				}
+				nameVal, hasName = kv, true
+			case "narg":
+				if hasNarg {
+					ctx.Raise(val.NewException(val.TypeErrorType, "create_function() got multiple values for argument 'narg'"))
+					return val.NoneVal()
+				}
+				nargVal, hasNarg = kv, true
+			case "func":
+				if hasFunc {
+					ctx.Raise(val.NewException(val.TypeErrorType, "create_function() got multiple values for argument 'func'"))
+					return val.NoneVal()
+				}
+				funcVal, hasFunc = kv, true
+			case "deterministic":
+				deterministic = kv.IsTruthyCtx(ctx)
+			default:
+				ctx.Raise(val.NewException(val.TypeErrorType, fmt.Sprintf("create_function() got an unexpected keyword argument '%s'", kname)))
+				return val.NoneVal()
+			}
+		}
+		if !hasName || !hasNarg || !hasFunc {
+			ctx.Raise(val.NewException(val.TypeErrorType, "create_function() missing required arguments: 'name', 'narg', 'func'"))
+			return val.NoneVal()
+		}
+		if !nameVal.IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "create_function() argument 'name' must be str"))
+			return val.NoneVal()
+		}
+		if !nargVal.IsInt64() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "create_function() argument 'narg' must be int"))
+			return val.NoneVal()
+		}
+		narg := int(nargVal.AsInt64())
+
+		var cb sqlite.ScalarFunc
+		if !funcVal.IsNone() {
+			pyFn := funcVal
+			callCtx := ctx
+			cb = func(sqlArgs []sqlite.Value) (sqlite.Value, error) {
+				pyArgs := make([]val.Value, len(sqlArgs))
+				for i, a := range sqlArgs {
+					pyArgs[i] = sqlToPyValue(a)
+				}
+				var res val.Value
+				var failed bool
+				func() {
+					defer func() {
+						if recover() != nil {
+							failed = true
+						}
+					}()
+					res = callCtx.Call(pyFn, pyArgs, nil)
+				}()
+				if failed || (callCtx != nil && callCtx.HasException()) {
+					if callCtx != nil && callCtx.HasException() {
+						callCtx.ClearException()
+					}
+					return nil, errors.New("user-defined function raised exception")
+				}
+				sv, ok := pyToSqlValue(callCtx, res, 0)
+				if !ok || (callCtx != nil && callCtx.HasException()) {
+					if callCtx != nil && callCtx.HasException() {
+						callCtx.ClearException()
+					}
+					return nil, errors.New("user-defined function raised exception")
+				}
+				return sv, nil
+			}
+		}
+		if err := st.db.CreateFunction(nameVal.AsString(), narg, cb, deterministic); err != nil {
+			raiseSqliteError(ctx, err)
+		}
+		return val.NoneVal()
 	}))
 
 	sqliteConnType.Dict.Set(val.InternString("commit"), val.NewBuiltinFuncVal("commit", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
