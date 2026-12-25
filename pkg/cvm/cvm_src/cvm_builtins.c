@@ -2857,12 +2857,65 @@ static CvmValue rlock_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32
     CvmType *t = (CvmType *)cvm_as_obj(cls);
     CvmInstance *inst = cvm_instance_new(vm, t);
     inst->slots[0] = cvm_from_smi(0);
+    if (vm->go_thread_lock_op != NULL) {
+        vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)inst, 7U, 0U, -1.0, NULL);
+    }
     return cvm_from_obj(inst);
 }
 
 static CvmValue rlock_m_acquire(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm; (void)kw;
     if (argc < 1) return CVM_FALSE;
+    bool blocking = true;
+    double timeout = -1.0;
+    if (argc >= 2) {
+        blocking = cvm_val_truthy_full(vm, args[1]);
+        if (vm->exc_pending) return CVM_UNBOUND;
+    }
+    if (argc >= 3) {
+        if (cvm_is_obj(args[2]) && cvm_as_obj(args[2])->kind == CVM_OBJ_FLOAT) {
+            timeout = ((const CvmFloat *)cvm_as_obj(args[2]))->val;
+        } else {
+            int64_t iv = 0;
+            if (!cvm_val_as_i64(args[2], &iv)) {
+                cvm_set_exception(vm, "TypeError", "timeout must be a number");
+                return CVM_UNBOUND;
+            }
+            timeout = (double)iv;
+        }
+    }
+    if (kw != NULL && kw->count > 0) {
+        uint32_t nk = cvm_dict_nentries(kw);
+        for (uint32_t i = 0; i < nk; i++) {
+            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(kw, i, &k, &v)) continue;
+            char tmp[8]; const char *p = NULL; uint32_t l = 0;
+            if (cvm_str_view(k, tmp, &p, &l) && l == 8 && memcmp(p, "blocking", 8) == 0) {
+                blocking = cvm_val_truthy_full(vm, v);
+                if (vm->exc_pending) return CVM_UNBOUND;
+            } else if (cvm_str_view(k, tmp, &p, &l) && l == 7 && memcmp(p, "timeout", 7) == 0) {
+                if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_FLOAT) {
+                    timeout = ((const CvmFloat *)cvm_as_obj(v))->val;
+                } else {
+                    int64_t iv = 0;
+                    if (cvm_val_as_i64(v, &iv)) timeout = (double)iv;
+                }
+            }
+        }
+    }
+    if (vm->go_thread_lock_op != NULL) {
+        int64_t out_cnt = 0;
+        int rc = vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                       3U, blocking ? 1U : 0U, timeout, &out_cnt);
+        if (rc < 0) {
+            cvm_set_exception(vm, "SystemExit", "VM shutdown");
+            return CVM_UNBOUND;
+        }
+        if (rc == 1) {
+            rlock_set_count(args[0], out_cnt);
+            return CVM_TRUE;
+        }
+        return CVM_FALSE;
+    }
     rlock_set_count(args[0], rlock_count(args[0]) + 1);
     return CVM_TRUE;
 }
@@ -2870,6 +2923,17 @@ static CvmValue rlock_m_acquire(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 static CvmValue rlock_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 1) return CVM_NONE;
+    if (vm->go_thread_lock_op != NULL) {
+        int64_t out_cnt = 0;
+        int rc = vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                       4U, 0U, -1.0, &out_cnt);
+        if (rc < 0) {
+            cvm_set_exception(vm, "RuntimeError", "cannot release un-acquired lock");
+            return CVM_UNBOUND;
+        }
+        rlock_set_count(args[0], out_cnt);
+        return CVM_NONE;
+    }
     int64_t n = rlock_count(args[0]);
     if (n <= 0) {
         cvm_set_exception(vm, "RuntimeError", "cannot release un-acquired lock");
@@ -2880,16 +2944,23 @@ static CvmValue rlock_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 }
 
 static CvmValue rlock_m_enter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm; (void)kw;
     if (argc < 1) return CVM_UNBOUND;
-    rlock_set_count(args[0], rlock_count(args[0]) + 1);
+    CvmValue r = rlock_m_acquire(vm, args, 1, kw);
+    if (r == CVM_UNBOUND) return CVM_UNBOUND;
     cvm_incref(args[0]);
     return args[0];
 }
 
 static CvmValue rlock_m_exit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm; (void)kw;
     if (argc < 1) return CVM_FALSE;
+    if (vm->go_thread_lock_op != NULL) {
+        int64_t out_cnt = 0;
+        int rc = vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                       4U, 0U, -1.0, &out_cnt);
+        if (rc >= 0) rlock_set_count(args[0], out_cnt);
+        return CVM_FALSE;
+    }
+    (void)kw;
     int64_t n = rlock_count(args[0]);
     if (n > 0) rlock_set_count(args[0], n - 1);
     return CVM_FALSE;
@@ -2903,7 +2974,18 @@ static CvmValue rlock_m_locked(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 static CvmValue rlock_m_save(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     int64_t n = (argc >= 1) ? rlock_count(args[0]) : 0;
-    if (argc >= 1) rlock_set_count(args[0], 0);
+    if (argc >= 1) {
+        if (vm->go_thread_lock_op != NULL) {
+            int64_t saved = 0;
+            if (vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                      5U, 0U, -1.0, &saved) < 0) {
+                cvm_set_exception(vm, "RuntimeError", "cannot release un-acquired lock");
+                return CVM_UNBOUND;
+            }
+            n = saved;
+        }
+        rlock_set_count(args[0], 0);
+    }
     CvmTuple *t = cvm_tuple_new(vm, 2);
     t->items[0] = cvm_from_smi(n);
     t->items[1] = cvm_from_smi(0);
@@ -2912,16 +2994,28 @@ static CvmValue rlock_m_save(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
 }
 
 static CvmValue rlock_m_restore(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm; (void)kw;
+    (void)kw;
     if (argc >= 2) {
+        int64_t cnt = 1;
         CvmValue st = args[1];
         if (cvm_is_obj(st) && cvm_as_obj(st)->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)cvm_as_obj(st);
             if (t->len >= 1 && cvm_is_smi(t->items[0])) {
-                rlock_set_count(args[0], cvm_as_smi(t->items[0]));
+                cnt = cvm_as_smi(t->items[0]);
             }
         } else if (cvm_is_smi(st)) {
-            rlock_set_count(args[0], cvm_as_smi(st));
+            cnt = cvm_as_smi(st);
+        }
+        if (vm->go_thread_lock_op != NULL) {
+            int64_t out_cnt = cnt;
+            if (vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                      6U, 1U, -1.0, &out_cnt) < 0) {
+                cvm_set_exception(vm, "SystemExit", "VM shutdown");
+                return CVM_UNBOUND;
+            }
+            rlock_set_count(args[0], out_cnt);
+        } else {
+            rlock_set_count(args[0], cnt);
         }
     }
     return CVM_NONE;
@@ -2984,6 +3078,9 @@ static CvmValue lock_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_
     CvmType *t = (CvmType *)cvm_as_obj(cls);
     CvmInstance *inst = cvm_instance_new(vm, t);
     inst->slots[0] = cvm_from_smi(0);
+    if (vm->go_thread_lock_op != NULL) {
+        vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)inst, 7U, 0U, -1.0, NULL);
+    }
     return cvm_from_obj(inst);
 }
 
@@ -3061,6 +3158,20 @@ static CvmValue lock_m_acquire(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         cvm_set_exception(vm, "ValueError", "timeout value must be a positive value");
         return CVM_UNBOUND;
     }
+    if (vm->go_thread_lock_op != NULL) {
+        int64_t out_val = 0;
+        int rc = vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                       0U, blocking ? 1U : 0U, timeout, &out_val);
+        if (rc < 0) {
+            cvm_set_exception(vm, "SystemExit", "VM shutdown");
+            return CVM_UNBOUND;
+        }
+        if (rc == 1) {
+            rlock_set_count(args[0], 1);
+            return CVM_TRUE;
+        }
+        return CVM_FALSE;
+    }
     if (rlock_count(args[0]) != 0) {
         return CVM_FALSE;
     }
@@ -3072,6 +3183,17 @@ __attribute__((noinline, cold))
 static CvmValue lock_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 1) return CVM_NONE;
+    if (vm->go_thread_lock_op != NULL) {
+        int64_t out_val = 0;
+        int rc = vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                       1U, 0U, -1.0, &out_val);
+        if (rc < 0) {
+            cvm_set_exception(vm, "RuntimeError", "release unlocked lock");
+            return CVM_UNBOUND;
+        }
+        rlock_set_count(args[0], 0);
+        return CVM_NONE;
+    }
     if (rlock_count(args[0]) == 0) {
         cvm_set_exception(vm, "RuntimeError", "release unlocked lock");
         return CVM_UNBOUND;
@@ -3082,8 +3204,23 @@ static CvmValue lock_m_release(CvmVM *vm, const CvmValue *args, uint32_t argc, C
 
 __attribute__((noinline, cold))
 static CvmValue lock_m_enter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm; (void)kw;
-    if (argc >= 1 && rlock_count(args[0]) == 0) {
+    (void)kw;
+    if (argc < 1) return CVM_FALSE;
+    if (vm->go_thread_lock_op != NULL) {
+        int64_t out_val = 0;
+        int rc = vm->go_thread_lock_op(vm->vm_id, (uint64_t)(uintptr_t)cvm_as_obj(args[0]),
+                                       0U, 1U, -1.0, &out_val);
+        if (rc < 0) {
+            cvm_set_exception(vm, "SystemExit", "VM shutdown");
+            return CVM_UNBOUND;
+        }
+        if (rc == 1) {
+            rlock_set_count(args[0], 1);
+            return CVM_TRUE;
+        }
+        return CVM_FALSE;
+    }
+    if (rlock_count(args[0]) == 0) {
         rlock_set_count(args[0], 1);
     }
     return CVM_TRUE;
@@ -3130,6 +3267,60 @@ static CvmType *lock_make_type(CvmVM *vm) {
     return t;
 }
 
+__attribute__((noinline, cold))
+static CvmValue bi_cvm_thread_spawn(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1 || vm->go_thread_spawn == NULL) {
+        cvm_set_exception(vm, "RuntimeError", "threading unavailable");
+        return CVM_UNBOUND;
+    }
+    CvmValue t_args = (argc >= 2) ? args[1] : CVM_NONE;
+    CvmValue t_kw = (argc >= 3) ? args[2] : CVM_NONE;
+    uint8_t daemon = (argc >= 4 && cvm_val_truthy_full(vm, args[3])) ? 1U : 0U;
+    uint64_t ident = 0;
+    int rc = vm->go_thread_spawn(vm->vm_id, args[0], t_args, t_kw, daemon, &ident);
+    if (rc < 0) {
+        cvm_set_exception(vm, "RuntimeError", "can't start new thread");
+        return CVM_UNBOUND;
+    }
+    return cvm_int_from_i64(vm, (int64_t)ident);
+}
+
+__attribute__((noinline, cold))
+static CvmValue bi_cvm_thread_join(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1 || vm->go_thread_join == NULL) return CVM_NONE;
+    int64_t ident = 0;
+    if (!cvm_val_as_i64(args[0], &ident)) return CVM_NONE;
+    double timeout = -1.0;
+    if (argc >= 2 && args[1] != CVM_NONE) {
+        if (!lock_val_as_f64(args[1], &timeout)) {
+            cvm_set_exception(vm, "TypeError", "timeout must be a number");
+            return CVM_UNBOUND;
+        }
+    }
+    vm->go_thread_join(vm->vm_id, (uint64_t)ident, timeout);
+    return CVM_NONE;
+}
+
+__attribute__((noinline, cold))
+static CvmValue bi_cvm_thread_is_alive(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1 || vm->go_thread_is_alive == NULL) return CVM_FALSE;
+    int64_t ident = 0;
+    if (!cvm_val_as_i64(args[0], &ident)) return CVM_FALSE;
+    return cvm_from_bool(vm->go_thread_is_alive(vm->vm_id, (uint64_t)ident) != 0);
+}
+
+__attribute__((noinline, cold))
+static CvmValue bi_cvm_thread_ident(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)args; (void)argc; (void)kw;
+    if (vm->go_thread_ident != NULL) {
+        return cvm_int_from_i64(vm, (int64_t)vm->go_thread_ident(vm->vm_id));
+    }
+    return cvm_from_smi(1);
+}
+
 void cvm_thread_install(CvmVM *vm, CvmValue module) {
     CvmType *t = rlock_make_type(vm);
     if (t != NULL) {
@@ -3144,6 +3335,10 @@ void cvm_thread_install(CvmVM *vm, CvmValue module) {
         module_set_str(vm, module, "LockType", cvm_from_obj(lt));
         cvm_decref(vm, cvm_from_obj(lt));
     }
+    module_reg_builtin(vm, module, "_cvm_spawn", bi_cvm_thread_spawn);
+    module_reg_builtin(vm, module, "_cvm_join", bi_cvm_thread_join);
+    module_reg_builtin(vm, module, "_cvm_is_alive", bi_cvm_thread_is_alive);
+    module_reg_builtin(vm, module, "_cvm_get_ident", bi_cvm_thread_ident);
 }
 
 /* --- Builtin Type Constructors (tp_call) --- */
@@ -3679,12 +3874,28 @@ static CvmValue time_sleep(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
         return CVM_UNBOUND;
     }
     if (secs > 0.0) {
-        struct timespec req;
-        req.tv_sec = (time_t)secs;
-        req.tv_nsec = (long)((secs - (double)req.tv_sec) * 1e9);
-        nanosleep(&req, NULL);
+        if (vm->go_thread_sleep != NULL) {
+            if (vm->go_thread_sleep(vm->vm_id, secs) < 0) {
+                cvm_set_exception(vm, "SystemExit", "VM shutdown");
+                return CVM_UNBOUND;
+            }
+        } else {
+            struct timespec req;
+            req.tv_sec = (time_t)secs;
+            req.tv_nsec = (long)((secs - (double)req.tv_sec) * 1e9);
+            nanosleep(&req, NULL);
+        }
     }
     return CVM_NONE;
+}
+
+__attribute__((noinline, cold))
+void cvm_time_sleep_install(CvmVM *vm, CvmDict *d) {
+    CvmValue nv = cvm_string_new(vm, "sleep", 5);
+    CvmBuiltinFn *bf = cvm_builtin_fn_new(vm, time_sleep, nv);
+    cvm_dict_set(vm, d, nv, cvm_from_obj(bf));
+    cvm_decref(vm, cvm_from_obj(bf));
+    cvm_decref(vm, nv);
 }
 
 static CvmValue mon_noop(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {

@@ -204,3 +204,245 @@ void cvm_vm_destroy(CvmVM *vm) {
     __llvm_profile_write_file();
 #endif
 }
+
+/* --- GIL-Serialized Cooperative Thread Execution State --- */
+
+struct CvmThreadExecState {
+    bool               exc_pending;
+    CvmValue           exc_val;
+    CvmValue           active_exc;
+    CvmExcStackEntry  *exc_stack;
+    uint32_t           exc_stack_len;
+    uint32_t           exc_stack_cap;
+    uint32_t           exc_top_fp;
+    char               exc_type[64];
+    char               exc_msg[256];
+    uint32_t           fp;
+    uint32_t           dunder_reserve;
+    uint32_t           active_thread_ident;
+    CvmValue          *sp_cursor;
+    CvmValue          *active_locals;
+    const uint32_t    *sync_return_ip;
+    uint32_t           sync_return_fp;
+    uint32_t           saved_frames_len;
+    CvmCallFrame      *saved_frames;
+    uint32_t           saved_frames_cap;
+    uint32_t           saved_stack_len;
+    CvmValue          *saved_stack;
+    uint32_t           saved_stack_cap;
+};
+
+static uint32_t cvm_thread_stack_used(const CvmVM *vm) {
+    size_t max_used = 0;
+    if (vm->sp_cursor != NULL && vm->sp_cursor >= vm->stack) {
+        size_t cur = (size_t)(vm->sp_cursor - vm->stack);
+        if (cur > max_used) max_used = cur;
+    }
+    if (vm->active_locals != NULL && vm->active_locals >= vm->stack) {
+        size_t cur = (size_t)(vm->active_locals - vm->stack);
+        if (cur > max_used) max_used = cur;
+    }
+    for (uint32_t i = 0; i < vm->fp && i < CVM_MAX_FRAMES; i++) {
+        const CvmCallFrame *f = &vm->frames[i];
+        if (f->code != NULL) {
+            size_t extra = (size_t)f->code->num_locals + (size_t)f->code->max_stack + 16U;
+            if (f->locals != NULL && f->locals >= vm->stack) {
+                size_t end = (size_t)(f->locals - vm->stack) + extra;
+                if (end > max_used) max_used = end;
+            }
+            if (f->ret_slot != NULL && f->ret_slot >= vm->stack) {
+                size_t end = (size_t)(f->ret_slot - vm->stack) + 16U;
+                if (end > max_used) max_used = end;
+            }
+        }
+    }
+    if (vm->fp > 0) {
+        const CvmCallFrame *top = &vm->frames[vm->fp - 1];
+        if (top->code != NULL) {
+            size_t extra = (size_t)top->code->num_locals + (size_t)top->code->max_stack + 32U;
+            if (max_used + extra > max_used) {
+                max_used += extra;
+            }
+        }
+    }
+    if (max_used > CVM_STACK_CAP) max_used = CVM_STACK_CAP;
+    return (uint32_t)max_used;
+}
+
+CvmThreadExecState *cvm_thread_state_new(uint32_t ident) {
+    CvmThreadExecState *st = (CvmThreadExecState *)calloc(1, sizeof(CvmThreadExecState));
+    if (st == NULL) abort();
+    st->exc_val = CVM_UNBOUND;
+    st->active_exc = CVM_UNBOUND;
+    st->active_thread_ident = ident;
+    return st;
+}
+
+void cvm_thread_state_save(CvmVM *vm, CvmThreadExecState *st) {
+    st->exc_pending = vm->exc_pending;
+    st->exc_val = vm->exc_val;
+    st->active_exc = vm->active_exc;
+    st->exc_stack = vm->exc_stack;
+    st->exc_stack_len = vm->exc_stack_len;
+    st->exc_stack_cap = vm->exc_stack_cap;
+    st->exc_top_fp = vm->exc_top_fp;
+    memcpy(st->exc_type, vm->exc_type, sizeof(st->exc_type));
+    memcpy(st->exc_msg, vm->exc_msg, sizeof(st->exc_msg));
+    st->fp = vm->fp;
+    st->dunder_reserve = vm->dunder_reserve;
+    st->active_thread_ident = vm->active_thread_ident;
+    st->sp_cursor = vm->sp_cursor;
+    st->active_locals = vm->active_locals;
+    st->sync_return_ip = vm->sync_return_ip;
+    st->sync_return_fp = vm->sync_return_fp;
+
+    uint32_t flen = vm->fp;
+    if (flen > CVM_MAX_FRAMES) flen = CVM_MAX_FRAMES;
+    if (flen > st->saved_frames_cap) {
+        CvmCallFrame *nf = (CvmCallFrame *)realloc(st->saved_frames, (size_t)flen * sizeof(CvmCallFrame));
+        if (nf == NULL) abort();
+        st->saved_frames = nf;
+        st->saved_frames_cap = flen;
+    }
+    st->saved_frames_len = flen;
+    if (flen > 0) {
+        memcpy(st->saved_frames, vm->frames, (size_t)flen * sizeof(CvmCallFrame));
+    }
+
+    uint32_t slen = cvm_thread_stack_used(vm);
+    if (slen > st->saved_stack_cap) {
+        CvmValue *ns = (CvmValue *)realloc(st->saved_stack, (size_t)slen * sizeof(CvmValue));
+        if (ns == NULL) abort();
+        st->saved_stack = ns;
+        st->saved_stack_cap = slen;
+    }
+    st->saved_stack_len = slen;
+    if (slen > 0) {
+        memcpy(st->saved_stack, vm->stack, (size_t)slen * sizeof(CvmValue));
+    }
+}
+
+void cvm_thread_state_restore(CvmVM *vm, const CvmThreadExecState *st) {
+    vm->exc_pending = st->exc_pending;
+    vm->exc_val = st->exc_val;
+    vm->active_exc = st->active_exc;
+    vm->exc_stack = st->exc_stack;
+    vm->exc_stack_len = st->exc_stack_len;
+    vm->exc_stack_cap = st->exc_stack_cap;
+    vm->exc_top_fp = st->exc_top_fp;
+    memcpy(vm->exc_type, st->exc_type, sizeof(vm->exc_type));
+    memcpy(vm->exc_msg, st->exc_msg, sizeof(vm->exc_msg));
+    vm->fp = st->fp;
+    vm->dunder_reserve = st->dunder_reserve;
+    vm->active_thread_ident = st->active_thread_ident;
+    vm->sp_cursor = st->sp_cursor;
+    vm->active_locals = st->active_locals;
+    vm->sync_return_ip = st->sync_return_ip;
+    vm->sync_return_fp = st->sync_return_fp;
+
+    if (st->saved_frames_len > 0 && st->saved_frames != NULL) {
+        memcpy(vm->frames, st->saved_frames, (size_t)st->saved_frames_len * sizeof(CvmCallFrame));
+    }
+    if (st->saved_stack_len > 0 && st->saved_stack != NULL) {
+        memcpy(vm->stack, st->saved_stack, (size_t)st->saved_stack_len * sizeof(CvmValue));
+    }
+}
+
+void cvm_thread_state_free(CvmVM *vm, CvmThreadExecState *st) {
+    if (st == NULL) return;
+    if (vm != NULL) {
+        if (st->exc_stack != NULL) {
+            for (uint32_t i = 0; i < st->exc_stack_len; i++) {
+                CvmValue v = st->exc_stack[i].val;
+                if (v != CVM_UNBOUND && v != 0) cvm_decref(vm, v);
+            }
+            free(st->exc_stack);
+        }
+        if (st->exc_val != CVM_UNBOUND && st->exc_val != 0) {
+            cvm_decref(vm, st->exc_val);
+        }
+        if (st->active_exc != CVM_UNBOUND && st->active_exc != 0) {
+            cvm_decref(vm, st->active_exc);
+        }
+    } else {
+        free(st->exc_stack);
+    }
+    free(st->saved_frames);
+    free(st->saved_stack);
+    free(st);
+}
+
+void cvm_thread_state_free_buffers(CvmThreadExecState *st) {
+    if (st == NULL) return;
+    free(st->saved_frames);
+    free(st->saved_stack);
+    free(st);
+}
+
+void cvm_thread_state_clear_exc(CvmVM *vm) {
+    if (vm == NULL) return;
+    if (vm->exc_stack != NULL) {
+        for (uint32_t i = 0; i < vm->exc_stack_len; i++) {
+            CvmValue v = vm->exc_stack[i].val;
+            if (v != CVM_UNBOUND && v != 0) cvm_decref(vm, v);
+        }
+        free(vm->exc_stack);
+        vm->exc_stack = NULL;
+        vm->exc_stack_len = 0;
+        vm->exc_stack_cap = 0;
+        vm->exc_top_fp = 0;
+    }
+    if (vm->exc_val != CVM_UNBOUND && vm->exc_val != 0) {
+        CvmValue v = vm->exc_val;
+        vm->exc_val = CVM_UNBOUND;
+        cvm_decref(vm, v);
+    }
+    if (vm->active_exc != CVM_UNBOUND && vm->active_exc != 0) {
+        CvmValue v = vm->active_exc;
+        vm->active_exc = CVM_UNBOUND;
+        cvm_decref(vm, v);
+    }
+    vm->exc_pending = false;
+    vm->exc_type[0] = '\0';
+    vm->exc_msg[0] = '\0';
+}
+
+void cvm_thread_set_waiters(CvmVM *vm, uint32_t waiters) {
+    __atomic_store_n(&vm->thread_waiters, waiters, __ATOMIC_RELEASE);
+    if (waiters > 0) {
+        __atomic_store_n(&vm->eval_breaker, 1U, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&vm->eval_breaker, 0U, __ATOMIC_RELEASE);
+    }
+}
+
+int cvm_thread_exec_callable(CvmVM *vm, CvmValue target, CvmValue args, CvmValue kwargs) {
+    const CvmValue *argv = NULL;
+    uint32_t argc = 0;
+    if (args != CVM_UNBOUND && args != CVM_NONE && cvm_is_obj(args)) {
+        CvmObjHeader *h = cvm_as_obj(args);
+        if (h->kind == CVM_OBJ_TUPLE) {
+            const CvmTuple *t = (const CvmTuple *)h;
+            argv = t->items;
+            argc = (uint32_t)t->len;
+        } else if (h->kind == CVM_OBJ_LIST) {
+            const CvmList *l = (const CvmList *)h;
+            argv = l->items;
+            argc = l->len;
+        }
+    }
+    CvmDict *kw = NULL;
+    if (kwargs != CVM_UNBOUND && kwargs != CVM_NONE && cvm_is_obj(kwargs) &&
+        cvm_as_obj(kwargs)->kind == CVM_OBJ_DICT) {
+        kw = (CvmDict *)cvm_as_obj(kwargs);
+    }
+    CvmValue res = cvm_call_value(vm, target, argv, argc, kw);
+    if (res != CVM_UNBOUND) {
+        cvm_decref(vm, res);
+    }
+    int failed = vm->exc_pending ? -1 : 0;
+    if (vm->exc_pending) {
+        cvm_clear_exception(vm);
+    }
+    return failed;
+}

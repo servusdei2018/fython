@@ -6045,3 +6045,128 @@ for obj in (CustomFloatErr(), CustomIndexErr()):
         print("custom_err", type(e).__name__, str(e))
 `)
 }
+
+// TestCVMMultithreadingParityAndNoLeak verifies the GIL-serialized cooperative
+// CVM thread runner (Thread target and subclass run(), contended Lock/RLock,
+// Event, Condition, ThreadPoolExecutor reuse, exception isolation, and daemon
+// shutdown) with zero leaked CVM objects or Go handles.
+func TestCVMMultithreadingParityAndNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import threading, time
+from concurrent.futures import ThreadPoolExecutor
+
+# 1. Thread(target=...) runs concurrently during time.sleep()
+seen = []
+def worker(val):
+    seen.append("start-" + str(val))
+    time.sleep(0.02)
+    seen.append("end-" + str(val))
+
+th = threading.Thread(target=worker, args=(7,))
+th.start()
+time.sleep(0.08)
+th.join()
+print("target:", seen, th.is_alive())
+
+# 2. Thread subclass overriding run()
+class SubThread(threading.Thread):
+    def __init__(self, n):
+        super().__init__()
+        self.n = n
+        self.out = None
+    def run(self):
+        self.out = self.n * 3
+
+st = SubThread(14)
+st.start()
+st.join()
+print("subclass:", st.out, st.is_alive())
+
+# 3. Contended Lock & RLock across threads
+lk = threading.Lock()
+order = []
+def lock_worker():
+    lk.acquire()
+    order.append("worker")
+    lk.release()
+lk.acquire()
+t_lk = threading.Thread(target=lock_worker)
+t_lk.start()
+time.sleep(0.03)
+order.append("main-before-release")
+lk.release()
+t_lk.join()
+print("lock:", order)
+
+rlk = threading.RLock()
+rlk_res = []
+def rlock_worker():
+    with rlk:
+        with rlk:
+            rlk_res.append("reentrant-ok")
+with rlk:
+    t_rlk = threading.Thread(target=rlock_worker)
+    t_rlk.start()
+    time.sleep(0.02)
+    rlk_res.append("main")
+t_rlk.join()
+print("rlock:", rlk_res)
+
+# 4. Event & Condition wait/notify across threads
+ev = threading.Event()
+ev_seen = []
+def setter():
+    time.sleep(0.02)
+    ev_seen.append("setting")
+    ev.set()
+t_ev = threading.Thread(target=setter)
+t_ev.start()
+print("event:", ev.wait(timeout=1.0), ev_seen)
+t_ev.join()
+
+cond = threading.Condition()
+cond_seen = []
+def notifier():
+    time.sleep(0.02)
+    with cond:
+        cond_seen.append(42)
+        cond.notify_all()
+t_c = threading.Thread(target=notifier)
+t_c.start()
+with cond:
+    ok = cond.wait(timeout=1.0)
+print("cond:", ok, cond_seen)
+t_c.join()
+
+# 5. Exception isolation inside a worker thread
+caught = []
+def boom():
+    try:
+        raise ValueError("isolated")
+    except ValueError as exc:
+        caught.append(type(exc).__name__)
+t_err = threading.Thread(target=boom)
+t_err.start()
+t_err.join()
+print("exc-type:", caught)
+
+# 6. Sequential ThreadPoolExecutor reuse (guards slab-reuse lock keys)
+totals = []
+for i in range(6):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        totals.append(pool.submit(lambda x: x + 1, i).result())
+print("pool:", totals)
+`)
+
+	// Daemon thread clean teardown with zero leaks.
+	runParityCaseNoLeak(t, `
+import threading, time
+def spin():
+    for _ in range(100):
+        time.sleep(0.05)
+d = threading.Thread(target=spin, daemon=True)
+d.start()
+time.sleep(0.01)
+print("daemon-started")
+`)
+}

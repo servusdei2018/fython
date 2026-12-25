@@ -10,6 +10,24 @@ extern int cvmInvokeGoProxyOp(uint64_t vm_id, uint64_t handle_id, uint8_t op,
                               CvmArgDesc *args_desc, CvmValue *args,
                               uint32_t argc, CvmDict *kwargs, CvmValue *out_res);
 
+extern void     cvmGoThreadYield(uint64_t vm_id);
+extern int      cvmGoThreadSleep(uint64_t vm_id, double secs);
+extern int      cvmGoThreadLockOp(uint64_t vm_id, uint64_t lock_key, uint8_t op,
+                                  uint8_t blocking, double timeout, int64_t *out_val);
+extern int      cvmGoThreadSpawn(uint64_t vm_id, CvmValue target, CvmValue args,
+                                 CvmValue kwargs, uint8_t daemon, uint64_t *out_ident);
+extern int      cvmGoThreadJoin(uint64_t vm_id, uint64_t ident, double timeout);
+extern int      cvmGoThreadIsAlive(uint64_t vm_id, uint64_t ident);
+extern uint64_t cvmGoThreadIdent(uint64_t vm_id);
+
+static inline CvmGoThreadYieldFn cvm_go_thread_yield_fn_ptr(void) { return cvmGoThreadYield; }
+static inline CvmGoThreadSleepFn cvm_go_thread_sleep_fn_ptr(void) { return cvmGoThreadSleep; }
+static inline CvmGoThreadLockOpFn cvm_go_thread_lock_op_fn_ptr(void) { return cvmGoThreadLockOp; }
+static inline CvmGoThreadSpawnFn cvm_go_thread_spawn_fn_ptr(void) { return cvmGoThreadSpawn; }
+static inline CvmGoThreadJoinFn cvm_go_thread_join_fn_ptr(void) { return cvmGoThreadJoin; }
+static inline CvmGoThreadIsAliveFn cvm_go_thread_is_alive_fn_ptr(void) { return cvmGoThreadIsAlive; }
+static inline CvmGoThreadIdentFn cvm_go_thread_ident_fn_ptr(void) { return cvmGoThreadIdent; }
+
 static inline int cvm_go_proxy_op_bridge(uint64_t vm_id, uint64_t handle_id, uint8_t op,
                                          uint8_t sub_op, CvmValue arg1, CvmValue arg2,
                                          const CvmArgDesc *args_desc,
@@ -167,6 +185,7 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -179,6 +198,13 @@ import (
 
 func (v *VM) initBridgeHooks() {
 	v.cvm.go_proxy_op = C.cvm_go_proxy_op_fn_ptr()
+	v.cvm.go_thread_yield = C.cvm_go_thread_yield_fn_ptr()
+	v.cvm.go_thread_sleep = C.cvm_go_thread_sleep_fn_ptr()
+	v.cvm.go_thread_lock_op = C.cvm_go_thread_lock_op_fn_ptr()
+	v.cvm.go_thread_spawn = C.cvm_go_thread_spawn_fn_ptr()
+	v.cvm.go_thread_join = C.cvm_go_thread_join_fn_ptr()
+	v.cvm.go_thread_is_alive = C.cvm_go_thread_is_alive_fn_ptr()
+	v.cvm.go_thread_ident = C.cvm_go_thread_ident_fn_ptr()
 	v.initImportHooks()
 }
 
@@ -4167,4 +4193,424 @@ done:
 		v.cgoStats.record(modName, symName, proxyOpName(uint8(op)), time.Since(t0))
 	}
 	return rc
+}
+
+func (v *VM) gilLookupVM(vmID C.uint64_t) *VM {
+	vmRegMu.RLock()
+	res := vmReg[uint64(vmID)]
+	vmRegMu.RUnlock()
+	return res
+}
+
+func (v *VM) gilSaveAndUnlock() *cvmThread {
+	cur := v.activeThread
+	if cur != nil && v.cvm != nil {
+		C.cvm_thread_state_save(v.cvm, cur.state)
+		if v.goCtx != nil {
+			cur.goExcSave = v.goCtx.ActiveException
+			v.goCtx.ActiveException = val.NoneVal()
+		}
+	}
+	v.activeThread = nil
+	v.gilMu.Unlock()
+	return cur
+}
+
+func (v *VM) gilLockAndRestore(cur *cvmThread) bool {
+	v.gilMu.Lock()
+	if cur != nil && v.cvm != nil {
+		C.cvm_thread_state_restore(v.cvm, cur.state)
+		if v.goCtx != nil {
+			v.goCtx.ActiveException = cur.goExcSave
+		}
+	}
+	v.activeThread = cur
+	return !v.vmClosed
+}
+
+//export cvmGoThreadYield
+func cvmGoThreadYield(vmID C.uint64_t) {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil || v.vmClosed || v.waitersCount == 0 {
+		return
+	}
+	cur := v.gilSaveAndUnlock()
+	runtime.Gosched()
+	v.gilLockAndRestore(cur)
+}
+
+//export cvmGoThreadSleep
+func cvmGoThreadSleep(vmID C.uint64_t, secs C.double) C.int {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil {
+		return -1
+	}
+	if v.vmClosed {
+		return -1
+	}
+	d := time.Duration(float64(secs) * float64(time.Second))
+	shutdown := v.shutdownCh
+	cur := v.gilSaveAndUnlock()
+	if d > 0 {
+		timer := time.NewTimer(d)
+		select {
+		case <-timer.C:
+		case <-shutdown:
+			timer.Stop()
+		}
+	}
+	ok := v.gilLockAndRestore(cur)
+	if !ok {
+		return -1
+	}
+	return 0
+}
+
+//export cvmGoThreadLockOp
+func cvmGoThreadLockOp(vmID C.uint64_t, lockKey C.uint64_t, op C.uint8_t,
+	blocking C.uint8_t, timeout C.double, outVal *C.int64_t) C.int {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil || v.vmClosed {
+		return -1
+	}
+	key := uint64(lockKey)
+	lk := v.cvmLocks[key]
+	if lk == nil {
+		lk = &cvmLockEntry{}
+		v.cvmLocks[key] = lk
+	}
+	curIdent := uint64(1)
+	if v.activeThread != nil {
+		curIdent = v.activeThread.ident
+	}
+	var deadline time.Time
+	hasTimeout := float64(timeout) >= 0.0
+	if hasTimeout {
+		deadline = time.Now().Add(time.Duration(float64(timeout) * float64(time.Second)))
+	}
+
+	switch uint8(op) {
+	case 0: // Lock.acquire
+		for lk.locked {
+			if blocking == 0 {
+				return 0
+			}
+			var rem time.Duration
+			if hasTimeout {
+				rem = time.Until(deadline)
+				if rem <= 0 {
+					return 0
+				}
+			}
+			if lk.waitCh == nil {
+				lk.waitCh = make(chan struct{})
+			}
+			ch := lk.waitCh
+			shutdown := v.shutdownCh
+			cur := v.gilSaveAndUnlock()
+			if hasTimeout {
+				timer := time.NewTimer(rem)
+				select {
+				case <-ch:
+					timer.Stop()
+				case <-timer.C:
+				case <-shutdown:
+					timer.Stop()
+				}
+			} else {
+				select {
+				case <-ch:
+				case <-shutdown:
+				}
+			}
+			if !v.gilLockAndRestore(cur) {
+				return -1
+			}
+			lk = v.cvmLocks[key]
+			if lk == nil {
+				lk = &cvmLockEntry{}
+				v.cvmLocks[key] = lk
+			}
+		}
+		lk.locked = true
+		lk.owner = curIdent
+		lk.count = 1
+		if outVal != nil {
+			*outVal = 1
+		}
+		return 1
+
+	case 1: // Lock.release
+		if !lk.locked {
+			return -1
+		}
+		lk.locked = false
+		lk.owner = 0
+		lk.count = 0
+		if lk.waitCh != nil {
+			close(lk.waitCh)
+			lk.waitCh = nil
+		}
+		return 0
+
+	case 3: // RLock.acquire
+		for lk.locked && lk.owner != curIdent {
+			if blocking == 0 {
+				return 0
+			}
+			var rem time.Duration
+			if hasTimeout {
+				rem = time.Until(deadline)
+				if rem <= 0 {
+					return 0
+				}
+			}
+			if lk.waitCh == nil {
+				lk.waitCh = make(chan struct{})
+			}
+			ch := lk.waitCh
+			shutdown := v.shutdownCh
+			cur := v.gilSaveAndUnlock()
+			if hasTimeout {
+				timer := time.NewTimer(rem)
+				select {
+				case <-ch:
+					timer.Stop()
+				case <-timer.C:
+				case <-shutdown:
+					timer.Stop()
+				}
+			} else {
+				select {
+				case <-ch:
+				case <-shutdown:
+				}
+			}
+			if !v.gilLockAndRestore(cur) {
+				return -1
+			}
+			lk = v.cvmLocks[key]
+			if lk == nil {
+				lk = &cvmLockEntry{}
+				v.cvmLocks[key] = lk
+			}
+		}
+		lk.locked = true
+		lk.owner = curIdent
+		lk.count++
+		if outVal != nil {
+			*outVal = C.int64_t(lk.count)
+		}
+		return 1
+
+	case 4: // RLock.release
+		if !lk.locked || lk.owner != curIdent || lk.count <= 0 {
+			return -1
+		}
+		lk.count--
+		if outVal != nil {
+			*outVal = C.int64_t(lk.count)
+		}
+		if lk.count == 0 {
+			lk.locked = false
+			lk.owner = 0
+			if lk.waitCh != nil {
+				close(lk.waitCh)
+				lk.waitCh = nil
+			}
+		}
+		return 0
+
+	case 5: // RLock._release_save
+		if !lk.locked || lk.owner != curIdent || lk.count <= 0 {
+			return -1
+		}
+		if outVal != nil {
+			*outVal = C.int64_t(lk.count)
+		}
+		lk.count = 0
+		lk.locked = false
+		lk.owner = 0
+		if lk.waitCh != nil {
+			close(lk.waitCh)
+			lk.waitCh = nil
+		}
+		return 0
+
+	case 6: // RLock._acquire_restore
+		want := int64(1)
+		if outVal != nil && *outVal > 0 {
+			want = int64(*outVal)
+		}
+		for lk.locked && lk.owner != curIdent {
+			if lk.waitCh == nil {
+				lk.waitCh = make(chan struct{})
+			}
+			ch := lk.waitCh
+			shutdown := v.shutdownCh
+			cur := v.gilSaveAndUnlock()
+			select {
+			case <-ch:
+			case <-shutdown:
+			}
+			if !v.gilLockAndRestore(cur) {
+				return -1
+			}
+			lk = v.cvmLocks[key]
+			if lk == nil {
+				lk = &cvmLockEntry{}
+				v.cvmLocks[key] = lk
+			}
+		}
+		lk.locked = true
+		lk.owner = curIdent
+		lk.count = want
+		if outVal != nil {
+			*outVal = C.int64_t(want)
+		}
+		return 1
+
+	case 7: // Lock/RLock ctor reset (guard against slab address reuse)
+		delete(v.cvmLocks, key)
+		return 0
+	}
+	return -1
+}
+
+//export cvmGoThreadSpawn
+func cvmGoThreadSpawn(vmID C.uint64_t, target C.CvmValue, args C.CvmValue,
+	kwargs C.CvmValue, daemon C.uint8_t, outIdent *C.uint64_t) C.int {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil || v.vmClosed {
+		return -1
+	}
+	v.nextThreadID++
+	ident := v.nextThreadID
+	if target != 0 && target != C.cvm_val_unbound() {
+		C.cvm_incref(target)
+	}
+	if args != 0 && args != C.cvm_val_unbound() && args != C.cvm_val_none() {
+		C.cvm_incref(args)
+	}
+	if kwargs != 0 && kwargs != C.cvm_val_unbound() && kwargs != C.cvm_val_none() {
+		C.cvm_incref(kwargs)
+	}
+	th := &cvmThread{
+		ident:  ident,
+		daemon: daemon != 0,
+		state:  C.cvm_thread_state_new(C.uint32_t(ident)),
+		target: target,
+		args:   args,
+		kwargs: kwargs,
+		done:   make(chan struct{}),
+		alive:  true,
+	}
+	v.threads[ident] = th
+	v.waitersCount++
+	C.cvm_thread_set_waiters(v.cvm, C.uint32_t(v.waitersCount))
+	if outIdent != nil {
+		*outIdent = C.uint64_t(ident)
+	}
+	v.threadWG.Add(1)
+	go func() {
+		defer v.threadWG.Done()
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		v.gilMu.Lock()
+		if v.vmClosed {
+			v.gilMu.Unlock()
+			return
+		}
+		C.cvm_thread_state_restore(v.cvm, th.state)
+		v.activeThread = th
+		tgt, ag, kw := th.target, th.args, th.kwargs
+		th.target, th.args, th.kwargs = 0, 0, 0
+		if !v.vmClosed && tgt != 0 && tgt != C.cvm_val_unbound() {
+			C.cvm_thread_exec_callable(v.cvm, tgt, ag, kw)
+		}
+		if tgt != 0 && tgt != C.cvm_val_unbound() {
+			C.cvm_decref(v.cvm, tgt)
+		}
+		if ag != 0 && ag != C.cvm_val_unbound() && ag != C.cvm_val_none() {
+			C.cvm_decref(v.cvm, ag)
+		}
+		if kw != 0 && kw != C.cvm_val_unbound() && kw != C.cvm_val_none() {
+			C.cvm_decref(v.cvm, kw)
+		}
+		th.alive = false
+		if th.done != nil {
+			close(th.done)
+		}
+		if v.waitersCount > 0 {
+			v.waitersCount--
+		}
+		if v.cvm != nil {
+			C.cvm_thread_state_clear_exc(v.cvm)
+			C.cvm_thread_set_waiters(v.cvm, C.uint32_t(v.waitersCount))
+		}
+		if th.state != nil {
+			C.cvm_thread_state_free_buffers(th.state)
+			th.state = nil
+		}
+		v.activeThread = nil
+		v.gilMu.Unlock()
+	}()
+	return 0
+}
+
+//export cvmGoThreadJoin
+func cvmGoThreadJoin(vmID C.uint64_t, ident C.uint64_t, timeout C.double) C.int {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil || v.vmClosed {
+		return -1
+	}
+	th := v.threads[uint64(ident)]
+	if th == nil || !th.alive {
+		return 0
+	}
+	done := th.done
+	shutdown := v.shutdownCh
+	cur := v.gilSaveAndUnlock()
+	if float64(timeout) >= 0.0 {
+		timer := time.NewTimer(time.Duration(float64(timeout) * float64(time.Second)))
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		case <-shutdown:
+			timer.Stop()
+		}
+	} else {
+		select {
+		case <-done:
+		case <-shutdown:
+		}
+	}
+	if !v.gilLockAndRestore(cur) {
+		return -1
+	}
+	return 0
+}
+
+//export cvmGoThreadIsAlive
+func cvmGoThreadIsAlive(vmID C.uint64_t, ident C.uint64_t) C.int {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil {
+		return 0
+	}
+	th := v.threads[uint64(ident)]
+	if th != nil && th.alive {
+		return 1
+	}
+	return 0
+}
+
+//export cvmGoThreadIdent
+func cvmGoThreadIdent(vmID C.uint64_t) C.uint64_t {
+	v := (*VM)(nil).gilLookupVM(vmID)
+	if v == nil || v.activeThread == nil {
+		return 1
+	}
+	return C.uint64_t(v.activeThread.ident)
 }

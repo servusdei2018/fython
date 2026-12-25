@@ -274,7 +274,14 @@ CVM_OP_CC static CvmValue cvm_unwind_exception(CvmVM *vm, const uint32_t *ip, Cv
     cvm_unwind_exception((vm_), ip, (sp_), (loc_), consts, 0U)
 
 CVM_COLD_HELPER static void cvm_handle_eval_breaker(CvmVM *vm) {
-    vm->eval_breaker = 0;
+    if (__atomic_load_n(&vm->thread_waiters, __ATOMIC_RELAXED) > 0 && vm->go_thread_yield != NULL) {
+        vm->go_thread_yield(vm->vm_id);
+        if (__atomic_load_n(&vm->thread_waiters, __ATOMIC_RELAXED) == 0) {
+            __atomic_store_n(&vm->eval_breaker, 0U, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    __atomic_store_n(&vm->eval_breaker, 0U, __ATOMIC_RELEASE);
 }
 
 /* --- Generic CvmInstance Binary Dunder Fallback (CVM_COLD_HELPER) --- */
@@ -6901,7 +6908,13 @@ __attribute__((noinline, cold))
 CVM_OP_CC static CvmValue cvm_op_jump_breaker_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                                                    CvmValue *locals, const CvmValue *consts,
                                                    uint32_t inst) {
+    CvmValue *prev_sp = vm->sp_cursor;
+    CvmValue *prev_loc = vm->active_locals;
+    vm->sp_cursor = sp;
+    vm->active_locals = locals;
     cvm_handle_eval_breaker(vm);
+    vm->sp_cursor = prev_sp;
+    vm->active_locals = prev_loc;
     uint16_t target = cvm_decode_argBx(inst);
     ip = vm->frames[vm->fp - 1].code->code + target;
     CVM_DISPATCH_NEXT();
@@ -6912,7 +6925,7 @@ CVM_OP_CC CvmValue cvm_op_jump(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
     uint16_t target = cvm_decode_argBx(inst);
     const uint32_t *target_ip = vm->frames[vm->fp - 1].code->code + target;
     if (target_ip < ip) {
-        if (CVM_UNLIKELY(vm->eval_breaker != 0)) {
+        if (CVM_UNLIKELY(__atomic_load_n(&vm->eval_breaker, __ATOMIC_RELAXED) != 0)) {
             [[clang::musttail]] return cvm_op_jump_breaker_cold(vm, ip, sp, locals, consts, inst);
         }
     }

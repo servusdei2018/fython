@@ -177,6 +177,38 @@ type VM struct {
 	lastJitLiveArenas    uint64
 	ownerTID             atomic.Uint64
 	deadHandleBuf        [64]C.uint64_t
+
+	// GIL-serialized cooperative thread runner state.
+	gilMu        sync.Mutex
+	vmClosed     bool
+	shutdownCh   chan struct{}
+	threadWG     sync.WaitGroup
+	threads      map[uint64]*cvmThread
+	cvmLocks     map[uint64]*cvmLockEntry
+	nextThreadID uint64
+	activeThread *cvmThread
+	mainThread   *cvmThread
+	waitersCount uint32
+}
+
+type cvmThread struct {
+	ident     uint64
+	daemon    bool
+	state     *C.CvmThreadExecState
+	goExcSave val.Value
+	target    C.CvmValue
+	args      C.CvmValue
+	kwargs    C.CvmValue
+	done      chan struct{}
+	alive     bool
+	hasState  bool
+}
+
+type cvmLockEntry struct {
+	locked bool
+	owner  uint64
+	count  int64
+	waitCh chan struct{}
 }
 
 var (
@@ -208,7 +240,17 @@ func newVMInternal(cfg vm.RuntimeConfig, hasCfg bool) *VM {
 		hasRuntimeCfg: hasCfg,
 
 		pendingSharedBuffers: make(map[uint64]func()),
+		shutdownCh:           make(chan struct{}),
+		threads:              make(map[uint64]*cvmThread),
+		cvmLocks:             make(map[uint64]*cvmLockEntry),
+		nextThreadID:         1,
 	}
+	v.mainThread = &cvmThread{
+		ident: 1,
+		state: C.cvm_thread_state_new(0),
+		alive: true,
+	}
+	v.activeThread = v.mainThread
 	v.initBridgeHooks()
 	if cgoStatsEnabled {
 		v.cgoStats = &cgoStatsCollector{}
@@ -224,6 +266,59 @@ func newVMInternal(cfg vm.RuntimeConfig, hasCfg bool) *VM {
 func (v *VM) Close() {
 	if v == nil {
 		return
+	}
+
+	// Signal shutdown and wait for any spawned goroutines to exit BEFORE
+	// touching v.cvm or running cvm_vm_destroy (prevents daemon UAF).
+	v.gilMu.Lock()
+	if !v.vmClosed {
+		v.vmClosed = true
+		if v.shutdownCh != nil {
+			close(v.shutdownCh)
+		}
+		for _, lk := range v.cvmLocks {
+			if lk.waitCh != nil {
+				close(lk.waitCh)
+				lk.waitCh = nil
+			}
+		}
+	}
+	v.gilMu.Unlock()
+	v.threadWG.Wait()
+
+	v.gilMu.Lock()
+	threads := v.threads
+	v.threads = nil
+	v.cvmLocks = nil
+	mainTh := v.mainThread
+	v.mainThread = nil
+	v.activeThread = nil
+	v.gilMu.Unlock()
+
+	if v.cvm != nil {
+		for _, th := range threads {
+			if th.target != 0 && th.target != C.cvm_val_unbound() {
+				C.cvm_decref(v.cvm, th.target)
+				th.target = 0
+			}
+			if th.args != 0 && th.args != C.cvm_val_unbound() && th.args != C.cvm_val_none() {
+				C.cvm_decref(v.cvm, th.args)
+				th.args = 0
+			}
+			if th.kwargs != 0 && th.kwargs != C.cvm_val_unbound() && th.kwargs != C.cvm_val_none() {
+				C.cvm_decref(v.cvm, th.kwargs)
+				th.kwargs = 0
+			}
+			if th.state != nil {
+				C.cvm_thread_state_free(v.cvm, th.state)
+				th.state = nil
+			}
+		}
+		if mainTh != nil && mainTh.state != nil {
+			// Active main thread fields live inside v.cvm already; only free buffers.
+			C.cvm_thread_state_free_buffers(mainTh.state)
+			mainTh.state = nil
+		}
 	}
 
 	v.pendingMu.Lock()
@@ -611,9 +706,12 @@ func (v *VM) JitLiveArenas() uint64 {
 // Exec lowers a compiled *vm.CodeObject and executes it in the C23 VM.
 func (v *VM) Exec(co *vm.CodeObject) (*Handle, error) {
 	runtime.LockOSThread()
+	v.gilMu.Lock()
+	v.activeThread = v.mainThread
 	prevTID := v.ownerTID.Swap(uint64(C.cvm_current_tid()))
 	defer func() {
 		v.ownerTID.Store(prevTID)
+		v.gilMu.Unlock()
 		runtime.UnlockOSThread()
 	}()
 	v.drainPendingDecrefs()

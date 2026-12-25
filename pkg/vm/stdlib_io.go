@@ -3271,6 +3271,82 @@ func (e *Engine) createIOModule() val.Value {
 		baseTp.Slots.TpIter = ioBaseType.Slots.TpIter
 		baseTp.Slots.TpIterNext = ioBaseType.Slots.TpIterNext
 	}
+	rawIOBaseType.Dict.Set(val.InternString("readall"), val.NewBuiltinFuncVal("readall", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "readall() missing self"))
+			return val.NoneVal()
+		}
+		self := args[0]
+		readFn, _, ok := self.Type().LookupMRO(val.InternString("read"))
+		if !ok {
+			ctx.Raise(val.NewException(val.AttributeErrorType, "object has no read"))
+			return val.NoneVal()
+		}
+		var out []byte
+		for {
+			chunk := ctx.Invoke2(readFn, self, val.Int64Val(8192))
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if chunk.IsNone() {
+				if len(out) == 0 {
+					return val.NoneVal()
+				}
+				break
+			}
+			var b []byte
+			if chunk.IsBytes() {
+				b = chunk.AsBytes().Data
+			} else if chunk.Kind() == val.KindByteArray {
+				b = chunk.AsByteArray().Data
+			}
+			if len(b) == 0 {
+				break
+			}
+			out = append(out, b...)
+		}
+		return val.NewBytesVal(out)
+	}))
+	rawIOBaseType.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "read() missing self"))
+			return val.NoneVal()
+		}
+		self := args[0]
+		size := parseReadSize(args, 1)
+		if size < 0 {
+			if fn, _, ok := self.Type().LookupMRO(val.InternString("readall")); ok {
+				return ctx.Invoke1(fn, self)
+			}
+			return val.NewBytesVal(nil)
+		}
+		if size == 0 {
+			return val.NewBytesVal(nil)
+		}
+		ba := val.NewByteArrayVal(make([]byte, size))
+		if fn, _, ok := self.Type().LookupMRO(val.InternString("readinto")); ok {
+			nVal := ctx.Invoke2(fn, self, ba)
+			if ctx.HasException() {
+				return val.NoneVal()
+			}
+			if nVal.IsNone() {
+				return val.NoneVal()
+			}
+			n := int(nVal.AsInt64())
+			if n <= 0 {
+				return val.NewBytesVal(nil)
+			}
+			data := ba.AsByteArray().Data
+			if n > len(data) {
+				n = len(data)
+			}
+			res := make([]byte, n)
+			copy(res, data[:n])
+			return val.NewBytesVal(res)
+		}
+		ctx.Raise(val.NewException(val.NotImplementedErrorType, "readinto"))
+		return val.NoneVal()
+	}))
 	bufferedIOBaseType.Dict.Set(val.InternString("read1"), val.NewBuiltinFuncVal("read1", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) == 0 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "read1() missing self"))

@@ -10,6 +10,16 @@ static inline uint64_t cvm_current_tid(void) {
     return (uint64_t)(uintptr_t)pthread_self();
 }
 
+CvmThreadExecState *cvm_thread_state_new(uint32_t ident);
+void cvm_thread_state_save(CvmVM *vm, CvmThreadExecState *st);
+void cvm_thread_state_restore(CvmVM *vm, const CvmThreadExecState *st);
+void cvm_thread_state_free(CvmVM *vm, CvmThreadExecState *st);
+void cvm_thread_state_free_buffers(CvmThreadExecState *st);
+void cvm_thread_state_clear_exc(CvmVM *vm);
+void cvm_thread_set_waiters(CvmVM *vm, uint32_t waiters);
+int cvm_thread_exec_callable(CvmVM *vm, CvmValue target, CvmValue args, CvmValue kwargs);
+void cvm_time_sleep_install(CvmVM *vm, CvmDict *d);
+
 static inline CvmValue cvm_val_none(void)     { return CVM_NONE; }
 static inline CvmValue cvm_val_false(void)    { return CVM_FALSE; }
 static inline CvmValue cvm_val_true(void)     { return CVM_TRUE; }

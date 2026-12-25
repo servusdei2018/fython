@@ -3373,3 +3373,66 @@ func bigFloorDivMod(a, b *big.Int) (*big.Int, *big.Int) {
 	}
 	return q, r
 }
+
+func init() {
+	if ByteArrayType == nil {
+		return
+	}
+	ByteArrayType.Dict.Set(InternString("__delitem__"), NewBuiltinFuncVal("__delitem__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			ctx.Raise(NewTypeError("descriptor '__delitem__' of 'bytearray' object needs an argument"))
+			return NoneVal()
+		}
+		if !args[0].IsByteArray() {
+			ctx.Raise(NewTypeError("descriptor '__delitem__' requires a 'bytearray' object"))
+			return NoneVal()
+		}
+		ba := args[0].AsByteArray()
+		key := args[1]
+		if key.IsInt64() {
+			n := len(ba.Data)
+			idx := int(key.AsInt64())
+			if idx < 0 {
+				idx += n
+			}
+			if idx < 0 || idx >= n {
+				ctx.Raise(NewIndexError("bytearray index out of range"))
+				return NoneVal()
+			}
+			ba.Data = append(ba.Data[:idx], ba.Data[idx+1:]...)
+			return NoneVal()
+		}
+		if key.IsSlice() {
+			sl := key.AsSlice()
+			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Data))
+			if err != nil {
+				ctx.Raise(NewValueError(err.Error()))
+				return NoneVal()
+			}
+			if sliceLen == 0 {
+				return NoneVal()
+			}
+			if step == 1 {
+				ba.Data = append(ba.Data[:start], ba.Data[stop:]...)
+				return NoneVal()
+			}
+			del := make([]bool, len(ba.Data))
+			cur := start
+			for range sliceLen {
+				del[cur] = true
+				cur += step
+			}
+			dst := 0
+			for i, b := range ba.Data {
+				if !del[i] {
+					ba.Data[dst] = b
+					dst++
+				}
+			}
+			ba.Data = ba.Data[:dst]
+			return NoneVal()
+		}
+		ctx.Raise(NewTypeError("bytearray indices must be integers or slices, not " + key.Type().Name))
+		return NoneVal()
+	}))
+}

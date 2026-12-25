@@ -2046,13 +2046,23 @@ def _exit_worker():
         _worker_depth -= 1
 
 def current_thread():
+    ident = _cvm_get_ident()
+    if ident == 1 and _worker_depth == 0:
+        return _MAIN_THREAD
+    th = _ACTIVE_THREADS.get(ident)
+    if th is not None:
+        return th
     return _WORKER_THREAD if _worker_depth > 0 else _MAIN_THREAD
 
 def main_thread():
     return _MAIN_THREAD
 
 def get_ident():
-    return _WORKER_THREAD.ident if _worker_depth > 0 else _MAIN_THREAD.ident
+    if _worker_depth > 0:
+        return _WORKER_THREAD.ident
+    return _cvm_get_ident()
+
+_ACTIVE_THREADS = {}
 
 class Event:
     def __init__(self):
@@ -2094,6 +2104,105 @@ class Event:
                     _time.sleep(step)
         return True
 
+class Condition:
+    def __init__(self, lock=None):
+        if lock is None:
+            lock = RLock()
+        self._lock = lock
+        self.acquire = lock.acquire
+        self.release = lock.release
+        try:
+            self._release_save = lock._release_save
+            self._acquire_restore = lock._acquire_restore
+        except AttributeError:
+            self._release_save = self._default_release_save
+            self._acquire_restore = self._default_acquire_restore
+        self._waiters = []
+
+    def _default_release_save(self):
+        self._lock.release()
+
+    def _default_acquire_restore(self, state):
+        self._lock.acquire()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *args):
+        return self._lock.__exit__(*args)
+
+    def _is_owned(self):
+        fn = getattr(self._lock, '_is_owned', None)
+        if fn is not None:
+            return fn()
+        if self._lock.acquire(False):
+            self._lock.release()
+            return False
+        return True
+
+    def wait(self, timeout=None):
+        if not self._is_owned():
+            raise RuntimeError('cannot wait on un-acquired lock')
+        waiter = Lock()
+        waiter.acquire()
+        self._waiters.append(waiter)
+        saved = self._release_save()
+        gotit = False
+        try:
+            if timeout is None:
+                gotit = waiter.acquire()
+            else:
+                if timeout > 0:
+                    gotit = waiter.acquire(True, timeout)
+                else:
+                    gotit = waiter.acquire(False)
+            return gotit
+        finally:
+            self._acquire_restore(saved)
+            if not gotit:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass
+
+    def wait_for(self, predicate, timeout=None):
+        import time as _time
+        endtime = None
+        waittime = timeout
+        result = predicate()
+        while not result:
+            if waittime is not None:
+                if endtime is None:
+                    endtime = _time.monotonic() + waittime
+                else:
+                    waittime = endtime - _time.monotonic()
+                    if waittime <= 0:
+                        break
+            self.wait(waittime)
+            result = predicate()
+        return result
+
+    def notify(self, n=1):
+        if not self._is_owned():
+            raise RuntimeError('cannot notify on un-acquired lock')
+        if n <= 0:
+            return
+        waiters = self._waiters[:n]
+        for waiter in waiters:
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:
+                pass
+            try:
+                waiter.release()
+            except RuntimeError:
+                pass
+
+    def notify_all(self):
+        self.notify(len(self._waiters))
+
+    notifyAll = notify_all
+
 class Thread:
     _next_ident = 1
 
@@ -2118,9 +2227,10 @@ class Thread:
         if self._started:
             raise RuntimeError('threads can only be started once')
         self._started = True
-        Thread._next_ident += 1
-        self.ident = Thread._next_ident
-        self.native_id = self.ident
+        ident = _cvm_spawn(self._run_target, (), {}, self.daemon)
+        self.ident = ident
+        self.native_id = ident
+        _ACTIVE_THREADS[ident] = self
 
     def _run_target(self):
         if self._finished:
@@ -2131,15 +2241,16 @@ class Thread:
             self._exception = exc
         finally:
             self._finished = True
+            _ACTIVE_THREADS.pop(self.ident, None)
 
     def join(self, timeout=None):
         if not self._started:
             raise RuntimeError('cannot join thread before it is started')
-        self._run_target()
+        _cvm_join(self.ident, timeout)
         return None
 
     def is_alive(self):
-        return self._started and not self._finished
+        return self._started and not self._finished and _cvm_is_alive(self.ident)
 
     def getName(self):
         return self.name
@@ -2164,6 +2275,68 @@ class Thread:
 `
 		if thCo, err := compiler.CompileString(threadSrc); err == nil {
 			if cCode, err := v.lowerCodeObject(thCo); err == nil {
+				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
+				if res != C.cvm_val_unbound() {
+					C.cvm_decref(v.cvm, res)
+				}
+				C.cvm_clear_exception(v.cvm)
+				C.cvm_decref(v.cvm, C.cvm_code_as_val(cCode))
+			}
+		}
+	}
+	if name == "_queue" {
+		const queueSrc = `import collections as _collections
+import threading as _threading
+import time as _time
+
+class Empty(Exception):
+    pass
+
+class SimpleQueue:
+    def __init__(self):
+        self._items = _collections.deque()
+        self._lock = _threading.Lock()
+
+    def put(self, item, block=True, timeout=None):
+        with self._lock:
+            self._items.append(item)
+
+    def put_nowait(self, item):
+        return self.put(item, block=False)
+
+    def get(self, block=True, timeout=None):
+        deadline = None
+        if block and timeout is not None:
+            if timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            deadline = _time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if self._items:
+                    return self._items.popleft()
+            if not block:
+                raise Empty
+            if deadline is not None:
+                rem = deadline - _time.monotonic()
+                if rem <= 0:
+                    raise Empty
+                _time.sleep(0.001 if rem > 0.001 else rem)
+            else:
+                _time.sleep(0.001)
+
+    def get_nowait(self):
+        return self.get(block=False)
+
+    def empty(self):
+        with self._lock:
+            return len(self._items) == 0
+
+    def qsize(self):
+        with self._lock:
+            return len(self._items)
+`
+		if qCo, err := compiler.CompileString(queueSrc); err == nil {
+			if cCode, err := v.lowerCodeObject(qCo); err == nil {
 				res := C.cvm_exec_with_globals(v.cvm, cCode, cDict, nil)
 				if res != C.cvm_val_unbound() {
 					C.cvm_decref(v.cvm, res)
@@ -2793,6 +2966,9 @@ class finalize:
 		}
 	}
 	if name == "time" {
+		// Install native GIL-releasing time.sleep (avoids Go proxy crossing and
+		// yields gilMu so background threads run during sleep()).
+		C.cvm_time_sleep_install(v.cvm, cDict)
 		// Pre-materialize the attributes read by the CVM time shim so its
 		// initialization does not incur lazy __getattr__ CGO crossings.
 		for _, attr := range []string{"perf_counter", "tzset", "_tzset_values"} {

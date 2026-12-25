@@ -1327,6 +1327,19 @@ typedef int (*CvmGoNormIdentFn)(uint64_t vm_id, const char *s, uint32_t n, char 
 typedef void (*CvmGoSysExtrasFn)(uint64_t vm_id);
 typedef int (*CvmGoExecModuleFileFn)(uint64_t vm_id, CvmValue mod, CvmValue origin, CvmValue loader);
 
+/* Cold-tail cooperative thread-runner callbacks (NULL in standalone C builds). */
+typedef void     (*CvmGoThreadYieldFn)(uint64_t vm_id);
+typedef int      (*CvmGoThreadSleepFn)(uint64_t vm_id, double secs);
+typedef int      (*CvmGoThreadLockOpFn)(uint64_t vm_id, uint64_t lock_key, uint8_t op,
+                                        uint8_t blocking, double timeout, int64_t *out_val);
+typedef int      (*CvmGoThreadSpawnFn)(uint64_t vm_id, CvmValue target, CvmValue args,
+                                       CvmValue kwargs, uint8_t daemon, uint64_t *out_ident);
+typedef int      (*CvmGoThreadJoinFn)(uint64_t vm_id, uint64_t ident, double timeout);
+typedef int      (*CvmGoThreadIsAliveFn)(uint64_t vm_id, uint64_t ident);
+typedef uint64_t (*CvmGoThreadIdentFn)(uint64_t vm_id);
+
+typedef struct CvmThreadExecState CvmThreadExecState;
+
 /* Proxy flags stored in CvmGoProxy.proxy_flags */
 enum : uint32_t {
     CVM_PROXY_FLAG_LEGACY_FN = 0U,
@@ -1669,6 +1682,16 @@ struct CvmVM {
      * cold tail; grown on demand, freed in cvm_vm_destroy). */
     CvmArgDesc    *bridge_items;
     uint32_t       bridge_items_cap;
+    /* GIL-serialized cooperative threading state (strict cold tail). */
+    uint32_t              thread_waiters;      /* accessed with atomic builtins */
+    uint32_t              active_thread_ident; /* 0 = main thread */
+    CvmGoThreadYieldFn    go_thread_yield;
+    CvmGoThreadSleepFn    go_thread_sleep;
+    CvmGoThreadLockOpFn   go_thread_lock_op;
+    CvmGoThreadSpawnFn    go_thread_spawn;
+    CvmGoThreadJoinFn     go_thread_join;
+    CvmGoThreadIsAliveFn  go_thread_is_alive;
+    CvmGoThreadIdentFn    go_thread_ident;
 };
 
 #define CVM_MRO_CACHE_SIZE 1024U
