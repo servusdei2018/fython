@@ -199,8 +199,9 @@ func readSlotArray(p unsafe.Pointer) []typeSlotEntry {
 	return out
 }
 
-// init registers the GC finalizer hook for C instances.
+// init registers the GC finalizer and shadow type initialization hooks.
 func init() {
+	val.ShadowTypeInitHook = populateShadowTypeCallbacks
 	val.CDeallocHook = func(v val.Value) {
 		if v.HeaderPtr() == nil || v.Kind() != val.KindNative {
 			return
@@ -249,6 +250,7 @@ func callCBinary(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value) val.
 		return val.NoneVal()
 	}
 	if result == nil {
+		pullErrorFromTstate(ctx)
 		if CurrentContext() != nil && CurrentContext().HasException() {
 			return val.NoneVal()
 		}
@@ -258,6 +260,7 @@ func callCBinary(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value) val.
 		}
 		return val.NotImplementedVal()
 	}
+	syncErrorFromTstate()
 	return val.ArenaFromStub(result)
 }
 
@@ -280,11 +283,13 @@ func callCUnary(ctx *val.ExecContext, cptr unsafe.Pointer, a val.Value) val.Valu
 		return val.NoneVal()
 	}
 	if result == nil {
+		pullErrorFromTstate(ctx)
 		if CurrentContext() != nil && CurrentContext().HasException() {
 			return val.NoneVal()
 		}
 		return val.NoneVal()
 	}
+	syncErrorFromTstate()
 	return val.ArenaFromStub(result)
 }
 
@@ -305,11 +310,13 @@ func callCBinaryForOp(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value,
 		return val.NoneVal()
 	}
 	if result == nil {
+		pullErrorFromTstate(ctx)
 		if CurrentContext() != nil && CurrentContext().HasException() {
 			return val.NoneVal()
 		}
 		return val.NotImplementedVal()
 	}
+	syncErrorFromTstate()
 	return val.ArenaFromStub(result)
 }
 
@@ -835,8 +842,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				installCInit(t, s.pfunc)
 			}
 		case slot_tp_alloc:
-			// Store for shadow block (see populateShadowTypeCallbacks).
-			t.Native.CNew = s.pfunc // unused fallback; alloc handled by GenericAlloc wrapper
+			// Handled by GenericAlloc wrapper; do not clobber t.Native.CNew.
 		case slot_tp_call:
 			cptr := s.pfunc
 			callFn := func(ctx *val.ExecContext, self val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -868,13 +874,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					res = fn(selfStub, tupStub, kwStub)
 				}()
 				if res == nil {
-					if ctx == nil || !ctx.HasException() {
-						if getTstateExcFn != nil {
-							if te := getTstateExcFn(); te != nil {
-								SetError(val.ArenaFromStub(te))
-							}
-						}
-					}
+					pullErrorFromTstate(ctx)
 					if ctx == nil || !ctx.HasException() {
 						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
 					}
@@ -954,6 +954,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					return val.NoneVal(), val.IterError
 				}
 				if result == nil {
+					pullErrorFromTstate(ctx)
 					cur := CurrentContext()
 					if cur != nil && cur.HasException() {
 						exc := cur.ActiveException
@@ -966,6 +967,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					}
 					return val.NoneVal(), val.IterExhausted
 				}
+				syncErrorFromTstate()
 				return val.ArenaFromStub(result), val.IterYielded
 			}
 			t.Slots.TpIterNext = iterNextFn
@@ -1095,13 +1097,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				dynload.RegisterFunc(&fn, uintptr(cptr))
 				res := fn(val.ArenaBorrowStub(a), b.AsInt64())
 				if res == nil {
-					if ctx == nil || !ctx.HasException() {
-						if getTstateExcFn != nil {
-							if te := getTstateExcFn(); te != nil {
-								SetError(val.ArenaFromStub(te))
-							}
-						}
-					}
+					pullErrorFromTstate(ctx)
 					if ctx == nil || !ctx.HasException() {
 						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
 					}
@@ -1400,6 +1396,7 @@ func installCInit(t *val.PyType, cptr unsafe.Pointer) {
 			ret = fn(selfStub, tupStub, kwStub)
 		}()
 		if ret < 0 {
+			pullErrorFromTstate(ctx)
 			if ctx != nil && !ctx.HasException() {
 				ctx.Raise(val.NewException(val.SystemErrorType, t.Name+".__init__ returned -1 without setting an exception"))
 			}
@@ -1704,11 +1701,13 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 			dynload.RegisterFunc(&fn, uintptr(cptr))
 			res := fn(val.ArenaBorrowStub(callable), tupStub, kwStub)
 			if res == nil {
+				pullErrorFromTstate(ctx)
 				if ctx == nil || !ctx.HasException() {
 					pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
 				}
 				return val.NoneVal()
 			}
+			syncErrorFromTstate()
 			v := val.ArenaFromStub(res)
 			_Py_DecRef(res)
 			return v
@@ -2024,8 +2023,24 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	setIfNil(88, genericTpReprCb)
 	setIfNil(136, genericTpStrCb)
 	setIfNil(320, genericTpFreeCb)
+	if curNew := *(*uintptr)(unsafe.Add(blk, 312)); curNew == 0 || curNew == genericTpNewCb {
+		var inhNew unsafe.Pointer
+		if t.Native != nil && t.Native.CNew != nil {
+			inhNew = t.Native.CNew
+		} else {
+			for _, b := range t.MRO[1:] {
+				if b != nil && b.Native != nil && b.Native.CNew != nil {
+					inhNew = b.Native.CNew
+					break
+				}
+			}
+		}
+		if inhNew != nil {
+			*(*unsafe.Pointer)(unsafe.Add(blk, 312)) = inhNew
+		}
+	}
 	setIfNil(312, genericTpNewCb)
-	if *(*uintptr)(unsafe.Add(blk, 296)) == 0 {
+	if curInit := *(*uintptr)(unsafe.Add(blk, 296)); curInit == 0 || curInit == genericTpInitCb {
 		var inhInit unsafe.Pointer
 		if t.Native != nil && t.Native.CInit != nil {
 			inhInit = t.Native.CInit

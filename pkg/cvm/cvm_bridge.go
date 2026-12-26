@@ -2290,6 +2290,13 @@ func (v *VM) mirrorBasesForCvmType(ct unsafe.Pointer) []*val.PyType {
 				bases = append(bases, gt)
 				continue
 			}
+			if sgt := v.goTypeForCvmShadow(unsafe.Pointer(uintptr(e))); sgt != nil {
+				if sgt == val.ObjectType {
+					continue
+				}
+				bases = append(bases, sgt)
+				continue
+			}
 			bases = append(bases, v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(e))))
 		case int(C.CVM_OBJ_GO_PROXY):
 			if (C.cvm_go_proxy_flags(e) & C.CVM_PROXY_FLAG_VAL) != 0 {

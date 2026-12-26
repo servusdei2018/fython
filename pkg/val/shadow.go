@@ -47,6 +47,10 @@ type typePage struct {
 // to bridge to the C tp_dealloc slot. val never imports capi (avoids cycle).
 var CDeallocHook func(v Value)
 
+// ShadowTypeInitHook is registered by capi to populate C type slot callbacks
+// (tp_new, tp_init, tp_basicsize, metadata) when a new shadow type block is allocated.
+var ShadowTypeInitHook func(t *PyType)
+
 // Default CPython PyTypeObject callbacks registered by capi so lazily shadowed
 // pure-Python classes expose valid tp_alloc/tp_free/tp_new/tp_init/tp_dealloc
 // pointers to C/Rust extensions (e.g., pydantic_core).
@@ -855,11 +859,20 @@ func (a *ShadowArena) syncListFromStubLocked(stub unsafe.Pointer, v Value) {
 		return
 	}
 	n := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
-	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
-	if n <= 0 || itemsPtr == nil {
+	if n < 0 {
 		return
 	}
 	lst := v.AsList()
+	if n == 0 {
+		for lst.Len() > 0 {
+			lst.Pop()
+		}
+		return
+	}
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	if itemsPtr == nil {
+		return
+	}
 	for i := range n {
 		elPtr := *(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
 		if elPtr == nil {
@@ -871,6 +884,9 @@ func (a *ShadowArena) syncListFromStubLocked(stub unsafe.Pointer, v Value) {
 		} else {
 			lst.Append(elVal)
 		}
+	}
+	for lst.Len() > n {
+		lst.Pop()
 	}
 }
 
@@ -1363,8 +1379,13 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 	a.mu.Lock()
 	a.ensureImmortalsLocked()
 	if v.IsType() {
-		blk := a.shadowTypeLocked(v.AsType())
+		t := v.AsType()
+		_, existed := a.typeMap[t]
+		blk := a.shadowTypeLocked(t)
 		a.mu.Unlock()
+		if !existed && ShadowTypeInitHook != nil {
+			ShadowTypeInitHook(t)
+		}
 		return blk
 	}
 	if stub, ok := a.reverse[v]; ok {
@@ -1453,8 +1474,13 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 	a.mu.Lock()
 	a.ensureImmortalsLocked()
 	if v.IsType() {
-		blk := a.shadowTypeLocked(v.AsType())
+		t := v.AsType()
+		_, existed := a.typeMap[t]
+		blk := a.shadowTypeLocked(t)
 		a.mu.Unlock()
+		if !existed && ShadowTypeInitHook != nil {
+			ShadowTypeInitHook(t)
+		}
 		return blk
 	}
 	if stub, ok := a.reverse[v]; ok {
@@ -2033,6 +2059,63 @@ func (a *ShadowArena) SetListStubItem(p unsafe.Pointer, i int, itemStub unsafe.P
 	}
 }
 
+// AppendListStubItem mirrors a PyList_Append write into a compact PyListObject
+// stub so C/Cython code reading ob_size/ob_item inline sees the appended item.
+func (a *ShadowArena) AppendListStubItem(p unsafe.Pointer, itemStub unsafe.Pointer) {
+	if p == nil || itemStub == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.customKind[p] != customKindList {
+		a.mu.Unlock()
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(p, pyListSizeOff)))
+	allocated := int(*(*int64)(unsafe.Add(p, pyListAllocatedOff)))
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff))
+	if itemsPtr == nil || n >= allocated {
+		newCap := max(allocated*2, 4)
+		if newCap <= n {
+			newCap = n + 1
+		}
+		newBuf := a.allocCustomBytesLocked(newCap * 8)
+		if itemsPtr != nil && n > 0 {
+			copy(unsafe.Slice((*unsafe.Pointer)(newBuf), n), unsafe.Slice((*unsafe.Pointer)(itemsPtr), n))
+		}
+		itemsPtr = newBuf
+		*(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff)) = itemsPtr
+		*(*int64)(unsafe.Add(p, pyListAllocatedOff)) = int64(newCap)
+	}
+	rc := *stubRefcnt(itemStub)
+	if rc < ImmortalRefcnt {
+		*stubRefcnt(itemStub) = rc + 1
+	}
+	*(*unsafe.Pointer)(unsafe.Add(itemsPtr, n*8)) = itemStub
+	*(*int64)(unsafe.Add(p, pyListSizeOff)) = int64(n + 1)
+	a.mu.Unlock()
+}
+
+// ReverseListStub reverses ob_item in place for a compact PyListObject stub.
+func (a *ShadowArena) ReverseListStub(p unsafe.Pointer) {
+	if p == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.customKind[p] != customKindList {
+		a.mu.Unlock()
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(p, pyListSizeOff)))
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff))
+	if itemsPtr != nil && n > 1 {
+		s := unsafe.Slice((*unsafe.Pointer)(itemsPtr), n)
+		for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+			s[i], s[j] = s[j], s[i]
+		}
+	}
+	a.mu.Unlock()
+}
+
 // ArenaStats exposes counts for GC/leak tests.
 func (a *ShadowArena) ArenaStats() (handles int, freeStubs int, reverse int) {
 	a.mu.Lock()
@@ -2062,6 +2145,27 @@ func ArenaTypeDataOffset(t *PyType) int         { return GetDefaultArena().TypeD
 func ArenaSyncListStub(p unsafe.Pointer)        { GetDefaultArena().SyncListStub(p) }
 func ArenaSetListStubItem(p unsafe.Pointer, i int, itemStub unsafe.Pointer) {
 	GetDefaultArena().SetListStubItem(p, i, itemStub)
+}
+func ArenaAppendListStubItem(p unsafe.Pointer, itemStub unsafe.Pointer) {
+	GetDefaultArena().AppendListStubItem(p, itemStub)
+}
+func ArenaReverseListStub(p unsafe.Pointer) {
+	GetDefaultArena().ReverseListStub(p)
+}
+
+// ArenaSyncListSizeFromGo updates a compact PyListObject stub's ob_size after a
+// Go-side mutation (such as list.clear()) so subsequent C reads/syncs do not
+// resurrect cleared elements. No-op when no shadow arena has been initialized.
+func ArenaSyncListSizeFromGo(v Value) {
+	a := defaultArena
+	if a == nil || !v.IsList() {
+		return
+	}
+	a.mu.Lock()
+	if stub, ok := a.reverse[v]; ok && a.customKind[stub] == customKindList {
+		*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(v.AsList().Len())
+	}
+	a.mu.Unlock()
 }
 
 // ArenaTupleSetItemStub updates ob_item[i] in a compact tuple stub, transferring

@@ -2250,23 +2250,48 @@ PyObject *PySys_GetObject(const char *name) {
     return val;
 }
 
+extern PyObject *PyIter_Next(PyObject *iter);
+
 int PyList_SetSlice(PyObject *list, Py_ssize_t ilow, Py_ssize_t ihigh, PyObject *itemlist) {
     if (!list) return -1;
     Py_ssize_t n = PyList_Size(list);
+    if (n < 0) return -1;
     if (ilow < 0) ilow = 0;
     if (ilow > n) ilow = n;
     if (ihigh < ilow) ihigh = ilow;
     if (ihigh > n) ihigh = n;
+    PyObject *head = PyList_GetSlice(list, 0, ilow);
+    if (!head) return -1;
     PyObject *tail = PyList_GetSlice(list, ihigh, n);
-    if (!tail) return -1;
-    PyObject *builtins_del = PyObject_CallMethod(list, "clear", NULL);
-    Py_DecRef(builtins_del);
-    /* Rebuild prefix + itemlist + tail via PyList_Append when replacing slice */
-    (void)tail;
-    if (itemlist) {
-        PyObject *ext = PyObject_CallMethod(list, "extend", "O", itemlist);
-        Py_DecRef(ext);
+    if (!tail) { Py_DecRef(head); return -1; }
+    PyObject *clr = PyObject_CallMethod(list, "clear", NULL);
+    Py_DecRef(clr);
+    if (PyErr_Occurred()) { Py_DecRef(head); Py_DecRef(tail); return -1; }
+    *(Py_ssize_t *)((char *)list + 16) = 0;
+    Py_ssize_t hn = PyList_Size(head);
+    for (Py_ssize_t i = 0; i < hn; i++) {
+        PyObject *it = PyList_GetItem(head, i);
+        if (it && PyList_Append(list, it) < 0) { Py_DecRef(head); Py_DecRef(tail); return -1; }
     }
+    if (itemlist) {
+        PyObject *iter = PyObject_GetIter(itemlist);
+        if (!iter) { Py_DecRef(head); Py_DecRef(tail); return -1; }
+        PyObject *it;
+        while ((it = PyIter_Next(iter)) != NULL) {
+            int rc = PyList_Append(list, it);
+            Py_DecRef(it);
+            if (rc < 0) { Py_DecRef(iter); Py_DecRef(head); Py_DecRef(tail); return -1; }
+        }
+        Py_DecRef(iter);
+        if (PyErr_Occurred()) { Py_DecRef(head); Py_DecRef(tail); return -1; }
+    }
+    Py_ssize_t tn = PyList_Size(tail);
+    for (Py_ssize_t i = 0; i < tn; i++) {
+        PyObject *it = PyList_GetItem(tail, i);
+        if (it && PyList_Append(list, it) < 0) { Py_DecRef(head); Py_DecRef(tail); return -1; }
+    }
+    Py_DecRef(head);
+    Py_DecRef(tail);
     return PyErr_Occurred() ? -1 : 0;
 }
 

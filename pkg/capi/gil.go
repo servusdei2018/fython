@@ -110,6 +110,21 @@ func syncErrorFromTstate() {
 	}
 }
 
+// pullErrorFromTstate populates Go's ActiveException when a C extension sets
+// tstate->current_exception directly and returns NULL / -1 without calling
+// PyErr_Set*.
+func pullErrorFromTstate(ctx *val.ExecContext) {
+	if getTstateExcFn == nil {
+		return
+	}
+	if ctx != nil && ctx.HasException() {
+		return
+	}
+	if te := getTstateExcFn(); te != nil {
+		SetError(val.ArenaFromStub(te))
+	}
+}
+
 // ClearError clears the current context error indicator.
 func ClearError() {
 	if ctx := CurrentContext(); ctx != nil {

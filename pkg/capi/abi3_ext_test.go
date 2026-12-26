@@ -1982,6 +1982,87 @@ func TestInitInheritanceIterNextAndExcFlagZeroLeak(t *testing.T) {
 	}
 }
 
+func TestCompactListStubSyncAndInheritedTpNew(t *testing.T) {
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	// 1. PyList_Append syncs inline ob_size (+16) and ob_item (+24).
+	lst := PyList_New(0)
+	if lst == nil {
+		t.Fatal("PyList_New(0) returned nil")
+	}
+	v1 := val.ArenaToStub(val.Int64Val(11))
+	v2 := val.ArenaToStub(val.Int64Val(22))
+	if PyList_Append(lst, v1) != 0 || PyList_Append(lst, v2) != 0 {
+		t.Fatal("PyList_Append failed")
+	}
+	_Py_DecRef(v1)
+	_Py_DecRef(v2)
+	if got := *(*int64)(unsafe.Add(lst, 16)); got != 2 {
+		t.Fatalf("inline ob_size after PyList_Append = %d, want 2", got)
+	}
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(lst, 24))
+	if itemsPtr == nil {
+		t.Fatal("inline ob_item is NULL after PyList_Append")
+	}
+	if el := val.ArenaFromStub(*(*unsafe.Pointer)(itemsPtr)); el.AsInt64() != 11 {
+		t.Fatalf("inline ob_item[0] = %v, want 11", el)
+	}
+
+	// 2. PyList_Reverse reverses inline ob_item in place.
+	if PyList_Reverse(lst) != 0 {
+		t.Fatal("PyList_Reverse failed")
+	}
+	itemsPtr = *(*unsafe.Pointer)(unsafe.Add(lst, 24))
+	if el := val.ArenaFromStub(*(*unsafe.Pointer)(itemsPtr)); el.AsInt64() != 22 {
+		t.Fatalf("inline ob_item[0] after reverse = %v, want 22", el)
+	}
+
+	// 3. Shrinking ob_size in C (after decref'ing dropped slots) truncates/clears the Go list.
+	itemsPtr = *(*unsafe.Pointer)(unsafe.Add(lst, 24))
+	_Py_DecRef(*(*unsafe.Pointer)(unsafe.Add(itemsPtr, 8)))
+	*(*int64)(unsafe.Add(lst, 16)) = 1
+	val.ArenaSyncListStub(lst)
+	if PyList_Size(lst) != 1 {
+		t.Fatalf("PyList_Size after shrink to 1 = %d, want 1", PyList_Size(lst))
+	}
+	_Py_DecRef(*(*unsafe.Pointer)(itemsPtr))
+	*(*int64)(unsafe.Add(lst, 16)) = 0
+	val.ArenaSyncListStub(lst)
+	if PyList_Size(lst) != 0 {
+		t.Fatalf("PyList_Size after shrink to 0 = %d, want 0", PyList_Size(lst))
+	}
+	_Py_DecRef(lst)
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("list stub arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+
+	// 4. populateShadowTypeCallbacks inherits CNew/CInit even when shadow defaults are stamped.
+	ensureGenericTpCallbacks()
+	base, err := val.NewType("test_native_base_slots", []*val.PyType{val.ObjectType}, val.NewDictVal(2).AsDict())
+	if err != nil {
+		t.Fatalf("NewType base: %v", err)
+	}
+	var fakeNewSlot, fakeInitSlot byte
+	fakeNew := unsafe.Pointer(&fakeNewSlot)
+	fakeInit := unsafe.Pointer(&fakeInitSlot)
+	base.Native = &val.NativeTypeInfo{CNew: fakeNew, CInit: fakeInit}
+	sub, err := val.NewType("test_native_sub_slots", []*val.PyType{base}, val.NewDictVal(2).AsDict())
+	if err != nil {
+		t.Fatalf("NewType sub: %v", err)
+	}
+	subBlk := val.ArenaShadowType(sub)
+	populateShadowTypeCallbacks(sub)
+	if got := *(*unsafe.Pointer)(unsafe.Add(subBlk, 312)); got != fakeNew {
+		t.Fatalf("inherited tp_new (+312) = %p, want %p", got, fakeNew)
+	}
+	if got := *(*unsafe.Pointer)(unsafe.Add(subBlk, 296)); got != fakeInit {
+		t.Fatalf("inherited tp_init (+296) = %p, want %p", got, fakeInit)
+	}
+}
+
 type errSimple string
 
 func (e errSimple) Error() string { return string(e) }

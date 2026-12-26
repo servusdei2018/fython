@@ -160,6 +160,7 @@ func PyList_Append(o unsafe.Pointer, item unsafe.Pointer) int32 {
 		return -1
 	}
 	v.AsList().Append(val.ArenaFromStub(item))
+	val.ArenaAppendListStubItem(o, item)
 	return 0
 }
 func PyList_GetItem(o unsafe.Pointer, idx int64) unsafe.Pointer {
@@ -321,6 +322,7 @@ func PyList_Reverse(o unsafe.Pointer) int32 {
 		l.Set(i, b)
 		l.Set(j, a)
 	}
+	val.ArenaReverseListStub(o)
 	return 0
 }
 

@@ -360,7 +360,11 @@ static CvmValue cvm_go_shadow_attr_convert(CvmVM *vm, CvmValue v) {
 }
 
 __attribute__((noinline))
-static CvmType *cvm_go_base_shadow(CvmVM *vm, CvmValue prox) {
+static CvmType *cvm_go_base_shadow_depth(CvmVM *vm, CvmValue prox, int depth) {
+    if (depth >= 64) {
+        cvm_incref(cvm_from_obj(vm->type_object));
+        return vm->type_object;
+    }
     CvmGoProxy *gp = (CvmGoProxy *)cvm_as_obj(prox);
     if (gp->cached_shadow != CVM_UNBOUND) {
         cvm_incref(gp->cached_shadow);
@@ -383,6 +387,7 @@ static CvmType *cvm_go_base_shadow(CvmVM *vm, CvmValue prox) {
     }
     if (nm == CVM_UNBOUND) nm = cvm_string_new(vm, np, nl);
     bool name_generic = false;
+    bool name_object = false;
     {
         char ntmp[8];
         const char *nsp = NULL;
@@ -390,15 +395,13 @@ static CvmType *cvm_go_base_shadow(CvmVM *vm, CvmValue prox) {
         if (cvm_str_view(nm, ntmp, &nsp, &nsl)) {
             name_generic = (nsl == 7 && memcmp(nsp, "Generic", 7) == 0) ||
                            (nsl == 8 && memcmp(nsp, "Protocol", 8) == 0);
+            name_object = (nsl == 6 && memcmp(nsp, "object", 6) == 0);
         }
     }
+    CvmValue mod_str = CVM_UNBOUND;
     bool is_typing_generic = false;
-    CvmTuple *bases = cvm_tuple_new(vm, 1);
-    cvm_incref(cvm_from_obj(vm->type_object));
-    bases->items[0] = cvm_from_obj(vm->type_object);
-    CvmType *sh = cvm_type_new(vm, nm, bases, NULL, vm->type_type,
-                               CVM_TPFLAG_HEAPTYPE | CVM_TPFLAG_BASETYPE);
-    if (sh != NULL) {
+    bool is_builtins_object = false;
+    {
         CvmValue kmod = make_cstr(vm, "__module__");
         CvmValue modv = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(prox), kmod);
         cvm_decref(vm, kmod);
@@ -406,15 +409,99 @@ static CvmType *cvm_go_base_shadow(CvmVM *vm, CvmValue prox) {
             char mtmp[8]; const char *mp = NULL; uint32_t ml = 0;
             if (cvm_str_view(modv, mtmp, &mp, &ml)) {
                 is_typing_generic = name_generic && ml == 6 && memcmp(mp, "typing", 6) == 0;
-                CvmValue mstr = cvm_string_new(vm, mp, ml);
-                CvmValue kmstr = make_cstr(vm, "__module__");
-                cvm_dict_set(vm, sh->dict, kmstr, mstr);
-                cvm_decref(vm, kmstr);
-                cvm_decref(vm, mstr);
+                is_builtins_object = name_object && ml == 8 && memcmp(mp, "builtins", 8) == 0;
+                mod_str = cvm_string_new(vm, mp, ml);
             }
             cvm_decref(vm, modv);
         } else if (vm->exc_pending) {
             cvm_clear_exception(vm);
+        }
+    }
+    if (is_builtins_object) {
+        if (mod_str != CVM_UNBOUND) cvm_decref(vm, mod_str);
+        cvm_decref(vm, nm);
+        cvm_incref(cvm_from_obj(vm->type_object));
+        return vm->type_object;
+    }
+
+    CvmTuple *bases = NULL;
+    if (!is_typing_generic) {
+        CvmValue kb = make_cstr(vm, "__bases__");
+        CvmValue bv = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(prox), kb);
+        cvm_decref(vm, kb);
+        if (bv != CVM_UNBOUND) {
+            if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_TUPLE) {
+                CvmTuple *bt = (CvmTuple *)cvm_as_obj(bv);
+                uint32_t blen = bt->len;
+                if (blen > 0) {
+                    CvmType **collected = (CvmType **)malloc((size_t)blen * sizeof(CvmType *));
+                    if (!collected) abort();
+                    uint32_t ncoll = 0;
+                    for (uint32_t bi = 0; bi < blen; bi++) {
+                        CvmValue be = bt->items[bi];
+                        if (be == prox) continue;
+                        CvmType *psh = NULL;
+                        if (cvm_is_obj(be) && cvm_as_obj(be)->kind == CVM_OBJ_TYPE) {
+                            psh = (CvmType *)cvm_as_obj(be);
+                            cvm_incref(be);
+                        } else if (cvm_is_obj(be) && cvm_as_obj(be)->kind == CVM_OBJ_GO_PROXY) {
+                            psh = cvm_go_base_shadow_depth(vm, be, depth + 1);
+                        }
+                        if (psh == NULL) continue;
+                        /* Guard against self-referential proxy base chains where a Go
+                         * type's __bases__ reflects its own CVM shadow/counterpart
+                         * (either same module or a builtin-module re-export). */
+                        if (psh != vm->type_object && cvm_val_equal(psh->name, nm)) {
+                            CvmValue bmv = CVM_UNBOUND;
+                            bool skip_self = (mod_str == CVM_UNBOUND);
+                            if (!skip_self && psh->dict != NULL &&
+                                dict_get_cstr(vm, psh->dict, "__module__", &bmv)) {
+                                if (cvm_val_equal(bmv, mod_str)) {
+                                    skip_self = true;
+                                } else {
+                                    char mt[8]; const char *mp = NULL; uint32_t ml = 0;
+                                    if (cvm_str_view(bmv, mt, &mp, &ml) &&
+                                        ml == 8 && memcmp(mp, "builtins", 8) == 0) {
+                                        skip_self = true;
+                                    }
+                                }
+                            } else if (!skip_self) {
+                                skip_self = true;
+                            }
+                            if (skip_self) {
+                                cvm_decref(vm, cvm_from_obj(psh));
+                                continue;
+                            }
+                        }
+                        collected[ncoll++] = psh;
+                    }
+                    if (ncoll > 0) {
+                        bases = cvm_tuple_new(vm, ncoll);
+                        for (uint32_t bi = 0; bi < ncoll; bi++) {
+                            bases->items[bi] = cvm_from_obj(collected[bi]);
+                        }
+                    }
+                    free(collected);
+                }
+            }
+            cvm_decref(vm, bv);
+        } else if (vm->exc_pending) {
+            cvm_clear_exception(vm);
+        }
+    }
+    if (bases == NULL) {
+        bases = cvm_tuple_new(vm, 1);
+        cvm_incref(cvm_from_obj(vm->type_object));
+        bases->items[0] = cvm_from_obj(vm->type_object);
+    }
+
+    CvmType *sh = cvm_type_new(vm, nm, bases, NULL, vm->type_type,
+                               CVM_TPFLAG_HEAPTYPE | CVM_TPFLAG_BASETYPE);
+    if (sh != NULL) {
+        if (mod_str != CVM_UNBOUND) {
+            CvmValue kmstr = make_cstr(vm, "__module__");
+            cvm_dict_set(vm, sh->dict, kmstr, mod_str);
+            cvm_decref(vm, kmstr);
         }
         if (is_typing_generic) {
             /* CPython's typing.Generic/Protocol define __slots__ = (), so a
@@ -463,9 +550,15 @@ static CvmType *cvm_go_base_shadow(CvmVM *vm, CvmValue prox) {
         gp->cached_shadow = cvm_from_obj(sh);
         cvm_incref(gp->cached_shadow);
     }
+    if (mod_str != CVM_UNBOUND) cvm_decref(vm, mod_str);
     cvm_decref(vm, nm);
     cvm_decref(vm, cvm_from_obj(bases));
     return sh;
+}
+
+__attribute__((noinline))
+static CvmType *cvm_go_base_shadow(CvmVM *vm, CvmValue prox) {
+    return cvm_go_base_shadow_depth(vm, prox, 0);
 }
 
 bool cvm_type_compute_mro(CvmVM *vm, CvmType *t) {
@@ -6331,6 +6424,13 @@ static bool isinstance_check(CvmVM *vm, CvmType *obj_type, CvmValue cls_arg) {
         if (h->kind == CVM_OBJ_GO_PROXY) {
             if (cvm_proxy_is_os_pathlike(vm, (CvmGoProxy *)h)) {
                 return cvm_type_has_fspath(vm, obj_type);
+            }
+            CvmGoProxy *gp = (CvmGoProxy *)h;
+            if (gp->cached_shadow != CVM_UNBOUND && cvm_is_obj(gp->cached_shadow) &&
+                cvm_as_obj(gp->cached_shadow)->kind == CVM_OBJ_TYPE) {
+                if (cvm_type_is_subclass(obj_type, (const CvmType *)cvm_as_obj(gp->cached_shadow))) {
+                    return true;
+                }
             }
             if (obj_type->mro != NULL) {
                 for (uint32_t i = 0; i < obj_type->mro->len; i++) {

@@ -7820,6 +7820,7 @@ func initTypes() {
 		list.mu.Lock()
 		list.Items = list.Items[:0]
 		list.mu.Unlock()
+		ArenaSyncListSizeFromGo(args[0])
 		return NoneVal()
 	}))
 

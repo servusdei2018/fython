@@ -6360,3 +6360,22 @@ except sqlite3.OperationalError:
     print("removed")
 `)
 }
+
+func TestGoBaseShadowChainParityNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io
+
+class Mixin:
+    pass
+
+class SubBytesIO(Mixin, io.BytesIO):
+    pass
+
+print([c.__name__ for c in SubBytesIO.__mro__])
+print(issubclass(SubBytesIO, io.BufferedIOBase))
+print(issubclass(SubBytesIO, io.IOBase))
+b = SubBytesIO(b"hello")
+print(isinstance(b, io.IOBase))
+b.close()
+`)
+}
