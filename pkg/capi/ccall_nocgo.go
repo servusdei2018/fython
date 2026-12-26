@@ -10,6 +10,18 @@ import (
 
 const hasDirectCgoCalls = false
 
+func cCallUintptrPtr0(fn uintptr) unsafe.Pointer {
+	var f func() unsafe.Pointer
+	dynload.RegisterFunc(&f, fn)
+	return f()
+}
+
+func cCallUintptrPtr1Void(fn uintptr, a unsafe.Pointer) {
+	var f func(unsafe.Pointer)
+	dynload.RegisterFunc(&f, fn)
+	f(a)
+}
+
 func cCallPtr1(fn, a unsafe.Pointer) unsafe.Pointer {
 	var f func(unsafe.Pointer) unsafe.Pointer
 	dynload.RegisterFunc(&f, uintptr(fn))

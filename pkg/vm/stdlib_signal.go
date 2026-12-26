@@ -35,6 +35,7 @@ type sigState struct {
 	wake     chan struct{}
 	ch       chan os.Signal
 	watching [sigNSIG]bool
+	wakeupFD int64
 }
 
 type sigName struct {
@@ -311,6 +312,43 @@ func (e *Engine) createSignalModule() val.Value {
 			out.AsSet().Add(val.Int64Val(int64(n)))
 		}
 		return out
+	})
+
+	set("siginterrupt", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "siginterrupt expected 2 arguments"))
+			return val.NoneVal()
+		}
+		_ = signalNumber(ctx, args[0])
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+		return val.NoneVal()
+	})
+
+	set("set_wakeup_fd", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "set_wakeup_fd expected at least 1 argument"))
+			return val.NoneVal()
+		}
+		fd := args[0]
+		if !fd.IsInt64() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'int' object expected"))
+			return val.NoneVal()
+		}
+		newFD := fd.AsInt64()
+		if newFD < -1 {
+			ctx.Raise(val.NewException(val.ValueErrorType, "invalid fd value"))
+			return val.NoneVal()
+		}
+		s.mu.Lock()
+		oldFD := s.wakeupFD
+		if oldFD == 0 {
+			oldFD = -1
+		}
+		s.wakeupFD = newFD
+		s.mu.Unlock()
+		return val.Int64Val(oldFD)
 	})
 
 	return modVal

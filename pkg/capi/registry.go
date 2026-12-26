@@ -400,16 +400,24 @@ func BindToShim(shimHandle dynload.Handle) error {
 	_ = bindFn(unsafe.Pointer(&table[0]), int32(len(table)))
 
 	if getExcSym, err := dynload.Sym(shimHandle, "fython_abi3_get_tstate_exc"); err == nil {
-		var getFn func() unsafe.Pointer
-		dynload.RegisterFunc(&getFn, getExcSym)
-		getTstateExcFn = getFn
+		if hasDirectCgoCalls {
+			getTstateExcFn = func() unsafe.Pointer { return cCallUintptrPtr0(getExcSym) }
+		} else {
+			var getFn func() unsafe.Pointer
+			dynload.RegisterFunc(&getFn, getExcSym)
+			getTstateExcFn = getFn
+		}
 	}
 	// Mirror every Go error set/clear into the shim's dummy PyThreadState so
 	// Cython 3.x, which reads tstate->current_exception directly, observes the
 	// same exception object as the C-API error indicator.
 	if syncSym, err := dynload.Sym(shimHandle, "fython_abi3_sync_exc"); err == nil {
 		var syncFn func(exc unsafe.Pointer)
-		dynload.RegisterFunc(&syncFn, syncSym)
+		if hasDirectCgoCalls {
+			syncFn = func(exc unsafe.Pointer) { cCallUintptrPtr1Void(syncSym, exc) }
+		} else {
+			dynload.RegisterFunc(&syncFn, syncSym)
+		}
 		val.ExceptionSyncHook = func(exc val.Value) {
 			if exc.HeaderPtr() == nil || exc.IsNone() || exc.IsUnbound() {
 				if CurrentContext() != nil {

@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -489,6 +491,48 @@ func installPosix(osMod *val.PyModule) {
 	osMod.Dict.Set(val.InternString("uname_result"), val.TypeVal(unameResultType))
 	set("uname", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return unameResultVal(getUnameInfo())
+	})
+	set("get_inheritable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "get_inheritable() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		if !args[0].IsInt64() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'int' object expected"))
+			return val.NoneVal()
+		}
+		fd := args[0].AsInt64()
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != nil {
+			return raiseOSError(ctx, err, "")
+		}
+		return val.BoolVal((flags & unix.FD_CLOEXEC) == 0)
+	})
+	set("set_inheritable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "set_inheritable() takes exactly 2 arguments"))
+			return val.NoneVal()
+		}
+		if !args[0].IsInt64() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'int' object expected"))
+			return val.NoneVal()
+		}
+		fd := args[0].AsInt64()
+		inheritable := args[1].IsTruthy()
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != nil {
+			return raiseOSError(ctx, err, "")
+		}
+		newFlags := flags | unix.FD_CLOEXEC
+		if inheritable {
+			newFlags = flags &^ unix.FD_CLOEXEC
+		}
+		if newFlags != flags {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, newFlags); err != nil {
+				return raiseOSError(ctx, err, "")
+			}
+		}
+		return val.NoneVal()
 	})
 	set("umask", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {

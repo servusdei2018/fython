@@ -5,6 +5,7 @@ package capi
 /*
 #include <stdint.h>
 
+typedef void *(*fython_fn_ptr0)(void);
 typedef void *(*fython_fn_ptr1)(void *);
 typedef void (*fython_fn_ptr1_void)(void *);
 typedef int64_t (*fython_fn_ptr1_i64)(void *);
@@ -21,6 +22,9 @@ typedef void *(*fython_fn_fastcall)(void *, void *, int64_t);
 typedef void *(*fython_fn_fastcall_kw)(void *, void *, int64_t, void *);
 typedef void *(*fython_fn_pep793_meth)(void *, void *, void *, int64_t, void *);
 
+static inline void *fython_ccall_ptr0(uintptr_t fn) {
+    return ((fython_fn_ptr0)fn)();
+}
 static inline void *fython_ccall_ptr1(uintptr_t fn, uintptr_t a) {
     return ((fython_fn_ptr1)fn)((void *)a);
 }
@@ -72,6 +76,14 @@ import "C"
 import "unsafe"
 
 const hasDirectCgoCalls = true
+
+func cCallUintptrPtr0(fn uintptr) unsafe.Pointer {
+	return C.fython_ccall_ptr0(C.uintptr_t(fn))
+}
+
+func cCallUintptrPtr1Void(fn uintptr, a unsafe.Pointer) {
+	C.fython_ccall_ptr1_void(C.uintptr_t(fn), C.uintptr_t(uintptr(a)))
+}
 
 func cCallPtr1(fn, a unsafe.Pointer) unsafe.Pointer {
 	return C.fython_ccall_ptr1(C.uintptr_t(uintptr(fn)), C.uintptr_t(uintptr(a)))

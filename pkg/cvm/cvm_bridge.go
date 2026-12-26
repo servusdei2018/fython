@@ -3131,6 +3131,19 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 			if exc.IsExceptionGroup() {
 				eg := exc.AsExceptionGroup()
 				excMsg = eg.Message
+			} else if av, ok := val.LookupAttrOptional(ctx, exc, val.InternString("args")); ok && av.IsTuple() {
+				items := av.AsTuple().Items
+				if len(items) == 1 {
+					if items[0].IsAnyString() {
+						excMsg = items[0].AsString()
+					} else if inner, iok := val.LookupAttrOptional(ctx, items[0], val.InternString("args")); iok && inner.IsTuple() && len(inner.AsTuple().Items) == 1 && inner.AsTuple().Items[0].IsAnyString() {
+						excMsg = inner.AsTuple().Items[0].AsString()
+					} else {
+						excMsg = items[0].String()
+					}
+				} else if len(items) > 1 {
+					excMsg = av.String()
+				}
 			} else {
 				excMsg = exc.String()
 			}
@@ -3179,7 +3192,13 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 			hasArgs = true
 			items := argsVal.AsTuple().Items
 			if len(items) == 1 {
-				excMsg = items[0].String()
+				if items[0].IsAnyString() {
+					excMsg = items[0].AsString()
+				} else if inner, iok := val.LookupAttrOptional(ctx, items[0], val.InternString("args")); iok && inner.IsTuple() && len(inner.AsTuple().Items) == 1 && inner.AsTuple().Items[0].IsAnyString() {
+					excMsg = inner.AsTuple().Items[0].AsString()
+				} else {
+					excMsg = items[0].String()
+				}
 			} else if len(items) > 1 {
 				excMsg = argsVal.String()
 			}

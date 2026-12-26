@@ -45,21 +45,51 @@ func toInt64Checked(v val.Value) (int64, bool, string) {
 		}
 		return bi.Int64(), true, ""
 	}
-	// Accept float/int subclasses via __index__? For C API, PyLong_AsLong allows __index__.
-	// Try invoking __index__ if available via ctx.
-	ctx := CurrentContext()
-	if ctx != nil {
-		// Look up __index__ on type and call it
-		if t := v.Type(); t != nil {
-			if fn, _, ok := t.LookupMRO(val.InternString("__index__")); ok {
-				func() {
-					defer func() { _ = recover() }()
-					_ = ctx.Invoke1(fn, v)
-				}()
+	// Accept int subclasses (e.g. IntEnum / IntFlag) via _value_ or __index__.
+	if v.IsInstance() {
+		if t := v.Type(); t != nil && val.IsSubclass(t, val.IntType) {
+			if inst := v.AsInstance(); inst != nil {
+				if vv, ok := inst.GetAttr(val.InternString("_value_")); ok {
+					if vv.IsInt64() || vv.IsBool() {
+						return vv.AsInt64(), true, ""
+					}
+					if vv.Kind() == val.KindBigInt {
+						bi := &vv.AsBigInt().Val
+						if !bi.IsInt64() {
+							return 0, false, "OverflowError"
+						}
+						return bi.Int64(), true, ""
+					}
+				}
 			}
 		}
-		// Re-check after __index__ attempt (simple path: only Int64/Bool/BigInt supported)
-		// If object has __int__? Fall through to failure.
+	}
+	// CPython PyLong_AsLong accepts objects implementing __index__.
+	ctx := CurrentContext()
+	if ctx != nil {
+		if t := v.Type(); t != nil {
+			if fn, _, ok := t.LookupMRO(val.InternString("__index__")); ok {
+				var res val.Value
+				var hadRes bool
+				func() {
+					defer func() { _ = recover() }()
+					res = ctx.Invoke1(fn, v)
+					hadRes = true
+				}()
+				if hadRes && !ctx.HasException() {
+					if res.IsInt64() || res.IsBool() {
+						return res.AsInt64(), true, ""
+					}
+					if res.Kind() == val.KindBigInt {
+						bi := &res.AsBigInt().Val
+						if !bi.IsInt64() {
+							return 0, false, "OverflowError"
+						}
+						return bi.Int64(), true, ""
+					}
+				}
+			}
+		}
 	}
 	return 0, false, "TypeError"
 }

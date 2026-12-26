@@ -475,6 +475,33 @@ func (e *Engine) createSocketModule() val.Value {
 		}
 	}))
 
+	// getservbyname
+	mod.Dict.Set(val.InternString("getservbyname"), val.NewModuleFuncVal("getservbyname", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getservbyname() takes 1 or 2 arguments"))
+			return val.NoneVal()
+		}
+		if !args[0].IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getservbyname() argument 1 must be str"))
+			return val.NoneVal()
+		}
+		service := args[0].AsString()
+		proto := "tcp"
+		if len(args) == 2 && !args[1].IsNone() {
+			if !args[1].IsAnyString() {
+				ctx.Raise(val.NewException(val.TypeErrorType, "getservbyname() argument 2 must be str"))
+				return val.NoneVal()
+			}
+			proto = args[1].AsString()
+		}
+		port, err := net.LookupPort(proto, service)
+		if err != nil {
+			ctx.Raise(val.NewException(val.OSErrorType, "service/proto not found"))
+			return val.NoneVal()
+		}
+		return val.Int64Val(int64(port))
+	}))
+
 	// getaddrinfo
 	mod.Dict.Set(val.InternString("getaddrinfo"), val.NewModuleFuncVal("getaddrinfo", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 2 {
