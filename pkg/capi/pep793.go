@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"unsafe"
@@ -898,6 +899,27 @@ func PyNumber_Index(o unsafe.Pointer) unsafe.Pointer {
 	return val.ArenaToStub(res)
 }
 
+type activeGetAttrFrame struct {
+	obj  val.Value
+	name val.Value
+}
+
+// activeGetAttrStack tracks active (obj, name) pairs inside a C type's
+// tp_getattro slot. Because PyObject_GenericGetAttr in the abi3 shim forwards
+// to PyObject_GetAttr, re-entering PyObject_GetAttr for the same (obj, name)
+// must fall back to val.ObjectGetAttr instead of recursing infinitely.
+// Guarded by the GIL.
+var activeGetAttrStack []activeGetAttrFrame
+
+func inActiveGetAttr(obj, name val.Value) bool {
+	for _, f := range slices.Backward(activeGetAttrStack) {
+		if f.obj == obj && (f.name == name || (f.name.IsAnyString() && name.IsAnyString() && f.name.AsString() == name.AsString())) {
+			return true
+		}
+	}
+	return false
+}
+
 // PyObject_GetAttr fetches attribute attrName (str object) from o.
 func PyObject_GetAttr(o unsafe.Pointer, attrName unsafe.Pointer) unsafe.Pointer {
 	if o == nil || attrName == nil {
@@ -916,7 +938,11 @@ func PyObject_GetAttr(o unsafe.Pointer, attrName unsafe.Pointer) unsafe.Pointer 
 	var rec any
 	func() {
 		defer func() { rec = recover() }()
-		res = val.GetAttrCtx(ctx, v, nv)
+		if inActiveGetAttr(v, nv) {
+			res = val.ObjectGetAttr(ctx, v, nv)
+		} else {
+			res = val.GetAttrCtx(ctx, v, nv)
+		}
 	}()
 	if rec != nil {
 		if ev, ok := rec.(val.Value); ok {

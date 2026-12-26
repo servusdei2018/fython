@@ -1639,6 +1639,10 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	// tp_getattro @144, tp_setattro @152
 	if gp := *(*unsafe.Pointer)(unsafe.Add(t, 144)); gp != nil && uintptr(gp) != genericGetAttrAddr {
 		gt.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, name val.Value) val.Value {
+			rel := AcquireGIL(ctx)
+			defer rel()
+			activeGetAttrStack = append(activeGetAttrStack, activeGetAttrFrame{obj: obj, name: name})
+			defer func() { activeGetAttrStack = activeGetAttrStack[:len(activeGetAttrStack)-1] }()
 			return callCBinary(ctx, gp, obj, name)
 		}
 	} else if len(baseTypes) > 0 && baseTypes[0] != nil && baseTypes[0].Slots.TpGetAttr != nil {
@@ -1781,17 +1785,44 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 	if cp := *(*unsafe.Pointer)(unsafe.Add(t, 224)); cp != nil {
 		cptr := cp
 		nextFn := func(ctx *val.ExecContext, o val.Value) (val.Value, val.IterStatus) {
-			v := callCUnary(ctx, cptr, o)
-			if ctx != nil && ctx.HasException() {
-				exc := ctx.ActiveException
-				ctx.ClearException()
-				if val.IsInstance(exc, val.StopIterationType) {
-					return val.NoneVal(), val.IterExhausted
+			rel := AcquireGIL(ctx)
+			defer rel()
+			var fn func(a unsafe.Pointer) unsafe.Pointer
+			dynload.RegisterFunc(&fn, uintptr(cptr))
+			aStub := val.ArenaBorrowStub(o)
+			var result unsafe.Pointer
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				result = fn(aStub)
+			}()
+			if recovered != nil {
+				if ev, ok := recovered.(val.Value); ok {
+					if val.IsInstance(ev, val.StopIterationType) {
+						return val.NoneVal(), val.IterExhausted
+					}
+					SetError(ev)
+					return val.NoneVal(), val.IterError
 				}
-				ctx.Raise(exc)
 				return val.NoneVal(), val.IterError
 			}
-			return v, val.IterYielded
+			if result == nil {
+				pullErrorFromTstate(ctx)
+				cur := CurrentContext()
+				if cur != nil && cur.HasException() {
+					exc := cur.ActiveException
+					cur.ClearException()
+					if val.IsInstance(exc, val.StopIterationType) {
+						return val.NoneVal(), val.IterExhausted
+					}
+					cur.Raise(exc)
+					return val.NoneVal(), val.IterError
+				}
+				// CPython tp_iternext contract: NULL with no exception set means exhausted.
+				return val.NoneVal(), val.IterExhausted
+			}
+			syncErrorFromTstate()
+			return val.ArenaFromStub(result), val.IterYielded
 		}
 		gt.Slots.TpIterNext = nextFn
 		gt.Dict.Set(val.DunderNext, val.NewBuiltinFuncVal(gt.Name+".__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1894,7 +1925,13 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 			defer rel()
 			var fn func(a unsafe.Pointer) int64
 			dynload.RegisterFunc(&fn, uintptr(cptr))
-			return fn(val.ArenaBorrowStub(a))
+			res := fn(val.ArenaBorrowStub(a))
+			if res < 0 {
+				pullErrorFromTstate(ctx)
+				return -1
+			}
+			syncErrorFromTstate()
+			return res
 		}
 		gt.Slots.SqLen = sqLen
 		gt.Dict.Set(val.InternString("__len__"), val.NewBuiltinFuncVal(gt.Name+".__len__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1903,31 +1940,54 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 	}
 	if p := get(3); p != nil { // sq_item
 		cptr := p
-		gt.Slots.SqItem = func(ctx *val.ExecContext, a, b val.Value) val.Value {
+		sqItem := func(ctx *val.ExecContext, a, b val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
 			var fn func(a unsafe.Pointer, idx int64) unsafe.Pointer
 			dynload.RegisterFunc(&fn, uintptr(cptr))
 			r := fn(val.ArenaBorrowStub(a), b.AsInt64())
 			if r == nil {
+				pullErrorFromTstate(ctx)
+				if ctx == nil || !ctx.HasException() {
+					pyErrSetString(val.SystemErrorType, gt.Name+".__getitem__ returned NULL without setting an exception")
+				}
 				return val.NoneVal()
 			}
+			syncErrorFromTstate()
 			return val.ArenaFromStub(r)
+		}
+		gt.Slots.SqItem = sqItem
+		if _, exists := gt.Dict.Get(val.DunderGetItem); !exists {
+			gt.Dict.Set(val.DunderGetItem, val.NewBuiltinFuncVal(gt.Name+".__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				return sqItem(ctx, args[0], args[1])
+			}))
 		}
 	}
 	if p := get(5); p != nil { // sq_ass_item
 		cptr := p
-		gt.Slots.SqAssItem = func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
+		sqAssItem := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
 			var fn func(a unsafe.Pointer, idx int64, v unsafe.Pointer) int32
 			dynload.RegisterFunc(&fn, uintptr(cptr))
 			var vs unsafe.Pointer
-			if !c.IsNone() {
+			if !c.IsNone() && c.HeaderPtr() != nil {
 				vs = val.ArenaBorrowStub(c)
 			}
-			fn(val.ArenaBorrowStub(a), b.AsInt64(), vs)
+			ret := fn(val.ArenaBorrowStub(a), b.AsInt64(), vs)
+			if ret < 0 {
+				pullErrorFromTstate(ctx)
+				return val.NoneVal()
+			}
+			syncErrorFromTstate()
 			return val.NoneVal()
+		}
+		gt.Slots.SqAssItem = sqAssItem
+		if _, exists := gt.Dict.Get(val.DunderSetItem); !exists {
+			gt.Dict.Set(val.DunderSetItem, val.NewBuiltinFuncVal(gt.Name+".__setitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				sqAssItem(ctx, args[0], args[1], args[2])
+				return val.NoneVal()
+			}))
 		}
 	}
 	if p := get(1); p != nil { // sq_concat
@@ -1944,6 +2004,11 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 			var fn func(a, b unsafe.Pointer) int32
 			dynload.RegisterFunc(&fn, uintptr(cptr))
 			r := fn(val.ArenaBorrowStub(args[0]), val.ArenaBorrowStub(args[1]))
+			if r < 0 {
+				pullErrorFromTstate(ctx)
+				return val.BoolVal(false)
+			}
+			syncErrorFromTstate()
 			return val.BoolVal(r != 0)
 		}))
 	}

@@ -2372,6 +2372,212 @@ func TestCExtSubclassDoesNotInheritBuiltinTpCall(t *testing.T) {
 	}
 }
 
+// TestApplySequenceMethodsErrorPropagation verifies that static PyTypeObject
+// tp_as_sequence wrappers (sq_item, sq_length, sq_ass_item, sq_contains)
+// propagate C exceptions cleanly so sequence iteration via NewSeqIter
+// terminates on IndexError instead of looping indefinitely, raises SystemError
+// when sq_item returns NULL without an exception, installs __getitem__ /
+// __setitem__, and leaves zero arena leaks.
+func TestApplySequenceMethodsErrorPropagation(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+
+	items := []int64{10, 20, 30}
+	var raiseNoExc bool
+
+	var ownedStubs []unsafe.Pointer
+	sqLenCB := dynload.NewCallback(func(a unsafe.Pointer) int64 {
+		return -1
+	})
+	sqItemCB := dynload.NewCallback(func(a unsafe.Pointer, idx int64) unsafe.Pointer {
+		if raiseNoExc {
+			return nil
+		}
+		if idx < 0 || idx >= int64(len(items)) {
+			pyErrSetString(val.IndexErrorType, "index out of range")
+			return nil
+		}
+		s := val.ArenaToStub(val.Int64Val(items[idx]))
+		ownedStubs = append(ownedStubs, s)
+		return s
+	})
+	sqAssItemCB := dynload.NewCallback(func(a unsafe.Pointer, idx int64, v unsafe.Pointer) int32 {
+		pyErrSetString(val.TypeErrorType, "cannot assign item")
+		return -1
+	})
+	sqContainsCB := dynload.NewCallback(func(a, b unsafe.Pointer) int32 {
+		pyErrSetString(val.RuntimeErrorType, "contains failed")
+		return -1
+	})
+
+	var seqMethods [10]uintptr
+	seqMethods[0] = sqLenCB
+	seqMethods[3] = sqItemCB
+	seqMethods[5] = sqAssItemCB
+	seqMethods[7] = sqContainsCB
+
+	gt := val.MustNewType("test_static_seq", []*val.PyType{val.ObjectType}, nil)
+	applySequenceMethods(gt, unsafe.Pointer(&seqMethods[0]))
+
+	if gt.Slots.SqItem == nil || gt.Slots.SqAssItem == nil || gt.Slots.SqLen == nil {
+		t.Fatal("expected SqItem, SqAssItem, and SqLen slots to be installed")
+	}
+	if _, ok := gt.Dict.Get(val.DunderGetItem); !ok {
+		t.Fatal("expected __getitem__ to be installed from sq_item")
+	}
+	if _, ok := gt.Dict.Get(val.DunderSetItem); !ok {
+		t.Fatal("expected __setitem__ to be installed from sq_ass_item")
+	}
+
+	obj := val.NewInstanceOfType(gt)
+	v99 := val.Int64Val(99)
+	objStub := val.ArenaToStub(obj)
+	v99Stub := val.ArenaToStub(v99)
+	defer _Py_DecRef(objStub)
+	defer _Py_DecRef(v99Stub)
+
+	h0, c0, r0 := arena.LiveCounts()
+
+	ctx := &val.ExecContext{}
+	rel := AcquireGIL(ctx)
+	ClearError()
+
+	// 1. NewSeqIter yields [10, 20, 30] and stops cleanly on IndexError.
+	it := val.NewSeqIter(ctx, obj)
+	if it.IsNone() || it.Kind() != val.KindIter {
+		t.Fatalf("NewSeqIter returned %v, want iterator", it)
+	}
+	var got []int64
+	for range 10 {
+		v, ok := it.AsIter().Next()
+		if !ok {
+			break
+		}
+		got = append(got, v.AsInt64())
+	}
+	if ctx.HasException() {
+		t.Fatalf("unexpected lingering exception after seq iter: %v", ctx.ActiveException)
+	}
+	if len(got) != 3 || got[0] != 10 || got[1] != 20 || got[2] != 30 {
+		t.Fatalf("seq iter got %v, want [10 20 30]", got)
+	}
+
+	// 2. sq_item returning NULL with no exception sets SystemError.
+	raiseNoExc = true
+	_ = gt.Slots.SqItem(ctx, obj, val.Int64Val(0))
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.SystemErrorType) {
+		t.Fatalf("sq_item NULL without exc got %v, want SystemError", ctx.ActiveException)
+	}
+	ClearError()
+
+	// 3. sq_length returning -1 pulls/keeps error (no hang / clean return).
+	if n := gt.Slots.SqLen(ctx, obj); n != -1 {
+		t.Fatalf("sq_length error returned %d, want -1", n)
+	}
+	ClearError()
+
+	// 4. sq_ass_item returning -1 propagates TypeError.
+	_ = gt.Slots.SqAssItem(ctx, obj, val.Int64Val(0), val.Int64Val(99))
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.TypeErrorType) {
+		t.Fatalf("sq_ass_item error got %v, want TypeError", ctx.ActiveException)
+	}
+	ClearError()
+
+	// 5. sq_contains returning -1 propagates RuntimeError.
+	containsFn, ok := gt.Dict.Get(val.InternString("__contains__"))
+	if !ok {
+		t.Fatal("expected __contains__ to be installed")
+	}
+	_ = ctx.Invoke2(containsFn, obj, val.Int64Val(10))
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.RuntimeErrorType) {
+		t.Fatalf("sq_contains error got %v, want RuntimeError", ctx.ActiveException)
+	}
+	// Ensure no borrowed/owned stubs from the sequence test remain live.
+	for _, s := range ownedStubs {
+		_Py_DecRef(s)
+	}
+	ClearError()
+	rel()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("applySequenceMethods arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestStaticTpIterNextNullExhausts verifies the CPython tp_iternext contract
+// for static PyTypeObject types: returning NULL without an exception signals
+// iterator exhaustion (IterExhausted / StopIteration), while returning a
+// non-NULL Py_None stub yields None.
+func TestStaticTpIterNextNullExhausts(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	noneStub := val.ArenaBorrowStub(val.NoneVal())
+	step := 0
+	var ownedStubs []unsafe.Pointer
+	nextCB := dynload.NewCallback(func(a unsafe.Pointer) unsafe.Pointer {
+		step++
+		switch step {
+		case 1:
+			s := val.ArenaToStub(val.Int64Val(42))
+			ownedStubs = append(ownedStubs, s)
+			return s
+		case 2:
+			return noneStub
+		default:
+			return nil
+		}
+	})
+
+	var typeObj [64]uintptr
+	typeObj[224/8] = nextCB
+	gt := val.MustNewType("test_static_iter", []*val.PyType{val.ObjectType}, nil)
+	applyStaticMethodSlots(gt, unsafe.Pointer(&typeObj[0]))
+
+	obj := val.NewInstanceOfType(gt)
+	objStub := val.ArenaToStub(obj)
+	defer _Py_DecRef(objStub)
+	h0, c0, r0 := arena.LiveCounts()
+
+	ctx := &val.ExecContext{}
+	rel := AcquireGIL(ctx)
+	ClearError()
+
+	v1, st1 := gt.Slots.TpIterNext(ctx, obj)
+	if st1 != val.IterYielded || !v1.IsInt64() || v1.AsInt64() != 42 {
+		t.Fatalf("step 1: got (%v, %v), want (42, IterYielded)", v1, st1)
+	}
+	v2, st2 := gt.Slots.TpIterNext(ctx, obj)
+	if st2 != val.IterYielded || !v2.IsNone() {
+		t.Fatalf("step 2: got (%v, %v), want (None, IterYielded)", v2, st2)
+	}
+	_, st3 := gt.Slots.TpIterNext(ctx, obj)
+	if st3 != val.IterExhausted || ctx.HasException() {
+		t.Fatalf("step 3: got st=%v hasExc=%v, want (IterExhausted, false)", st3, ctx.HasException())
+	}
+
+	// Calling __next__ after exhaustion must raise StopIteration.
+	nextFn, ok := gt.Dict.Get(val.DunderNext)
+	if !ok {
+		t.Fatal("expected __next__ to be installed")
+	}
+	_ = ctx.Invoke1(nextFn, obj)
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.StopIterationType) {
+		t.Fatalf("__next__ on exhausted iter got exc=%v, want StopIteration", ctx.ActiveException)
+	}
+
+	for _, s := range ownedStubs {
+		_Py_DecRef(s)
+	}
+	ClearError()
+	rel()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("static tp_iternext arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
 type errSimple string
 
 func (e errSimple) Error() string { return string(e) }

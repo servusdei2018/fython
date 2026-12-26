@@ -239,3 +239,32 @@ sio_nl_ok = (sn_none.getvalue() == "a\nb\nc\n" and sn_crlf.getvalue() == "x\r\ny
 		}
 	}
 }
+
+func TestBytesIOMROParity(t *testing.T) {
+	eng, v := runPySource(t, `
+import io
+
+class SubIO(io.BytesIO):
+    pass
+
+mro_names = [c.__name__ for c in io.BytesIO.__mro__]
+mro_ok = (mro_names == ["BytesIO", "BufferedIOBase", "IOBase", "object"] or
+          mro_names == ["BytesIO", "_BufferedIOBase", "_IOBase", "object"])
+isinstance_io_ok = isinstance(io.BytesIO(), io.IOBase)
+isinstance_buf_ok = isinstance(io.BytesIO(), io.BufferedIOBase)
+issubclass_sub_io_ok = issubclass(SubIO, io.IOBase)
+issubclass_sub_buf_ok = issubclass(SubIO, io.BufferedIOBase)
+sub_inst_ok = isinstance(SubIO(b"abc"), io.IOBase) and SubIO(b"abc").read() == b"abc"
+`)
+	defer eng.ReleaseVM(v)
+
+	for _, name := range []string{
+		"mro_ok", "isinstance_io_ok", "isinstance_buf_ok",
+		"issubclass_sub_io_ok", "issubclass_sub_buf_ok", "sub_inst_ok",
+	} {
+		got, ok := v.Globals().Get(val.InternString(name))
+		if !ok || !got.IsBool() || !got.AsBool() {
+			t.Fatalf("%s = %v (ok=%v), want True", name, got, ok)
+		}
+	}
+}

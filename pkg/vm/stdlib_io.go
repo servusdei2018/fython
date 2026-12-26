@@ -1232,7 +1232,7 @@ func initIOTypes() {
 		ioUnsupportedOperationType.Dict.Set(val.InternString("__module__"), val.InternString("io"))
 		initIOBaseTypes()
 		// BytesIO
-		BytesIOType = val.MustNewType("BytesIO", []*val.PyType{val.ObjectType}, nil)
+		BytesIOType = val.MustNewType("BytesIO", []*val.PyType{bufferedIOBaseType}, nil)
 		BytesIOType.Dict.Set(val.InternString("read"), val.NewBuiltinFuncVal("read", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) < 1 {
 				ctx.Raise(val.NewException(val.TypeErrorType, "read() takes at least 0 arguments"))
