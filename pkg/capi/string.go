@@ -398,6 +398,19 @@ func PyUnicode_DecodeUTF8(sPtr unsafe.Pointer, length int64, errorsPtr unsafe.Po
 		return val.ArenaToStub(val.NewStringVal(sb.String()))
 	case "replace":
 		return val.ArenaToStub(val.NewStringVal(strings.ToValidUTF8(string(b), "\uFFFD")))
+	case "surrogateescape":
+		var sb strings.Builder
+		sb.Grow(len(b))
+		for i := 0; i < len(b); {
+			r, sz := utf8.DecodeRune(b[i:])
+			if r == utf8.RuneError && sz == 1 && b[i] >= 0x80 {
+				sb.WriteRune(rune(0xDC00 + int(b[i])))
+			} else {
+				sb.WriteRune(r)
+			}
+			i += sz
+		}
+		return val.ArenaToStub(val.NewStringVal(sb.String()))
 	default:
 		pyErrSetString(val.UnicodeDecodeErrorType, "'utf-8' codec can't decode byte")
 		return nil

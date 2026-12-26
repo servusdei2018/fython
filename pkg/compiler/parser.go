@@ -3137,80 +3137,99 @@ func (p *Parser) parsePrimary() (ExprID, error) {
 	return expr, nil
 }
 
-func (p *Parser) parseSubscriptItem() (ExprID, error) {
+func (p *Parser) parseSubscriptSingleItem() (ExprID, error) {
+	if p.cur.Type == TOKEN_STAR {
+		p.advance()
+		inner, err := p.parseStarNamedExpr()
+		if err != nil {
+			return ExprNone, err
+		}
+		return p.arena.AllocExpr(ASTExpr{
+			Kind: ExprKindStarred,
+			Left: inner,
+		}), nil
+	}
+
+	var start ExprID
+	hasStart := false
+	if p.cur.Type != TOKEN_COLON {
+		var err error
+		start, err = p.parseStarNamedExpr()
+		if err != nil {
+			return ExprNone, err
+		}
+		hasStart = true
+		if !p.match(TOKEN_COLON) {
+			return start, nil
+		}
+	} else {
+		p.advance()
+	}
+
+	var stop, step ExprID
 	if p.cur.Type == TOKEN_COLON {
 		p.advance()
-		var stop, step ExprID
-		if p.cur.Type == TOKEN_COLON {
-			p.advance()
-			if p.cur.Type != TOKEN_RBRACKET {
-				var err error
-				step, err = p.parseExpr()
+		if p.cur.Type != TOKEN_RBRACKET && p.cur.Type != TOKEN_COMMA {
+			var err error
+			step, err = p.parseStarNamedExpr()
+			if err != nil {
+				return ExprNone, err
+			}
+		}
+	} else if p.cur.Type != TOKEN_RBRACKET && p.cur.Type != TOKEN_COMMA {
+		var err error
+		stop, err = p.parseStarNamedExpr()
+		if err != nil {
+			return ExprNone, err
+		}
+		if p.match(TOKEN_COLON) {
+			if p.cur.Type != TOKEN_RBRACKET && p.cur.Type != TOKEN_COMMA {
+				step, err = p.parseStarNamedExpr()
 				if err != nil {
 					return ExprNone, err
 				}
 			}
-		} else if p.cur.Type != TOKEN_RBRACKET {
-			var err error
-			stop, err = p.parseExpr()
-			if err != nil {
-				return ExprNone, err
-			}
-			if p.match(TOKEN_COLON) {
-				if p.cur.Type != TOKEN_RBRACKET {
-					step, err = p.parseExpr()
-					if err != nil {
-						return ExprNone, err
-					}
-				}
-			}
 		}
-		return p.arena.AllocExpr(ASTExpr{
-			Kind:  ExprKindSlice,
-			Left:  ExprNone,
-			Right: stop,
-			Extra: uint32(step),
-		}), nil
 	}
 
-	first, err := p.parseExpr()
+	left := ExprNone
+	if hasStart {
+		left = start
+	}
+	return p.arena.AllocExpr(ASTExpr{
+		Kind:  ExprKindSlice,
+		Left:  left,
+		Right: stop,
+		Extra: uint32(step),
+	}), nil
+}
+
+func (p *Parser) parseSubscriptItem() (ExprID, error) {
+	first, err := p.parseSubscriptSingleItem()
 	if err != nil {
 		return ExprNone, err
 	}
-
-	if p.match(TOKEN_COLON) {
-		var stop, step ExprID
-		if p.cur.Type == TOKEN_COLON {
-			p.advance()
-			if p.cur.Type != TOKEN_RBRACKET {
-				step, err = p.parseExpr()
-				if err != nil {
-					return ExprNone, err
-				}
-			}
-		} else if p.cur.Type != TOKEN_RBRACKET {
-			stop, err = p.parseExpr()
-			if err != nil {
-				return ExprNone, err
-			}
-			if p.match(TOKEN_COLON) {
-				if p.cur.Type != TOKEN_RBRACKET {
-					step, err = p.parseExpr()
-					if err != nil {
-						return ExprNone, err
-					}
-				}
-			}
-		}
-		return p.arena.AllocExpr(ASTExpr{
-			Kind:  ExprKindSlice,
-			Left:  first,
-			Right: stop,
-			Extra: uint32(step),
-		}), nil
+	if p.cur.Type != TOKEN_COMMA {
+		return first, nil
 	}
-
-	return first, nil
+	items := []ExprID{first}
+	for p.match(TOKEN_COMMA) {
+		if p.cur.Type == TOKEN_RBRACKET {
+			break
+		}
+		item, err := p.parseSubscriptSingleItem()
+		if err != nil {
+			return ExprNone, err
+		}
+		items = append(items, item)
+	}
+	p.arena.AddExprSlice(items)
+	sliceIdx := uint32(len(p.arena.ExprSlices) - 1)
+	return p.arena.AllocExpr(ASTExpr{
+		Kind:  ExprKindTuple,
+		Extra: sliceIdx,
+		Op:    uint8(len(items)),
+	}), nil
 }
 
 func (p *Parser) parseAtom() (ExprID, error) {

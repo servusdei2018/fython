@@ -1489,15 +1489,19 @@ func PyByteArray_Resize(baPtr unsafe.Pointer, newLen int64) int32 {
 	if n < cur {
 		ba.Data = ba.Data[:n]
 	} else if n > cur {
-		if cap(ba.Data) >= n {
+		if cap(ba.Data) >= n+1 {
 			ba.Data = ba.Data[:n]
 			clear(ba.Data[cur:n])
 		} else {
-			nb := make([]byte, n)
+			nb := make([]byte, n, n+1)
 			copy(nb, ba.Data)
 			ba.Data = nb
 		}
 	}
+	if cap(ba.Data) > n {
+		ba.Data[:n+1][n] = 0
+	}
+	val.ArenaSyncByteArrayStub(baPtr)
 	return 0
 }
 

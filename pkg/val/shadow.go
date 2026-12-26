@@ -71,19 +71,19 @@ type ShadowArena struct {
 	freeHandles   []uint64
 	reverse       map[Value]unsafe.Pointer
 	typeMap       map[*PyType]unsafe.Pointer
-	typeReverse   map[unsafe.Pointer]*PyType
-	typeNames     map[unsafe.Pointer][]byte
-	strCache      map[unsafe.Pointer][]byte
+	typeReverse   map[uintptr]*PyType
+	typeNames     map[uintptr][]byte
+	strCache      map[uintptr][]byte
 	typePages     []typePage
 	freeTypeBlk   []unsafe.Pointer
 	immortalDone  bool
 	immortalStubs map[Value]unsafe.Pointer
 	// Custom (tp_basicsize > 16) allocation: side maps keyed by returned PyObject* base.
 	customPages     []arenaPage
-	customAlloc     map[unsafe.Pointer]int // base -> total size incl. prefix
-	customHandles   map[unsafe.Pointer]uint64
-	customKind      map[unsafe.Pointer]uint8
-	customPinners   map[unsafe.Pointer]*PinnerState
+	customAlloc     map[uintptr]int // base -> total size incl. prefix
+	customHandles   map[uintptr]uint64
+	customKind      map[uintptr]uint8
+	customPinners   map[uintptr]*PinnerState
 	typeDataOffsets map[*PyType]int
 	// Deferred stub free list keeps non-custom PyObject* addresses unique
 	// during a C-API call (matching CPython pointer-identity semantics).
@@ -130,6 +130,7 @@ const (
 	customKindDict       uint8 = 7
 	customKindMemoryView uint8 = 8
 	customKindDateTime   uint8 = 9
+	customKindByteArray  uint8 = 10
 )
 
 // ShadowDateTimePacker extracts CPython PyDateTime_Date/Time/DateTime fields
@@ -254,6 +255,12 @@ const (
 	pyListSizeOff         = 0x10
 	pyListItemsPtrOff     = 0x18
 	pyListAllocatedOff    = 0x20
+	pyByteArraySizeOff    = 0x10
+	pyByteArrayAllocOff   = 0x18
+	pyByteArrayBytesOff   = 0x20
+	pyByteArrayStartOff   = 0x28
+	pyByteArrayExportsOff = 0x30
+	pyByteArrayStructSize = 0x40
 )
 
 var (
@@ -273,13 +280,13 @@ func NewShadowArena() *ShadowArena {
 		handleTable:     make([]Value, 0, 1024),
 		reverse:         make(map[Value]unsafe.Pointer),
 		typeMap:         make(map[*PyType]unsafe.Pointer),
-		typeReverse:     make(map[unsafe.Pointer]*PyType),
-		typeNames:       make(map[unsafe.Pointer][]byte),
-		strCache:        make(map[unsafe.Pointer][]byte),
-		customAlloc:     make(map[unsafe.Pointer]int),
-		customHandles:   make(map[unsafe.Pointer]uint64),
-		customKind:      make(map[unsafe.Pointer]uint8),
-		customPinners:   make(map[unsafe.Pointer]*PinnerState),
+		typeReverse:     make(map[uintptr]*PyType),
+		typeNames:       make(map[uintptr][]byte),
+		strCache:        make(map[uintptr][]byte),
+		customAlloc:     make(map[uintptr]int),
+		customHandles:   make(map[uintptr]uint64),
+		customKind:      make(map[uintptr]uint8),
+		customPinners:   make(map[uintptr]*PinnerState),
 		typeDataOffsets: make(map[*PyType]int),
 	}
 	return a
@@ -425,9 +432,9 @@ func (a *ShadowArena) allocCompactUnicodeLocked(v Value) unsafe.Pointer {
 	}
 	setUnicodeStubHash(stub, s)
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindUnicode
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindUnicode
 	a.reverse[v] = stub
 	return stub
 }
@@ -492,11 +499,69 @@ func (a *ShadowArena) allocCompactBytesLocked(v Value) unsafe.Pointer {
 	}
 	*(*byte)(unsafe.Add(stub, pyBytesDataOff+len(data))) = 0
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindBytes
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindBytes
 	a.reverse[v] = stub
 	return stub
+}
+
+func (a *ShadowArena) syncByteArrayStubLocked(stub unsafe.Pointer, ba *PyByteArray) unsafe.Pointer {
+	ba.mu.Lock()
+	n := len(ba.Data)
+	if cap(ba.Data) <= n {
+		nb := make([]byte, n, n+1)
+		copy(nb, ba.Data)
+		ba.Data = nb
+	}
+	nb := ba.Data[:n+1]
+	nb[n] = 0
+	c := cap(ba.Data)
+	ba.mu.Unlock()
+	if ps, ok := a.customPinners[uintptr(stub)]; ok {
+		ps.Unpin()
+	} else {
+		a.customPinners[uintptr(stub)] = &PinnerState{}
+	}
+	a.customPinners[uintptr(stub)].Pin(nb)
+	ptr := unsafe.Pointer(&nb[0])
+	a.strCache[uintptr(stub)] = nb
+	*(*int64)(unsafe.Add(stub, pyByteArraySizeOff)) = int64(n)
+	*(*int64)(unsafe.Add(stub, pyByteArrayAllocOff)) = int64(c)
+	*(*unsafe.Pointer)(unsafe.Add(stub, pyByteArrayBytesOff)) = ptr
+	*(*unsafe.Pointer)(unsafe.Add(stub, pyByteArrayStartOff)) = ptr
+	return ptr
+}
+
+func (a *ShadowArena) allocCompactByteArrayLocked(v Value) unsafe.Pointer {
+	stub := a.allocCustomBytesLocked(pyByteArrayStructSize)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(ByteArrayType)
+	*(*int64)(unsafe.Add(stub, pyByteArrayExportsOff)) = 0
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[uintptr(stub)] = pyByteArrayStructSize
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindByteArray
+	a.reverse[v] = stub
+	a.syncByteArrayStubLocked(stub, v.AsByteArray())
+	return stub
+}
+
+// ArenaSyncByteArrayStub updates ob_size, ob_alloc, ob_bytes, and ob_start
+// from the live Go bytearray.
+func ArenaSyncByteArrayStub(stub unsafe.Pointer) {
+	if stub == nil {
+		return
+	}
+	a := GetDefaultArena()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if idx, ok := a.customHandles[uintptr(stub)]; ok && a.customKind[uintptr(stub)] == customKindByteArray && idx < uint64(len(a.handleTable)) {
+		v := a.handleTable[idx]
+		if v.IsByteArray() {
+			a.syncByteArrayStubLocked(stub, v.AsByteArray())
+		}
+	}
 }
 
 // ResizeBytesStub implements _PyBytes_Resize on a compact bytes stub.
@@ -509,8 +574,8 @@ func (a *ShadowArena) ResizeBytesStub(p unsafe.Pointer, newSize int) (unsafe.Poi
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	idx, ok := a.customHandles[p]
-	if !ok || a.customKind[p] != customKindBytes || idx >= uint64(len(a.handleTable)) {
+	idx, ok := a.customHandles[uintptr(p)]
+	if !ok || a.customKind[uintptr(p)] != customKindBytes || idx >= uint64(len(a.handleTable)) {
 		return nil, false
 	}
 	v := a.handleTable[idx]
@@ -555,9 +620,9 @@ func (a *ShadowArena) allocCompactFloatLocked(v Value) unsafe.Pointer {
 	*stubTypePtr(stub) = a.shadowTypeLocked(FloatType)
 	*(*float64)(unsafe.Add(stub, 16)) = v.AsFloat64()
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindFloat
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindFloat
 	a.reverse[v] = stub
 	return stub
 }
@@ -622,9 +687,9 @@ func (a *ShadowArena) allocCompactLongLocked(v Value) unsafe.Pointer {
 		*(*uint32)(unsafe.Add(stub, 24+i*4)) = d
 	}
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindLong
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindLong
 	a.reverse[v] = stub
 	return stub
 }
@@ -639,9 +704,9 @@ func (a *ShadowArena) allocCompactDictLocked(v Value) unsafe.Pointer {
 	*stubTypePtr(stub) = a.shadowTypeLocked(DictType)
 	*(*int64)(unsafe.Add(stub, 16)) = int64(v.AsDict().Len())
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindDict
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindDict
 	a.reverse[v] = stub
 	return stub
 }
@@ -652,7 +717,7 @@ func (a *ShadowArena) SyncDictLen(p unsafe.Pointer) {
 		return
 	}
 	a.mu.Lock()
-	if idx, ok := a.customHandles[p]; ok && a.customKind[p] == customKindDict && idx < uint64(len(a.handleTable)) {
+	if idx, ok := a.customHandles[uintptr(p)]; ok && a.customKind[uintptr(p)] == customKindDict && idx < uint64(len(a.handleTable)) {
 		if v := a.handleTable[idx]; v.IsDict() {
 			*(*int64)(unsafe.Add(p, 16)) = int64(v.AsDict().Len())
 		}
@@ -687,7 +752,7 @@ func (a *ShadowArena) allocCompactMemoryViewLocked(v Value) unsafe.Pointer {
 		if !mv.Foreign {
 			ps := &PinnerState{}
 			ps.Pin(mv.Buf)
-			a.customPinners[stub] = ps
+			a.customPinners[uintptr(stub)] = ps
 		}
 		bufPtr = unsafe.Pointer(&mv.Buf[0])
 	}
@@ -724,9 +789,9 @@ func (a *ShadowArena) allocCompactMemoryViewLocked(v Value) unsafe.Pointer {
 	*(*unsafe.Pointer)(unsafe.Add(stub, 112)) = unsafe.Add(stub, 144)
 
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindMemoryView
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindMemoryView
 	a.reverse[v] = stub
 	return stub
 }
@@ -760,9 +825,9 @@ func (a *ShadowArena) allocCompactDateTimeLocked(v Value, dtKind uint8, data [10
 		}
 	}
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindDateTime
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindDateTime
 	a.reverse[v] = stub
 	return stub
 }
@@ -775,7 +840,7 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 		return a.shadowTypeLocked(v.AsType())
 	}
 	if stub, ok := a.reverse[v]; ok {
-		if a.customKind[stub] == customKindDict && v.IsDict() {
+		if a.customKind[uintptr(stub)] == customKindDict && v.IsDict() {
 			*(*int64)(unsafe.Add(stub, 16)) = int64(v.AsDict().Len())
 		}
 		return stub
@@ -841,9 +906,9 @@ func (a *ShadowArena) allocCompactTupleLocked(v Value) unsafe.Pointer {
 	*(*int64)(unsafe.Add(stub, pyTupleSizeOff)) = int64(len(items))
 	*(*int64)(unsafe.Add(stub, pyTupleHashOff)) = -1
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindTuple
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindTuple
 	a.reverse[v] = stub
 	for i, it := range items {
 		var itStub unsafe.Pointer
@@ -892,9 +957,9 @@ func (a *ShadowArena) allocCompactListLocked(v Value) unsafe.Pointer {
 		}
 	}
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindList
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindList
 	a.reverse[v] = stub
 	if a.deferFreeDepth > 0 {
 		a.scopeLists = append(a.scopeLists, stub)
@@ -942,15 +1007,15 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 	if p == nil {
 		return NoneVal()
 	}
-	if t, ok := a.typeReverse[p]; ok {
+	if t, ok := a.typeReverse[uintptr(p)]; ok {
 		return TypeVal(t)
 	}
-	if idx, ok := a.customHandles[p]; ok {
+	if idx, ok := a.customHandles[uintptr(p)]; ok {
 		if idx >= uint64(len(a.handleTable)) {
 			return NoneVal()
 		}
 		v := a.handleTable[idx]
-		switch a.customKind[p] {
+		switch a.customKind[uintptr(p)] {
 		case customKindUnicode:
 			if v.IsNone() {
 				s := readCompactUnicode(p)
@@ -982,7 +1047,7 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 			}
 		default:
 			if v.IsCInstance() && v.Type() != nil && IsSubclass(v.Type(), StrType) &&
-				a.customAlloc[p] >= pyCompactUnicodeSize+8+CustomPayloadPrefixSize {
+				a.customAlloc[uintptr(p)] >= pyCompactUnicodeSize+8+CustomPayloadPrefixSize {
 				state := *(*uint32)(unsafe.Add(p, pyUnicodeStateOff))
 				kind := (state >> pyUnicodeKindShift) & pyUnicodeKindMask
 				ulen := *(*int64)(unsafe.Add(p, pyUnicodeLenOff))
@@ -1147,12 +1212,11 @@ func (a *ShadowArena) allocCustomVarLocked(v Value, nitems int64) unsafe.Pointer
 		a.customPages = append(a.customPages, arenaPage{data: data, next: 0})
 	}
 	pg := &a.customPages[len(a.customPages)-1]
-	base := unsafe.Pointer(&pg.data[pg.next])
+	off := pg.next
+	base := unsafe.Pointer(&pg.data[off])
 	pg.next += total
 	// Zero the whole block incl. payload (C expects zeroed tp_alloc memory).
-	for i := range total {
-		*(*byte)(unsafe.Add(base, i)) = 0
-	}
+	clear(pg.data[off : off+total])
 	stub := unsafe.Add(base, CustomPayloadPrefixSize)
 	*stubRefcnt(stub) = 1
 	*stubTypePtr(stub) = a.shadowTypeLocked(v.Type())
@@ -1165,8 +1229,8 @@ func (a *ShadowArena) allocCustomVarLocked(v Value, nitems int64) unsafe.Pointer
 	*(*uint64)(base) = idx
 	*(*uint64)(unsafe.Add(base, 8)) = CustomPayloadMagic
 	// Keep size + handle in side maps for FromStub/Dealloc (C may overwrite bytes 16..).
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = idx
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = idx
 	a.reverse[v] = stub
 	if v.ptr != nil && v.ptr.Kind == KindNative {
 		// Remember arena base on the Go object for tp_dealloc access.
@@ -1190,7 +1254,7 @@ func (a *ShadowArena) RegisterExternalStub(stub unsafe.Pointer, tp *PyType) Valu
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if idx, ok := a.customHandles[stub]; ok && idx < uint64(len(a.handleTable)) {
+	if idx, ok := a.customHandles[uintptr(stub)]; ok && idx < uint64(len(a.handleTable)) {
 		return a.handleTable[idx]
 	}
 	if tp == nil {
@@ -1199,7 +1263,7 @@ func (a *ShadowArena) RegisterExternalStub(stub unsafe.Pointer, tp *PyType) Valu
 	v := NewCInstanceVal(tp)
 	v.AsCInstance().ArenaPtr = stub
 	idx := a.allocHandleLocked(v)
-	a.customHandles[stub] = idx
+	a.customHandles[uintptr(stub)] = idx
 	a.reverse[v] = stub
 	return v
 }
@@ -1297,7 +1361,7 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 			// Temporarily register current t to break any metaclass cycle,
 			// then create the metaclass shadow block and write it back.
 			a.typeMap[t] = blk
-			a.typeReverse[blk] = t
+			a.typeReverse[uintptr(blk)] = t
 			mt := a.shadowTypeLocked(meta)
 			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
 		}
@@ -1402,7 +1466,7 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 		*(*uintptr)(unsafe.Add(blk, 320)) = cb
 	}
 	a.typeMap[t] = blk
-	a.typeReverse[blk] = t
+	a.typeReverse[uintptr(blk)] = t
 	if t != ObjectType && len(t.Bases) > 0 {
 		// Mirror CPython's solid-base choice: prefer the first base with a C
 		// layout so inline tp_base walks reach C-extension ancestors.
@@ -1497,6 +1561,11 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
+	if v.IsByteArray() && v.Type() == ByteArrayType {
+		stub := a.allocCompactByteArrayLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
 	if v.IsAnyString() && v.Type() == StrType {
 		stub := a.allocCompactUnicodeLocked(v)
 		a.mu.Unlock()
@@ -1587,6 +1656,11 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 	}
 	if v.IsBytes() && v.Type() == BytesType {
 		stub := a.allocCompactBytesLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.IsByteArray() && v.Type() == ByteArrayType {
+		stub := a.allocCompactByteArrayLocked(v)
 		a.mu.Unlock()
 		return stub
 	}
@@ -1689,7 +1763,7 @@ func (a *ShadowArena) EndCScope() {
 		lists := a.scopeLists
 		a.scopeLists = a.scopeLists[:0]
 		for _, lp := range lists {
-			if idx, ok := a.customHandles[lp]; ok && a.customKind[lp] == customKindList && idx < uint64(len(a.handleTable)) {
+			if idx, ok := a.customHandles[uintptr(lp)]; ok && a.customKind[uintptr(lp)] == customKindList && idx < uint64(len(a.handleTable)) {
 				a.syncListFromStubLocked(lp, a.handleTable[idx])
 			}
 		}
@@ -1716,7 +1790,7 @@ func (a *ShadowArena) EndCScope() {
 		if v.ptr != nil || v.num != 0 {
 			delete(a.reverse, v)
 		}
-		delete(a.strCache, p)
+		delete(a.strCache, uintptr(p))
 		*stubRefcnt(p) = 0
 		*stubTypePtr(p) = nil
 		*stubHandle(p) = 0
@@ -1744,7 +1818,7 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	// Resolve handle (custom side map first; C may have overwritten offset 16).
 	var idx uint64
 	isCustom := false
-	if h, ok := a.customHandles[p]; ok {
+	if h, ok := a.customHandles[uintptr(p)]; ok {
 		idx = h
 		isCustom = true
 	} else {
@@ -1765,7 +1839,7 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		a.freeHandles = append(a.freeHandles, idx)
 	}
 	if isCustom {
-		kind := a.customKind[p]
+		kind := a.customKind[uintptr(p)]
 		var tupleChildren []unsafe.Pointer
 		if kind == customKindTuple {
 			n := int(*(*int64)(unsafe.Add(p, pyTupleSizeOff)))
@@ -1776,6 +1850,12 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 					*(*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8)) = nil
 				}
 			}
+		}
+		if kind == customKindByteArray {
+			*(*int64)(unsafe.Add(p, pyByteArraySizeOff)) = 0
+			*(*int64)(unsafe.Add(p, pyByteArrayAllocOff)) = 0
+			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayBytesOff)) = nil
+			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayStartOff)) = nil
 		}
 		if kind == customKindList {
 			a.syncListFromStubLocked(p, v)
@@ -1789,17 +1869,23 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 				}
 			}
 		}
-		if ps, ok := a.customPinners[p]; ok {
+		if ps, ok := a.customPinners[uintptr(p)]; ok {
 			ps.Unpin()
-			delete(a.customPinners, p)
+			delete(a.customPinners, uintptr(p))
 		}
-		delete(a.customHandles, p)
-		delete(a.customAlloc, p)
-		delete(a.customKind, p)
+		delete(a.customHandles, uintptr(p))
+		delete(a.customAlloc, uintptr(p))
+		delete(a.customKind, uintptr(p))
 		delete(a.reverse, v)
-		if buf, ok := a.strCache[p]; ok {
+		if buf, ok := a.strCache[uintptr(p)]; ok {
 			_ = buf
-			delete(a.strCache, p)
+			delete(a.strCache, uintptr(p))
+		}
+		if kind == customKindByteArray {
+			*(*int64)(unsafe.Add(p, pyByteArraySizeOff)) = 0
+			*(*int64)(unsafe.Add(p, pyByteArrayAllocOff)) = 0
+			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayBytesOff)) = nil
+			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayStartOff)) = nil
 		}
 		if kind == customKindList {
 			*(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff)) = nil
@@ -1839,9 +1925,9 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		delete(a.reverse, v)
 	}
 	// delete string cache
-	if buf, ok := a.strCache[p]; ok {
+	if buf, ok := a.strCache[uintptr(p)]; ok {
 		_ = buf
-		delete(a.strCache, p)
+		delete(a.strCache, uintptr(p))
 	}
 	// zero stub for reuse
 	*stubRefcnt(p) = 0
@@ -1866,7 +1952,7 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 								a.freeHandles = append(a.freeHandles, idx2)
 							}
 							delete(a.reverse, it)
-							delete(a.strCache, stub)
+							delete(a.strCache, uintptr(stub))
 							*stubTypePtr(stub) = nil
 							*stubHandle(stub) = 0
 							*stubFlags(stub) = 0
@@ -1899,7 +1985,7 @@ func (a *ShadowArena) TypeFromShadow(p unsafe.Pointer) *PyType {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.typeReverse[p]
+	return a.typeReverse[uintptr(p)]
 }
 
 // StubUTF8 returns cached NUL-terminated pointer for string/bytes Value behind stub.
@@ -1910,22 +1996,53 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if b, ok := a.strCache[p]; ok {
+	if b, ok := a.strCache[uintptr(p)]; ok {
 		if len(b) == 0 {
 			return nil
+		}
+		// Refresh a cached bytearray buffer after either Python or C resizes it.
+		var vCheck Value
+		if idx, isCustom := a.customHandles[uintptr(p)]; isCustom {
+			if idx < uint64(len(a.handleTable)) && a.customKind[uintptr(p)] != customKindBytes {
+				vCheck = a.handleTable[idx]
+			}
+		} else if idx := *stubHandle(p); idx < uint64(len(a.handleTable)) {
+			vCheck = a.handleTable[idx]
+		}
+		if vCheck.IsByteArray() {
+			if a.customKind[uintptr(p)] == customKindByteArray {
+				return a.syncByteArrayStubLocked(p, vCheck.AsByteArray())
+			}
+			ba := vCheck.AsByteArray()
+			ba.mu.Lock()
+			n := len(ba.Data)
+			if n == 0 && len(b) == 1 && b[0] == 0 && cap(ba.Data) == 0 {
+				ba.mu.Unlock()
+				return unsafe.Pointer(&b[0])
+			}
+			if cap(ba.Data) <= n {
+				nb := make([]byte, n, n+1)
+				copy(nb, ba.Data)
+				ba.Data = nb
+			}
+			nb := ba.Data[:n+1]
+			nb[n] = 0
+			ba.mu.Unlock()
+			a.strCache[uintptr(p)] = nb
+			return unsafe.Pointer(&nb[0])
 		}
 		return unsafe.Pointer(&b[0])
 	}
 	var v Value
-	if idx, ok := a.customHandles[p]; ok {
+	if idx, ok := a.customHandles[uintptr(p)]; ok {
 		if idx >= uint64(len(a.handleTable)) {
 			return nil
 		}
-		if a.customKind[p] == customKindBytes {
+		if a.customKind[uintptr(p)] == customKindBytes {
 			return unsafe.Add(p, pyBytesDataOff)
 		}
 		v = a.handleTable[idx]
-		if a.customKind[p] == customKindUnicode && v.IsNone() {
+		if a.customKind[uintptr(p)] == customKindUnicode && v.IsNone() {
 			s := readCompactUnicode(p)
 			setUnicodeStubHash(p, s)
 			v = NewStringVal(s)
@@ -1961,21 +2078,28 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 			b = []byte{0}
 		}
 	case v.IsByteArray():
+		if a.customKind[uintptr(p)] == customKindByteArray {
+			return a.syncByteArrayStubLocked(p, v.AsByteArray())
+		}
 		ba := v.AsByteArray()
-		// lock to copy
-		ba.mu.RLock()
-		b = append([]byte{}, ba.Data...)
-		ba.mu.RUnlock()
-		b = append(b, 0)
+		// Expose ba.Data directly so C extensions can resize and write it.
+		ba.mu.Lock()
+		n := len(ba.Data)
+		if cap(ba.Data) <= n {
+			nb := make([]byte, n, n+1)
+			copy(nb, ba.Data)
+			ba.Data = nb
+		}
+		b = ba.Data[:n+1]
+		b[n] = 0
+		ba.mu.Unlock()
 	default:
 		return nil
 	}
 	if len(b) == 0 {
 		b = []byte{0}
 	}
-	a.strCache[p] = b
-	// Keep flags_data as size for debugging (not pointer bits).
-	*stubFlags(p) = uint64(len(b))
+	a.strCache[uintptr(p)] = b
 	return unsafe.Pointer(&b[0])
 }
 
@@ -2074,7 +2198,7 @@ func AliasShadowType(a *ShadowArena, t *PyType, blk unsafe.Pointer) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.typeMap[t] = blk
-	a.typeReverse[blk] = t
+	a.typeReverse[uintptr(blk)] = t
 	a.cacheBuiltinTypeBlkLocked(t, blk)
 }
 
@@ -2113,10 +2237,10 @@ func (a *ShadowArena) ForgetStubForValue(v Value) {
 	if stub, ok := a.reverse[v]; ok {
 		rc := *stubRefcnt(stub)
 		if rc < ImmortalRefcnt && rc <= 1 {
-			if h, isCustom := a.customHandles[stub]; isCustom {
-				delete(a.customHandles, stub)
-				delete(a.customAlloc, stub)
-				delete(a.customKind, stub)
+			if h, isCustom := a.customHandles[uintptr(stub)]; isCustom {
+				delete(a.customHandles, uintptr(stub))
+				delete(a.customAlloc, uintptr(stub))
+				delete(a.customKind, uintptr(stub))
 				if h < uint64(len(a.handleTable)) {
 					a.handleTable[h] = NoneVal()
 					a.freeHandles = append(a.freeHandles, h)
@@ -2143,9 +2267,9 @@ func (a *ShadowArena) AllocUnicodeBuffer(length int, maxchar uint32) unsafe.Poin
 	a.ensureImmortalsLocked()
 	stub, total := a.allocUnicodeRawLocked(length, maxchar)
 	hidx := a.allocHandleLocked(NoneVal())
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindUnicode
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindUnicode
 	return stub
 }
 
@@ -2176,7 +2300,7 @@ func (a *ShadowArena) SyncListStub(p unsafe.Pointer) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if idx, ok := a.customHandles[p]; ok && a.customKind[p] == customKindList && idx < uint64(len(a.handleTable)) {
+	if idx, ok := a.customHandles[uintptr(p)]; ok && a.customKind[uintptr(p)] == customKindList && idx < uint64(len(a.handleTable)) {
 		a.syncListFromStubLocked(p, a.handleTable[idx])
 	}
 }
@@ -2187,7 +2311,7 @@ func (a *ShadowArena) SetListStubItem(p unsafe.Pointer, i int, itemStub unsafe.P
 		return
 	}
 	a.mu.Lock()
-	if a.customKind[p] != customKindList {
+	if a.customKind[uintptr(p)] != customKindList {
 		a.mu.Unlock()
 		return
 	}
@@ -2220,7 +2344,7 @@ func (a *ShadowArena) AppendListStubItem(p unsafe.Pointer, itemStub unsafe.Point
 		return
 	}
 	a.mu.Lock()
-	if a.customKind[p] != customKindList {
+	if a.customKind[uintptr(p)] != customKindList {
 		a.mu.Unlock()
 		return
 	}
@@ -2255,7 +2379,7 @@ func (a *ShadowArena) ReverseListStub(p unsafe.Pointer) {
 		return
 	}
 	a.mu.Lock()
-	if a.customKind[p] != customKindList {
+	if a.customKind[uintptr(p)] != customKindList {
 		a.mu.Unlock()
 		return
 	}
@@ -2405,9 +2529,9 @@ func ArenaAllocUnicodeSubclassStub(t *PyType, s string) unsafe.Pointer {
 		*(*unsafe.Pointer)(unsafe.Add(stub, 56)) = dataBuf
 	}
 	hidx := a.allocHandleLocked(v)
-	a.customAlloc[stub] = total
-	a.customHandles[stub] = hidx
-	a.customKind[stub] = customKindUnicode
+	a.customAlloc[uintptr(stub)] = total
+	a.customHandles[uintptr(stub)] = hidx
+	a.customKind[uintptr(stub)] = customKindUnicode
 	a.reverse[v] = stub
 	return stub
 }
@@ -2438,7 +2562,7 @@ func ArenaSyncListSizeFromGo(v Value) {
 		return
 	}
 	a.mu.Lock()
-	if stub, ok := a.reverse[v]; ok && a.customKind[stub] == customKindList {
+	if stub, ok := a.reverse[v]; ok && a.customKind[uintptr(stub)] == customKindList {
 		*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(v.AsList().Len())
 	}
 	a.mu.Unlock()
@@ -2497,7 +2621,7 @@ func arenaSyncListFromGo(v Value, retain Value, hasRetain bool) {
 
 func (a *ShadowArena) syncListFromGoLocked(v Value) []unsafe.Pointer {
 	stub, ok := a.reverse[v]
-	if !ok || a.customKind[stub] != customKindList {
+	if !ok || a.customKind[uintptr(stub)] != customKindList {
 		return nil
 	}
 	lst := v.AsList()
@@ -2543,7 +2667,7 @@ func (a *ShadowArena) syncListFromGoLocked(v Value) []unsafe.Pointer {
 func ArenaTupleSetItemStub(p unsafe.Pointer, i int, itemStub unsafe.Pointer) {
 	a := GetDefaultArena()
 	a.mu.Lock()
-	if a.customKind[p] != customKindTuple {
+	if a.customKind[uintptr(p)] != customKindTuple {
 		a.mu.Unlock()
 		return
 	}
