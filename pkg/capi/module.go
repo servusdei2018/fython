@@ -6,9 +6,6 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/ebitengine/purego"
-
-	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -105,12 +102,7 @@ func handleSlots(modVal val.Value, mod *val.PyModule, slots unsafe.Pointer) {
 			// Py_mod_create: PyObject* (*)(PyModuleDef*, void* state?) Actually signature: PyObject* (*create)(PyModuleDef*, void*)? In 3.13, Py_mod_create is `PyObject* (*)(PyModuleDef*, void*)`. Call it to create module.
 			// For fython, we already have modVal; call create to potentially return new module? If create returns non-NULL, use it.
 			if valPtr != nil {
-				var createFn func(def unsafe.Pointer, state unsafe.Pointer) unsafe.Pointer
-				dynload.RegisterFunc(&createFn, uintptr(valPtr))
-				// Pass module def pointer? Need def pointer — not available in slots-only. We have no def base here; reconstruct? For MVP, call with (modDef=nil, state=nil) may crash if create expects def.
-				// Alternative: store pending slot callbacks for loader to invoke after Create2? For now, skip if def unknown.
-				// We will handle slot create/exec in loader (extension_loader) rather than here, where def is known.
-				_ = createFn
+				_ = valPtr
 			}
 		}
 		if slotID == 2 || slotID == 85 {
@@ -142,8 +134,6 @@ func RunExecSlot(modVal val.Value) bool {
 	// We need def pointer — stored alongside? For now, need to store def too.
 	// Caller (loader) should register def+exec; this helper expects loader to have stored def.
 	// Fallback: if no def, just call with nil def.
-	var callFn func(def unsafe.Pointer, mod unsafe.Pointer) int32
-	dynload.RegisterFunc(&callFn, uintptr(fn))
 	// We don't have def here; loader will call with proper def via RunExecSlotWithDef.
 	return true
 }
@@ -152,10 +142,8 @@ func RunExecSlotWithDef(modVal val.Value, def unsafe.Pointer) bool {
 	if fn == nil {
 		return true
 	}
-	var callFn func(def unsafe.Pointer, mod unsafe.Pointer) int32
-	dynload.RegisterFunc(&callFn, uintptr(fn))
 	modStub := val.ArenaBorrowStub(modVal)
-	ret := callFn(def, modStub)
+	ret := cCallPtr2I32(fn, def, modStub)
 	return ret == 0
 }
 
@@ -575,6 +563,7 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 		}
 		return val.ArenaBorrowStub(v)
 	}
+	dateFromDate, dtFromDT, timeFromTime, deltaFromDelta, tzFromTZ, dtFromTS, dateFromTS, dtFromDTFold, timeFromTimeFold := initDateTimeCAPICallbackPtrs()
 	c := &pyDateTimeCAPI{
 		DateType:                      toTypePtr(dtDateCls),
 		DateTimeType:                  toTypePtr(dtDTCls),
@@ -582,15 +571,15 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 		DeltaType:                     toTypePtr(dtDeltaCls),
 		TZInfoType:                    toTypePtr(tzInfoCls),
 		TimeZoneUTC:                   val.ArenaBorrowStub(utcVal),
-		DateFromDate:                  purego.NewCallback(dtDateFromDate),
-		DateTimeFromDateAndTime:       purego.NewCallback(dtDateTimeFromDateAndTime),
-		TimeFromTime:                  purego.NewCallback(dtTimeFromTime),
-		DeltaFromDelta:                purego.NewCallback(dtDeltaFromDelta),
-		TimeZoneFromTimeZone:          purego.NewCallback(dtTimeZoneFromTimeZone),
-		DateTimeFromTimestamp:         purego.NewCallback(dtDateTimeFromTimestamp),
-		DateFromTimestamp:             purego.NewCallback(dtDateFromTimestamp),
-		DateTimeFromDateAndTimeAndFld: purego.NewCallback(dtDateTimeFromDateAndTimeAndFold),
-		TimeFromTimeAndFold:           purego.NewCallback(dtTimeFromTimeAndFold),
+		DateFromDate:                  dateFromDate,
+		DateTimeFromDateAndTime:       dtFromDT,
+		TimeFromTime:                  timeFromTime,
+		DeltaFromDelta:                deltaFromDelta,
+		TimeZoneFromTimeZone:          tzFromTZ,
+		DateTimeFromTimestamp:         dtFromTS,
+		DateFromTimestamp:             dateFromTS,
+		DateTimeFromDateAndTimeAndFld: dtFromDTFold,
+		TimeFromTimeAndFold:           timeFromTimeFold,
 	}
 	dtCAPIPinner.Pin(c)
 	dtCAPIPtr = unsafe.Pointer(c)

@@ -9,7 +9,6 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -210,9 +209,7 @@ func PyModule_FromSlotsAndSpec(slots unsafe.Pointer, spec unsafe.Pointer) unsafe
 	var modVal val.Value
 	var modStub unsafe.Pointer
 	if parsed.createFn != nil {
-		var createFn func(specPtr unsafe.Pointer, defPtr unsafe.Pointer) unsafe.Pointer
-		dynload.RegisterFunc(&createFn, uintptr(parsed.createFn))
-		modStub = createFn(spec, nil)
+		modStub = cCallPtr2(parsed.createFn, spec, nil)
 		if modStub == nil {
 			if !HasError() {
 				pyErrSetString(val.SystemErrorType, "Py_mod_create returned NULL without setting an exception")
@@ -286,9 +283,7 @@ func PyModule_Exec(m unsafe.Pointer) int32 {
 		if fnPtr == nil {
 			continue
 		}
-		var execFn func(mod unsafe.Pointer) int32
-		dynload.RegisterFunc(&execFn, uintptr(fnPtr))
-		ret := execFn(m)
+		ret := cCallPtr1I32(fnPtr, m)
 		if ret != 0 || HasError() {
 			return -1
 		}
@@ -351,9 +346,6 @@ func PyCMethod_New(ml unsafe.Pointer, self unsafe.Pointer, module unsafe.Pointer
 		release := AcquireGIL(ctx)
 		defer release()
 
-		var fn func(self unsafe.Pointer, definingClass unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer
-		dynload.RegisterFunc(&fn, uintptr(methPtr))
-
 		nkw := len(kwnames)
 		npos := len(args) - nkw
 		if npos < 0 {
@@ -376,7 +368,7 @@ func PyCMethod_New(ml unsafe.Pointer, self unsafe.Pointer, module unsafe.Pointer
 		var rec any
 		func() {
 			defer func() { rec = recover() }()
-			res = fn(selfStub, cls, arrPtr, int64(npos), kwTupleStub)
+			res = cCallPEP793Meth(methPtr, selfStub, cls, arrPtr, int64(npos), kwTupleStub)
 		}()
 		if rec != nil {
 			if ev, ok := rec.(val.Value); ok {

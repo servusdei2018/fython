@@ -3,7 +3,6 @@ package capi
 import (
 	"unsafe"
 
-	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -28,34 +27,6 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 	}
 	cAddr := cfn
 
-	// Register the purego trampoline once per method wrapper instead of on every call.
-	var (
-		fnFastCallKw func(self unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer
-		fnFastCall   func(self unsafe.Pointer, args unsafe.Pointer, nargs int64) unsafe.Pointer
-		fnVarargsKw  func(self unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.Pointer) unsafe.Pointer
-		fnVarargs    func(self unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer
-		fnNoargs     func(self unsafe.Pointer, ignored unsafe.Pointer) unsafe.Pointer
-		fnO          func(self unsafe.Pointer, arg unsafe.Pointer) unsafe.Pointer
-	)
-	if cAddr != nil {
-		switch {
-		case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
-			dynload.RegisterFunc(&fnFastCallKw, uintptr(cAddr))
-		case flags&METH_FASTCALL != 0:
-			dynload.RegisterFunc(&fnFastCall, uintptr(cAddr))
-		case flags&METH_KEYWORDS != 0:
-			dynload.RegisterFunc(&fnVarargsKw, uintptr(cAddr))
-		case flags&METH_VARARGS != 0:
-			dynload.RegisterFunc(&fnVarargs, uintptr(cAddr))
-		case flags&METH_NOARGS != 0:
-			dynload.RegisterFunc(&fnNoargs, uintptr(cAddr))
-		case flags&METH_O != 0:
-			dynload.RegisterFunc(&fnO, uintptr(cAddr))
-		default:
-			dynload.RegisterFunc(&fnVarargs, uintptr(cAddr))
-		}
-	}
-
 	wrapper := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		// Take the Virtual GIL and bind ctx so C-API handlers (SetError etc.) operate on the correct ExecContext.
 		release := AcquireGIL(ctx)
@@ -79,23 +50,26 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 
 		func() {
 			defer func() { recovered = recover() }()
+			if cAddr == nil {
+				return
+			}
 			switch {
-			case fnFastCallKw != nil:
-				resultStub = invokeFastCallKeywords(fnFastCallKw, selfStub, args, kwnames)
-			case fnFastCall != nil:
-				resultStub = invokeFastCall(fnFastCall, selfStub, args)
-			case fnVarargsKw != nil:
-				resultStub = invokeVarargsKeywords(fnVarargsKw, selfStub, args, kwnames)
-			case fnNoargs != nil:
-				resultStub = fnNoargs(selfStub, val.ArenaBorrowStub(val.NoneVal()))
-			case fnO != nil:
+			case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
+				resultStub = invokeFastCallKeywordsPtr(cAddr, selfStub, args, kwnames)
+			case flags&METH_FASTCALL != 0:
+				resultStub = invokeFastCallPtr(cAddr, selfStub, args)
+			case flags&METH_KEYWORDS != 0:
+				resultStub = invokeVarargsKeywordsPtr(cAddr, selfStub, args, kwnames)
+			case flags&METH_NOARGS != 0:
+				resultStub = cCallPtr2(cAddr, selfStub, val.ArenaBorrowStub(val.NoneVal()))
+			case flags&METH_O != 0:
 				if len(args) != 1 {
 					CurrentContext().Raise(val.NewTypeError("expected exactly 1 argument"))
 					return
 				}
-				resultStub = fnO(selfStub, val.ArenaBorrowStub(args[0]))
-			case fnVarargs != nil:
-				resultStub = invokeVarargs(fnVarargs, selfStub, args)
+				resultStub = cCallPtr2(cAddr, selfStub, val.ArenaBorrowStub(args[0]))
+			default:
+				resultStub = invokeVarargsPtr(cAddr, selfStub, args)
 			}
 		}()
 		if recovered != nil {
@@ -123,12 +97,12 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 	return val.NewModuleFuncVal(name, wrapper)
 }
 
-func invokeVarargs(fn func(self unsafe.Pointer, args unsafe.Pointer) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
+func invokeVarargsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
 	tupVal := val.NewTupleVal(args...)
 	tupStub := val.ArenaToStub(tupVal)
-	return fn(selfStub, tupStub)
+	return cCallPtr2(cAddr, selfStub, tupStub)
 }
-func invokeVarargsKeywords(fn func(self unsafe.Pointer, args unsafe.Pointer, kwargs unsafe.Pointer) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
+func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	var posArgs []val.Value
@@ -146,9 +120,9 @@ func invokeVarargsKeywords(fn func(self unsafe.Pointer, args unsafe.Pointer, kwa
 	posTuple := val.NewTupleVal(posArgs...)
 	posStub := val.ArenaToStub(posTuple)
 	kwStub := val.ArenaToStub(val.DictVal(kwDict))
-	return fn(selfStub, posStub, kwStub)
+	return cCallPtr3(cAddr, selfStub, posStub, kwStub)
 }
-func invokeFastCall(fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int64) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
+func invokeFastCallPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
 	var stackBuf [8]unsafe.Pointer
 	var stubs []unsafe.Pointer
 	if len(args) <= len(stackBuf) {
@@ -163,9 +137,9 @@ func invokeFastCall(fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int6
 	if len(stubs) > 0 {
 		arrPtr = unsafe.Pointer(&stubs[0])
 	}
-	return fn(selfStub, arrPtr, int64(len(args)))
+	return cCallFastCall(cAddr, selfStub, arrPtr, int64(len(args)))
 }
-func invokeFastCallKeywords(fn func(self unsafe.Pointer, args unsafe.Pointer, nargs int64, kwnames unsafe.Pointer) unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
+func invokeFastCallKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	if npos < 0 {
@@ -191,15 +165,13 @@ func invokeFastCallKeywords(fn func(self unsafe.Pointer, args unsafe.Pointer, na
 		t := val.NewTupleVal(kwnames...)
 		kwTupleStub = val.ArenaToStub(t)
 	}
-	return fn(selfStub, arrPtr, int64(npos), kwTupleStub)
+	return cCallFastCallKw(cAddr, selfStub, arrPtr, int64(npos), kwTupleStub)
 }
 
 // CallCapsuleDestructor calls a capsule destructor C function: void (*)(PyObject*)
 // Exported for errors.go _Py_Dealloc.
 func CallCapsuleDestructor(dtor unsafe.Pointer, caps unsafe.Pointer) {
-	var fn func(caps unsafe.Pointer)
-	dynload.RegisterFunc(&fn, uintptr(dtor))
-	fn(caps)
+	cCallPtr1Void(dtor, caps)
 }
 
 // PyCFunction_NewEx(PyMethodDef *ml, PyObject *self, PyObject *module) -> PyObject*
