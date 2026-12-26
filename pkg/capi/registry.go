@@ -479,38 +479,44 @@ func BindToShim(shimHandle dynload.Handle) error {
 		*(*unsafe.Pointer)(ptr) = shadow
 	}
 
-	// Alias builtin type objects: register shim data symbols as shadow types so TypeCheck via IsSubtype works for direct &PyModule_Type references.
-	// For each shim type data symbol, map it to Go type.
-	typeAlias := map[string]*val.PyType{
-		"PyModule_Type":       val.ModuleType,
-		"PyType_Type":         val.TypeType,
-		"PyLong_Type":         val.IntType,
-		"PyFloat_Type":        val.FloatType,
-		"PyUnicode_Type":      val.StrType,
-		"PyBytes_Type":        val.BytesType,
-		"PyTuple_Type":        val.TupleType,
-		"PyList_Type":         val.ListType,
-		"PyDict_Type":         val.DictType,
-		"PyCFunction_Type":    val.BuiltinFuncType,
-		"PyComplex_Type":      val.ComplexType,
-		"PyBool_Type":         val.BoolType,
-		"PyBaseObject_Type":   val.ObjectType,
-		"PyByteArray_Type":    val.ByteArrayType,
-		"PyMemoryView_Type":   val.MemoryViewType,
-		"PySlice_Type":        val.SliceType,
-		"PySet_Type":          val.SetType,
-		"PyFrozenSet_Type":    val.FrozenSetType,
-		"PyFunction_Type":     val.FunctionType,
-		"PyMethod_Type":       val.BoundMethodType,
-		"PyFrozenDict_Type":   val.FrozenDictType,
-		"PyRange_Type":        val.RangeType,
-		"PyGen_Type":          val.GeneratorType,
-		"PyCoro_Type":         val.CoroutineType,
-		"PyTraceBack_Type":    val.TracebackType,
-		"PyDictItems_Type":    val.DictItemsType,
-		"PyDictKeys_Type":     val.DictKeysType,
-		"PyMethodDescr_Type":  val.BuiltinFuncType,
-		"PyWrapperDescr_Type": val.BuiltinFuncType,
+	// Alias builtin type objects in deterministic order so ArenaShadowType(t) never
+	// varies run-to-run due to Go map iteration order. Every entry maps a unique
+	// *val.PyType so 32-byte stubs of one type can never masquerade as a larger
+	// C struct layout (such as PyMethodDescrObject or PyWrapperDescrObject).
+	type typeAliasEntry struct {
+		name string
+		typ  *val.PyType
+	}
+	typeAlias := []typeAliasEntry{
+		{"PyModule_Type", val.ModuleType},
+		{"PyType_Type", val.TypeType},
+		{"PyLong_Type", val.IntType},
+		{"PyFloat_Type", val.FloatType},
+		{"PyUnicode_Type", val.StrType},
+		{"PyBytes_Type", val.BytesType},
+		{"PyTuple_Type", val.TupleType},
+		{"PyList_Type", val.ListType},
+		{"PyDict_Type", val.DictType},
+		{"PyCFunction_Type", val.BuiltinFuncType},
+		{"PyComplex_Type", val.ComplexType},
+		{"PyBool_Type", val.BoolType},
+		{"PyBaseObject_Type", val.ObjectType},
+		{"PyByteArray_Type", val.ByteArrayType},
+		{"PyMemoryView_Type", val.MemoryViewType},
+		{"PySlice_Type", val.SliceType},
+		{"PySet_Type", val.SetType},
+		{"PyFrozenSet_Type", val.FrozenSetType},
+		{"PyFunction_Type", val.FunctionType},
+		{"PyMethod_Type", val.BoundMethodType},
+		{"PyFrozenDict_Type", val.FrozenDictType},
+		{"PyRange_Type", val.RangeType},
+		{"PyGen_Type", val.GeneratorType},
+		{"PyCoro_Type", val.CoroutineType},
+		{"PyTraceBack_Type", val.TracebackType},
+		{"PyDictItems_Type", val.DictItemsType},
+		{"PyDictKeys_Type", val.DictKeysType},
+		{"PyMethodDescr_Type", getMethodDescrShimType()},
+		{"PyWrapperDescr_Type", getWrapperDescrShimType()},
 	}
 	// Initialize PyType_Type first so all other shim type blocks receive a non-NULL ob_type.
 	if addr, err := dynload.Sym(shimHandle, "PyType_Type"); err == nil && addr != 0 {
@@ -519,21 +525,20 @@ func BindToShim(shimHandle dynload.Handle) error {
 		val.AliasShadowType(arena, val.TypeType, ptr)
 		initShimTypeBlock(val.TypeType, ptr)
 	}
-	for name, t := range typeAlias {
-		if t == nil || name == "PyType_Type" {
+	for _, entry := range typeAlias {
+		if entry.typ == nil || entry.name == "PyType_Type" {
 			continue
 		}
-		addr, err := dynload.Sym(shimHandle, name)
+		addr, err := dynload.Sym(shimHandle, entry.name)
 		if err != nil || addr == 0 {
 			continue
 		}
 		// Register shim address as this type's shadow (keep arena map in sync).
-		// Get arena and inject.
 		arena := val.GetDefaultArena()
 		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
-		val.AliasShadowType(arena, t, ptr)
+		val.AliasShadowType(arena, entry.typ, ptr)
 		// Initialize tp_name / basicsize in shim block (mirrors arena init).
-		initShimTypeBlock(t, ptr)
+		initShimTypeBlock(entry.typ, ptr)
 	}
 
 	// Alias singleton objects (_Py_NoneStruct etc.) to immortal stubs so C code can
@@ -633,7 +638,25 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	populateShadowTypeCallbacks(t)
 }
 
-var shimTypeNamePool [][]byte
+var (
+	shimTypeNamePool     [][]byte
+	methodDescrShimType  *val.PyType
+	wrapperDescrShimType *val.PyType
+)
+
+func getMethodDescrShimType() *val.PyType {
+	if methodDescrShimType == nil {
+		methodDescrShimType = val.MustNewType("method_descriptor", []*val.PyType{val.ObjectType}, nil)
+	}
+	return methodDescrShimType
+}
+
+func getWrapperDescrShimType() *val.PyType {
+	if wrapperDescrShimType == nil {
+		wrapperDescrShimType = val.MustNewType("wrapper_descriptor", []*val.PyType{val.ObjectType}, nil)
+	}
+	return wrapperDescrShimType
+}
 
 func allBuiltinTypes() []*val.PyType {
 	// Collect via builtinTypes? Not exported. Enumerate known exported vars.

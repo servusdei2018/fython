@@ -239,6 +239,43 @@ func TestShimTypeAliasesBoundAndTpHashNonNil(t *testing.T) {
 	}
 }
 
+func TestBuiltinFuncShadowTypeDeterministic(t *testing.T) {
+	h, err := dynload.Open("../../shim/libfython_abi3.dylib")
+	if err != nil {
+		t.Skipf("shim not loaded: %v", err)
+	}
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+	cfuncAddr, err := dynload.Sym(h, "PyCFunction_Type")
+	if err != nil || cfuncAddr == 0 {
+		t.Fatalf("PyCFunction_Type missing: %v", err)
+	}
+	mdAddr, err := dynload.Sym(h, "PyMethodDescr_Type")
+	if err != nil || mdAddr == 0 {
+		t.Fatalf("PyMethodDescr_Type missing: %v", err)
+	}
+	wdAddr, err := dynload.Sym(h, "PyWrapperDescr_Type")
+	if err != nil || wdAddr == 0 {
+		t.Fatalf("PyWrapperDescr_Type missing: %v", err)
+	}
+	cfuncPtr := *(*unsafe.Pointer)(unsafe.Pointer(&cfuncAddr))
+	mdPtr := *(*unsafe.Pointer)(unsafe.Pointer(&mdAddr))
+	wdPtr := *(*unsafe.Pointer)(unsafe.Pointer(&wdAddr))
+	for i := range 20 {
+		if err := BindToShim(h); err != nil {
+			t.Fatalf("BindToShim iter %d: %v", i, err)
+		}
+		got := val.ArenaShadowType(val.BuiltinFuncType)
+		if got != cfuncPtr || got == mdPtr || got == wdPtr {
+			t.Fatalf("iter %d: ArenaShadowType(BuiltinFuncType)=%p want=%p (md=%p wd=%p)", i, got, cfuncPtr, mdPtr, wdPtr)
+		}
+	}
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
 func TestPyTypeFromMetaclassSetsHeaderType(t *testing.T) {
 	arena := val.GetDefaultArena()
 	h0, c0, r0 := arena.LiveCounts()

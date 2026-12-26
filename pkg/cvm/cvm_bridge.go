@@ -3841,7 +3841,14 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 				}
 			}
 		}
-		goArgs := make([]val.Value, npos+len(kwVals))
+		var stackArgs [8]val.Value
+		totalArgs := npos + len(kwVals)
+		var goArgs []val.Value
+		if totalArgs <= len(stackArgs) {
+			goArgs = stackArgs[:totalArgs]
+		} else {
+			goArgs = make([]val.Value, totalArgs)
+		}
 		isOsMod := modName == "os" || modName == "posix" || modName == "nt" || modName == "posixpath" || strings.HasPrefix(modName, "os.") ||
 			((modName == "builtins" || modName == "io") && symName == "open")
 		nestedFspath := modName == "_posixsubprocess" && symName == "fork_exec"
@@ -3870,7 +3877,9 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 
 		goSyncMark := len(v.pendingGoToCvmSyncs)
 		res := ctx.Call(pv, goArgs, kwNames)
-		v.flushMutSyncs(syncs)
+		if len(syncs) > 0 {
+			v.flushMutSyncs(syncs)
+		}
 		if len(v.pendingGoToCvmSyncs) > goSyncMark {
 			tail := append([]mutContainerSync(nil), v.pendingGoToCvmSyncs[goSyncMark:]...)
 			v.pendingGoToCvmSyncs = v.pendingGoToCvmSyncs[:goSyncMark]

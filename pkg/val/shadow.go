@@ -90,6 +90,33 @@ type ShadowArena struct {
 	deferFreeDepth    int
 	deferredFreeStubs []unsafe.Pointer
 	scopeLists        []unsafe.Pointer
+	// Cached shadow type blocks for hot builtin types (avoids typeMap lookup per stub).
+	strTypeBlk   unsafe.Pointer
+	bytesTypeBlk unsafe.Pointer
+	tupleTypeBlk unsafe.Pointer
+	listTypeBlk  unsafe.Pointer
+	dictTypeBlk  unsafe.Pointer
+	intTypeBlk   unsafe.Pointer
+	floatTypeBlk unsafe.Pointer
+}
+
+func (a *ShadowArena) cacheBuiltinTypeBlkLocked(t *PyType, blk unsafe.Pointer) {
+	switch t {
+	case StrType:
+		a.strTypeBlk = blk
+	case BytesType:
+		a.bytesTypeBlk = blk
+	case TupleType:
+		a.tupleTypeBlk = blk
+	case ListType:
+		a.listTypeBlk = blk
+	case DictType:
+		a.dictTypeBlk = blk
+	case IntType:
+		a.intTypeBlk = blk
+	case FloatType:
+		a.floatTypeBlk = blk
+	}
 }
 
 const (
@@ -326,7 +353,10 @@ func (a *ShadowArena) allocUnicodeRawLocked(length int, maxchar uint32) (unsafe.
 	clear(unsafe.Slice((*byte)(stub), hdrSize))
 	clear(unsafe.Slice((*byte)(unsafe.Add(stub, hdrSize+length*kind)), kind))
 	*stubRefcnt(stub) = 1
-	*stubTypePtr(stub) = a.shadowTypeLocked(StrType)
+	*stubTypePtr(stub) = a.strTypeBlk
+	if a.strTypeBlk == nil {
+		*stubTypePtr(stub) = a.shadowTypeLocked(StrType)
+	}
 	*(*int64)(unsafe.Add(stub, pyUnicodeLenOff)) = int64(length)
 	*(*int64)(unsafe.Add(stub, pyUnicodeHashOff)) = -1
 	state := uint32(kind<<pyUnicodeKindShift) | pyUnicodeStateCompact
@@ -451,7 +481,10 @@ func (a *ShadowArena) allocCompactBytesLocked(v Value) unsafe.Pointer {
 	total := (pyBytesDataOff + len(data) + 1 + 7) &^ 7
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
-	*stubTypePtr(stub) = a.shadowTypeLocked(BytesType)
+	*stubTypePtr(stub) = a.bytesTypeBlk
+	if a.bytesTypeBlk == nil {
+		*stubTypePtr(stub) = a.shadowTypeLocked(BytesType)
+	}
 	*(*int64)(unsafe.Add(stub, pyBytesSizeOff)) = int64(len(data))
 	*(*int64)(unsafe.Add(stub, pyBytesHashOff)) = -1
 	if len(data) > 0 {
@@ -801,7 +834,10 @@ func (a *ShadowArena) allocCompactTupleLocked(v Value) unsafe.Pointer {
 	total := (pyTupleItemsOff + len(items)*8 + 7) &^ 7
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
-	*stubTypePtr(stub) = a.shadowTypeLocked(TupleType)
+	*stubTypePtr(stub) = a.tupleTypeBlk
+	if a.tupleTypeBlk == nil {
+		*stubTypePtr(stub) = a.shadowTypeLocked(TupleType)
+	}
 	*(*int64)(unsafe.Add(stub, pyTupleSizeOff)) = int64(len(items))
 	*(*int64)(unsafe.Add(stub, pyTupleHashOff)) = -1
 	hidx := a.allocHandleLocked(v)
@@ -831,7 +867,10 @@ func (a *ShadowArena) allocCompactListLocked(v Value) unsafe.Pointer {
 	total := 40
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
-	*stubTypePtr(stub) = a.shadowTypeLocked(ListType)
+	*stubTypePtr(stub) = a.listTypeBlk
+	if a.listTypeBlk == nil {
+		*stubTypePtr(stub) = a.shadowTypeLocked(ListType)
+	}
 	*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(n)
 	*(*int64)(unsafe.Add(stub, pyListAllocatedOff)) = int64(n)
 	if n > 0 {
@@ -1405,6 +1444,7 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 344)) = mroStub
 		}
 	}
+	a.cacheBuiltinTypeBlkLocked(t, blk)
 	return blk
 }
 
@@ -1417,8 +1457,10 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 	a.ensureImmortalsLocked()
 	if v.IsType() {
 		t := v.AsType()
-		_, existed := a.typeMap[t]
-		blk := a.shadowTypeLocked(t)
+		blk, existed := a.typeMap[t]
+		if !existed {
+			blk = a.shadowTypeLocked(t)
+		}
 		a.mu.Unlock()
 		if !existed && ShadowTypeInitHook != nil {
 			ShadowTypeInitHook(t)
@@ -1512,8 +1554,10 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 	a.ensureImmortalsLocked()
 	if v.IsType() {
 		t := v.AsType()
-		_, existed := a.typeMap[t]
-		blk := a.shadowTypeLocked(t)
+		blk, existed := a.typeMap[t]
+		if !existed {
+			blk = a.shadowTypeLocked(t)
+		}
 		a.mu.Unlock()
 		if !existed && ShadowTypeInitHook != nil {
 			ShadowTypeInitHook(t)
@@ -1960,6 +2004,7 @@ func AliasShadowType(a *ShadowArena, t *PyType, blk unsafe.Pointer) {
 	defer a.mu.Unlock()
 	a.typeMap[t] = blk
 	a.typeReverse[blk] = t
+	a.cacheBuiltinTypeBlkLocked(t, blk)
 }
 
 // AliasShadowStub registers an external object block (shim _Py_*Struct) as the stub for v.
