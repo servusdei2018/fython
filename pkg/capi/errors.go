@@ -44,9 +44,10 @@ func PyErr_SetObject(exctype unsafe.Pointer, value unsafe.Pointer) {
 			return
 		}
 		v := val.ArenaFromStub(value)
-		// If value is already an instance of the type, raise it as-is;
-		// otherwise normalize exactly as CPython's _PyErr_CreateException.
-		if v.IsInstance() && v.Type() == t {
+		// If value is already an instance of the type (including subclasses and
+		// C-extension exception instances), raise it as-is; otherwise normalize
+		// exactly as CPython's _PyErr_CreateException.
+		if (v.IsInstance() || v.Kind() == val.KindNative) && v.Type() != nil && (v.Type() == t || val.IsSubclass(v.Type(), t)) {
 			SetError(v)
 			return
 		}
@@ -73,12 +74,25 @@ func createExceptionForValue(t *val.PyType, value val.Value) val.Value {
 		callArgs = []val.Value{value}
 	}
 	if ctx := CurrentContext(); ctx != nil {
-		inst := ctx.Call(val.TypeVal(t), callArgs, nil)
-		if ctx.HasException() {
+		var inst val.Value
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			inst = ctx.Call(val.TypeVal(t), callArgs, nil)
+		}()
+		switch {
+		case rec != nil:
+			if ctx.HasException() {
+				ctx.ClearException()
+			}
+		case ctx.HasException():
 			ctx.ClearException()
-		} else if inst.IsInstance() || inst.Kind() == val.KindNative {
+		case inst.IsInstance() || inst.Kind() == val.KindNative:
 			return inst
 		}
+	}
+	if len(callArgs) == 1 && callArgs[0].IsString() {
+		return val.NewException(t, callArgs[0].AsString())
 	}
 	return val.NewException(t, "")
 }

@@ -2669,16 +2669,27 @@ PyObject *PySet_Pop(PyObject *set) {
 }
 
 PyObject *PySlice_New(PyObject *start, PyObject *stop, PyObject *step) {
+    PyObject *saved = PyErr_GetRaisedException();
     PyObject *b = PyImport_ImportModule("builtins");
-    if (!b) return NULL;
-    PyObject *fn = PyObject_GetAttrString(b, "slice");
-    Py_DecRef(b);
-    if (!fn) return NULL;
-    PyObject *s1 = start ? start : (PyObject *)&_Py_NoneStruct;
-    PyObject *s2 = stop ? stop : (PyObject *)&_Py_NoneStruct;
-    PyObject *s3 = step ? step : (PyObject *)&_Py_NoneStruct;
-    PyObject *res = PyObject_CallFunctionObjArgs(fn, s1, s2, s3, NULL);
-    Py_DecRef(fn);
+    PyObject *res = NULL;
+    if (b) {
+        PyObject *fn = PyObject_GetAttrString(b, "slice");
+        Py_DecRef(b);
+        if (fn) {
+            PyObject *s1 = start ? start : (PyObject *)&_Py_NoneStruct;
+            PyObject *s2 = stop ? stop : (PyObject *)&_Py_NoneStruct;
+            PyObject *s3 = step ? step : (PyObject *)&_Py_NoneStruct;
+            res = PyObject_CallFunctionObjArgs(fn, s1, s2, s3, NULL);
+            Py_DecRef(fn);
+        }
+    }
+    if (saved) {
+        if (res) {
+            PyErr_SetRaisedException(saved);
+        } else {
+            Py_DecRef(saved);
+        }
+    }
     return res;
 }
 

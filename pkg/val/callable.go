@@ -7657,6 +7657,7 @@ func initTypes() {
 		}
 		l := args[0].AsList()
 		SortList(ctx, l, keyFn, reverse)
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 	ListType.Dict.Set(InternString("insert"), NewBuiltinFuncVal("insert", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
@@ -7667,7 +7668,6 @@ func initTypes() {
 		l := args[0].AsList()
 		idx := int(args[1].AsInt64())
 		l.mu.Lock()
-		defer l.mu.Unlock()
 		if idx < 0 {
 			idx += len(l.Items)
 			if idx < 0 {
@@ -7680,6 +7680,8 @@ func initTypes() {
 		l.Items = append(l.Items, NoneVal())
 		copy(l.Items[idx+1:], l.Items[idx:])
 		l.Items[idx] = args[2]
+		l.mu.Unlock()
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 	ListType.Dict.Set(InternString("remove"), NewBuiltinFuncVal("remove", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
@@ -7690,15 +7692,21 @@ func initTypes() {
 		l := args[0].AsList()
 		target := args[1]
 		l.mu.Lock()
-		defer l.mu.Unlock()
+		found := false
 		for i, it := range l.Items {
 			if Equals(it, target) {
 				copy(l.Items[i:], l.Items[i+1:])
 				l.Items = l.Items[:len(l.Items)-1]
-				return NoneVal()
+				found = true
+				break
 			}
 		}
-		ctx.Raise(NewException(ValueErrorType, "list.remove(x): x not in list"))
+		l.mu.Unlock()
+		if !found {
+			ctx.Raise(NewException(ValueErrorType, "list.remove(x): x not in list"))
+			return NoneVal()
+		}
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 	ListType.Dict.Set(InternString("reverse"), NewBuiltinFuncVal("reverse", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
@@ -7712,6 +7720,7 @@ func initTypes() {
 			l.Items[i], l.Items[j] = l.Items[j], l.Items[i]
 		}
 		l.mu.Unlock()
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 	ListType.Dict.Set(InternString("copy"), NewBuiltinFuncVal("copy", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
@@ -7728,6 +7737,7 @@ func initTypes() {
 		}
 		list := args[0].AsList()
 		list.Append(args[1])
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 
@@ -7746,10 +7756,12 @@ func initTypes() {
 			} else {
 				list.Items = append(list.Items, src.Items...)
 			}
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		if args[1].IsTuple() {
 			list.Items = append(list.Items, args[1].AsTuple().Items...)
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		itVal := NewIterVal(args[1])
@@ -7764,10 +7776,12 @@ func initTypes() {
 					break
 				}
 				if ctx.HasException() {
+					ArenaSyncListFromGo(args[0])
 					return NoneVal()
 				}
 				list.Append(item)
 			}
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		it := itVal.AsIter()
@@ -7778,6 +7792,7 @@ func initTypes() {
 			}
 			list.Append(item)
 		}
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	})
 	ListExtendBuiltin.AsBuiltinFunc().FastID = BuiltinFastListExtend
@@ -7790,8 +7805,8 @@ func initTypes() {
 		}
 		list := args[0].AsList()
 		list.mu.Lock()
-		defer list.mu.Unlock()
 		if len(list.Items) == 0 {
+			list.mu.Unlock()
 			ctx.Raise(NewException(IndexErrorType, "pop from empty list"))
 			return NoneVal()
 		}
@@ -7803,12 +7818,15 @@ func initTypes() {
 			}
 		}
 		if idx < 0 || idx >= len(list.Items) {
+			list.mu.Unlock()
 			ctx.Raise(NewException(IndexErrorType, "pop index out of range"))
 			return NoneVal()
 		}
 		res := list.Items[idx]
 		copy(list.Items[idx:], list.Items[idx+1:])
 		list.Items = list.Items[:len(list.Items)-1]
+		list.mu.Unlock()
+		ArenaSyncListFromGoRetain(args[0], res)
 		return res
 	}))
 	ListType.Dict.Set(InternString("clear"), NewBuiltinFuncVal("clear", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
@@ -7820,7 +7838,7 @@ func initTypes() {
 		list.mu.Lock()
 		list.Items = list.Items[:0]
 		list.mu.Unlock()
-		ArenaSyncListSizeFromGo(args[0])
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 
@@ -7839,9 +7857,10 @@ func initTypes() {
 				panic(err.Error())
 			}
 			list.mu.Lock()
-			defer list.mu.Unlock()
 			if step == 1 {
 				list.Items = append(list.Items[:start], list.Items[stop:]...)
+				list.mu.Unlock()
+				ArenaSyncListFromGo(args[0])
 				return NoneVal()
 			}
 			keep := make([]Value, 0, len(list.Items)-sliceLen)
@@ -7854,6 +7873,8 @@ func initTypes() {
 				keep = append(keep, list.Items[i])
 			}
 			list.Items = keep
+			list.mu.Unlock()
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		if !args[1].IsInt64() {
@@ -7862,16 +7883,18 @@ func initTypes() {
 		}
 		idx := int(args[1].AsInt64())
 		list.mu.Lock()
-		defer list.mu.Unlock()
 		if idx < 0 {
 			idx += len(list.Items)
 		}
 		if idx < 0 || idx >= len(list.Items) {
+			list.mu.Unlock()
 			ctx.Raise(NewException(IndexErrorType, "list assignment index out of range"))
 			return NoneVal()
 		}
 		copy(list.Items[idx:], list.Items[idx+1:])
 		list.Items = list.Items[:len(list.Items)-1]
+		list.mu.Unlock()
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	}))
 	ListType.Dict.Set(InternString("__hash__"), NoneVal())

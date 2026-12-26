@@ -1294,12 +1294,6 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 		cls := clsVal.AsType()
 		// If cls is a Python subclass of t, allocate subclass instance (still C payload via MRO check in NewInstanceOfType).
 		populateShadowTypeCallbacks(cls)
-		inst := val.NewInstanceOfType(cls)
-		instStub := val.AllocCInstanceStub(inst)
-		// Ensure ob_type points at the actual subclass shadow (not t, when subclassed).
-		if stubType := val.ArenaShadowType(cls); stubType != nil {
-			*(*unsafe.Pointer)(unsafe.Add(instStub, 8)) = stubType
-		}
 		if cptr != nil {
 			// Call C tp_new(type, args_tuple, kwargs_dict). type here is cls shadow.
 			typeStub := val.ArenaShadowType(cls)
@@ -1309,14 +1303,9 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 			var kwStub unsafe.Pointer
 			if len(kwnames) > 0 {
 				kwDict := val.NewDictVal(len(kwnames)).AsDict()
-				// kwnames values are appended after positional in VM vectorcall; combine.
 				nkw := len(kwnames)
-				// args already split by caller; kwnames correspond to trailing callArgs? For __new__, args = [cls, ...pos, ...kwVals].
-				// Our args slice includes everything; split by len(kwnames).
 				npos := len(args) - 1 - nkw
-				if npos < 0 {
-					// No positional args; kwDict stays empty.
-				} else {
+				if npos >= 0 {
 					kwVals := args[1+npos:]
 					posArgs = args[1 : 1+npos]
 					tupVal = val.NewTupleVal(posArgs...)
@@ -1345,12 +1334,12 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 			}
 			rv := val.ArenaFromStub(res)
 			syncErrorFromTstate()
-			// If C returned a different registered Go value (e.g. subclass instance), use it.
-			// Otherwise fall back to the pre-allocated instance.
-			if res != instStub && !rv.IsNone() {
-				return rv
-			}
-			return inst
+			return rv
+		}
+		inst := val.NewInstanceOfType(cls)
+		instStub := val.AllocCInstanceStub(inst)
+		if stubType := val.ArenaShadowType(cls); stubType != nil {
+			*(*unsafe.Pointer)(unsafe.Add(instStub, 8)) = stubType
 		}
 		return inst
 	})
@@ -1402,11 +1391,10 @@ func installCInit(t *val.PyType, cptr unsafe.Pointer) {
 			}
 			return val.NoneVal()
 		}
-		if ctx != nil && ctx.HasException() {
-			// Cython 3.3 may catch and clear tstate->current_exception inline
-			// without calling PyErr_Clear; clear Go's copy when __init__ succeeded.
-			ctx.ClearException()
-		}
+		// Cython 3.3 may catch and clear tstate->current_exception inline
+		// without calling PyErr_Clear; reconcile Go's copy without wiping a
+		// live tstate->current_exception set before __init__ returned 0.
+		syncErrorFromTstate()
 		return val.NoneVal()
 	})
 	t.Dict.Set(val.InternString("__init__"), initFn)
@@ -1601,6 +1589,41 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	}
 	// tp_repr @88, tp_str @136, tp_hash @120, tp_richcompare @200, tp_iter @216, tp_iternext @224
 	applyStaticMethodSlots(gt, t)
+	// tp_descr_get @272
+	if dg := *(*unsafe.Pointer)(unsafe.Add(t, 272)); dg != nil {
+		cptr := dg
+		gt.Dict.Set(val.InternString("__get__"), val.NewBuiltinFuncVal(gt.Name+".__get__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				return val.NoneVal()
+			}
+			var owner val.Value
+			if len(args) >= 3 {
+				owner = args[2]
+			}
+			rel := AcquireGIL(ctx)
+			defer rel()
+			var fn func(a, b, c unsafe.Pointer) unsafe.Pointer
+			dynload.RegisterFunc(&fn, uintptr(cptr))
+			var objStub, ownerStub unsafe.Pointer
+			if !args[1].IsNone() {
+				objStub = val.ArenaBorrowStub(args[1])
+			}
+			if !owner.IsNone() {
+				ownerStub = val.ArenaBorrowStub(owner)
+			}
+			var res unsafe.Pointer
+			func() {
+				defer func() { _ = recover() }()
+				res = fn(val.ArenaBorrowStub(args[0]), objStub, ownerStub)
+			}()
+			if res == nil {
+				pullErrorFromTstate(ctx)
+				return val.NoneVal()
+			}
+			syncErrorFromTstate()
+			return val.ArenaFromStub(res)
+		}))
+	}
 	// tp_methods @232, tp_members @240, tp_getset @248
 	if mp := *(*unsafe.Pointer)(unsafe.Add(t, 232)); mp != nil {
 		addMethodsToType(gt, mp)
@@ -1636,7 +1659,13 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	if len(baseTypes) > 0 && baseTypes[0] != nil {
 		b := baseTypes[0]
 		if gt.Slots.TpCall == nil && b.Slots.TpCall != nil {
-			gt.Slots.TpCall = b.Slots.TpCall
+			inheritCall := b.Native != nil
+			if !inheritCall && b.Dict != nil {
+				_, inheritCall = b.Dict.Get(val.DunderCall)
+			}
+			if inheritCall {
+				gt.Slots.TpCall = b.Slots.TpCall
+			}
 		}
 		if gt.Slots.TpIter == nil && b.Slots.TpIter != nil {
 			gt.Slots.TpIter = b.Slots.TpIter
@@ -1708,9 +1737,7 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 				return val.NoneVal()
 			}
 			syncErrorFromTstate()
-			v := val.ArenaFromStub(res)
-			_Py_DecRef(res)
-			return v
+			return val.ArenaFromStub(res)
 		}
 		gt.Slots.TpCall = callFn
 		gt.Dict.Set(val.DunderCall, val.NewBuiltinFuncVal(gt.Name+".__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1977,6 +2004,7 @@ var (
 	genericTpReprCb        uintptr
 	genericTpStrCb         uintptr
 	genericTpIterNextCb    uintptr
+	genericTpDescrGetCb    uintptr
 )
 
 func ensureGenericTpCallbacks() {
@@ -1989,6 +2017,7 @@ func ensureGenericTpCallbacks() {
 		genericTpReprCb = dynload.NewCallback(PyObject_Repr)
 		genericTpStrCb = dynload.NewCallback(PyObject_Str)
 		genericTpIterNextCb = dynload.NewCallback(goTpIterNext)
+		genericTpDescrGetCb = dynload.NewCallback(goTpDescrGet)
 		val.ShadowDefaultTpAlloc.Store(genericTpAllocCb)
 		val.ShadowDefaultTpFree.Store(genericTpFreeCb)
 		val.ShadowDefaultTpNew.Store(genericTpNewCb)
@@ -2058,6 +2087,15 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	}
 	setIfNil(296, genericTpInitCb)
 	setIfNil(48, genericTpDeallocCb)
+	if t == val.FunctionType || t == val.BuiltinFuncType || t.Dict != nil {
+		hasGet := t == val.FunctionType || t == val.BuiltinFuncType
+		if !hasGet && t.Dict != nil {
+			_, hasGet = t.Dict.Get(val.InternString("__get__"))
+		}
+		if hasGet {
+			setIfNil(272, genericTpDescrGetCb)
+		}
+	}
 	if t.Slots.TpIterNext != nil || t == val.IterType {
 		setIfNil(224, genericTpIterNextCb)
 	} else if t.Dict != nil {
@@ -2167,6 +2205,42 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 	*(*uint64)(unsafe.Add(blk, 168)) = flags
 }
 
+func goTpDescrGet(descr, obj, typ unsafe.Pointer) unsafe.Pointer {
+	if descr == nil {
+		return nil
+	}
+	d := val.ArenaFromStub(descr)
+	var o, tp val.Value
+	if obj != nil {
+		o = val.ArenaFromStub(obj)
+	} else {
+		o = val.NoneVal()
+	}
+	if typ != nil {
+		tp = val.ArenaFromStub(typ)
+	} else {
+		tp = val.NoneVal()
+	}
+	if d.IsFunction() || d.IsBuiltinFunc() || d.Type() == val.FunctionType || d.Type() == val.BuiltinFuncType {
+		if obj == nil {
+			return val.ArenaToStub(d)
+		}
+		return val.ArenaToStub(val.NewBoundMethodVal(o, d))
+	}
+	if d.Type() != nil && d.Type().Dict != nil {
+		if getFn, ok := d.Type().Dict.Get(val.InternString("__get__")); ok {
+			if ctx := CurrentContext(); ctx != nil {
+				res := ctx.Call(getFn, []val.Value{d, o, tp}, nil)
+				if ctx.HasException() {
+					return nil
+				}
+				return val.ArenaToStub(res)
+			}
+		}
+	}
+	return val.ArenaToStub(d)
+}
+
 func goTpAlloc(typ unsafe.Pointer, nitems int64) unsafe.Pointer {
 	if typ == nil {
 		return nil
@@ -2208,6 +2282,28 @@ func goTpNew(typ unsafe.Pointer, args, kwargs unsafe.Pointer) unsafe.Pointer {
 	t := val.ArenaTypeFromShadow(typ)
 	if t == nil {
 		return nil
+	}
+	if t == val.StrType || val.IsSubclass(t, val.StrType) {
+		s := ""
+		if args != nil {
+			av := val.ArenaFromStub(args)
+			if av.IsTuple() && len(av.AsTuple().Items) > 0 {
+				arg0 := av.AsTuple().Items[0]
+				if arg0.IsAnyString() {
+					s = arg0.AsString()
+				} else if sp := PyObject_Str(val.ArenaBorrowStub(arg0)); sp != nil {
+					sv := val.ArenaFromStub(sp)
+					if sv.IsAnyString() {
+						s = sv.AsString()
+					}
+					_Py_DecRef(sp)
+				}
+			}
+		}
+		if t == val.StrType {
+			return val.ArenaToStub(val.NewStringVal(s))
+		}
+		return val.ArenaAllocUnicodeSubclassStub(t, s)
 	}
 	v := val.NewInstanceOfType(t)
 	return val.AllocCInstanceStub(v)

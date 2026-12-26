@@ -1903,38 +1903,40 @@ func (v *VM) linkCInstanceSubclass(gv val.Value, cv C.CvmValue) {
 		orig := tp.Slots.TpGetAttr
 		v.cinstOrigGetAttr[tp] = orig
 		vmSelf := v
+		var inGetAttr map[unsafe.Pointer]bool
 		tp.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, nameVal val.Value) val.Value {
-			var res val.Value
-			if orig != nil {
-				res = orig(ctx, obj, nameVal)
-			} else {
-				res = val.ObjectType.Slots.TpGetAttr(ctx, obj, nameVal)
-			}
-			if ctx == nil || !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.AttributeErrorType) {
-				return res
-			}
+			ip := instPtrOf(obj)
 			vmSelf.pendingMu.Lock()
-			src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+			src, hasSrc := vmSelf.mirrorBackrefs[ip]
 			closed := vmSelf.closed || vmSelf.cvm == nil
+			busy := inGetAttr != nil && inGetAttr[ip]
+			if hasSrc && !closed && !busy {
+				if inGetAttr == nil {
+					inGetAttr = make(map[unsafe.Pointer]bool)
+				}
+				inGetAttr[ip] = true
+			}
 			vmSelf.pendingMu.Unlock()
-			if !hasSrc || closed {
-				return res
+			if hasSrc && !closed && !busy {
+				cn := vmSelf.newCvmString(nameVal.AsString())
+				cres := C.cvm_getattr(vmSelf.cvm, src, cn)
+				C.cvm_decref(vmSelf.cvm, cn)
+				vmSelf.pendingMu.Lock()
+				delete(inGetAttr, ip)
+				vmSelf.pendingMu.Unlock()
+				if cres != C.cvm_val_unbound() {
+					out := vmSelf.cvmValToGoVal(cres, nil)
+					C.cvm_decref(vmSelf.cvm, cres)
+					return out
+				}
+				if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
+					C.cvm_clear_exception(vmSelf.cvm)
+				}
 			}
-			origExc := ctx.ActiveException
-			ctx.ClearException()
-			cn := vmSelf.newCvmString(nameVal.AsString())
-			cres := C.cvm_getattr(vmSelf.cvm, src, cn)
-			C.cvm_decref(vmSelf.cvm, cn)
-			if cres != C.cvm_val_unbound() {
-				out := vmSelf.cvmValToGoVal(cres, nil)
-				C.cvm_decref(vmSelf.cvm, cres)
-				return out
+			if orig != nil {
+				return orig(ctx, obj, nameVal)
 			}
-			if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
-				C.cvm_clear_exception(vmSelf.cvm)
-			}
-			ctx.Raise(origExc)
-			return val.NoneVal()
+			return val.ObjectType.Slots.TpGetAttr(ctx, obj, nameVal)
 		}
 	}
 	v.pendingMu.Unlock()
@@ -2095,6 +2097,66 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 				return gv
 			}
 			C.cvm_clear_exception(vmSelf.cvm)
+		} else if !vmSelf.closed && vmSelf.cvm != nil && ct != nil {
+			cn := vmSelf.newCvmString(attr)
+			res := C.cvm_type_lookup_mro((*C.CvmType)(ct), cn)
+			C.cvm_decref(vmSelf.cvm, cn)
+			if res != C.cvm_val_unbound() {
+				rk := int(C.cvm_val_kind_go(res))
+				if rk != int(C.CVM_OBJ_GO_PROXY) && rk != int(C.CVM_OBJ_PROPERTY) {
+					gv := vmSelf.cvmValToGoVal(res, nil)
+					if gv.IsFunction() || (gv.IsBuiltinFunc() && !gv.AsBuiltinFunc().NoBind) {
+						return val.NewBoundMethodVal(obj, gv)
+					}
+					if dt := gv.Type(); dt != nil && dt.Dict != nil && ctx != nil {
+						if getFn, hasGet := dt.Dict.Get(val.InternString("__get__")); hasGet {
+							return ctx.Call(getFn, []val.Value{gv, obj, val.TypeVal(selfType)}, nil)
+						}
+					}
+					return gv
+				}
+			}
+		}
+		// Fall back to inherited attributes on Go-side base types in the mirror's
+		// MRO (e.g. a Python subclass of a C-extension type whose C methods and
+		// getset descriptors live on the Go base type's Dict rather than on the
+		// CVM source instance).
+		for _, base := range selfType.MRO[1:] {
+			if base == nil || base == val.ObjectType || base.Dict == nil {
+				continue
+			}
+			dv, ok := base.Dict.Get(nameVal)
+			if !ok {
+				continue
+			}
+			if dv.IsBuiltinFunc() && !dv.AsBuiltinFunc().NoBind {
+				return val.NewBoundMethodVal(obj, dv)
+			}
+			if dv.IsFunction() {
+				return val.NewBoundMethodVal(obj, dv)
+			}
+			if dt := dv.Type(); dt != nil {
+				if dt.Slots.TpDescrGet != nil {
+					return dt.Slots.TpDescrGet(ctx, dv, obj, selfType)
+				}
+				if dt.Dict != nil && ctx != nil {
+					if getFn, hasGet := dt.Dict.Get(val.InternString("__get__")); hasGet {
+						return ctx.Call(getFn, []val.Value{dv, obj, val.TypeVal(selfType)}, nil)
+					}
+				}
+			}
+			return dv
+		}
+		if obj.AsInstanceChecked() == nil && val.ObjectType != nil && val.ObjectType.Slots.TpGetAttr != nil {
+			res := val.ObjectType.Slots.TpGetAttr(ctx, obj, nameVal)
+			if ctx == nil || !ctx.HasException() {
+				return res
+			}
+			if val.IsInstance(ctx.ActiveException, val.AttributeErrorType) {
+				ctx.ClearException()
+			} else {
+				return res
+			}
 		}
 		val.RaiseAttributeError(ctx, selfType, nameVal)
 		return val.NoneVal()
@@ -2122,6 +2184,45 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	pt.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, nameVal, value val.Value) val.Value {
 		inst := obj.AsInstanceChecked()
 		if inst == nil {
+			vmSelf.pendingMu.Lock()
+			src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+			closed := vmSelf.closed || vmSelf.cvm == nil
+			vmSelf.pendingMu.Unlock()
+			if hasSrc && !closed {
+				attr := nameVal.AsString()
+				cn := vmSelf.newCvmString(attr)
+				cv := vmSelf.goValToCvm(value, "", "")
+				C.cvm_setattr(vmSelf.cvm, src, cn, cv)
+				C.cvm_decref(vmSelf.cvm, cn)
+				C.cvm_decref(vmSelf.cvm, cv)
+				if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
+					excType := C.GoString(&vmSelf.cvm.exc_type[0])
+					excMsg := C.GoString(&vmSelf.cvm.exc_msg[0])
+					cvmExc := C.cvm_take_exc_val(vmSelf.cvm)
+					if cvmExc != C.cvm_val_unbound() {
+						var goExc val.Value
+						if int(C.cvm_val_kind_go(cvmExc)) == int(C.CVM_OBJ_GO_PROXY) {
+							goExc = vmSelf.cvmValToGoVal(cvmExc, nil)
+						}
+						if goExc.HeaderPtr() == nil || goExc.Type() == nil || !val.IsSubclass(goExc.Type(), val.BaseExceptionType) {
+							goExc = vmSelf.cvmExcToGoExc(cvmExc, excType, excMsg)
+						}
+						C.cvm_decref(vmSelf.cvm, cvmExc)
+						ctx.Raise(goExc)
+						return val.NoneVal()
+					}
+					C.cvm_clear_exception(vmSelf.cvm)
+				}
+				return val.NoneVal()
+			}
+			for _, base := range selfType.MRO[1:] {
+				if base != nil && base != val.ObjectType && base.Slots.TpSetAttr != nil {
+					return base.Slots.TpSetAttr(ctx, obj, nameVal, value)
+				}
+			}
+			if val.ObjectType != nil && val.ObjectType.Slots.TpSetAttr != nil {
+				return val.ObjectType.Slots.TpSetAttr(ctx, obj, nameVal, value)
+			}
 			return val.NoneVal()
 		}
 		// A mirrored instance is a Go-side view of a CVM object, so an

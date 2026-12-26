@@ -1411,7 +1411,7 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
-	if v.IsAnyString() {
+	if v.IsAnyString() && v.Type() == StrType {
 		stub := a.allocCompactUnicodeLocked(v)
 		a.mu.Unlock()
 		return stub
@@ -1502,7 +1502,7 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
-	if v.IsAnyString() {
+	if v.IsAnyString() && v.Type() == StrType {
 		stub := a.allocCompactUnicodeLocked(v)
 		a.mu.Unlock()
 		return stub
@@ -2136,7 +2136,129 @@ func (a *ShadowArena) LiveCounts() (liveHandles int, liveCustom int, liveReverse
 	return len(a.handleTable) - len(a.freeHandles) - deferredDead, len(a.customHandles), len(a.reverse) - deferredDead
 }
 
-// Package-level helpers for CPython-layout unicode buffers and PEP 697 type data.
+// ArenaAllocUnicodeSubclassStub allocates a non-compact CPython 3.15
+// PyUnicodeObject stub sized to effectiveBasicsize(t) (at least 64 bytes) for
+// a C-extension subclass of str, preserving both the unicode payload and extra
+// subclass C fields. The returned stub carries ob_type = shadow(t) and a new
+// reference (refcnt = 1).
+func ArenaAllocUnicodeSubclassStub(t *PyType, s string) unsafe.Pointer {
+	a := GetDefaultArena()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	obj := &PyString{
+		Header: ObjectHeader{Kind: KindString, Type: t},
+		Data:   s,
+	}
+	v := Value{num: 0, ptr: &obj.Header}
+	var maxchar uint32
+	length := 0
+	isASCII := true
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			isASCII = false
+			break
+		}
+	}
+	if isASCII {
+		length = len(s)
+		maxchar = 0x7f
+	} else {
+		for _, r := range s {
+			length++
+			if uint32(r) > maxchar {
+				maxchar = uint32(r)
+			}
+		}
+	}
+	var kind int
+	switch {
+	case maxchar <= 0x7f:
+		kind = 1
+	case maxchar <= 0xff:
+		kind = 1
+	case maxchar <= 0xffff:
+		kind = 2
+	default:
+		kind = 4
+	}
+	basicsize := max(effectiveBasicsize(t), 64)
+	total := basicsize + CustomPayloadPrefixSize
+	if total%8 != 0 {
+		total += 8 - (total % 8)
+	}
+	base := a.allocCustomBytesLocked(total)
+	clear(unsafe.Slice((*byte)(base), total))
+	stub := unsafe.Add(base, CustomPayloadPrefixSize)
+	*stubRefcnt(stub) = 1
+	*stubTypePtr(stub) = a.shadowTypeLocked(t)
+	*(*int64)(unsafe.Add(stub, pyUnicodeLenOff)) = int64(length)
+	*(*int64)(unsafe.Add(stub, pyUnicodeHashOff)) = -1
+	state := uint32(kind << pyUnicodeKindShift)
+	if isASCII {
+		state |= pyUnicodeStateASCII
+	}
+	*(*uint32)(unsafe.Add(stub, pyUnicodeStateOff)) = state
+	// Non-compact payload lives in a separate buffer pointed to by utf8 and data.any.
+	dataSize := max(length*kind+kind, 8)
+	dataBuf := a.allocCustomBytesLocked(dataSize)
+	clear(unsafe.Slice((*byte)(dataBuf), dataSize))
+	switch {
+	case isASCII:
+		if len(s) > 0 {
+			copy(unsafe.Slice((*byte)(dataBuf), len(s)), s)
+		}
+		*(*int64)(unsafe.Add(stub, pyASCIIObjectSize)) = int64(len(s)) // utf8_length @ 40
+		*(*unsafe.Pointer)(unsafe.Add(stub, 48)) = dataBuf             // utf8 @ 48
+		*(*unsafe.Pointer)(unsafe.Add(stub, 56)) = dataBuf             // data.any @ 56
+	case kind == 1:
+		dst := unsafe.Slice((*byte)(dataBuf), length)
+		i := 0
+		for _, r := range s {
+			dst[i] = byte(r)
+			i++
+		}
+		utf8Buf := a.allocCustomBytesLocked(len(s) + 1)
+		copy(unsafe.Slice((*byte)(utf8Buf), len(s)), s)
+		*(*byte)(unsafe.Add(utf8Buf, len(s))) = 0
+		*(*int64)(unsafe.Add(stub, pyASCIIObjectSize)) = int64(len(s))
+		*(*unsafe.Pointer)(unsafe.Add(stub, 48)) = utf8Buf
+		*(*unsafe.Pointer)(unsafe.Add(stub, 56)) = dataBuf
+	case kind == 2:
+		dst := unsafe.Slice((*uint16)(dataBuf), length)
+		i := 0
+		for _, r := range s {
+			dst[i] = uint16(r)
+			i++
+		}
+		utf8Buf := a.allocCustomBytesLocked(len(s) + 1)
+		copy(unsafe.Slice((*byte)(utf8Buf), len(s)), s)
+		*(*byte)(unsafe.Add(utf8Buf, len(s))) = 0
+		*(*int64)(unsafe.Add(stub, pyASCIIObjectSize)) = int64(len(s))
+		*(*unsafe.Pointer)(unsafe.Add(stub, 48)) = utf8Buf
+		*(*unsafe.Pointer)(unsafe.Add(stub, 56)) = dataBuf
+	default:
+		dst := unsafe.Slice((*uint32)(dataBuf), length)
+		i := 0
+		for _, r := range s {
+			dst[i] = uint32(r)
+			i++
+		}
+		utf8Buf := a.allocCustomBytesLocked(len(s) + 1)
+		copy(unsafe.Slice((*byte)(utf8Buf), len(s)), s)
+		*(*byte)(unsafe.Add(utf8Buf, len(s))) = 0
+		*(*int64)(unsafe.Add(stub, pyASCIIObjectSize)) = int64(len(s))
+		*(*unsafe.Pointer)(unsafe.Add(stub, 48)) = utf8Buf
+		*(*unsafe.Pointer)(unsafe.Add(stub, 56)) = dataBuf
+	}
+	hidx := a.allocHandleLocked(v)
+	a.customAlloc[stub] = total
+	a.customHandles[stub] = hidx
+	a.customKind[stub] = customKindUnicode
+	a.reverse[v] = stub
+	return stub
+}
+
+// ArenaAllocUnicodeBuffer allocates a CPython-layout unicode buffer.
 func ArenaAllocUnicodeBuffer(length int, maxchar uint32) unsafe.Pointer {
 	return GetDefaultArena().AllocUnicodeBuffer(length, maxchar)
 }
@@ -2166,6 +2288,100 @@ func ArenaSyncListSizeFromGo(v Value) {
 		*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(v.AsList().Len())
 	}
 	a.mu.Unlock()
+}
+
+// ArenaSyncListFromGo fully mirrors a Go-side list mutation into its compact
+// PyListObject stub: ob_size is set to the current Go length and ob_item is
+// rebuilt from the current Go elements. This is the general invariant C/Cython
+// inline reads (PyList_GET_SIZE / PyList_GET_ITEM) rely on after any mutation
+// performed through the Python-level list API (del lst[i:j], pop, remove,
+// insert, ...) rather than through PyList_* C-API entry points. No-op when the
+// value has no compact stub.
+func ArenaSyncListFromGo(v Value) {
+	arenaSyncListFromGo(v, Value{}, false)
+}
+
+// ArenaSyncListFromGoRetain mirrors a Go-side list mutation (such as list.pop)
+// into the compact PyListObject stub while skipping the decref of retain's stub
+// (matching CPython's list_pop, which transfers the popped reference to the
+// caller instead of destroying it before returning).
+func ArenaSyncListFromGoRetain(v Value, retain Value) {
+	arenaSyncListFromGo(v, retain, true)
+}
+
+func arenaSyncListFromGo(v Value, retain Value, hasRetain bool) {
+	a := defaultArena
+	if a == nil || !v.IsList() {
+		return
+	}
+	a.mu.Lock()
+	var retainStub unsafe.Pointer
+	if hasRetain {
+		retainStub = a.reverse[retain]
+	}
+	toDecref := a.syncListFromGoLocked(v)
+	a.mu.Unlock()
+	skippedRetain := false
+	for _, old := range toDecref {
+		if old == nil {
+			continue
+		}
+		if hasRetain && !skippedRetain && old == retainStub {
+			skippedRetain = true
+			continue
+		}
+		rc := *stubRefcnt(old)
+		if rc > 0 && rc < ImmortalRefcnt {
+			rc--
+			*stubRefcnt(old) = rc
+			if rc == 0 {
+				a.DeallocStub(old)
+			}
+		}
+	}
+}
+
+func (a *ShadowArena) syncListFromGoLocked(v Value) []unsafe.Pointer {
+	stub, ok := a.reverse[v]
+	if !ok || a.customKind[stub] != customKindList {
+		return nil
+	}
+	lst := v.AsList()
+	n := lst.Len()
+	oldN := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
+	allocated := int(*(*int64)(unsafe.Add(stub, pyListAllocatedOff)))
+	oldItems := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	var toDecref []unsafe.Pointer
+	if oldItems != nil && oldN > 0 {
+		toDecref = make([]unsafe.Pointer, oldN)
+		copy(toDecref, unsafe.Slice((*unsafe.Pointer)(oldItems), oldN))
+	}
+	itemsPtr := oldItems
+	if n > allocated {
+		newCap := max(allocated*2, n)
+		itemsPtr = a.allocCustomBytesLocked(newCap * 8)
+		*(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff)) = itemsPtr
+		*(*int64)(unsafe.Add(stub, pyListAllocatedOff)) = int64(newCap)
+	}
+	for i := range n {
+		it, _ := lst.Get(i)
+		var itStub unsafe.Pointer
+		if existing, ok := a.reverse[it]; ok {
+			rc := *stubRefcnt(existing)
+			if rc < ImmortalRefcnt {
+				*stubRefcnt(existing) = rc + 1
+			}
+			itStub = existing
+		} else {
+			itStub = a.borrowStubNoLockCheck(it)
+		}
+		*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = itStub
+	}
+	if itemsPtr == oldItems && n < oldN && itemsPtr != nil {
+		clear(unsafe.Slice((*unsafe.Pointer)(itemsPtr), oldN)[n:])
+	}
+	*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(n)
+	return toDecref
 }
 
 // ArenaTupleSetItemStub updates ob_item[i] in a compact tuple stub, transferring

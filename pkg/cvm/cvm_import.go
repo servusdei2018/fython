@@ -1412,7 +1412,22 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 	// for modules that exist only in the CVM (no Go-host counterpart), where
 	// the extension must observe the CVM instance (monkeypatches, sys.modules
 	// writes).
-	if v.goVM != nil && !v.inHostImportHook {
+	// When the module belongs to a loaded native extension's package and is
+	// already live in the CVM, return the CVM live view instead of importing a
+	// second Go-side copy. Otherwise the extension's isinstance/issubclass
+	// checks compare a Go class against the CVM mirror of the same class (e.g.
+	// hashes.Hash(hashes.SHA256()) checking hashes.HashAlgorithm).
+	preferCvm := false
+	if v.extOwnedAny.Load() {
+		top := name
+		if idx := strings.IndexByte(name, '.'); idx >= 0 {
+			top = name[:idx]
+		}
+		v.pendingMu.Lock()
+		preferCvm = v.extOwned[top]
+		v.pendingMu.Unlock()
+	}
+	if !preferCvm && v.goVM != nil && !v.inHostImportHook {
 		v.inHostImportHook = true
 		hv, err := v.goVM.ImportModule(name, 0, true, nil)
 		v.inHostImportHook = false

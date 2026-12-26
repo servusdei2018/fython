@@ -2823,6 +2823,131 @@ static CvmValue slice_m_indices(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return cvm_from_obj(t);
 }
 
+CVM_COLD_HELPER
+static CvmValue super_getattr_go_proxy_base(CvmVM *vm, CvmSuper *sup, CvmValue bv, CvmValue name) {
+    if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_GO_PROXY) return CVM_UNBOUND;
+    CvmValue pv = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(bv), name);
+    if (pv == CVM_UNBOUND) {
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        return CVM_UNBOUND;
+    }
+    CvmValue out = CVM_UNBOUND;
+    if (descr_get(vm, pv, sup->obj, sup->obj_type, &out)) {
+        cvm_decref(vm, pv);
+        return out;
+    }
+    if (cvm_is_obj(pv) && cvm_as_obj(pv)->kind == CVM_OBJ_GO_PROXY) {
+        CvmValue bm = cvm_from_obj(cvm_bound_method_new(vm, pv, sup->obj));
+        cvm_decref(vm, pv);
+        return bm;
+    }
+    return pv;
+}
+
+CVM_COLD_HELPER
+static CvmValue super_getattr_go_proxy(CvmVM *vm, CvmSuper *sup, CvmValue name) {
+    if (sup->this_class != NULL && sup->this_class->bases != NULL) {
+        for (uint32_t bi = 0; bi < sup->this_class->bases->len; bi++) {
+            CvmValue r = super_getattr_go_proxy_base(vm, sup, sup->this_class->bases->items[bi], name);
+            if (r != CVM_UNBOUND) return r;
+        }
+    }
+    /* Multiple-inheritance mixin case (e.g. HtmlMixin.set calling super().set()
+     * on an HtmlElement instance): walk the instance's actual __mro__ past
+     * sup->this_class to locate Go-proxy base classes. */
+    if (!cvm_is_obj(sup->obj) || cvm_as_obj(sup->obj)->kind != CVM_OBJ_GO_PROXY) {
+        return CVM_UNBOUND;
+    }
+    CvmValue k_cls = make_cstr(vm, "__class__");
+    CvmValue cls = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(sup->obj), k_cls);
+    cvm_decref(vm, k_cls);
+    if (cls == CVM_UNBOUND) {
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        return CVM_UNBOUND;
+    }
+    CvmValue mro = CVM_UNBOUND;
+    if (cvm_is_obj(cls) && cvm_as_obj(cls)->kind == CVM_OBJ_TYPE) {
+        CvmType *ct = (CvmType *)cvm_as_obj(cls);
+        if (ct->mro != NULL) {
+            mro = cvm_from_obj(ct->mro);
+            cvm_incref(mro);
+        }
+    } else if (cvm_is_obj(cls) && cvm_as_obj(cls)->kind == CVM_OBJ_GO_PROXY) {
+        CvmValue k_mro = make_cstr(vm, "__mro__");
+        mro = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(cls), k_mro);
+        cvm_decref(vm, k_mro);
+    }
+    cvm_decref(vm, cls);
+    if (mro == CVM_UNBOUND) {
+        if (vm->exc_pending) cvm_clear_exception(vm);
+        return CVM_UNBOUND;
+    }
+    if (cvm_is_obj(mro) && cvm_as_obj(mro)->kind == CVM_OBJ_TUPLE) {
+        CvmTuple *mt = (CvmTuple *)cvm_as_obj(mro);
+        bool passed_self = (sup->this_class == NULL);
+        for (uint32_t i = 0; i < mt->len; i++) {
+            CvmValue entry = mt->items[i];
+            if (!passed_self) {
+                if (cvm_is_obj(entry) && cvm_as_obj(entry)->kind == CVM_OBJ_TYPE &&
+                    (CvmType *)cvm_as_obj(entry) == sup->this_class) {
+                    passed_self = true;
+                } else if (cvm_is_obj(entry) && cvm_as_obj(entry)->kind == CVM_OBJ_GO_PROXY &&
+                           sup->this_class != NULL) {
+                    CvmValue k_name = make_cstr(vm, "__name__");
+                    CvmValue ename = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(entry), k_name);
+                    cvm_decref(vm, k_name);
+                    if (ename != CVM_UNBOUND) {
+                        bool eq = cvm_val_equal(ename, sup->this_class->name);
+                        cvm_decref(vm, ename);
+                        if (eq) passed_self = true;
+                    } else if (vm->exc_pending) {
+                        cvm_clear_exception(vm);
+                    }
+                }
+                continue;
+            }
+            if (cvm_is_obj(entry) && cvm_as_obj(entry)->kind == CVM_OBJ_GO_PROXY) {
+                CvmValue r = super_getattr_go_proxy_base(vm, sup, entry, name);
+                if (r != CVM_UNBOUND) {
+                    cvm_decref(vm, mro);
+                    return r;
+                }
+            } else if (cvm_is_obj(entry) && cvm_as_obj(entry)->kind == CVM_OBJ_TYPE) {
+                CvmType *et = (CvmType *)cvm_as_obj(entry);
+                if (et->bases != NULL) {
+                    for (uint32_t bi = 0; bi < et->bases->len; bi++) {
+                        CvmValue r = super_getattr_go_proxy_base(vm, sup, et->bases->items[bi], name);
+                        if (r != CVM_UNBOUND) {
+                            cvm_decref(vm, mro);
+                            return r;
+                        }
+                    }
+                }
+            }
+        }
+        /* For multiple-inheritance mixins whose subclass (mt[0]) holds the
+         * Go-proxy base directly in its bases[] (e.g. HtmlElement(HtmlMixin,
+         * ElementBase) where ElementBase in mro[] is a CvmType shadow). */
+        if (mt->len > 0 && cvm_is_obj(mt->items[0]) && cvm_as_obj(mt->items[0])->kind == CVM_OBJ_TYPE) {
+            CvmType *sub = (CvmType *)cvm_as_obj(mt->items[0]);
+            if (sub->bases != NULL) {
+                for (uint32_t bi = 0; bi < sub->bases->len; bi++) {
+                    CvmValue bv = sub->bases->items[bi];
+                    if (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_GO_PROXY) {
+                        CvmValue r = super_getattr_go_proxy_base(vm, sup, bv, name);
+                        if (r != CVM_UNBOUND) {
+                            cvm_decref(vm, mro);
+                            return r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cvm_decref(vm, mro);
+    return CVM_UNBOUND;
+}
+
 static CvmValue super_getattr(CvmVM *vm, CvmSuper *sup, CvmValue name) {
     if (sup->obj_type == NULL || sup->obj_type->mro == NULL) {
         cvm_set_exception(vm, "AttributeError", "super object has no attribute");
@@ -2857,6 +2982,9 @@ static CvmValue super_getattr(CvmVM *vm, CvmSuper *sup, CvmValue name) {
                         }
                     }
                 }
+            } else if (cvm_as_obj(sup->obj)->kind == CVM_OBJ_GO_PROXY) {
+                CvmValue r = super_getattr_go_proxy(vm, sup, name);
+                if (r != CVM_UNBOUND) return r;
             }
         }
         if (c->dict != NULL) {
@@ -2880,6 +3008,10 @@ static CvmValue super_getattr(CvmVM *vm, CvmSuper *sup, CvmValue name) {
         if (bv != CVM_UNBOUND && cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_GO_PROXY) {
             return cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(bv), name);
         }
+    }
+    if (cvm_is_obj(sup->obj) && cvm_as_obj(sup->obj)->kind == CVM_OBJ_GO_PROXY) {
+        CvmValue r = super_getattr_go_proxy(vm, sup, name);
+        if (r != CVM_UNBOUND) return r;
     }
     cvm_set_exception(vm, "AttributeError", "'super' object has no attribute");
     return CVM_UNBOUND;
@@ -5533,6 +5665,16 @@ CVM_PRESERVE_MOST CvmValue cvm_type_call(CvmVM *vm, CvmType *t, const CvmValue *
 
 static bool cvm_check_abstract_inst(CvmVM *vm, CvmType *cls);
 
+CVM_COLD_HELPER
+static bool cvm_go_proxy_matches_subclass(CvmVM *vm, CvmValue obj, CvmType *t) {
+    int r = cvm_proxy_isinstance(vm, obj, cvm_from_obj(t));
+    if (r < 0 && vm->exc_pending) {
+        cvm_clear_exception(vm);
+        return false;
+    }
+    return r == 1;
+}
+
 static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args,
                                      uint32_t argc, CvmDict *kwargs) {
     /* Fast path: plain user class with default object.__new__ (no custom __new__,
@@ -5739,7 +5881,14 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
 
     /* 2. __init__ if obj is an instance of t */
     CvmType *obj_type = cvm_val_type(vm, obj);
-    if (cvm_type_is_subclass(obj_type, t)) {
+    bool is_sub = cvm_type_is_subclass(obj_type, t);
+    if (!is_sub && cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_GO_PROXY) {
+        if (cvm_go_proxy_matches_subclass(vm, obj, t)) {
+            obj_type = t;
+            is_sub = true;
+        }
+    }
+    if (is_sub) {
         CvmValue init_fn = obj_type->cached_init_fn;
         bool delegated_init = false;
         if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE) {

@@ -6379,3 +6379,22 @@ print(isinstance(b, io.IOBase))
 b.close()
 `)
 }
+
+func TestCvmSubclassOfGoProxyInitAndSuperNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import io
+
+class WriteMixin:
+    def emit(self, data):
+        return super().write(data)
+
+class SubBuf(WriteMixin, io.BytesIO):
+    def __init__(self, initial=b""):
+        super().__init__(initial)
+        self.tag = "ok"
+
+b = SubBuf(b"hi")
+print(b.tag, b.emit(b"!"), b.tell())
+b.close()
+`)
+}

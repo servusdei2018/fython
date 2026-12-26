@@ -428,6 +428,7 @@ func PyErr_SetRaisedException(exc unsafe.Pointer) {
 		return
 	}
 	SetError(val.ArenaFromStub(exc))
+	_Py_DecRef(exc)
 }
 
 // PyErr_GivenExceptionMatches reports whether err matches exc (type or tuple of types).

@@ -1982,6 +1982,170 @@ func TestInitInheritanceIterNextAndExcFlagZeroLeak(t *testing.T) {
 	}
 }
 
+// TestCompactListStubMirrorsGoSideMutations verifies the general invariant that
+// a Go-side list mutation performed through the Python-level list API (which
+// does not route through the PyList_* C-API entry points) is mirrored into the
+// compact PyListObject stub, so C/Cython inline PyList_GET_SIZE/GET_ITEM reads
+// observe the mutated list. Regression for a stale ob_item/ob_size after
+// `del lst[:k]`, which made lxml iterparse re-yield the first queued events.
+func TestCompactListStubMirrorsGoSideMutations(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+
+	l := val.NewListVal(val.Int64Val(0), val.Int64Val(1), val.Int64Val(2), val.Int64Val(3))
+	stub := val.ArenaToStub(l)
+	lst := l.AsList()
+
+	// Simulate `del l[:2]` then the general Go->stub sync each mutator performs.
+	lst.Items = lst.Items[2:]
+	val.ArenaSyncListFromGo(l)
+	if got := *(*int64)(unsafe.Add(stub, 16)); got != 2 {
+		t.Fatalf("stub ob_size after del l[:2] = %d, want 2", got)
+	}
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, 24))
+	for i, want := range []int64{2, 3} {
+		el := val.ArenaFromStub(*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)))
+		if !el.IsInt64() || el.AsInt64() != want {
+			t.Fatalf("stub ob_item[%d] = %v, want %d", i, el, want)
+		}
+	}
+	sl := PyList_GetSlice(stub, 0, 2)
+	if got := val.ArenaFromStub(sl).AsList().Len(); got != 2 {
+		t.Fatalf("PyList_GetSlice len after sync = %d, want 2", got)
+	}
+	_Py_DecRef(sl)
+
+	// Simulate `lst.pop(0)` then sync.
+	lst.Items = lst.Items[1:]
+	val.ArenaSyncListFromGo(l)
+	if got := *(*int64)(unsafe.Add(stub, 16)); got != 1 {
+		t.Fatalf("stub ob_size after pop = %d, want 1", got)
+	}
+	if el := val.ArenaFromStub(*(*unsafe.Pointer)(*(*unsafe.Pointer)(unsafe.Add(stub, 24)))); !el.IsInt64() || el.AsInt64() != 3 {
+		t.Fatalf("stub ob_item[0] after pop = %v, want 3", el)
+	}
+
+	// Repeated Go->stub syncs of the same list must neither inflate refcounts nor leak.
+	el3 := *(*unsafe.Pointer)(*(*unsafe.Pointer)(unsafe.Add(stub, 24)))
+	rcBefore := *(*int64)(el3)
+	hs0, cs0, rs0 := arena.LiveCounts()
+	for range 64 {
+		val.ArenaSyncListFromGo(l)
+	}
+	if rcAfter := *(*int64)(el3); rcAfter != rcBefore {
+		t.Fatalf("repeated Go->stub sync inflated refcnt: before=%d after=%d", rcBefore, rcAfter)
+	}
+	hs1, cs1, rs1 := arena.LiveCounts()
+	if hs1 != hs0 || cs1 != cs0 || rs1 != rs0 {
+		t.Fatalf("repeated Go->stub sync leaked: before=(%d,%d,%d) after=(%d,%d,%d)", hs0, cs0, rs0, hs1, cs1, rs1)
+	}
+
+	// Simulate `lst.clear()` then sync; dropped item stubs must be released.
+	lst.Items = lst.Items[:0]
+	val.ArenaSyncListFromGo(l)
+	if got := *(*int64)(unsafe.Add(stub, 16)); got != 0 {
+		t.Fatalf("stub ob_size after clear = %d, want 0", got)
+	}
+	_Py_DecRef(stub)
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("list stub arena leak after clear+decref: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestListPopRetainsPoppedStub verifies the CPython list_pop ownership
+// invariant: ArenaSyncListFromGoRetain updates ob_size/ob_item without
+// decref'ing the popped element's stub to zero before returning it to C.
+func TestListPopRetainsPoppedStub(t *testing.T) {
+	arena := val.GetDefaultArena()
+	_ = val.ArenaBorrowStub(val.NoneVal())
+	h0, c0, r0 := arena.LiveCounts()
+
+	l := val.NewListVal(val.Int64Val(77))
+	stub := val.ArenaToStub(l)
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, 24))
+	elStub := *(*unsafe.Pointer)(itemsPtr)
+	rcBefore := *(*int64)(elStub)
+
+	lst := l.AsList()
+	popped := lst.Items[0]
+	lst.Items = lst.Items[:0]
+	val.ArenaSyncListFromGoRetain(l, popped)
+
+	if got := *(*int64)(unsafe.Add(stub, 16)); got != 0 {
+		t.Fatalf("stub ob_size after pop = %d, want 0", got)
+	}
+	if rcAfter := *(*int64)(elStub); rcAfter != rcBefore {
+		t.Fatalf("popped element stub refcnt = %d, want %d (must be retained for caller)", rcAfter, rcBefore)
+	}
+	if got := val.ArenaFromStub(elStub); !got.IsInt64() || got.AsInt64() != 77 {
+		t.Fatalf("popped element stub value = %v, want 77", got)
+	}
+
+	_Py_DecRef(elStub)
+	_Py_DecRef(stub)
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("list pop retain arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestUnicodeSubclassTpNewPreservesPayload verifies that PyUnicode_Type.tp_new
+// called directly for a C-extension subclass of str preserves both the unicode
+// payload and the subclass ob_type/MRO identity with zero arena leaks.
+func TestUnicodeSubclassTpNewPreservesPayload(t *testing.T) {
+	arena := val.GetDefaultArena()
+	sub, err := val.NewType("test_unicode_sub", []*val.PyType{val.StrType}, val.NewDictVal(2).AsDict())
+	if err != nil {
+		t.Fatalf("NewType: %v", err)
+	}
+	sub.Basicsize = 88
+	sub.Flags |= val.FlagHasCExtBase
+	subShadow := val.ArenaShadowType(sub)
+	populateShadowTypeCallbacks(sub)
+	h0, c0, r0 := arena.LiveCounts()
+
+	uniShadow := val.ArenaShadowType(val.StrType)
+	tpNew := *(*uintptr)(unsafe.Add(uniShadow, 312))
+	if tpNew == 0 {
+		t.Fatal("PyUnicode_Type.tp_new (+312) is NULL")
+	}
+	if tpNew != genericTpNewCb {
+		t.Fatalf("PyUnicode_Type.tp_new (+312) = %#x, want genericTpNewCb %#x", tpNew, genericTpNewCb)
+	}
+
+	args := PyTuple_New(1)
+	argStr := val.ArenaToStub(val.NewStringVal("hello"))
+	_ = PyTuple_SetItem(args, 0, argStr) // steals argStr ref
+	res := goTpNew(subShadow, args, nil)
+	_Py_DecRef(args)
+	if res == nil {
+		t.Fatal("goTpNew returned nil for str subclass")
+	}
+	if gotType := *(*unsafe.Pointer)(unsafe.Add(res, 8)); gotType != subShadow {
+		t.Fatalf("subclass ob_type = %p, want %p", gotType, subShadow)
+	}
+	if gotLen := *(*int64)(unsafe.Add(res, 0x10)); gotLen != 5 {
+		t.Fatalf("subclass unicode length = %d, want 5", gotLen)
+	}
+	gv := val.ArenaFromStub(res)
+	if !gv.IsAnyString() || gv.AsString() != "hello" {
+		t.Fatalf("subclass Go value = %v, want 'hello'", gv)
+	}
+	if gv.Type() != sub {
+		t.Fatalf("subclass Go type = %v, want %v", gv.Type(), sub)
+	}
+	_Py_DecRef(res)
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("unicode subclass tp_new arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
 func TestCompactListStubSyncAndInheritedTpNew(t *testing.T) {
 	arena := val.GetDefaultArena()
 	h0, c0, r0 := arena.LiveCounts()
@@ -2045,9 +2209,10 @@ func TestCompactListStubSyncAndInheritedTpNew(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewType base: %v", err)
 	}
-	var fakeNewSlot, fakeInitSlot byte
-	fakeNew := unsafe.Pointer(&fakeNewSlot)
-	fakeInit := unsafe.Pointer(&fakeInitSlot)
+	// Use non-Go shadow type pointers as distinct sentinel values so cgocheck2
+	// does not reject writing Go stack addresses into non-Go shadow memory.
+	fakeNew := val.ArenaShadowType(val.IntType)
+	fakeInit := val.ArenaShadowType(val.StrType)
 	base.Native = &val.NativeTypeInfo{CNew: fakeNew, CInit: fakeInit}
 	sub, err := val.NewType("test_native_sub_slots", []*val.PyType{base}, val.NewDictVal(2).AsDict())
 	if err != nil {
@@ -2060,6 +2225,150 @@ func TestCompactListStubSyncAndInheritedTpNew(t *testing.T) {
 	}
 	if got := *(*unsafe.Pointer)(unsafe.Add(subBlk, 296)); got != fakeInit {
 		t.Fatalf("inherited tp_init (+296) = %p, want %p", got, fakeInit)
+	}
+}
+
+// TestPySliceNewPreservesActiveException verifies that PySlice_New does not
+// fail or drop an active exception (including tstate->current_exception at
+// offset +0x88) when invoked during cleanup/finally blocks, with zero leaks.
+func TestPySliceNewPreservesActiveException(t *testing.T) {
+	shimPath := "../../shim/libfython_abi3.so"
+	if runtime.GOOS == "darwin" {
+		shimPath = "../../shim/libfython_abi3.dylib"
+	}
+	h, err := dynload.Open(shimPath)
+	if err != nil {
+		t.Skipf("shim not available: %v", err)
+	}
+	if err := BindToShim(h); err != nil {
+		t.Fatalf("BindToShim: %v", err)
+	}
+	EnableGIL()
+	rel := AcquireGIL(&val.ExecContext{})
+	defer rel()
+	ClearError()
+
+	builtins := val.NewModuleVal("builtins", "")
+	builtins.AsModule().Dict.Set(val.InternString("slice"), val.TypeVal(val.SliceType))
+	importFuncMu.Lock()
+	prevImport := importFunc
+	importFunc = func(_ *val.ExecContext, name string) (val.Value, error) {
+		if name == "builtins" {
+			return builtins, nil
+		}
+		return val.NoneVal(), nil
+	}
+	importFuncMu.Unlock()
+	defer func() {
+		importFuncMu.Lock()
+		importFunc = prevImport
+		importFuncMu.Unlock()
+	}()
+
+	sliceSym, err := dynload.Sym(h, "PySlice_New")
+	if err != nil || sliceSym == 0 {
+		t.Fatalf("PySlice_New symbol missing: %v", err)
+	}
+	var sliceNew func(a, b, c unsafe.Pointer) unsafe.Pointer
+	dynload.RegisterFunc(&sliceNew, sliceSym)
+
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	SetError(val.NewException(val.ValueErrorType, "boom"))
+	if !HasError() {
+		t.Fatal("expected HasError() == true before PySlice_New")
+	}
+	s := sliceNew(nil, nil, nil)
+	if s == nil {
+		t.Fatal("PySlice_New returned NULL with an active exception")
+	}
+	if !HasError() {
+		t.Fatal("PySlice_New dropped the active exception")
+	}
+	if getTstateExcFn != nil && getTstateExcFn() == nil {
+		t.Fatal("PySlice_New cleared tstate->current_exception (+0x88)")
+	}
+	if got := ErrOccurred(); !val.IsInstance(got, val.ValueErrorType) {
+		t.Fatalf("active exception after PySlice_New = %v, want ValueError", got)
+	}
+	_Py_DecRef(s)
+	ClearError()
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PySlice_New arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+// TestCExtSubclassDoesNotInheritBuiltinTpCall verifies that PyType_Ready for a
+// static C-extension subclass of a Go builtin (such as str) does not inherit
+// the base type's constructor Slots.TpCall, allowing subclass tp_new to run.
+func TestCExtSubclassDoesNotInheritBuiltinTpCall(t *testing.T) {
+	shimPath := "../../shim/libfython_abi3.so"
+	if runtime.GOOS == "darwin" {
+		shimPath = "../../shim/libfython_abi3.dylib"
+	}
+	h, err := dynload.Open(shimPath)
+	if err != nil {
+		t.Skipf("shim not available: %v", err)
+	}
+	if err := BindToShim(h); err != nil {
+		t.Fatalf("BindToShim: %v", err)
+	}
+	mallocSym, err := dynload.Sym(h, "PyObject_Malloc")
+	if err != nil || mallocSym == 0 {
+		t.Fatalf("PyObject_Malloc symbol missing: %v", err)
+	}
+	freeSym, err := dynload.Sym(h, "PyObject_Free")
+	if err != nil || freeSym == 0 {
+		t.Fatalf("PyObject_Free symbol missing: %v", err)
+	}
+	var cMalloc func(n int64) unsafe.Pointer
+	var cFree func(p unsafe.Pointer)
+	dynload.RegisterFunc(&cMalloc, mallocSym)
+	dynload.RegisterFunc(&cFree, freeSym)
+
+	arena := val.GetDefaultArena()
+
+	strShadow := val.ArenaShadowType(val.StrType)
+	blk := cMalloc(512)
+	if blk == nil {
+		t.Fatal("PyObject_Malloc failed")
+	}
+	clear(unsafe.Slice((*byte)(blk), 512))
+	defer cFree(blk)
+	*(*int64)(blk) = val.ImmortalRefcnt
+	*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = val.ArenaShadowType(val.TypeType)
+	name := append([]byte("test_c_str_sub"), 0)
+	namePtr := cMalloc(int64(len(name)))
+	if namePtr == nil {
+		t.Fatal("PyObject_Malloc name failed")
+	}
+	defer cFree(namePtr)
+	copy(unsafe.Slice((*byte)(namePtr), len(name)), name)
+	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = namePtr
+	*(*int64)(unsafe.Add(blk, 32)) = 80
+	*(*unsafe.Pointer)(unsafe.Add(blk, 256)) = strShadow // tp_base
+	*(*uint64)(unsafe.Add(blk, 168)) = 1 << 10           // Py_TPFLAGS_BASETYPE
+
+	if rc := PyType_Ready(blk); rc != 0 {
+		t.Fatalf("PyType_Ready rc = %d, want 0", rc)
+	}
+	sub := val.ArenaTypeFromShadow(blk)
+	if sub == nil {
+		t.Fatal("ArenaTypeFromShadow returned nil")
+	}
+	if sub.Slots.TpCall != nil {
+		t.Fatalf("C-extension str subclass inherited builtin Slots.TpCall")
+	}
+	// Re-readying an already-initialized type must not leak any arena slots.
+	h0, c0, r0 := arena.LiveCounts()
+	if rc := PyType_Ready(blk); rc != 0 {
+		t.Fatalf("second PyType_Ready rc = %d, want 0", rc)
+	}
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyType_Ready str subclass arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
 
