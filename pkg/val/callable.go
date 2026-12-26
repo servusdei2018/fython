@@ -10032,7 +10032,11 @@ func initTypes() {
 			return NoneVal()
 		}
 		coro := args[0].AsCoroutine()
-		v, _ := coro.Send(ctx, args[1])
+		v, status := coro.Send(ctx, args[1])
+		if status == IterExhausted && (ctx == nil || !ctx.HasException()) {
+			ctx.Raise(NewStopIteration(v))
+			return NoneVal()
+		}
 		return v
 	})
 	CoroutineType.Dict.Set(InternString("send"), CoroSendBuiltin)
@@ -12868,6 +12872,10 @@ func initTypes() {
 		}
 		return NewListVal(items...)
 	}))
+
+	TypeType.Dict.Set(DunderPrepare, NewClassMethodVal(NewBuiltinFuncVal("type.__prepare__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		return NewDictVal(0)
+	})))
 
 	TypeType.Dict.Set(InternString("__subclasses__"), NewBuiltinFuncVal("type.__subclasses__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 || !args[0].IsType() {

@@ -578,6 +578,89 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	sysMod.Dict.Set(val.InternString("gettrace"), val.NewBuiltinFuncVal("gettrace", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NoneVal()
 	}))
+	asyncgenHooksType := val.MustNewType("asyncgen_hooks", []*val.PyType{val.TupleType}, nil)
+	firstiterAttr := val.InternString("firstiter")
+	finalizerAttr := val.InternString("finalizer")
+	asyncgenHooksType.Dict.Set(firstiterAttr, val.NewPropertyVal(
+		val.NewBuiltinFuncVal("asyncgen_hooks.firstiter", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) > 0 && args[0].IsTuple() && len(args[0].AsTuple().Items) >= 1 {
+				return args[0].AsTuple().Items[0]
+			}
+			return val.NoneVal()
+		}), val.NoneVal(), val.NoneVal()))
+	asyncgenHooksType.Dict.Set(finalizerAttr, val.NewPropertyVal(
+		val.NewBuiltinFuncVal("asyncgen_hooks.finalizer", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) > 0 && args[0].IsTuple() && len(args[0].AsTuple().Items) >= 2 {
+				return args[0].AsTuple().Items[1]
+			}
+			return val.NoneVal()
+		}), val.NoneVal(), val.NoneVal()))
+	asyncgenFirstiter := val.NoneVal()
+	asyncgenFinalizer := val.NoneVal()
+	makeAsyncgenHooks := func(fi, fin val.Value) val.Value {
+		tv := val.NewTupleVal(fi, fin)
+		tv.AsTuple().Header.Type = asyncgenHooksType
+		return tv
+	}
+	sysMod.Dict.Set(val.InternString("get_asyncgen_hooks"), val.NewBuiltinFuncVal("get_asyncgen_hooks", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 0 || len(kwnames) != 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "sys.get_asyncgen_hooks() takes no arguments"))
+			return val.NoneVal()
+		}
+		return makeAsyncgenHooks(asyncgenFirstiter, asyncgenFinalizer)
+	}))
+	sysMod.Dict.Set(val.InternString("set_asyncgen_hooks"), val.NewBuiltinFuncVal("set_asyncgen_hooks", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		posCount := len(args) - len(kwnames)
+		if posCount > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "set_asyncgen_hooks() takes at most 2 positional arguments"))
+			return val.NoneVal()
+		}
+		newFI := asyncgenFirstiter
+		newFin := asyncgenFinalizer
+		fiSet := false
+		finSet := false
+		if posCount >= 1 {
+			newFI = args[0]
+			fiSet = true
+		}
+		if posCount >= 2 {
+			newFin = args[1]
+			finSet = true
+		}
+		for i, kn := range kwnames {
+			kv := args[posCount+i]
+			switch kn.AsString() {
+			case "firstiter":
+				if fiSet {
+					ctx.Raise(val.NewException(val.TypeErrorType, "set_asyncgen_hooks() got multiple values for argument 'firstiter'"))
+					return val.NoneVal()
+				}
+				newFI = kv
+				fiSet = true
+			case "finalizer":
+				if finSet {
+					ctx.Raise(val.NewException(val.TypeErrorType, "set_asyncgen_hooks() got multiple values for argument 'finalizer'"))
+					return val.NoneVal()
+				}
+				newFin = kv
+				finSet = true
+			default:
+				ctx.Raise(val.NewException(val.TypeErrorType, "set_asyncgen_hooks() got an unexpected keyword argument '"+kn.AsString()+"'"))
+				return val.NoneVal()
+			}
+		}
+		if !newFI.IsNone() && !val.IsCallable(newFI) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "callable firstiter expected"))
+			return val.NoneVal()
+		}
+		if !newFin.IsNone() && !val.IsCallable(newFin) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "callable finalizer expected"))
+			return val.NoneVal()
+		}
+		asyncgenFirstiter = newFI
+		asyncgenFinalizer = newFin
+		return val.NoneVal()
+	}))
 	sysMod.Dict.Set(val.InternString("getfilesystemencoding"), val.NewBuiltinFuncVal("getfilesystemencoding", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NewStringVal("utf-8")
 	}))

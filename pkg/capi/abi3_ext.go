@@ -857,7 +857,14 @@ func PyObject_IsTrue(oPtr unsafe.Pointer) int32 {
 		}
 		return 0
 	}
-	return 1
+	ctx := CurrentContext()
+	if o.IsTruthyCtx(ctx) {
+		return 1
+	}
+	if ctx != nil && ctx.HasException() {
+		return -1
+	}
+	return 0
 }
 
 // PyObject_RichCompareBool compares two objects and returns 1 (true), 0 (false), or -1 (error).

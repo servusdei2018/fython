@@ -37,6 +37,8 @@ type cvmCoroAwaiter struct {
 	executing    bool
 	pendingThrow val.Value
 	hasThrow     bool
+	pendingSend  val.Value
+	hasSend      bool
 }
 
 func initCvmCoroAwaiterType() {
@@ -53,6 +55,46 @@ func initCvmCoroAwaiterType() {
 			a := (*cvmCoroAwaiter)(val.AsPointer(o))
 			return a.step(ctx)
 		}
+		cvmCoroAwaiterType.Dict.Set(val.InternString("send"), val.NewBuiltinFuncVal("send", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "send() takes exactly one argument"))
+				return val.NoneVal()
+			}
+			a := (*cvmCoroAwaiter)(val.AsPointer(args[0]))
+			if !args[1].IsNone() {
+				a.pendingSend = args[1]
+				a.hasSend = true
+			}
+			v, status := a.step(ctx)
+			if status == val.IterExhausted && (ctx == nil || !ctx.HasException()) {
+				ctx.Raise(val.NewStopIteration(v))
+				return val.NoneVal()
+			}
+			return v
+		}))
+		cvmCoroAwaiterType.Dict.Set(val.InternString("throw"), val.NewBuiltinFuncVal("throw", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 2 {
+				ctx.Raise(val.NewException(val.TypeErrorType, "throw() takes at least 1 argument"))
+				return val.NoneVal()
+			}
+			a := (*cvmCoroAwaiter)(val.AsPointer(args[0]))
+			a.pendingThrow = args[1]
+			a.hasThrow = true
+			v, status := a.step(ctx)
+			if status == val.IterExhausted && (ctx == nil || !ctx.HasException()) {
+				ctx.Raise(val.NewStopIteration(v))
+				return val.NoneVal()
+			}
+			return v
+		}))
+		cvmCoroAwaiterType.Dict.Set(val.InternString("close"), val.NewBuiltinFuncVal("close", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) >= 1 {
+				a := (*cvmCoroAwaiter)(val.AsPointer(args[0]))
+				a.done = true
+				a.cleanup()
+			}
+			return val.NoneVal()
+		}))
 		cvmCoroAwaiterType.Dict.Set(val.InternString("cr_state"), val.NewPropertyVal(val.NewBuiltinFuncVal("_CvmCoroutineAwaiter.cr_state", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			if len(args) >= 1 {
 				a := (*cvmCoroAwaiter)(val.AsPointer(args[0]))
@@ -183,6 +225,17 @@ func (a *cvmCoroAwaiter) step(ctx *val.ExecContext) (val.Value, val.IterStatus) 
 		isThrow = 1
 		a.pendingThrow = val.Value{}
 		a.hasThrow = false
+		a.pendingCvmOn = false
+		a.pendingCvm = val.Value{}
+		a.goWaitOn = false
+		a.goWait = val.Value{}
+		a.goAwaitOn = false
+		a.goAwait = val.Value{}
+		haveCvmInput = true
+	} else if a.hasSend {
+		sendVal = a.vm.goValToCvm(a.pendingSend, "", "")
+		a.pendingSend = val.Value{}
+		a.hasSend = false
 		a.pendingCvmOn = false
 		a.pendingCvm = val.Value{}
 		a.goWaitOn = false

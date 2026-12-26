@@ -60,6 +60,13 @@ struct _fython_typeobject PyUnicode_Type;
 struct _fython_typeobject PyBytes_Type;
 struct _fython_typeobject PyByteArray_Type;
 
+PyObject *PyObject_Call(PyObject *c, PyObject *a, PyObject *k);
+int PySet_Contains(PyObject *anyset, PyObject *key);
+extern struct _fython_typeobject PyType_Type;
+extern struct _fython_typeobject PyCFunction_Type;
+extern struct _fython_typeobject PyFunction_Type;
+extern struct _fython_typeobject PyMethod_Type;
+
 int fython_abi3_bind(void **table, int n) {
     if (!table || n <= 0) return -1;
     if (n > FYTHON_SLOT_COUNT) n = FYTHON_SLOT_COUNT;
@@ -71,6 +78,11 @@ int fython_abi3_bind(void **table, int n) {
     *(void **)(PyUnicode_Type.dummy + 112) = &_fython_seq_as_mapping;
     *(void **)(PyBytes_Type.dummy + 112) = &_fython_seq_as_mapping;
     *(void **)(PyByteArray_Type.dummy + 112) = &_fython_seq_as_mapping;
+    // Cython 3.x checks Py_TYPE(obj)->tp_call (offset 128 on 64-bit) for callability.
+    *(void **)(PyFunction_Type.dummy + 128) = (void *)PyObject_Call;
+    *(void **)(PyCFunction_Type.dummy + 128) = (void *)PyObject_Call;
+    *(void **)(PyMethod_Type.dummy + 128) = (void *)PyObject_Call;
+    *(void **)(PyType_Type.dummy + 128) = (void *)PyObject_Call;
     return 0;
 }
 
@@ -80,10 +92,10 @@ int fython_abi3_bind(void **table, int n) {
 // these static addresses, but TypeCheck goes through IsSubtype so it works.
 // Provide several commonly referenced ones; add more as needed.
 struct { char dummy[512]; } PyModule_Type;
-struct { char dummy[512]; } PyType_Type;
+struct _fython_typeobject PyType_Type;
 struct { char dummy[512]; } PyLong_Type;
 struct { char dummy[512]; } PyFloat_Type;
-struct { char dummy[512]; } PyCFunction_Type;
+struct _fython_typeobject PyCFunction_Type;
 struct { char dummy[512]; } PyComplex_Type;
 struct { char dummy[512]; } PyBool_Type;
 struct { char dummy[512]; } PyBaseObject_Type;
@@ -112,8 +124,8 @@ const unsigned char _Py_ctype_tolower[256] = {
     0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,
     0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff,
 };
-struct { char dummy[512]; } PyFunction_Type;
-struct { char dummy[512]; } PyMethod_Type;
+struct _fython_typeobject PyFunction_Type;
+struct _fython_typeobject PyMethod_Type;
 struct { char dummy[512]; } PyFrozenDict_Type;
 struct { char dummy[512]; } _Py_NoneStruct;
 struct { char dummy[512]; } _Py_TrueStruct;
@@ -2896,10 +2908,13 @@ int PySet_Clear(PyObject *set) {
     return 0;
 }
 int PySet_Discard(PyObject *set, PyObject *key) {
+    int found = PySet_Contains(set, key);
+    if (found < 0) return -1;
+    if (found == 0) return 0;
     PyObject *r = PyObject_CallMethod(set, "discard", "O", key);
     if (!r) return -1;
     Py_DecRef(r);
-    return 0;
+    return 1;
 }
 PyObject *PySet_Pop(PyObject *set) {
     return PyObject_CallMethod(set, "pop", NULL);

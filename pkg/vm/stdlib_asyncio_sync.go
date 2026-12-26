@@ -1901,6 +1901,54 @@ func initAsyncIOSyncTypes() {
 		val.TaskType.Dict.Set(val.InternString("_fut_waiter"), val.NewPropertyVal(val.NewBuiltinFuncVal("Task._fut_waiter", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return val.NoneVal()
 		}), val.Value{}, val.Value{}))
+		val.TaskType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			numKw := len(kwnames)
+			posCount := len(args) - numKw
+			if posCount < 1 {
+				ctx.Raise(val.NewTypeError("Task() missing required argument: 'coro'"))
+				return val.NoneVal()
+			}
+			coro := args[0]
+			loopVal := val.NoneVal()
+			taskCtxVal := val.NoneVal()
+			taskName := ""
+			for i, kw := range kwnames {
+				v := args[posCount+i]
+				switch kw.AsString() {
+				case "loop":
+					loopVal = v
+				case "context":
+					taskCtxVal = v
+				case "name":
+					if !v.IsNone() {
+						taskName = v.String()
+					}
+				}
+			}
+			if !loopVal.IsNone() && loopVal.HeaderPtr() != nil && loopVal.Type() != EventLoopType {
+				return newExternalLoopTask(ctx, coro, loopVal, taskName, taskCtxVal)
+			}
+			goLoop := GetCurrentEventLoopCtx(ctx)
+			if !loopVal.IsNone() && loopVal.HeaderPtr() != nil && loopVal.Type() == EventLoopType {
+				goLoop = (*pyEventLoop)(unsafe.Pointer(loopVal.HeaderPtr())).loop
+			}
+			if goLoop == nil {
+				ctx.Raise(val.NewRuntimeError("no running event loop"))
+				return val.NoneVal()
+			}
+			var fwdArgs []val.Value
+			var fwdKW []val.Value
+			fwdArgs = append(fwdArgs, coro)
+			if taskName != "" {
+				fwdArgs = append(fwdArgs, val.NewStringVal(taskName))
+				fwdKW = append(fwdKW, val.InternString("name"))
+			}
+			if !taskCtxVal.IsNone() {
+				fwdArgs = append(fwdArgs, taskCtxVal)
+				fwdKW = append(fwdKW, val.InternString("context"))
+			}
+			return createTaskOnLoop(ctx, goLoop, fwdArgs, fwdKW)
+		}
 		val.TaskType.InvalidateVersion()
 
 		// --- Event ---
@@ -2580,6 +2628,224 @@ func initAsyncIOSyncTypes() {
 		}))
 		AsyncTaskGroupType.InvalidateVersion()
 	})
+}
+
+func newExternalLoopTask(ctx *val.ExecContext, coro, extLoop val.Value, name string, taskCtxVal val.Value) val.Value {
+	var taskCtx *val.PyContext
+	if !taskCtxVal.IsNone() && taskCtxVal.HeaderPtr() != nil && contextType != nil && taskCtxVal.Type() == contextType {
+		taskCtx = (*pyContext)(unsafe.Pointer(taskCtxVal.HeaderPtr())).Ctx
+	} else {
+		var cur *val.PyContext
+		if ctx != nil && ctx.VM != nil {
+			if v, ok := ctx.VM.(*VM); ok {
+				cur = v.ActiveContext()
+			}
+		}
+		if cur != nil {
+			taskCtx = cur.ShallowCopy()
+		} else {
+			taskCtx = val.NewPyContext()
+		}
+	}
+
+	// Obtain underlying future from the external event loop when available.
+	createFutFn, ok := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_future"))
+	var fut val.Value
+	if ok && !createFutFn.IsNone() {
+		fut = ctx.Call(createFutFn, nil, nil)
+		if ctx.HasException() {
+			return val.NoneVal()
+		}
+	} else {
+		fut = val.NewFutureVal()
+	}
+
+	callSoonFn, ok := val.LookupAttrOptional(ctx, extLoop, val.InternString("call_soon"))
+	if !ok || callSoonFn.IsNone() {
+		ctx.Raise(val.NewTypeError("event loop has no call_soon method"))
+		return val.NoneVal()
+	}
+
+	done := false
+	cancelled := false
+	sendName := val.InternString("send")
+	throwName := val.InternString("throw")
+	setResName := val.InternString("set_result")
+	setExcName := val.InternString("set_exception")
+	addCBName := val.InternString("add_done_callback")
+	excFnName := val.InternString("exception")
+	cancelName := val.InternString("cancel")
+	blockingName := val.InternString("_asyncio_future_blocking")
+	resName := val.InternString("result")
+
+	runInTaskCtx := func(rctx *val.ExecContext, fn func()) {
+		var vmInst *VM
+		if rctx != nil && rctx.VM != nil {
+			vmInst, _ = rctx.VM.(*VM)
+		}
+		var prev *val.PyContext
+		var prevExtLoop val.Value
+		if vmInst != nil {
+			prev = vmInst.context
+			prevExtLoop = vmInst.extEventLoop
+			vmInst.context = taskCtx
+			vmInst.extEventLoop = extLoop
+			defer func() {
+				vmInst.context = prev
+				vmInst.extEventLoop = prevExtLoop
+			}()
+		}
+		fn()
+	}
+
+	lookupAttrDyn := func(lctx *val.ExecContext, obj, name val.Value) (val.Value, bool) {
+		if v, ok := val.LookupAttrOptional(lctx, obj, name); ok && !v.IsNone() && !v.IsUnbound() {
+			return v, true
+		}
+		v := val.GetAttrCtx(lctx, obj, name)
+		if lctx != nil && lctx.HasException() {
+			lctx.ClearException()
+			return val.NoneVal(), false
+		}
+		if v.IsNone() || v.IsUnbound() {
+			return val.NoneVal(), false
+		}
+		return v, true
+	}
+
+	var stepFn val.Value
+	var stepWith func(sctx *val.ExecContext, sendVal val.Value, throwExc val.Value)
+	stepWith = func(sctx *val.ExecContext, sendVal val.Value, throwExc val.Value) {
+		if sctx == nil {
+			sctx = ctx
+		}
+		if done || cancelled {
+			return
+		}
+		runInTaskCtx(sctx, func() {
+			var yielded val.Value
+			if !throwExc.IsNone() && throwExc.HeaderPtr() != nil {
+				if tf, tok := lookupAttrDyn(sctx, coro, throwName); tok {
+					yielded = sctx.Call(tf, []val.Value{throwExc}, nil)
+				} else {
+					sctx.Raise(throwExc)
+				}
+			} else if sf, sok := lookupAttrDyn(sctx, coro, sendName); sok {
+				yielded = sctx.Call(sf, []val.Value{sendVal}, nil)
+			} else {
+				sctx.Raise(val.NewTypeError("coroutine object has no send method"))
+			}
+
+			if sctx.HasException() {
+				exc := sctx.ActiveException
+				sctx.ClearException()
+				done = true
+				if val.IsInstance(exc, val.StopIterationType) {
+					retVal := val.NoneVal()
+					if rv, rok := lookupAttrDyn(sctx, exc, val.InternString("value")); rok {
+						retVal = rv
+					}
+					if sr, srok := lookupAttrDyn(sctx, fut, setResName); srok {
+						sctx.Call(sr, []val.Value{retVal}, nil)
+						if sctx.HasException() {
+							sctx.ClearException()
+						}
+					}
+					return
+				}
+				if t := exc.Type(); t != nil && t.Name == "CancelledError" {
+					cancelled = true
+					if cf, cok := lookupAttrDyn(sctx, fut, cancelName); cok {
+						sctx.Call(cf, nil, nil)
+						if sctx.HasException() {
+							sctx.ClearException()
+						}
+					}
+					return
+				}
+				if se, seok := lookupAttrDyn(sctx, fut, setExcName); seok {
+					sctx.Call(se, []val.Value{exc}, nil)
+					if sctx.HasException() {
+						sctx.ClearException()
+					}
+				}
+				return
+			}
+
+			if yielded.IsNone() {
+				sctx.Call(callSoonFn, []val.Value{stepFn}, nil)
+				if sctx.HasException() {
+					sctx.ClearException()
+				}
+				return
+			}
+
+			// Clear _asyncio_future_blocking if present.
+			if bf, bok := val.LookupAttrOptional(sctx, yielded, blockingName); bok && bf.IsTruthy() {
+				val.SetAttrCtx(sctx, yielded, blockingName, val.BoolVal(false))
+				if sctx.HasException() {
+					sctx.ClearException()
+				}
+			}
+
+			if addCB, aok := lookupAttrDyn(sctx, yielded, addCBName); aok {
+				wakeupFn := val.NewBuiltinFuncVal("Task.__wakeup", func(wctx *val.ExecContext, callable val.Value, wargs []val.Value, wkwnames []val.Value) val.Value {
+					wfut := yielded
+					if len(wargs) > 0 {
+						wfut = wargs[0]
+					}
+					if ef, eok := lookupAttrDyn(wctx, wfut, excFnName); eok {
+						fexc := wctx.Call(ef, nil, nil)
+						if wctx.HasException() {
+							cexc := wctx.ActiveException
+							wctx.ClearException()
+							stepWith(wctx, val.NoneVal(), cexc)
+							return val.NoneVal()
+						}
+						if !fexc.IsNone() && fexc.HeaderPtr() != nil {
+							stepWith(wctx, val.NoneVal(), fexc)
+							return val.NoneVal()
+						}
+					}
+					fres := val.NoneVal()
+					if rf, rok := lookupAttrDyn(wctx, wfut, resName); rok {
+						fres = wctx.Call(rf, nil, nil)
+						if wctx.HasException() {
+							cexc := wctx.ActiveException
+							wctx.ClearException()
+							stepWith(wctx, val.NoneVal(), cexc)
+							return val.NoneVal()
+						}
+					}
+					stepWith(wctx, fres, val.NoneVal())
+					return val.NoneVal()
+				})
+				sctx.Call(addCB, []val.Value{wakeupFn}, nil)
+				if sctx.HasException() {
+					sctx.ClearException()
+				}
+				return
+			}
+
+			// Fallback: yield directly back to the loop.
+			sctx.Call(callSoonFn, []val.Value{stepFn}, nil)
+			if sctx.HasException() {
+				sctx.ClearException()
+			}
+		})
+	}
+
+	stepFn = val.NewBuiltinFuncVal("Task.__step", func(sctx *val.ExecContext, callable val.Value, sargs []val.Value, skwnames []val.Value) val.Value {
+		stepWith(sctx, val.NoneVal(), val.NoneVal())
+		return val.NoneVal()
+	})
+
+	ctx.Call(callSoonFn, []val.Value{stepFn}, nil)
+	if ctx.HasException() {
+		ctx.ClearException()
+	}
+	_ = name
+	return fut
 }
 
 func createTaskOnLoop(ctx *val.ExecContext, loop *EventLoop, args []val.Value, kwnames []val.Value) val.Value {

@@ -1233,6 +1233,7 @@ type VM struct {
 	limitsActive    bool
 	stepCount       uint64
 	eventLoop       *EventLoop
+	extEventLoop    val.Value
 	activeTask      *val.PyTask
 	// decimalCtxCache memoizes the active decimal Context for this VM so the
 	// per-op decimalActiveCtx lookup avoids a ContextVar map read. It is

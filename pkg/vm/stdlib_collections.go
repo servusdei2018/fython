@@ -263,12 +263,14 @@ func (d *pyDeque) extendLeftFromIterable(ctx *val.ExecContext, iterable val.Valu
 }
 
 func (d *pyDeque) appendRight(v val.Value) {
+	val.ArenaPinStubIfCExt(v)
 	d.Mu.Lock()
 	d.appendRightLocked(v)
 	d.Mu.Unlock()
 }
 
 func (d *pyDeque) appendLeft(v val.Value) {
+	val.ArenaPinStubIfCExt(v)
 	d.Mu.Lock()
 	d.appendLeftLocked(v)
 	d.Mu.Unlock()
@@ -286,6 +288,7 @@ func (d *pyDeque) popRight(ctx *val.ExecContext) val.Value {
 	d.count--
 	d.ver++
 	d.Mu.Unlock()
+	val.ArenaUnpinStubIfCExt(v, true)
 	return v
 }
 
@@ -301,6 +304,7 @@ func (d *pyDeque) popLeft(ctx *val.ExecContext) val.Value {
 	d.count--
 	d.ver++
 	d.Mu.Unlock()
+	val.ArenaUnpinStubIfCExt(v, true)
 	return v
 }
 
@@ -576,6 +580,10 @@ func initCollectionsTypes() {
 
 		registerDequeMethod("clear", func(ctx *val.ExecContext, deq *pyDeque, args []val.Value) val.Value {
 			deq.Mu.Lock()
+			var dropped []val.Value
+			if deq.count > 0 {
+				dropped = deq.snapshotLocked()
+			}
 			if len(deq.buf) > 0 {
 				clear(deq.buf)
 			}
@@ -583,6 +591,9 @@ func initCollectionsTypes() {
 			deq.count = 0
 			deq.ver++
 			deq.Mu.Unlock()
+			for _, dv := range dropped {
+				val.ArenaUnpinStubIfCExt(dv, false)
+			}
 			return val.NoneVal()
 		})
 

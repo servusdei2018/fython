@@ -1281,22 +1281,26 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	}
 	// refcnt immortal
 	*(*int64)(blk) = ImmortalRefcnt
-	// ob_type: for TypeType itself, point to self; otherwise to TypeType's type
-	// TypeType may not be in map yet; handle recursion guard.
-	switch {
-	case t == TypeType:
+	// ob_type: point to the type's actual metaclass shadow block so direct
+	// Py_TYPE(cls) reads match CPython (e.g. custom metaclasses like EnumType).
+	meta := t.Header.Type
+	if meta == nil {
+		meta = TypeType
+	}
+	switch meta {
+	case nil, t:
 		*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = blk
-	case TypeType != nil && TypeType != t:
-		if mt, ok := a.typeMap[TypeType]; ok {
+	default:
+		if mt, ok := a.typeMap[meta]; ok {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
-		} else if TypeType != nil {
-			// temporarily register current t to avoid cycle, then create TypeType
+		} else {
+			// Temporarily register current t to break any metaclass cycle,
+			// then create the metaclass shadow block and write it back.
 			a.typeMap[t] = blk
 			a.typeReverse[blk] = t
-			_ = a.shadowTypeLocked(TypeType)
+			mt := a.shadowTypeLocked(meta)
+			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
 		}
-	default:
-		*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = blk
 	}
 	// tp_name at offset 24 (after PyVarObject: refcnt8+type8+size8).
 	// Allocate NUL-terminated name bytes in mmap memory so no unpinned Go
@@ -1997,6 +2001,70 @@ func ArenaTypeFromShadow(p unsafe.Pointer) *PyType {
 func ArenaStubUTF8(p unsafe.Pointer) unsafe.Pointer {
 	return GetDefaultArena().StubUTF8(p)
 }
+
+// PinStubIfCExt increments the C ob_refcnt of a C-extension instance stub
+// stored inside a Go-managed container so C Py_DECREF does not run tp_dealloc
+// while the Go container still holds the value.
+func (a *ShadowArena) PinStubIfCExt(v Value) {
+	if v.HeaderPtr() == nil || v.Kind() != KindNative {
+		return
+	}
+	tp := v.Type()
+	if tp == nil || (tp.Flags&FlagHasCExtBase) == 0 {
+		return
+	}
+	a.mu.Lock()
+	if stub, ok := a.reverse[v]; ok && stub != nil {
+		rc := *stubRefcnt(stub)
+		if rc > 0 && rc < ImmortalRefcnt {
+			*stubRefcnt(stub) = rc + 1
+		}
+	}
+	a.mu.Unlock()
+}
+
+// UnpinStubIfCExt decrements the C ob_refcnt previously acquired by
+// PinStubIfCExt. When keepAlive is true (e.g. popping an element that is
+// immediately returned to the caller), the refcount is never dropped below 1
+// so the returned stub remains valid across the Go->C bridge.
+func (a *ShadowArena) UnpinStubIfCExt(v Value, keepAlive bool) {
+	if v.HeaderPtr() == nil || v.Kind() != KindNative {
+		return
+	}
+	tp := v.Type()
+	if tp == nil || (tp.Flags&FlagHasCExtBase) == 0 {
+		return
+	}
+	a.mu.Lock()
+	stub, ok := a.reverse[v]
+	if !ok || stub == nil {
+		a.mu.Unlock()
+		return
+	}
+	rc := *stubRefcnt(stub)
+	if rc <= 0 || rc >= ImmortalRefcnt {
+		a.mu.Unlock()
+		return
+	}
+	if keepAlive && rc == 1 {
+		a.mu.Unlock()
+		return
+	}
+	rc--
+	*stubRefcnt(stub) = rc
+	if rc == 0 {
+		a.mu.Unlock()
+		a.DeallocStub(stub)
+		return
+	}
+	a.mu.Unlock()
+}
+
+// ArenaPinStubIfCExt pins a C-extension stub in the default arena.
+func ArenaPinStubIfCExt(v Value) { GetDefaultArena().PinStubIfCExt(v) }
+
+// ArenaUnpinStubIfCExt unpins a C-extension stub in the default arena.
+func ArenaUnpinStubIfCExt(v Value, keepAlive bool) { GetDefaultArena().UnpinStubIfCExt(v, keepAlive) }
 
 // AliasShadowType registers an external type block (shim data symbol) as the shadow for t.
 func AliasShadowType(a *ShadowArena, t *PyType, blk unsafe.Pointer) {

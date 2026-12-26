@@ -903,6 +903,27 @@ func (e *Engine) createAsyncioModule() val.Value {
 		fut := futVal.AsFuture()
 
 		if secs <= 0 {
+			if ctx != nil && ctx.VM != nil {
+				if vmInst, ok := ctx.VM.(*VM); ok && !vmInst.extEventLoop.IsNone() && vmInst.extEventLoop.HeaderPtr() != nil {
+					extLoop := vmInst.extEventLoop
+					if cf, cok := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_future")); cok && !cf.IsNone() {
+						efut := ctx.Call(cf, nil, nil)
+						if !ctx.HasException() {
+							if sr, srok := val.LookupAttrOptional(ctx, efut, val.InternString("set_result")); srok && !sr.IsNone() {
+								if cs, csok := val.LookupAttrOptional(ctx, extLoop, val.InternString("call_soon")); csok && !cs.IsNone() {
+									ctx.Call(cs, []val.Value{sr, result}, nil)
+									if !ctx.HasException() {
+										return efut
+									}
+									ctx.ClearException()
+								}
+							}
+						} else {
+							ctx.ClearException()
+						}
+					}
+				}
+			}
 			loop := GetCurrentEventLoopCtx(ctx)
 			if loop != nil && loop.running.Load() {
 				loop.CallSoonThreadsafe(func() {
@@ -1194,6 +1215,21 @@ func (e *Engine) createAsyncioModule() val.Value {
 		if target.IsFuture() || target.IsTask() {
 			return target
 		}
+		var extLoop val.Value
+		posCount := len(args) - len(kwnames)
+		if posCount >= 2 {
+			extLoop = args[1]
+		}
+		for i, kw := range kwnames {
+			if kw.AsString() == "loop" {
+				extLoop = args[posCount+i]
+			}
+		}
+		if !extLoop.IsNone() && extLoop.HeaderPtr() != nil && extLoop.Type() != EventLoopType {
+			if ct, ok := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_task")); ok && !ct.IsNone() {
+				return ctx.Call(ct, []val.Value{target}, nil)
+			}
+		}
 		if target.IsCoroutine() {
 			loop := GetCurrentEventLoopCtx(ctx)
 			if loop == nil {
@@ -1266,6 +1302,118 @@ func (e *Engine) createAsyncioModule() val.Value {
 		if len(posArgs) == 0 {
 			fut.SetResult(val.NewListVal())
 			return futVal
+		}
+
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok && !vmInst.extEventLoop.IsNone() && vmInst.extEventLoop.HeaderPtr() != nil {
+				extLoop := vmInst.extEventLoop
+				if cf, cok := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_future")); cok && !cf.IsNone() {
+					aggFut := ctx.Call(cf, nil, nil)
+					if ctx.HasException() {
+						return val.NoneVal()
+					}
+					n := len(posArgs)
+					results := make([]val.Value, n)
+					remaining := n
+					failed := false
+					createTaskFn, hasCT := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_task"))
+					addCBName := val.InternString("add_done_callback")
+					resName := val.InternString("result")
+					excName := val.InternString("exception")
+					setResName := val.InternString("set_result")
+					setExcName := val.InternString("set_exception")
+					for i, aw := range posArgs {
+						idx := i
+						child := aw
+						if _, hasAdd := val.LookupAttrOptional(ctx, child, addCBName); !hasAdd {
+							if hasCT && !createTaskFn.IsNone() {
+								child = ctx.Call(createTaskFn, []val.Value{aw}, nil)
+								if ctx.HasException() {
+									return val.NoneVal()
+								}
+							}
+						}
+						cb := val.NewBuiltinFuncVal("gather.__done", func(cctx *val.ExecContext, callable val.Value, cargs []val.Value, ckwnames []val.Value) val.Value {
+							if failed && !returnExceptions {
+								return val.NoneVal()
+							}
+							cfut := child
+							if len(cargs) > 0 {
+								cfut = cargs[0]
+							}
+							if ef, eok := val.LookupAttrOptional(cctx, cfut, excName); eok && !ef.IsNone() {
+								fexc := cctx.Call(ef, nil, nil)
+								if cctx.HasException() {
+									fexc = cctx.ActiveException
+									cctx.ClearException()
+								}
+								if !fexc.IsNone() && fexc.HeaderPtr() != nil {
+									if returnExceptions {
+										results[idx] = fexc
+									} else {
+										failed = true
+										if se, seok := val.LookupAttrOptional(cctx, aggFut, setExcName); seok {
+											cctx.Call(se, []val.Value{fexc}, nil)
+											if cctx.HasException() {
+												cctx.ClearException()
+											}
+										}
+										return val.NoneVal()
+									}
+									remaining--
+									if remaining == 0 {
+										if sr, srok := val.LookupAttrOptional(cctx, aggFut, setResName); srok {
+											cctx.Call(sr, []val.Value{val.NewListVal(results...)}, nil)
+											if cctx.HasException() {
+												cctx.ClearException()
+											}
+										}
+									}
+									return val.NoneVal()
+								}
+							}
+							if rf, rok := val.LookupAttrOptional(cctx, cfut, resName); rok && !rf.IsNone() {
+								results[idx] = cctx.Call(rf, nil, nil)
+								if cctx.HasException() {
+									rexc := cctx.ActiveException
+									cctx.ClearException()
+									if returnExceptions {
+										results[idx] = rexc
+									} else {
+										failed = true
+										if se, seok := val.LookupAttrOptional(cctx, aggFut, setExcName); seok {
+											cctx.Call(se, []val.Value{rexc}, nil)
+											if cctx.HasException() {
+												cctx.ClearException()
+											}
+										}
+										return val.NoneVal()
+									}
+								}
+							} else {
+								results[idx] = val.NoneVal()
+							}
+							remaining--
+							if remaining == 0 {
+								if sr, srok := val.LookupAttrOptional(cctx, aggFut, setResName); srok {
+									cctx.Call(sr, []val.Value{val.NewListVal(results...)}, nil)
+									if cctx.HasException() {
+										cctx.ClearException()
+									}
+								}
+							}
+							return val.NoneVal()
+						})
+						if addCB, aok := val.LookupAttrOptional(ctx, child, addCBName); aok && !addCB.IsNone() {
+							ctx.Call(addCB, []val.Value{cb}, nil)
+							if ctx.HasException() {
+								return val.NoneVal()
+							}
+						}
+					}
+					return aggFut
+				}
+			}
 		}
 
 		loop := GetCurrentEventLoopCtx(ctx)
