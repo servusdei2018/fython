@@ -591,6 +591,27 @@ static bool repr_is_ancestor(const CvmValue *anc, int nanc, CvmValue v) {
     return false;
 }
 
+CVM_COLD_HELPER static void append_slice_repr(CvmVM *vm, StrBuf *sb,
+                                              const CvmSlice *sl, CvmValue v,
+                                              int depth, CvmValue *anc,
+                                              int nanc) {
+    if (repr_is_ancestor(anc, nanc, v)) {
+        sb_append_cstr(sb, "slice(...)");
+        return;
+    }
+    if (nanc < 64) anc[nanc++] = v;
+    sb_append_cstr(sb, "slice(");
+    append_repr(vm, sb, sl->start, depth + 1, anc, nanc);
+    if (vm->exc_pending) return;
+    sb_append(sb, ", ", 2);
+    append_repr(vm, sb, sl->stop, depth + 1, anc, nanc);
+    if (vm->exc_pending) return;
+    sb_append(sb, ", ", 2);
+    append_repr(vm, sb, sl->step, depth + 1, anc, nanc);
+    if (vm->exc_pending) return;
+    sb_append_char(sb, ')');
+}
+
 static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
                         CvmValue *anc, int nanc) {
     if (depth > 16) {
@@ -763,6 +784,9 @@ static void append_repr(CvmVM *vm, StrBuf *sb, CvmValue v, int depth,
         sb_append_cstr(sb, "])");
         return;
     }
+    case CVM_OBJ_SLICE:
+        append_slice_repr(vm, sb, (const CvmSlice *)h, v, depth, anc, nanc);
+        return;
     case CVM_OBJ_RANGE: {
         const CvmRange *r = (const CvmRange *)h;
         char buf[96];

@@ -62,6 +62,14 @@ static inline uint32_t cvm_go_proxy_flags(CvmValue v) {
     return ((const CvmGoProxy *)cvm_as_obj(v))->proxy_flags;
 }
 
+static inline CvmValue cvm_classmethod_callable(CvmValue v) {
+    return ((const CvmClassMethod *)cvm_as_obj(v))->callable;
+}
+
+static inline CvmValue cvm_staticmethod_callable(CvmValue v) {
+    return ((const CvmStaticMethod *)cvm_as_obj(v))->callable;
+}
+
 static inline void cvm_tuple_put_steal(CvmTuple *t, uint32_t idx, CvmValue v) {
     t->items[idx] = v;
 }
@@ -1775,6 +1783,10 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		C.CVM_OBJ_METHOD_DESCR,
 		C.CVM_OBJ_PARTIAL, C.CVM_OBJ_LRU_CACHE:
 		return v.wrapCvmCallableForGo(cv)
+	case C.CVM_OBJ_CLASSMETHOD:
+		return val.NewClassMethodVal(v.cvmValToGoVal(C.cvm_classmethod_callable(cv), syncs))
+	case C.CVM_OBJ_STATICMETHOD:
+		return val.NewStaticMethodVal(v.cvmValToGoVal(C.cvm_staticmethod_callable(cv), syncs))
 	default:
 		return val.NoneVal()
 	}

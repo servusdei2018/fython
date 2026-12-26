@@ -89,17 +89,21 @@ func collectIterable(ctx *val.ExecContext, v val.Value) ([]val.Value, bool) {
 			items = make([]val.Value, len(src))
 			copy(items, src)
 		default:
-			itVal := val.NewIterVal(v)
-			if itVal.Kind() == val.KindIter {
-				it := itVal.AsIter()
-				for {
-					el, ok := it.Next()
-					if !ok {
-						break
+			if v.IsIter() || v.IsDict() || v.IsDictView() || v.IsSet() || v.IsFrozenSet() || v.IsString() || v.IsBytes() || v.IsByteArray() || v.Kind() == val.KindRange {
+				itVal := val.NewIterVal(v)
+				if itVal.Kind() == val.KindIter {
+					it := itVal.AsIter()
+					for {
+						el, ok := it.Next()
+						if !ok {
+							break
+						}
+						items = append(items, el)
 					}
-					items = append(items, el)
+					break
 				}
-			} else if t := v.Type(); t != nil {
+			}
+			if t := v.Type(); t != nil {
 				if fn, _, ok := t.LookupMRO(val.InternString("__iter__")); ok {
 					iterObj := ctx.Invoke1(fn, v)
 					if ctx != nil && ctx.HasException() {
@@ -114,6 +118,23 @@ func collectIterable(ctx *val.ExecContext, v val.Value) ([]val.Value, bool) {
 							}
 							items = append(items, el)
 						}
+					} else if itType := iterObj.Type(); itType != nil {
+						if nextFn, _, okNext := itType.LookupMRO(val.DunderNext); okNext {
+							for {
+								el := ctx.Invoke1(nextFn, iterObj)
+								if ctx != nil && ctx.HasException() {
+									if tp := ctx.ActiveException.Type(); tp != nil && val.IsSubclass(tp, val.StopIterationType) {
+										ctx.ClearException()
+									}
+									return
+								}
+								items = append(items, el)
+							}
+						} else {
+							pyErrSetTypeError("iter() returned non-iterator")
+						}
+					} else {
+						pyErrSetTypeError("iter() returned non-iterator")
 					}
 				} else {
 					pyErrSetTypeError("object is not iterable")
@@ -1010,6 +1031,32 @@ func PySequence_Contains(seqPtr, obPtr unsafe.Pointer) int32 {
 			return 1
 		}
 		return 0
+	}
+	if tp := seq.Type(); tp != nil {
+		if fn, _, ok := tp.LookupMRO(val.DunderContains); ok && !fn.IsNone() {
+			var res val.Value
+			var rec any
+			func() {
+				defer func() { rec = recover() }()
+				res = ctx.Call(fn, []val.Value{seq, ob}, nil)
+			}()
+			if rec != nil {
+				if ev, isVal := rec.(val.Value); isVal {
+					if ctx != nil {
+						ctx.Raise(ev)
+					}
+					return -1
+				}
+				panic(rec)
+			}
+			if ctx != nil && ctx.HasException() {
+				return -1
+			}
+			if valTruthy(ctx, res) {
+				return 1
+			}
+			return 0
+		}
 	}
 	items, ok := collectIterable(ctx, seq)
 	if !ok {

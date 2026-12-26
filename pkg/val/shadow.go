@@ -34,7 +34,15 @@ const (
 
 type arenaPage struct {
 	data []byte // keep mmap alive
+	base uintptr
 	next int
+}
+
+// stubLoc stores an off-heap stub's page and offset without putting a Go
+// pointer in the freelist slices.
+type stubLoc struct {
+	page uint32
+	off  uint32
 }
 
 type typePage struct {
@@ -66,7 +74,7 @@ var (
 type ShadowArena struct {
 	mu            sync.Mutex
 	pages         []arenaPage
-	freeStubs     []unsafe.Pointer
+	freeStubs     []stubLoc
 	handleTable   []Value
 	freeHandles   []uint64
 	reverse       map[Value]unsafe.Pointer
@@ -88,7 +96,7 @@ type ShadowArena struct {
 	// Deferred stub free list keeps non-custom PyObject* addresses unique
 	// during a C-API call (matching CPython pointer-identity semantics).
 	deferFreeDepth    int
-	deferredFreeStubs []unsafe.Pointer
+	deferredFreeStubs []stubLoc
 	scopeLists        []unsafe.Pointer
 	// Cached shadow type blocks for hot builtin types (avoids typeMap lookup per stub).
 	strTypeBlk   unsafe.Pointer
@@ -1095,11 +1103,27 @@ func stubFlags(p unsafe.Pointer) *uint64 {
 	return (*uint64)(unsafe.Add(p, StubOffFlags))
 }
 
+func (a *ShadowArena) stubPtrLocked(loc stubLoc) unsafe.Pointer {
+	return unsafe.Pointer(&a.pages[loc.page].data[loc.off])
+}
+
+func (a *ShadowArena) stubLocLocked(p unsafe.Pointer) stubLoc {
+	addr := uintptr(p)
+	for i := len(a.pages) - 1; i >= 0; i-- {
+		pg := &a.pages[i]
+		if addr >= pg.base && addr < pg.base+uintptr(len(pg.data)) {
+			return stubLoc{page: uint32(i), off: uint32(addr - pg.base)}
+		}
+	}
+	panic("val: shadow stub pointer not found in arena pages")
+}
+
 // allocStubLocked pops or mmaps a new stub. Caller holds mu.
 func (a *ShadowArena) allocStubLocked() unsafe.Pointer {
 	if len(a.freeStubs) > 0 {
-		p := a.freeStubs[len(a.freeStubs)-1]
+		loc := a.freeStubs[len(a.freeStubs)-1]
 		a.freeStubs = a.freeStubs[:len(a.freeStubs)-1]
+		p := a.stubPtrLocked(loc)
 		*stubRefcnt(p) = 1
 		*stubTypePtr(p) = nil
 		*stubHandle(p) = 0
@@ -1111,8 +1135,7 @@ func (a *ShadowArena) allocStubLocked() unsafe.Pointer {
 		if err != nil {
 			panic("val: shadow arena mmap failed: " + err.Error())
 		}
-		_ = base
-		a.pages = append(a.pages, arenaPage{data: data, next: 0})
+		a.pages = append(a.pages, arenaPage{data: data, base: uintptr(base), next: 0})
 	}
 	pg := &a.pages[len(a.pages)-1]
 	p := unsafe.Pointer(&pg.data[pg.next])
@@ -1774,7 +1797,8 @@ func (a *ShadowArena) EndCScope() {
 	}
 	pending := a.deferredFreeStubs
 	a.deferredFreeStubs = a.deferredFreeStubs[:0]
-	for _, p := range pending {
+	for _, loc := range pending {
+		p := a.stubPtrLocked(loc)
 		flags := *stubFlags(p) &^ stubFlagDeferredFree
 		*stubFlags(p) = flags
 		if *stubRefcnt(p) != 0 {
@@ -1795,7 +1819,7 @@ func (a *ShadowArena) EndCScope() {
 		*stubTypePtr(p) = nil
 		*stubHandle(p) = 0
 		*stubFlags(p) = 0
-		a.freeStubs = append(a.freeStubs, p)
+		a.freeStubs = append(a.freeStubs, loc)
 	}
 	a.mu.Unlock()
 }
@@ -1827,7 +1851,7 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	if !isCustom && a.deferFreeDepth > 0 {
 		if (*stubFlags(p) & stubFlagDeferredFree) == 0 {
 			*stubFlags(p) |= stubFlagDeferredFree
-			a.deferredFreeStubs = append(a.deferredFreeStubs, p)
+			a.deferredFreeStubs = append(a.deferredFreeStubs, a.stubLocLocked(p))
 		}
 		a.mu.Unlock()
 		return
@@ -1934,7 +1958,7 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	*stubTypePtr(p) = nil
 	*stubHandle(p) = 0
 	*stubFlags(p) = 0
-	a.freeStubs = append(a.freeStubs, p)
+	a.freeStubs = append(a.freeStubs, a.stubLocLocked(p))
 	// decref children to avoid leaks (tuple/list/dict/set)
 	if v.ptr != nil && v.Kind() == KindTuple {
 		for _, it := range v.AsTuple().Items {
@@ -1956,7 +1980,7 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 							*stubTypePtr(stub) = nil
 							*stubHandle(stub) = 0
 							*stubFlags(stub) = 0
-							a.freeStubs = append(a.freeStubs, stub)
+							a.freeStubs = append(a.freeStubs, a.stubLocLocked(stub))
 						} else {
 							*stubRefcnt(stub) = rc - 1
 						}
@@ -2255,7 +2279,7 @@ func (a *ShadowArena) ForgetStubForValue(v Value) {
 			}
 			*stubRefcnt(stub) = 0
 			delete(a.reverse, v)
-			a.freeStubs = append(a.freeStubs, stub)
+			a.freeStubs = append(a.freeStubs, a.stubLocLocked(stub))
 		}
 	}
 }
@@ -2406,8 +2430,8 @@ func (a *ShadowArena) LiveCounts() (liveHandles int, liveCustom int, liveReverse
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	deferredDead := 0
-	for _, p := range a.deferredFreeStubs {
-		if *stubRefcnt(p) == 0 {
+	for _, loc := range a.deferredFreeStubs {
+		if *stubRefcnt(a.stubPtrLocked(loc)) == 0 {
 			deferredDead++
 		}
 	}
