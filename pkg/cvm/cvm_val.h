@@ -514,9 +514,33 @@ typedef struct CvmGoProxy {
      * crossing per dict/set operation on proxy keys (weakrefs, types). */
     int64_t      cached_hash;
     uint8_t      hash_valid;
-    uint8_t      hash_pad[7];
+    uint8_t      ccall_flags;
+    uint16_t     ccall_pad;
+    uint32_t     ccall_idx;   /* 1-based index into vm->proxy_ccall_table; 0 = none */
     CvmValue     cached_shadow;
 } CvmGoProxy;
+_Static_assert(sizeof(CvmGoProxy) == 64, "CvmGoProxy must stay in 64-byte slab class 3");
+
+typedef enum : uint8_t {
+    CVM_CCALL_NONE        = 0,
+    CVM_CCALL_NOARGS      = 1,
+    CVM_CCALL_O           = 2,
+    CVM_CCALL_FASTCALL    = 3,
+    CVM_CCALL_FASTCALL_KW = 4,
+    CVM_CCALL_MAPPING     = 5,
+} CvmProxyCCallKind;
+
+typedef struct CvmProxyCCallEntry {
+    void    *fn;
+    void    *self_stub;
+    void    *mp_sub;
+    void    *mp_ass_sub;
+    void    *mp_len;
+    uint8_t  kind;
+    uint8_t  flags;
+    uint16_t pad;
+    uint32_t handle_id;
+} CvmProxyCCallEntry;
 
 /* Compile-time 256-bit ASCII first-byte mask for one SRE_BRANCH arm. */
 typedef struct CvmSreBranchMask {
@@ -1692,6 +1716,10 @@ struct CvmVM {
     CvmGoThreadJoinFn     go_thread_join;
     CvmGoThreadIsAliveFn  go_thread_is_alive;
     CvmGoThreadIdentFn    go_thread_ident;
+    /* Direct CVM->C extension call side table (strict cold tail; freed in cvm_bridge_free_tables). */
+    CvmProxyCCallEntry   *proxy_ccall_table;
+    uint32_t              proxy_ccall_len;
+    uint32_t              proxy_ccall_cap;
 };
 
 #define CVM_MRO_CACHE_SIZE 1024U
@@ -2309,6 +2337,11 @@ void     cvm_set_exception_val(CvmVM *vm, CvmValue exc_val, const char *exc_type
 void     cvm_clear_exception(CvmVM *vm);
 void     cvm_vm_set_bridge_hooks(CvmVM *vm, CvmGoProxyOpFn proxy_op,
                                  CvmGoImportFn import_fn, CvmGoCompileFn compile_fn);
+void     cvm_bridge_free_tables(CvmVM *vm);
+uint32_t cvm_proxy_register_ccall(CvmVM *vm, const CvmProxyCCallEntry *entry);
+void     cvm_proxy_set_ccall_idx(CvmValue proxy_val, uint32_t idx, uint8_t flags);
+uint32_t cvm_proxy_get_ccall_idx(CvmValue proxy_val);
+const CvmProxyCCallEntry *cvm_proxy_get_ccall_entry(CvmVM *vm, uint32_t idx);
 
 /* Go-Proxy Protocol Forwarding API (cvm_bridge.c) */
 CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue name);

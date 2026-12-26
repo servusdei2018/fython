@@ -557,19 +557,27 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 			utcVal = val.NoneVal()
 		}
 	}
-	toTypePtr := func(v val.Value) unsafe.Pointer {
+	toTypePtr := func(v val.Value, basicsize int) unsafe.Pointer {
 		if v.IsType() {
-			return val.ArenaShadowType(v.AsType())
+			tp := v.AsType()
+			if basicsize > tp.Basicsize {
+				tp.Basicsize = basicsize
+			}
+			p := val.ArenaShadowType(tp)
+			if p != nil && basicsize > 0 {
+				*(*int64)(unsafe.Add(p, 32)) = int64(basicsize)
+			}
+			return p
 		}
 		return val.ArenaBorrowStub(v)
 	}
 	dateFromDate, dtFromDT, timeFromTime, deltaFromDelta, tzFromTZ, dtFromTS, dateFromTS, dtFromDTFold, timeFromTimeFold := initDateTimeCAPICallbackPtrs()
 	c := &pyDateTimeCAPI{
-		DateType:                      toTypePtr(dtDateCls),
-		DateTimeType:                  toTypePtr(dtDTCls),
-		TimeType:                      toTypePtr(dtTimeCls),
-		DeltaType:                     toTypePtr(dtDeltaCls),
-		TZInfoType:                    toTypePtr(tzInfoCls),
+		DateType:                      toTypePtr(dtDateCls, 32),
+		DateTimeType:                  toTypePtr(dtDTCls, 48),
+		TimeType:                      toTypePtr(dtTimeCls, 40),
+		DeltaType:                     toTypePtr(dtDeltaCls, 40),
+		TZInfoType:                    toTypePtr(tzInfoCls, 0),
 		TimeZoneUTC:                   val.ArenaBorrowStub(utcVal),
 		DateFromDate:                  dateFromDate,
 		DateTimeFromDateAndTime:       dtFromDT,

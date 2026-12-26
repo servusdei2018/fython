@@ -29,8 +29,8 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 
 	wrapper := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		// Take the Virtual GIL and bind ctx so C-API handlers (SetError etc.) operate on the correct ExecContext.
-		release := AcquireGIL(ctx)
-		defer release()
+		prev, outer := enterGIL(ctx)
+		defer leaveGIL(prev, outer)
 
 		// Cython's CythonUnboundCMethod wraps an unbound method (such as
 		// dict.items) and strips args[0] when dispatching to a PyCFunction_Type

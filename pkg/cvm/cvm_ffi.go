@@ -410,6 +410,7 @@ func (v *VM) Close() {
 	v.strCache = [8]strBridgeCacheEntry{}
 	v.strCacheNext = 0
 
+	C.cvm_bridge_free_tables(v.cvm)
 	C.cvm_vm_destroy(v.cvm)
 	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
 	v.lastJitLiveArenas = uint64(C.cvm_jit_live_arenas(v.cvm))

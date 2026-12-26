@@ -9,8 +9,8 @@ import (
 
 func TestDispatchTableCompleteAndNonNil(t *testing.T) {
 	table := BuildDispatchTable()
-	if len(table) != 262 {
-		t.Fatalf("BuildDispatchTable len = %d, want 262", len(table))
+	if len(table) != 266 {
+		t.Fatalf("BuildDispatchTable len = %d, want 266", len(table))
 	}
 	for i, fn := range table {
 		if fn == 0 {

@@ -572,10 +572,13 @@ type NativeTypeInfo struct {
 	CCall    unsafe.Pointer
 	CFree    unsafe.Pointer
 	// Number/Sequence/Mapping slot tables (opaque to Go, parsed by capi).
-	AsNumber   unsafe.Pointer
-	AsSequence unsafe.Pointer
-	AsMapping  unsafe.Pointer
-	AsBuffer   unsafe.Pointer
+	AsNumber        unsafe.Pointer
+	AsSequence      unsafe.Pointer
+	AsMapping       unsafe.Pointer
+	AsBuffer        unsafe.Pointer
+	CMpLength       unsafe.Pointer
+	CMpSubscript    unsafe.Pointer
+	CMpAssSubscript unsafe.Pointer
 }
 
 // Compile-time assertion that PyType.Header is at byte offset 0.

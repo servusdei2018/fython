@@ -1168,12 +1168,14 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}))
 		case slot_mp_subscript:
 			cptr := s.pfunc
+			t.Native.CMpSubscript = cptr
 			t.Slots.MpSubscript = func(ctx *val.ExecContext, a, b val.Value) val.Value { return callCBinary(ctx, cptr, a, b) }
 			t.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal(t.Name+".__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				return callCBinary(ctx, cptr, args[0], args[1])
 			}))
 		case slot_mp_ass_subscript:
 			cptr := s.pfunc
+			t.Native.CMpAssSubscript = cptr
 			assSubFn := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 				rel := AcquireGIL(ctx)
 				defer rel()
@@ -1194,6 +1196,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}))
 		case slot_mp_length:
 			cptr := s.pfunc
+			t.Native.CMpLength = cptr
 			lenFn := func(ctx *val.ExecContext, a val.Value) int64 {
 				rel := AcquireGIL(ctx)
 				defer rel()
@@ -2035,6 +2038,7 @@ func applyMappingMethods(gt *val.PyType, mp unsafe.Pointer) {
 	get := func(idx int) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Add(mp, idx*8)) }
 	if p := get(0); p != nil {
 		cptr := p
+		gt.Native.CMpLength = cptr
 		gt.Slots.SqLen = func(ctx *val.ExecContext, a val.Value) int64 {
 			rel := AcquireGIL(ctx)
 			defer rel()
@@ -2043,6 +2047,7 @@ func applyMappingMethods(gt *val.PyType, mp unsafe.Pointer) {
 	}
 	if p := get(1); p != nil {
 		cptr := p
+		gt.Native.CMpSubscript = cptr
 		gt.Slots.MpSubscript = func(ctx *val.ExecContext, a, b val.Value) val.Value { return callCBinary(ctx, cptr, a, b) }
 		gt.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal(gt.Name+".__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			return callCBinary(ctx, cptr, args[0], args[1])
@@ -2050,6 +2055,7 @@ func applyMappingMethods(gt *val.PyType, mp unsafe.Pointer) {
 	}
 	if p := get(2); p != nil {
 		cptr := p
+		gt.Native.CMpAssSubscript = cptr
 		mpAss := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()

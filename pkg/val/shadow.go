@@ -1333,6 +1333,9 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 		bs = 944
 		is = 40
 	}
+	if int64(t.Basicsize) > bs {
+		bs = int64(t.Basicsize)
+	}
 	*(*int64)(unsafe.Add(blk, 32)) = bs
 	// tp_flags @168 for FastSubclass checks; propagate from MRO bases so int subclasses pass PyLong_Check.
 	var cflags uint64

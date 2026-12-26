@@ -143,3 +143,11 @@ func (c *PyContext) Vars() []Value {
 	}
 	return out
 }
+
+// ContextBridgeHooks connects pkg/capi PyContext_{CopyCurrent,Enter,Exit} to
+// the active VM context without introducing a package import cycle.
+var ContextBridgeHooks struct {
+	CopyCurrent func(ctx *ExecContext) Value
+	Enter       func(ctx *ExecContext, cobj Value) error
+	Exit        func(ctx *ExecContext, cobj Value) error
+}

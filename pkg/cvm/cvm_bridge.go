@@ -192,6 +192,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/capi"
 	"github.com/servusdei2018/fython/pkg/val"
 	"github.com/servusdei2018/fython/pkg/vm"
 )
@@ -510,6 +511,22 @@ func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
 		}
 	}
 	cv := C.cvm_go_proxy_new(v.cvm, C.uint64_t(hid), flags)
+	if !pv.IsType() {
+		if tp := pv.Type(); tp != nil && tp.Native != nil {
+			nt := tp.Native
+			if nt.CMpSubscript != nil || nt.CMpAssSubscript != nil || nt.CMpLength != nil {
+				var ent C.CvmProxyCCallEntry
+				ent.mp_sub = nt.CMpSubscript
+				ent.mp_ass_sub = nt.CMpAssSubscript
+				ent.mp_len = nt.CMpLength
+				ent.kind = C.CVM_CCALL_MAPPING
+				ent.handle_id = C.uint32_t(hid)
+				if idx := C.cvm_proxy_register_ccall(v.cvm, &ent); idx != 0 {
+					C.cvm_proxy_set_ccall_idx(cv, idx, 0)
+				}
+			}
+		}
+	}
 	if strongCacheable {
 		C.cvm_incref(cv)
 		v.handleMu.Lock()
@@ -3999,8 +4016,27 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		goto done
 
 	case C.CVM_PROXY_GETITEM:
-		key := v.cvmValToGoVal(arg1, nil)
+		var key val.Value
+		if argc >= 1 && argsDesc != nil {
+			descs := unsafe.Slice((*C.CvmArgDesc)(unsafe.Pointer(argsDesc)), 1)
+			key = v.cvmArgDescToGoVal(&descs[0], nil)
+		} else {
+			key = v.cvmValToGoVal(arg1, nil)
+		}
 		var res val.Value
+		if !pv.IsType() {
+			if tp := pv.Type(); tp != nil && tp.Native != nil && tp.Native.CMpSubscript != nil {
+				res = capi.DirectMpSubscript(ctx, tp.Native.CMpSubscript, pv, key)
+				if ctx.HasException() {
+					propagateGoCtxExcToCvm(v.cvm, ctx)
+					rc = -1
+					goto done
+				}
+				*outRes = v.goValToCvm(res, modName, symName)
+				rc = 0
+				goto done
+			}
+		}
 		if pv.IsType() {
 			if cg, _, ok := pv.AsType().LookupMRO(val.InternString("__class_getitem__")); ok {
 				if cg.Kind() == val.KindClassMethod {
@@ -4024,8 +4060,28 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		goto done
 
 	case C.CVM_PROXY_SETITEM:
-		key := v.cvmValToGoVal(arg1, nil)
-		gv := v.cvmValToGoVal(arg2, nil)
+		var key, gv val.Value
+		if argc >= 2 && argsDesc != nil {
+			descs := unsafe.Slice((*C.CvmArgDesc)(unsafe.Pointer(argsDesc)), 2)
+			key = v.cvmArgDescToGoVal(&descs[0], nil)
+			gv = v.cvmArgDescToGoVal(&descs[1], nil)
+		} else {
+			key = v.cvmValToGoVal(arg1, nil)
+			gv = v.cvmValToGoVal(arg2, nil)
+		}
+		if !pv.IsType() {
+			if tp := pv.Type(); tp != nil && tp.Native != nil && tp.Native.CMpAssSubscript != nil {
+				capi.DirectMpAssSubscript(ctx, tp.Native.CMpAssSubscript, pv, key, gv, false)
+				if ctx.HasException() {
+					propagateGoCtxExcToCvm(v.cvm, ctx)
+					rc = -1
+					goto done
+				}
+				*outRes = C.cvm_val_none()
+				rc = 0
+				goto done
+			}
+		}
 		val.SetItemCtx(ctx, pv, key, gv)
 		if ctx.HasException() {
 			propagateGoCtxExcToCvm(v.cvm, ctx)
@@ -4056,6 +4112,19 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		goto done
 
 	case C.CVM_PROXY_LEN:
+		if !pv.IsType() {
+			if tp := pv.Type(); tp != nil && tp.Native != nil && tp.Native.CMpLength != nil {
+				n := capi.DirectMpLength(ctx, tp.Native.CMpLength, pv)
+				if ctx.HasException() {
+					propagateGoCtxExcToCvm(v.cvm, ctx)
+					rc = -1
+					goto done
+				}
+				*outRes = C.cvm_int_from_i64(v.cvm, C.int64_t(n))
+				rc = 0
+				goto done
+			}
+		}
 		res := val.BuiltinLen(ctx, val.NoneVal(), []val.Value{pv}, nil)
 		if ctx.HasException() {
 			propagateGoCtxExcToCvm(v.cvm, ctx)

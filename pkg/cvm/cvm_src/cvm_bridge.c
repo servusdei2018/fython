@@ -11,6 +11,48 @@ void cvm_vm_set_bridge_hooks(CvmVM *vm, CvmGoProxyOpFn proxy_op,
     vm->go_compile = compile_fn;
 }
 
+void cvm_bridge_free_tables(CvmVM *vm) {
+    if (vm == NULL) return;
+    if (vm->proxy_ccall_table != NULL) {
+        free(vm->proxy_ccall_table);
+        vm->proxy_ccall_table = NULL;
+    }
+    vm->proxy_ccall_len = 0;
+    vm->proxy_ccall_cap = 0;
+}
+
+uint32_t cvm_proxy_register_ccall(CvmVM *vm, const CvmProxyCCallEntry *entry) {
+    if (vm == NULL || entry == NULL) return 0;
+    if (vm->proxy_ccall_len == vm->proxy_ccall_cap) {
+        uint32_t new_cap = vm->proxy_ccall_cap == 0 ? 64U : vm->proxy_ccall_cap * 2U;
+        CvmProxyCCallEntry *np = (CvmProxyCCallEntry *)realloc(
+            vm->proxy_ccall_table, (size_t)new_cap * sizeof(CvmProxyCCallEntry));
+        if (np == NULL) return 0;
+        vm->proxy_ccall_table = np;
+        vm->proxy_ccall_cap = new_cap;
+    }
+    uint32_t idx = vm->proxy_ccall_len++;
+    vm->proxy_ccall_table[idx] = *entry;
+    return idx + 1U;
+}
+
+void cvm_proxy_set_ccall_idx(CvmValue proxy_val, uint32_t idx, uint8_t flags) {
+    if (!cvm_is_obj(proxy_val) || cvm_as_obj(proxy_val)->kind != CVM_OBJ_GO_PROXY) return;
+    CvmGoProxy *p = (CvmGoProxy *)cvm_as_obj(proxy_val);
+    p->ccall_idx = idx;
+    p->ccall_flags = flags;
+}
+
+uint32_t cvm_proxy_get_ccall_idx(CvmValue proxy_val) {
+    if (!cvm_is_obj(proxy_val) || cvm_as_obj(proxy_val)->kind != CVM_OBJ_GO_PROXY) return 0;
+    return ((const CvmGoProxy *)cvm_as_obj(proxy_val))->ccall_idx;
+}
+
+const CvmProxyCCallEntry *cvm_proxy_get_ccall_entry(CvmVM *vm, uint32_t idx) {
+    if (vm == NULL || idx == 0 || idx > vm->proxy_ccall_len) return NULL;
+    return &vm->proxy_ccall_table[idx - 1U];
+}
+
 /* Flatten one CvmValue into the bridge-side decode descriptor. Common values
  * are decoded without further C calls from Go; everything else carries the
  * original CvmValue in FALLBACK. */
@@ -253,7 +295,8 @@ CVM_COLD_HELPER CvmValue cvm_proxy_iternext(CvmVM *vm, CvmGoProxy *p, bool *exha
 
 CVM_COLD_HELPER CvmValue cvm_proxy_getitem(CvmVM *vm, CvmGoProxy *p, CvmValue key) {
     CvmValue out = CVM_UNBOUND;
-    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_GETITEM, 0, key, CVM_NONE, NULL, 0, NULL, &out);
+    CvmValue karr[1] = { key };
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_GETITEM, 0, key, CVM_NONE, karr, 1, NULL, &out);
     if (rc != 0) {
         return CVM_UNBOUND;
     }
@@ -262,7 +305,8 @@ CVM_COLD_HELPER CvmValue cvm_proxy_getitem(CvmVM *vm, CvmGoProxy *p, CvmValue ke
 
 CVM_COLD_HELPER bool cvm_proxy_setitem(CvmVM *vm, CvmGoProxy *p, CvmValue key, CvmValue val) {
     CvmValue out = CVM_NONE;
-    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_SETITEM, 0, key, val, NULL, 0, NULL, &out);
+    CvmValue kvarr[2] = { key, val };
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_SETITEM, 0, key, val, kvarr, 2, NULL, &out);
     if (out != CVM_NONE && out != CVM_UNBOUND) {
         cvm_decref(vm, out);
     }

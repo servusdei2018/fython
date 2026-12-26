@@ -1224,6 +1224,7 @@ func initTimezoneType() {
 
 func initTimeDeltaType() {
 	timedeltaType = val.MustNewType("timedelta", []*val.PyType{val.ObjectType}, nil)
+	timedeltaType.Basicsize = 40
 	timedeltaType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
 
 	timedeltaType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1942,6 +1943,7 @@ func initDateType() {
 
 func initTimeType() {
 	timeType = val.MustNewType("time", []*val.PyType{val.ObjectType}, nil)
+	timeType.Basicsize = 40
 	timeType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
 
 	timeType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2244,6 +2246,7 @@ func initTimeType() {
 
 func initDateTimeType() {
 	datetimeType = val.MustNewType("datetime", []*val.PyType{dateType}, nil)
+	datetimeType.Basicsize = 48
 	datetimeType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
 
 	datetimeType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {

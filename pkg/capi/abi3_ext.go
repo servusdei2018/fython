@@ -1541,6 +1541,45 @@ func PyMemoryView_FromObject(basePtr unsafe.Pointer) unsafe.Pointer {
 	}
 }
 
+// PyMemoryView_GetContiguous returns a contiguous memoryview for obj.
+// buffertype matches CPython's PyBUF_READ (0x100) / PyBUF_WRITE (0x200).
+func PyMemoryView_GetContiguous(basePtr unsafe.Pointer, buffertype int32, order byte) unsafe.Pointer {
+	if basePtr == nil {
+		pyErrSetTypeError("PyMemoryView_GetContiguous called with NULL")
+		return nil
+	}
+	v := val.ArenaFromStub(basePtr)
+	if v.IsMemoryView() {
+		mv := v.AsMemoryView()
+		if mv != nil {
+			if buffertype == 0x200 && mv.ReadOnly {
+				pyErrSetString(val.TypeErrorType, "underlying buffer is not writable")
+				return nil
+			}
+			// If already contiguous, return a new ref to the memoryview.
+			if mv.NDim <= 1 {
+				return val.ArenaToStub(v)
+			}
+		}
+		// Copy non-contiguous view into contiguous bytes.
+		cp, err := mv.ContiguousBytes(buffertype == 0x200)
+		if err != nil {
+			pyErrSetString(val.TypeErrorType, err.Error())
+			return nil
+		}
+		return val.ArenaToStub(val.NewMemoryViewVal(val.NewBytesVal(cp)))
+	}
+	if v.IsBytes() || v.IsByteArray() {
+		if buffertype == 0x200 && v.IsBytes() {
+			pyErrSetString(val.TypeErrorType, "underlying buffer is not writable")
+			return nil
+		}
+		return val.ArenaToStub(val.NewMemoryViewVal(v))
+	}
+	pyErrSetTypeError("memoryview: a bytes-like object is required")
+	return nil
+}
+
 // PyUnicode_New allocates a writable CPython 3.15 compact PyASCIIObject/PyCompactUnicodeObject.
 func PyUnicode_New(size int64, maxchar uint32) unsafe.Pointer {
 	if size < 0 {

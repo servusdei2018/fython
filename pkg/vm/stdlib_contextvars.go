@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -37,8 +38,10 @@ type pyToken struct {
 }
 
 type pyContext struct {
-	Header val.ObjectHeader
-	Ctx    *val.PyContext
+	Header  val.ObjectHeader
+	Ctx     *val.PyContext
+	entered bool
+	prevCtx *val.PyContext
 }
 
 func initContextVarTypes() {
@@ -98,6 +101,76 @@ func initContextVarTypesBody() {
 	contextType.Dict.Set(val.InternString("__len__"), val.NewBuiltinFuncVal("__len__", contextLen))
 	contextType.Dict.Set(val.InternString("__iter__"), val.NewBuiltinFuncVal("__iter__", contextIter))
 	contextType.InvalidateVersion()
+
+	val.ContextBridgeHooks.CopyCurrent = func(ctx *val.ExecContext) val.Value {
+		if ctx == nil || ctx.VM == nil {
+			return wrapContext(val.NewPyContext())
+		}
+		v, ok := ctx.VM.(*VM)
+		if !ok || v == nil {
+			return wrapContext(val.NewPyContext())
+		}
+		if v.context == nil {
+			v.context = val.NewPyContext()
+		}
+		return wrapContext(v.context.ShallowCopy())
+	}
+	val.ContextBridgeHooks.Enter = func(ctx *val.ExecContext, cobj val.Value) error {
+		if cobj.Type() != contextType {
+			if ctx != nil {
+				ctx.Raise(val.NewTypeError("context object expected"))
+			}
+			return errors.New("context object expected")
+		}
+		pc := asContext(cobj)
+		if pc.entered {
+			msg := fmt.Sprintf("cannot enter context: %p is already entered", pc)
+			if ctx != nil {
+				ctx.Raise(val.NewException(val.RuntimeErrorType, msg))
+			}
+			return fmt.Errorf("%s", msg)
+		}
+		if ctx != nil && ctx.VM != nil {
+			if v, ok := ctx.VM.(*VM); ok && v != nil {
+				if v.context == nil {
+					v.context = val.NewPyContext()
+				}
+				pc.prevCtx = v.context
+				v.context = pc.Ctx
+			}
+		}
+		pc.entered = true
+		return nil
+	}
+	val.ContextBridgeHooks.Exit = func(ctx *val.ExecContext, cobj val.Value) error {
+		if cobj.Type() != contextType {
+			if ctx != nil {
+				ctx.Raise(val.NewTypeError("context object expected"))
+			}
+			return errors.New("context object expected")
+		}
+		pc := asContext(cobj)
+		if !pc.entered {
+			msg := fmt.Sprintf("cannot exit context: %p has not been entered", pc)
+			if ctx != nil {
+				ctx.Raise(val.NewException(val.RuntimeErrorType, msg))
+			}
+			return fmt.Errorf("%s", msg)
+		}
+		if ctx != nil && ctx.VM != nil {
+			if v, ok := ctx.VM.(*VM); ok && v != nil {
+				if v.context != pc.Ctx {
+					msg := "cannot exit context: thread state references a different context object"
+					ctx.Raise(val.NewException(val.RuntimeErrorType, msg))
+					return fmt.Errorf("%s", msg)
+				}
+				v.context = pc.prevCtx
+			}
+		}
+		pc.prevCtx = nil
+		pc.entered = false
+		return nil
+	}
 }
 
 func contextVarReprStr(ctx *val.ExecContext, cv *pyContextVar) string {

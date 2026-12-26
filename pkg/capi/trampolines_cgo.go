@@ -1346,6 +1346,26 @@ func fython_tramp_slot_261(a0 unsafe.Pointer, a1 unsafe.Pointer) uintptr {
 	return uintptr(PyType_GetModuleByDef(a0, a1))
 }
 
+//export fython_tramp_slot_262
+func fython_tramp_slot_262() uintptr {
+	return uintptr(PyContext_CopyCurrent())
+}
+
+//export fython_tramp_slot_263
+func fython_tramp_slot_263(a0 unsafe.Pointer) int32 {
+	return PyContext_Enter(a0)
+}
+
+//export fython_tramp_slot_264
+func fython_tramp_slot_264(a0 unsafe.Pointer) int32 {
+	return PyContext_Exit(a0)
+}
+
+//export fython_tramp_slot_265
+func fython_tramp_slot_265(a0 unsafe.Pointer, a1 int32, a2 byte) uintptr {
+	return uintptr(PyMemoryView_GetContiguous(a0, a1, a2))
+}
+
 // Dynamic C-type slot trampolines (replacing genericTp*Cb purego.NewCallback sites).
 
 //export fython_tramp_tp_alloc

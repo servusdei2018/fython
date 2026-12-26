@@ -39,21 +39,22 @@ func ChargeNative(ctx *val.ExecContext) {
 // Returns a release function. Re-entrant for the same ExecContext without
 // paying for runtime.Stack() unwinding.
 func AcquireGIL(ctx *val.ExecContext) func() {
+	prev, outer := enterGIL(ctx)
+	return func() { leaveGIL(prev, outer) }
+}
+
+// enterGIL acquires the virtual GIL without allocating a release closure.
+// Callers must pair every enterGIL with leaveGIL using the returned values.
+func enterGIL(ctx *val.ExecContext) (*val.ExecContext, bool) {
 	capiMu.Lock()
 	if ctx != nil && gilOwner == ctx {
 		gilDepth++
 		capiMu.Unlock()
 		prev := activeCtx.Load()
-		activeCtx.Store(ctx)
-		return func() {
-			capiMu.Lock()
-			gilDepth--
-			if gilDepth == 0 {
-				gilOwner = nil
-				activeCtx.Store(prev)
-			}
-			capiMu.Unlock()
+		if prev != ctx {
+			activeCtx.Store(ctx)
 		}
+		return prev, false
 	}
 	gilOwner = ctx
 	gilDepth = 1
@@ -61,20 +62,22 @@ func AcquireGIL(ctx *val.ExecContext) func() {
 	val.GetDefaultArena().BeginCScope()
 	prev := activeCtx.Load()
 	activeCtx.Store(ctx)
-	return func() {
-		capiMu.Lock()
-		gilDepth--
-		endScope := false
-		if gilDepth <= 0 {
-			gilDepth = 0
-			gilOwner = nil
-			activeCtx.Store(prev)
-			endScope = true
-		}
-		capiMu.Unlock()
-		if endScope {
-			val.GetDefaultArena().EndCScope()
-		}
+	return prev, true
+}
+
+func leaveGIL(prev *val.ExecContext, outer bool) {
+	capiMu.Lock()
+	gilDepth--
+	endScope := false
+	if gilDepth <= 0 {
+		gilDepth = 0
+		gilOwner = nil
+		activeCtx.Store(prev)
+		endScope = outer
+	}
+	capiMu.Unlock()
+	if endScope {
+		val.GetDefaultArena().EndCScope()
 	}
 }
 

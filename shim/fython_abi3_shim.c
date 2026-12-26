@@ -159,6 +159,18 @@ void *PyExc_DeprecationWarning;
 void *PyExc_BaseExceptionGroup;
 void *PyExc_TimeoutError;
 void *PyExc_RuntimeWarning;
+void *PyExc_BlockingIOError;
+void *PyExc_BrokenPipeError;
+void *PyExc_ConnectionAbortedError;
+void *PyExc_ConnectionRefusedError;
+void *PyExc_ConnectionResetError;
+void *PyExc_FileExistsError;
+void *PyExc_FileNotFoundError;
+void *PyExc_InterruptedError;
+void *PyExc_IsADirectoryError;
+void *PyExc_PermissionError;
+void *PyExc_ProcessLookupError;
+void *PyExc_ResourceWarning;
 
 // Helper cast macros for handler types.
 #define CALL0(ret_ft, idx) (((ret_ft)dispatch[idx]))
@@ -2043,6 +2055,129 @@ int PyByteArray_Resize(PyObject *ba, Py_ssize_t len) {
 PyObject *PyType_GetModuleByDef(PyTypeObject *tp, void *def) {
     if (!dispatch[261]) return NULL;
     return ((PyObject *(*)(PyTypeObject *, void *))dispatch[261])(tp, def);
+}
+
+// --- Context dispatch slots 262..264 ---
+PyObject *PyContext_CopyCurrent(void) {
+    if (!dispatch[262]) return NULL;
+    return ((PyObject *(*)(void))dispatch[262])();
+}
+int PyContext_Enter(PyObject *ctx) {
+    if (!dispatch[263]) return -1;
+    return ((int (*)(PyObject *))dispatch[263])(ctx);
+}
+int PyContext_Exit(PyObject *ctx) {
+    if (!dispatch[264]) return -1;
+    return ((int (*)(PyObject *))dispatch[264])(ctx);
+}
+
+// --- Raw memory, fork, signal, thread ident, and FS-default unicode helpers ---
+#include <pthread.h>
+#include <signal.h>
+
+void *PyMem_RawMalloc(size_t n) { return malloc(n ? n : 1); }
+void *PyMem_RawCalloc(size_t nelem, size_t elsize) { return calloc(nelem ? nelem : 1, elsize ? elsize : 1); }
+void *PyMem_RawRealloc(void *p, size_t n) { return realloc(p, n ? n : 1); }
+void PyMem_RawFree(void *p) { free(p); }
+
+void PyOS_BeforeFork(void) {}
+void PyOS_AfterFork_Parent(void) {}
+void PyOS_AfterFork_Child(void) {}
+
+typedef void (*fython_sighandler_t)(int);
+fython_sighandler_t PyOS_setsig(int sig, fython_sighandler_t handler) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(sig, &sa, &old) == -1) {
+        return SIG_ERR;
+    }
+    return old.sa_handler;
+}
+
+unsigned long PyThread_get_thread_ident(void) {
+    return (unsigned long)(uintptr_t)pthread_self();
+}
+
+PyObject *PyUnicode_DecodeFSDefault(const char *s) {
+    if (!s) return NULL;
+    return PyUnicode_FromStringAndSize(s, (Py_ssize_t)strlen(s));
+}
+PyObject *PyUnicode_EncodeFSDefault(PyObject *unicode) {
+    if (!unicode) return NULL;
+    return PyUnicode_AsUTF8String(unicode);
+}
+
+// --- Slot 265: _PyMemoryView_GetContiguous ---
+PyObject *PyMemoryView_GetContiguous(PyObject *obj, int buffertype, char order) {
+    if (!dispatch[265]) return NULL;
+    return ((PyObject *(*)(PyObject *, int, char))dispatch[265])(obj, buffertype, order);
+}
+
+// --- IEEE-754 float/double endian packing helpers (shim-only) ---
+#include <math.h>
+
+int PyFloat_Pack4(double x, char *p, int le) {
+    float y = (float)x;
+    if (isinf(y) && !isinf(x)) {
+        PyErr_SetString(PyExc_OverflowError, "float too large to pack with f format");
+        return -1;
+    }
+    uint32_t u = 0;
+    memcpy(&u, &y, sizeof(u));
+    unsigned char *s = (unsigned char *)p;
+    if (le) {
+        s[0] = (unsigned char)(u & 0xffu);
+        s[1] = (unsigned char)((u >> 8) & 0xffu);
+        s[2] = (unsigned char)((u >> 16) & 0xffu);
+        s[3] = (unsigned char)((u >> 24) & 0xffu);
+    } else {
+        s[0] = (unsigned char)((u >> 24) & 0xffu);
+        s[1] = (unsigned char)((u >> 16) & 0xffu);
+        s[2] = (unsigned char)((u >> 8) & 0xffu);
+        s[3] = (unsigned char)(u & 0xffu);
+    }
+    return 0;
+}
+
+int PyFloat_Pack8(double x, char *p, int le) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    unsigned char *s = (unsigned char *)p;
+    if (le) {
+        for (int i = 0; i < 8; i++) s[i] = (unsigned char)((u >> (8 * i)) & 0xffu);
+    } else {
+        for (int i = 0; i < 8; i++) s[7 - i] = (unsigned char)((u >> (8 * i)) & 0xffu);
+    }
+    return 0;
+}
+
+double PyFloat_Unpack4(const char *p, int le) {
+    const unsigned char *s = (const unsigned char *)p;
+    uint32_t u = 0;
+    if (le) {
+        u = ((uint32_t)s[0]) | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24);
+    } else {
+        u = ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) | ((uint32_t)s[2] << 8) | ((uint32_t)s[3]);
+    }
+    float y = 0.0f;
+    memcpy(&y, &u, sizeof(y));
+    return (double)y;
+}
+
+double PyFloat_Unpack8(const char *p, int le) {
+    const unsigned char *s = (const unsigned char *)p;
+    uint64_t u = 0;
+    if (le) {
+        for (int i = 0; i < 8; i++) u |= ((uint64_t)s[i] << (8 * i));
+    } else {
+        for (int i = 0; i < 8; i++) u |= ((uint64_t)s[7 - i] << (8 * i));
+    }
+    double y = 0.0;
+    memcpy(&y, &u, sizeof(y));
+    return y;
 }
 
 // --- Pure-C C-API helpers forwarding to existing dispatch slots (no new slots) ---
