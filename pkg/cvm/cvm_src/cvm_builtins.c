@@ -1203,9 +1203,9 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
     if (cvm_is_obj(args[0])) {
         uint8_t k = cvm_as_obj(args[0])->kind;
         if (k == CVM_OBJ_GO_PROXY) {
-            uint32_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(args[0]));
+            int64_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(args[0]));
             if (vm->exc_pending) return CVM_UNBOUND;
-            return cvm_from_smi((int64_t)(int32_t)h);
+            return cvm_int_from_i64(vm, h);
         }
         if (k == CVM_OBJ_INSTANCE) {
             CvmInstance *inst = (CvmInstance *)cvm_as_obj(args[0]);
@@ -1224,9 +1224,9 @@ static CvmValue bi_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
             }
             CvmValue prox = cvm_proxy_base_of(args[0]);
             if (prox != CVM_UNBOUND) {
-                uint32_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(prox));
+                int64_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(prox));
                 if (vm->exc_pending) return CVM_UNBOUND;
-                return cvm_from_smi((int64_t)(int32_t)h);
+                return cvm_int_from_i64(vm, h);
             }
             if (inst->base_val != CVM_UNBOUND) {
                 return cvm_from_smi((int64_t)(int32_t)cvm_val_hash_vm(vm, inst->base_val));
@@ -2213,7 +2213,7 @@ static CvmValue bi_reversed(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         CvmValue rev = cvm_dictview_reversed(vm, obj);
         if (rev != CVM_UNBOUND) return rev;
     }
-    if (cvm_is_obj(obj) && (cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(obj)->kind == CVM_OBJ_MAPPINGPROXY)) {
+    if (cvm_is_obj(obj) && (cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(obj)->kind == CVM_OBJ_MAPPINGPROXY || cvm_as_obj(obj)->kind == CVM_OBJ_GO_PROXY)) {
         CvmInstance *inst = (cvm_as_obj(obj)->kind == CVM_OBJ_INSTANCE)
             ? (CvmInstance *)cvm_as_obj(obj)
             : NULL;

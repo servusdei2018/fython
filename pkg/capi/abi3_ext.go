@@ -1441,6 +1441,88 @@ func PyList_GetItemRef(listPtr unsafe.Pointer, idx int64) unsafe.Pointer {
 	return val.ArenaToStub(got)
 }
 
+// PyMemoryView_FromMemory creates a memoryview wrapping a raw C buffer pointer.
+// flags follows CPython's PyBUF_READ (0x100) / PyBUF_WRITE (0x200).
+func PyMemoryView_FromMemory(mem unsafe.Pointer, size int64, flags int32) unsafe.Pointer {
+	if size < 0 {
+		pyErrSetString(val.ValueErrorType, "PyMemoryView_FromMemory(): size must be non-negative")
+		return nil
+	}
+	if mem == nil && size > 0 {
+		pyErrSetString(val.ValueErrorType, "PyMemoryView_FromMemory(): mem cannot be NULL when size > 0")
+		return nil
+	}
+	var data []byte
+	if size > 0 {
+		data = unsafe.Slice((*byte)(mem), int(size))
+	}
+	readOnly := (flags & 0x200) == 0 // PyBUF_WRITE == 0x200
+	mv := val.NewForeignMemoryViewVal(data, int(size), 1, readOnly, nil)
+	return val.ArenaToStub(mv)
+}
+
+// PyByteArray_Resize resizes a bytearray in place.
+func PyByteArray_Resize(baPtr unsafe.Pointer, newLen int64) int32 {
+	if baPtr == nil {
+		pyErrSetTypeError("PyByteArray_Resize called with NULL")
+		return -1
+	}
+	if newLen < 0 {
+		pyErrSetString(val.ValueErrorType, "PyByteArray_Resize(): length must be non-negative")
+		return -1
+	}
+	v := val.ArenaFromStub(baPtr)
+	if !v.IsByteArray() {
+		pyErrSetTypeError("PyByteArray_Resize argument must be bytearray")
+		return -1
+	}
+	ba := v.AsByteArray()
+	cur := len(ba.Data)
+	n := int(newLen)
+	if n < cur {
+		ba.Data = ba.Data[:n]
+	} else if n > cur {
+		if cap(ba.Data) >= n {
+			ba.Data = ba.Data[:n]
+			clear(ba.Data[cur:n])
+		} else {
+			nb := make([]byte, n)
+			copy(nb, ba.Data)
+			ba.Data = nb
+		}
+	}
+	return 0
+}
+
+// PyType_GetModuleByDef walks tp's MRO and returns the borrowed module stub
+// associated with a type whose creating module matches def.
+func PyType_GetModuleByDef(tpPtr, defPtr unsafe.Pointer) unsafe.Pointer {
+	if tpPtr == nil {
+		pyErrSetTypeError("PyType_GetModuleByDef called with NULL type")
+		return nil
+	}
+	t := val.ArenaTypeFromShadow(tpPtr)
+	if t == nil {
+		if v := val.ArenaFromStub(tpPtr); v.IsType() {
+			t = v.AsType()
+		}
+	}
+	if t == nil {
+		pyErrSetTypeError("PyType_GetModuleByDef argument must be a type")
+		return nil
+	}
+	for _, m := range t.MRO {
+		if modStub := lookupTypeModule(m); modStub != nil {
+			mv := val.ArenaFromStub(modStub)
+			if mv.IsModule() && lookupModDef(mv.AsModule()) == defPtr {
+				return modStub
+			}
+		}
+	}
+	pyErrSetTypeError("PyType_GetModuleByDef: type '" + t.Name + "' has no associated module matching def")
+	return nil
+}
+
 // PyMemoryView_FromObject creates a memoryview wrapping a bytes-like object.
 func PyMemoryView_FromObject(basePtr unsafe.Pointer) unsafe.Pointer {
 	if basePtr == nil {
@@ -2954,6 +3036,16 @@ func PyType_FromMetaclass(metaclassPtr, modulePtr, specPtr, basesPtr unsafe.Poin
 		if v := val.ArenaFromStub(res); v.IsType() {
 			t = v.AsType()
 		}
+	}
+	if t != nil && metaclassPtr != nil {
+		if mt := val.ArenaTypeFromShadow(metaclassPtr); mt != nil {
+			t.Header.Type = mt
+		} else if mv := val.ArenaFromStub(metaclassPtr); mv.IsType() {
+			t.Header.Type = mv.AsType()
+		}
+	}
+	if t != nil && modulePtr != nil {
+		recordTypeModule(t, modulePtr)
 	}
 	if t != nil {
 		// When both basesPtr and modulePtr were supplied, PyType_FromSpecWithBases

@@ -2336,7 +2336,7 @@ CVM_COLD_HELPER CvmValue cvm_type_of_go_proxy(CvmVM *vm, CvmValue obj);
 CVM_COLD_HELPER CvmValue cvm_typing_generic_getitem(CvmVM *vm, CvmValue cls, CvmValue key);
 CVM_COLD_HELPER int      cvm_proxy_issubclass(CvmVM *vm, CvmValue cls, CvmValue target);
 CVM_COLD_HELPER CvmValue cvm_proxy_new_instance(CvmVM *vm, CvmGoProxy *base);
-CVM_COLD_HELPER uint32_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER int64_t cvm_proxy_hash(CvmVM *vm, CvmGoProxy *p);
 CvmValue         cvm_proxy_base_of(CvmValue v);
 CVM_COLD_HELPER CvmValue cvm_proxy_binary_op(CvmVM *vm, CvmValue a, CvmValue b,
                                              uint8_t bin_op, bool a_is_proxy);

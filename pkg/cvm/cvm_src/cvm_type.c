@@ -2460,7 +2460,7 @@ uint32_t cvm_val_hash_vm(CvmVM *vm, CvmValue key) {
     {
         CvmValue prox = cvm_proxy_base_of(key);
         if (prox != CVM_UNBOUND) {
-            uint32_t h = cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(prox));
+            uint32_t h = (uint32_t)cvm_proxy_hash(vm, (CvmGoProxy *)cvm_as_obj(prox));
             if (!vm->exc_pending) return h;
             cvm_clear_exception(vm);
         }
@@ -5951,6 +5951,32 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
 
 /* --- __build_class__ --- */
 
+CVM_COLD_HELPER static bool cvm_call_set_name_proxy(CvmVM *vm, CvmValue v, CvmValue cls_val, CvmValue k) {
+    CvmValue k_sn = cvm_string_new(vm, "__set_name__", 12);
+    CvmValue sn = cvm_getattr(vm, v, k_sn);
+    cvm_decref(vm, k_sn);
+    if (sn == CVM_UNBOUND) {
+        if (vm->exc_pending) {
+            if (strcmp(vm->exc_type, "AttributeError") == 0) {
+                cvm_clear_exception(vm);
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+    CvmValue sn_args[2] = { cls_val, k };
+    CvmValue r = cvm_call_value(vm, sn, sn_args, 2, NULL);
+    cvm_decref(vm, sn);
+    if (r == CVM_UNBOUND && vm->exc_pending) {
+        return false;
+    }
+    if (r != CVM_UNBOUND) {
+        cvm_decref(vm, r);
+    }
+    return true;
+}
+
 CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                          CvmValue bases_val, CvmValue kwds_val, CvmDict *globals) {
     (void)globals;
@@ -6318,6 +6344,12 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                         return CVM_UNBOUND;
                     }
                     cvm_decref(vm, r);
+                }
+            } else if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_GO_PROXY) {
+                if (!cvm_call_set_name_proxy(vm, v, cls_val, k)) {
+                    if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
+                    cvm_decref(vm, cls_val);
+                    return CVM_UNBOUND;
                 }
             }
         }
@@ -7125,7 +7157,8 @@ static CvmValue builtin_type_new(CvmVM *vm, const CvmValue *args, uint32_t argc,
         for (uint32_t i = 0; i < dn; i++) {
             CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
             if (cvm_dict_entry_at_idx(nt->dict, i, &k, &v) &&
-                cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
+                cvm_is_obj(v) &&
+                (cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(v)->kind == CVM_OBJ_GO_PROXY)) {
                 cvm_list_append(vm, snap_k, k);
                 cvm_list_append(vm, snap_v, v);
             }
@@ -7133,6 +7166,15 @@ static CvmValue builtin_type_new(CvmVM *vm, const CvmValue *args, uint32_t argc,
         for (uint32_t i = 0; i < snap_k->len; i++) {
             CvmValue k = snap_k->items[i];
             CvmValue v = snap_v->items[i];
+            if (cvm_as_obj(v)->kind == CVM_OBJ_GO_PROXY) {
+                if (!cvm_call_set_name_proxy(vm, v, nt_val, k)) {
+                    cvm_decref(vm, cvm_from_obj(snap_k));
+                    cvm_decref(vm, cvm_from_obj(snap_v));
+                    cvm_decref(vm, nt_val);
+                    return CVM_UNBOUND;
+                }
+                continue;
+            }
             CvmValue sn = lookup_mro_cstr(vm, ((CvmInstance *)cvm_as_obj(v))->type, "__set_name__");
             if (sn != CVM_UNBOUND) {
                 CvmValue sn_args[3] = { v, nt_val, k };

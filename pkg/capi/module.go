@@ -38,6 +38,7 @@ func PyModule_Create2(def unsafe.Pointer, _ int32) unsafe.Pointer {
 	}
 	modVal := val.NewModuleVal(name, "")
 	mod := modVal.AsModule()
+	recordModDef(mod, def)
 	if doc != "" {
 		mod.Dict.Set(val.InternString("__doc__"), val.NewStringVal(doc))
 	}

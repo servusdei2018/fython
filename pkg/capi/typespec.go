@@ -4,6 +4,7 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -751,6 +752,14 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 	t.Native = &val.NativeTypeInfo{}
 	// Populate from slots.
 	applySlotsToType(t, slots)
+	// Derive __module__ and short __name__ from dotted tp_name when not explicitly set.
+	if dot := strings.LastIndexByte(t.Name, '.'); dot > 0 {
+		if _, hasMod := t.Dict.Get(val.InternString("__module__")); !hasMod {
+			t.Dict.Set(val.InternString("__module__"), val.InternString(t.Name[:dot]))
+		}
+		t.Name = t.Name[dot+1:]
+		t.QualName = t.Name
+	}
 	// Ensure shadow fields for C interop (tp_alloc/new/init/dealloc in block).
 	populateShadowTypeCallbacks(t)
 	t.InvalidateVersion()
@@ -760,23 +769,75 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 	return val.ArenaToStub(val.TypeVal(t))
 }
 
-// PyType_FromModuleAndSpec creates a heap type and adds it to module/dict.
-func PyType_FromModuleAndSpec(module unsafe.Pointer, spec unsafe.Pointer, dict unsafe.Pointer) unsafe.Pointer {
+var (
+	typeModuleMu  sync.RWMutex
+	typeModuleMap = make(map[*val.PyType]unsafe.Pointer)
+	modDefMu      sync.RWMutex
+	modDefMap     = make(map[*val.PyModule]unsafe.Pointer)
+)
+
+func recordTypeModule(t *val.PyType, modStub unsafe.Pointer) {
+	if t == nil || modStub == nil {
+		return
+	}
+	typeModuleMu.Lock()
+	typeModuleMap[t] = modStub
+	typeModuleMu.Unlock()
+}
+
+func lookupTypeModule(t *val.PyType) unsafe.Pointer {
+	if t == nil {
+		return nil
+	}
+	typeModuleMu.RLock()
+	p := typeModuleMap[t]
+	typeModuleMu.RUnlock()
+	return p
+}
+
+func recordModDef(m *val.PyModule, defPtr unsafe.Pointer) {
+	if m == nil || defPtr == nil {
+		return
+	}
+	modDefMu.Lock()
+	modDefMap[m] = defPtr
+	modDefMu.Unlock()
+}
+
+func lookupModDef(m *val.PyModule) unsafe.Pointer {
+	if m == nil {
+		return nil
+	}
+	modDefMu.RLock()
+	p := modDefMap[m]
+	modDefMu.RUnlock()
+	return p
+}
+
+// PyType_FromModuleAndSpec creates a heap type and adds it to module.
+// Per CPython 3.9+/3.15, the 3rd argument is `bases` (a type, tuple of types, or NULL).
+func PyType_FromModuleAndSpec(module unsafe.Pointer, spec unsafe.Pointer, bases unsafe.Pointer) unsafe.Pointer {
 	if spec == nil {
 		pyErrSetString(val.RuntimeErrorType, "PyType_FromModuleAndSpec called with NULL spec")
 		return nil
 	}
-	// dict is optional extra dict to merge.
-	tStub := PyType_FromSpec(spec)
+	tStub := PyType_FromSpecWithBases(spec, bases)
 	if tStub == nil {
 		return nil
 	}
-	tVal := val.ArenaFromStub(tStub)
-	t := tVal.AsType()
-	// Merge extra dict if given.
-	if dict != nil {
-		dv := val.ArenaFromStub(dict)
-		if dv.IsDict() {
+	t := val.ArenaTypeFromShadow(tStub)
+	if t == nil {
+		tVal := val.ArenaFromStub(tStub)
+		if tVal.IsType() {
+			t = tVal.AsType()
+		}
+	}
+	if t == nil {
+		return tStub
+	}
+	// If bases was actually a dict (legacy caller), merge extra attrs.
+	if bases != nil && val.ArenaTypeFromShadow(bases) == nil {
+		if dv := val.ArenaFromStub(bases); dv.IsDict() {
 			for _, it := range dv.AsDict().Items() {
 				t.SetAttr(it.Key, it.Value)
 			}
@@ -784,6 +845,7 @@ func PyType_FromModuleAndSpec(module unsafe.Pointer, spec unsafe.Pointer, dict u
 	}
 	// If module given, register type in its dict under short name (last component).
 	if module != nil {
+		recordTypeModule(t, module)
 		mv := val.ArenaFromStub(module)
 		if mv.IsModule() {
 			mod := mv.AsModule()
@@ -913,6 +975,9 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					defer func() { _ = recover() }()
 					h = fn(stub)
 				}()
+				if h == -1 {
+					pullErrorFromTstate(ctx)
+				}
 				if CurrentContext() != nil && CurrentContext().HasException() {
 					return val.NoneVal()
 				}
@@ -1136,6 +1201,11 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 		case slot_sq_concat:
 			cptr := s.pfunc
 			t.Dict.Set(val.InternString("__concat__"), val.NewBuiltinFuncVal(t.Name+".sq_concat", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				return callCBinary(ctx, cptr, args[0], args[1])
+			}))
+		case slot_sq_inplace_concat:
+			cptr := s.pfunc
+			t.Dict.Set(val.InternString("__iadd__"), val.NewBuiltinFuncVal(t.Name+".__iadd__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				return callCBinary(ctx, cptr, args[0], args[1])
 			}))
 		case slot_sq_contains:
@@ -1525,6 +1595,12 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	}
 	gt.Itemsize = itemsize
 	gt.Native = &val.NativeTypeInfo{}
+	// Derive __module__ and short __name__ from dotted tp_name when present.
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		gt.Dict.Set(val.InternString("__module__"), val.InternString(name[:dot]))
+		gt.Name = name[dot+1:]
+		gt.QualName = name[dot+1:]
+	}
 	// tp_doc @176
 	if docP := *(*unsafe.Pointer)(unsafe.Add(t, 176)); docP != nil {
 		gt.SetAttr(val.InternString("__doc__"), val.NewStringVal(GoString(docP)))
@@ -1765,6 +1841,12 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 			var fn func(a unsafe.Pointer) int64
 			dynload.RegisterFunc(&fn, uintptr(cptr))
 			h := fn(val.ArenaBorrowStub(args[0]))
+			if h == -1 {
+				pullErrorFromTstate(ctx)
+			}
+			if ctx != nil && ctx.HasException() {
+				return val.NoneVal()
+			}
 			return val.Int64Val(h)
 		}))
 	}
@@ -1908,6 +1990,14 @@ func applyNumberMethods(gt *val.PyType, num unsafe.Pointer) {
 			return val.BoolVal(r != 0)
 		}))
 	}
+	if p := get(19); p != nil { // nb_inplace_add
+		cptr := p
+		if _, exists := gt.Dict.Get(val.InternString("__iadd__")); !exists {
+			gt.Dict.Set(val.InternString("__iadd__"), val.NewBuiltinFuncVal(gt.Name+".__iadd__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				return callCBinary(ctx, cptr, args[0], args[1])
+			}))
+		}
+	}
 	if p := get(34); p != nil { // nb_matrix_multiply
 		cptr := p
 		gt.Dict.Set(val.InternString("__matmul__"), val.NewBuiltinFuncVal(gt.Name+".__matmul__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1996,6 +2086,14 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 			return callCBinary(ctx, cptr, args[0], args[1])
 		}))
 	}
+	if p := get(8); p != nil { // sq_inplace_concat
+		cptr := p
+		if _, exists := gt.Dict.Get(val.InternString("__iadd__")); !exists {
+			gt.Dict.Set(val.InternString("__iadd__"), val.NewBuiltinFuncVal(gt.Name+".__iadd__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				return callCBinary(ctx, cptr, args[0], args[1])
+			}))
+		}
+	}
 	if p := get(7); p != nil { // sq_contains
 		cptr := p
 		gt.Dict.Set(val.InternString("__contains__"), val.NewBuiltinFuncVal(gt.Name+".__contains__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2068,6 +2166,7 @@ var (
 	genericTpDeallocCb     uintptr
 	genericTpReprCb        uintptr
 	genericTpStrCb         uintptr
+	genericTpHashCb        uintptr
 	genericTpIterNextCb    uintptr
 	genericTpDescrGetCb    uintptr
 )
@@ -2081,6 +2180,7 @@ func ensureGenericTpCallbacks() {
 		genericTpDeallocCb = dynload.NewCallback(goTpDealloc)
 		genericTpReprCb = dynload.NewCallback(PyObject_Repr)
 		genericTpStrCb = dynload.NewCallback(PyObject_Str)
+		genericTpHashCb = dynload.NewCallback(PyObject_Hash)
 		genericTpIterNextCb = dynload.NewCallback(goTpIterNext)
 		genericTpDescrGetCb = dynload.NewCallback(goTpDescrGet)
 		val.ShadowDefaultTpAlloc.Store(genericTpAllocCb)
@@ -2115,6 +2215,7 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	}
 	setIfNil(304, genericTpAllocCb)
 	setIfNil(88, genericTpReprCb)
+	setIfNil(120, genericTpHashCb)
 	setIfNil(136, genericTpStrCb)
 	setIfNil(320, genericTpFreeCb)
 	if curNew := *(*uintptr)(unsafe.Add(blk, 312)); curNew == 0 || curNew == genericTpNewCb {

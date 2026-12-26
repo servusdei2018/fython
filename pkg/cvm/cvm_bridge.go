@@ -4224,9 +4224,32 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			rc = 0
 			goto done
 		}
-		h, _, ok := val.TryHashValue(ctx, pv)
+		if tp := pv.Type(); tp != nil {
+			if hfn, _, ok := tp.LookupMRO(val.InternString("__hash__")); ok {
+				if hfn.IsNone() {
+					setCvmException(v.cvm, "TypeError", "unhashable type: '"+tp.Name+"'")
+					rc = -1
+					goto done
+				}
+				hres := ctx.Invoke1(hfn, pv)
+				if ctx.HasException() {
+					propagateGoCtxExcToCvm(v.cvm, ctx)
+					rc = -1
+					goto done
+				}
+				if hres.Kind() == val.KindInt64 {
+					*outRes = C.cvm_int_from_i64(v.cvm, C.int64_t(hres.AsInt64()))
+					rc = 0
+					goto done
+				}
+			}
+		}
+		h, exc, ok := val.TryHashValue(ctx, pv)
 		if !ok || ctx.HasException() {
 			if ctx.HasException() {
+				propagateGoCtxExcToCvm(v.cvm, ctx)
+			} else if !exc.IsNone() && exc.HeaderPtr() != nil {
+				ctx.ActiveException = exc
 				propagateGoCtxExcToCvm(v.cvm, ctx)
 			} else {
 				setCvmException(v.cvm, "TypeError", "unhashable type")

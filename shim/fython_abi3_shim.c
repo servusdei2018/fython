@@ -91,6 +91,27 @@ struct { char dummy[512]; } PyMemoryView_Type;
 struct { char dummy[512]; } PySlice_Type;
 struct { char dummy[512]; } PySet_Type;
 struct { char dummy[512]; } PyFrozenSet_Type;
+struct { char dummy[512]; } PyDictItems_Type;
+struct { char dummy[512]; } PyDictKeys_Type;
+
+const unsigned char _Py_ctype_tolower[256] = {
+    0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+    0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,
+    0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
+    0x40,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x5b,0x5c,0x5d,0x5e,0x5f,
+    0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x7b,0x7c,0x7d,0x7e,0x7f,
+    0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+    0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,
+    0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,
+    0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,
+    0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf,
+    0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,
+    0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff,
+};
 struct { char dummy[512]; } PyFunction_Type;
 struct { char dummy[512]; } PyMethod_Type;
 struct { char dummy[512]; } PyFrozenDict_Type;
@@ -2007,6 +2028,20 @@ PyObject *PyUnicode_FromOrdinal(int ordinal) {
     return ((PyObject *(*)(int))dispatch[258])(ordinal);
 }
 
+// --- Async web C-extension slots 259..261 ---
+PyObject *PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags) {
+    if (!dispatch[259]) return NULL;
+    return ((PyObject *(*)(char *, Py_ssize_t, int))dispatch[259])(mem, size, flags);
+}
+int PyByteArray_Resize(PyObject *ba, Py_ssize_t len) {
+    if (!dispatch[260]) return -1;
+    return ((int (*)(PyObject *, Py_ssize_t))dispatch[260])(ba, len);
+}
+PyObject *PyType_GetModuleByDef(PyTypeObject *tp, void *def) {
+    if (!dispatch[261]) return NULL;
+    return ((PyObject *(*)(PyTypeObject *, void *))dispatch[261])(tp, def);
+}
+
 // --- Pure-C C-API helpers forwarding to existing dispatch slots (no new slots) ---
 #include <errno.h>
 
@@ -2746,11 +2781,7 @@ int PyUnicode_Compare(PyObject *left, PyObject *right) {
 }
 
 int PyUnicode_Contains(PyObject *container, PyObject *element) {
-    PyObject *r = PyObject_CallMethod(container, "__contains__", "O", element);
-    if (!r) return -1;
-    int res = (r == (PyObject *)&_Py_TrueStruct) ? 1 : 0;
-    Py_DecRef(r);
-    return res;
+    return PySequence_Contains(container, element);
 }
 
 PyObject *PyUnicode_Decode(const char *s, Py_ssize_t size, const char *encoding, const char *errors) {
@@ -2821,4 +2852,195 @@ Py_ssize_t PyUnicode_Tailmatch(PyObject *str, PyObject *substr, Py_ssize_t start
     Py_ssize_t res = (r == (PyObject *)&_Py_TrueStruct) ? 1 : 0;
     Py_DecRef(r);
     return res;
+}
+
+// --- Pure-C async C-extension helpers (zero new dispatch slots) ---
+
+void *PyMem_Calloc(size_t nelem, size_t elsize) {
+    if (nelem == 0 || elsize == 0) {
+        return calloc(1, 1);
+    }
+    return calloc(nelem, elsize);
+}
+
+int PyObject_GC_IsTracked(PyObject *op) {
+    (void)op;
+    return 0;
+}
+
+int PyModule_AddType(PyObject *mod, PyTypeObject *type) {
+    if (!mod || !type) return -1;
+    PyObject *name_obj = PyObject_GetAttrString((PyObject *)type, "__name__");
+    if (!name_obj) return -1;
+    const char *name = PyUnicode_AsUTF8(name_obj);
+    if (!name) {
+        Py_DecRef(name_obj);
+        return -1;
+    }
+    int rc = PyModule_AddObjectRef(mod, name, (PyObject *)type);
+    Py_DecRef(name_obj);
+    return rc;
+}
+
+// Thread-local repr recursion guard stack for Py_ReprEnter / Py_ReprLeave.
+typedef struct _fython_repr_stack {
+    PyObject **items;
+    size_t len;
+    size_t cap;
+} _fython_repr_stack;
+
+static pthread_key_t _fython_repr_key;
+static pthread_once_t _fython_repr_once = PTHREAD_ONCE_INIT;
+
+static void _fython_repr_destructor(void *ptr) {
+    _fython_repr_stack *st = (_fython_repr_stack *)ptr;
+    if (st) {
+        free(st->items);
+        free(st);
+    }
+}
+
+static void _fython_repr_init_key(void) {
+    (void)pthread_key_create(&_fython_repr_key, _fython_repr_destructor);
+}
+
+static _fython_repr_stack *_fython_repr_get_stack(void) {
+    (void)pthread_once(&_fython_repr_once, _fython_repr_init_key);
+    _fython_repr_stack *st = (_fython_repr_stack *)pthread_getspecific(_fython_repr_key);
+    if (!st) {
+        st = (_fython_repr_stack *)calloc(1, sizeof(_fython_repr_stack));
+        if (!st) return NULL;
+        (void)pthread_setspecific(_fython_repr_key, st);
+    }
+    return st;
+}
+
+int Py_ReprEnter(PyObject *obj) {
+    if (!obj) return 0;
+    _fython_repr_stack *st = _fython_repr_get_stack();
+    if (!st) return -1;
+    for (size_t i = 0; i < st->len; i++) {
+        if (st->items[i] == obj) return 1;
+    }
+    if (st->len == st->cap) {
+        size_t ncap = st->cap ? st->cap * 2 : 16;
+        PyObject **nitems = (PyObject **)realloc(st->items, ncap * sizeof(PyObject *));
+        if (!nitems) return -1;
+        st->items = nitems;
+        st->cap = ncap;
+    }
+    st->items[st->len++] = obj;
+    return 0;
+}
+
+void Py_ReprLeave(PyObject *obj) {
+    if (!obj) return;
+    _fython_repr_stack *st = _fython_repr_get_stack();
+    if (!st) return;
+    for (size_t i = st->len; i > 0; i--) {
+        if (st->items[i - 1] == obj) {
+            st->items[i - 1] = st->items[st->len - 1];
+            st->len--;
+            return;
+        }
+    }
+}
+
+int PyUnicodeWriter_WriteStr(PyUnicodeWriter *writer, PyObject *obj) {
+    if (!writer || !obj) return -1;
+    PyObject *s = PyObject_Str(obj);
+    if (!s) return -1;
+    Py_ssize_t n = 0;
+    const char *p = PyUnicode_AsUTF8AndSize(s, &n);
+    int rc = p ? PyUnicodeWriter_WriteUTF8(writer, p, n) : -1;
+    Py_DecRef(s);
+    return rc;
+}
+
+int PyUnicodeWriter_WriteRepr(PyUnicodeWriter *writer, PyObject *obj) {
+    if (!writer || !obj) return -1;
+    PyObject *s = PyObject_Repr(obj);
+    if (!s) return -1;
+    Py_ssize_t n = 0;
+    const char *p = PyUnicode_AsUTF8AndSize(s, &n);
+    int rc = p ? PyUnicodeWriter_WriteUTF8(writer, p, n) : -1;
+    Py_DecRef(s);
+    return rc;
+}
+
+int PyUnicodeWriter_WriteSubstring(PyUnicodeWriter *writer, PyObject *str, Py_ssize_t start, Py_ssize_t end) {
+    if (!writer || !str) return -1;
+    PyObject *sub = PyUnicode_Substring(str, start, end);
+    if (!sub) return -1;
+    Py_ssize_t n = 0;
+    const char *p = PyUnicode_AsUTF8AndSize(sub, &n);
+    int rc = p ? PyUnicodeWriter_WriteUTF8(writer, p, n) : -1;
+    Py_DecRef(sub);
+    return rc;
+}
+
+extern int PyObject_HasAttr(PyObject *o, PyObject *attr_name);
+extern PyObject *PyUnicode_FromString(const char *u);
+extern PyObject *PyObject_Repr(PyObject *o);
+extern PyObject *PyObject_Str(PyObject *o);
+extern PyObject *PyNumber_Or(PyObject *o1, PyObject *o2);
+extern PyObject *PyUnicode_Substring(PyObject *str, Py_ssize_t start, Py_ssize_t end);
+extern const char *PyUnicode_AsUTF8(PyObject *unicode);
+extern const char *PyUnicode_AsUTF8AndSize(PyObject *unicode, Py_ssize_t *size);
+extern Py_ssize_t PyUnicode_GetLength(PyObject *unicode);
+extern PyObject *PyBytes_FromStringAndSize(const char *v, Py_ssize_t len);
+extern Py_ssize_t PyLong_AsSsize_t(PyObject *o);
+extern PyObject *PyErr_Occurred(void);
+
+PyObject *PyNumber_InPlaceOr(PyObject *o1, PyObject *o2) {
+    if (!o1 || !o2) return NULL;
+    PyObject *ior_name = PyUnicode_FromString("__ior__");
+    if (!ior_name) return NULL;
+    int has_ior = PyObject_HasAttr(o1, ior_name);
+    Py_DecRef(ior_name);
+    if (has_ior) {
+        PyObject *r = PyObject_CallMethod(o1, "__ior__", "O", o2);
+        if (r && r != (PyObject *)&_Py_NotImplementedStruct) {
+            return r;
+        }
+        if (r) Py_DecRef(r);
+        if (PyErr_Occurred()) return NULL;
+    }
+    return PyNumber_Or(o1, o2);
+}
+
+PyObject *PyByteArray_FromStringAndSize(const char *s, Py_ssize_t len) {
+    if (len < 0) return NULL;
+    PyObject *b = PyBytes_FromStringAndSize(s ? s : "", s ? len : 0);
+    if (!b) return NULL;
+    PyObject *ba = PyObject_CallFunctionObjArgs((PyObject *)&PyByteArray_Type, b, NULL);
+    Py_DecRef(b);
+    if (!ba) return NULL;
+    if (!s && len > 0) {
+        if (PyByteArray_Resize(ba, len) < 0) {
+            Py_DecRef(ba);
+            return NULL;
+        }
+        char *dst = PyByteArray_AsString(ba);
+        if (dst) memset(dst, 0, (size_t)len);
+    }
+    return ba;
+}
+
+Py_ssize_t PyUnicode_Find(PyObject *str, PyObject *substr, Py_ssize_t start, Py_ssize_t end, int direction) {
+    if (!str || !substr) return -2;
+    PyObject *sub = PyUnicode_Substring(str, start, end);
+    if (!sub) return -2;
+    PyObject *m = PyObject_CallMethod(sub, direction >= 0 ? "find" : "rfind", "O", substr);
+    Py_DecRef(sub);
+    if (!m) return -2;
+    Py_ssize_t idx = PyLong_AsSsize_t(m);
+    Py_DecRef(m);
+    if (PyErr_Occurred()) return -2;
+    if (idx < 0) return -1;
+    Py_ssize_t slen = PyUnicode_GetLength(str);
+    if (start < 0) start += slen;
+    if (start < 0) start = 0;
+    if (start > slen) start = slen;
+    return start + idx;
 }

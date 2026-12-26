@@ -310,7 +310,13 @@ func PyUnicode_Substring(strPtr unsafe.Pointer, start, end int64) unsafe.Pointer
 		return nil
 	}
 	v := val.ArenaFromStub(strPtr)
-	if !v.IsAnyString() {
+	var s string
+	switch {
+	case v.IsAnyString():
+		s = v.AsString()
+	case v.IsInstance() && v.Type() != nil && val.IsSubclass(v.Type(), val.StrType) && len(v.AsInstance().Slots) > 0 && v.AsInstance().Slots[0].IsAnyString():
+		s = v.AsInstance().Slots[0].AsString()
+	default:
 		pyErrSetTypeError("PyUnicode_Substring argument must be str")
 		return nil
 	}
@@ -318,7 +324,6 @@ func PyUnicode_Substring(strPtr unsafe.Pointer, start, end int64) unsafe.Pointer
 		pyErrSetValueError("string index out of range")
 		return nil
 	}
-	s := v.AsString()
 	runes := []rune(s)
 	n := int64(len(runes))
 	if start > n {

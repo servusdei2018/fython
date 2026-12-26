@@ -1358,8 +1358,8 @@ func TestUnicodeFromFormatAndDirectTrampolinesNoLeak(t *testing.T) {
 
 	// Verify dispatch table length includes PyUnicode_FromFormat (slot 214) and new slots.
 	table := BuildDispatchTable()
-	if len(table) != 259 {
-		t.Fatalf("BuildDispatchTable len = %d, want 259", len(table))
+	if len(table) != 262 {
+		t.Fatalf("BuildDispatchTable len = %d, want 262", len(table))
 	}
 	if table[214] == 0 {
 		t.Fatal("slot 214 (PyUnicode_FromFormat) is 0")
