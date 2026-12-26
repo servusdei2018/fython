@@ -337,6 +337,14 @@ func (a *ShadowArena) allocUnicodeRawLocked(length int, maxchar uint32) (unsafe.
 	return stub, total
 }
 
+func setUnicodeStubHash(stub unsafe.Pointer, s string) {
+	h := int64(HashString(s))
+	if h == -1 {
+		h = -2
+	}
+	*(*int64)(unsafe.Add(stub, pyUnicodeHashOff)) = h
+}
+
 func (a *ShadowArena) allocCompactUnicodeLocked(v Value) unsafe.Pointer {
 	s := v.AsString()
 	var maxchar uint32
@@ -385,6 +393,7 @@ func (a *ShadowArena) allocCompactUnicodeLocked(v Value) unsafe.Pointer {
 			idx++
 		}
 	}
+	setUnicodeStubHash(stub, s)
 	hidx := a.allocHandleLocked(v)
 	a.customAlloc[stub] = total
 	a.customHandles[stub] = hidx
@@ -906,6 +915,7 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 		case customKindUnicode:
 			if v.IsNone() {
 				s := readCompactUnicode(p)
+				setUnicodeStubHash(p, s)
 				v = NewStringVal(s)
 				a.handleTable[idx] = v
 				a.reverse[v] = p
@@ -929,6 +939,33 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 							items[i] = a.fromStubLocked(elPtr)
 						}
 					}
+				}
+			}
+		default:
+			if v.IsCInstance() && v.Type() != nil && IsSubclass(v.Type(), StrType) &&
+				a.customAlloc[p] >= pyCompactUnicodeSize+8+CustomPayloadPrefixSize {
+				state := *(*uint32)(unsafe.Add(p, pyUnicodeStateOff))
+				kind := (state >> pyUnicodeKindShift) & pyUnicodeKindMask
+				ulen := *(*int64)(unsafe.Add(p, pyUnicodeLenOff))
+				utf8Len := *(*int64)(unsafe.Add(p, pyASCIIObjectSize))
+				utf8Ptr := *(*unsafe.Pointer)(unsafe.Add(p, 0x30))
+				dataPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyCompactUnicodeSize))
+				isASCII := (state & pyUnicodeStateASCII) != 0
+				validASCII := isASCII && kind == 1 && utf8Len == ulen && utf8Ptr == dataPtr
+				validNonASCII := !isASCII && (kind == 1 || kind == 2 || kind == 4) &&
+					((utf8Ptr == nil && utf8Len == 0) || (utf8Ptr != nil && utf8Len >= ulen))
+				if (state&pyUnicodeStateCompact) == 0 && (state&^uint32(0xFF)) == 0 &&
+					ulen >= 0 && dataPtr != nil && (validASCII || validNonASCII) {
+					s := readCompactUnicode(p)
+					setUnicodeStubHash(p, s)
+					obj := &PyString{
+						Header: ObjectHeader{Kind: KindString, Type: v.Type()},
+						Data:   s,
+					}
+					delete(a.reverse, v)
+					v = Value{num: 0, ptr: &obj.Header}
+					a.handleTable[idx] = v
+					a.reverse[v] = p
 				}
 			}
 		}
@@ -1839,6 +1876,7 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 		v = a.handleTable[idx]
 		if a.customKind[p] == customKindUnicode && v.IsNone() {
 			s := readCompactUnicode(p)
+			setUnicodeStubHash(p, s)
 			v = NewStringVal(s)
 			a.handleTable[idx] = v
 			a.reverse[v] = p
@@ -2192,7 +2230,7 @@ func ArenaAllocUnicodeSubclassStub(t *PyType, s string) unsafe.Pointer {
 	*stubRefcnt(stub) = 1
 	*stubTypePtr(stub) = a.shadowTypeLocked(t)
 	*(*int64)(unsafe.Add(stub, pyUnicodeLenOff)) = int64(length)
-	*(*int64)(unsafe.Add(stub, pyUnicodeHashOff)) = -1
+	setUnicodeStubHash(stub, s)
 	state := uint32(kind << pyUnicodeKindShift)
 	if isASCII {
 		state |= pyUnicodeStateASCII

@@ -281,3 +281,169 @@ func TestPyTypeFromMetaclassSetsHeaderType(t *testing.T) {
 		t.Fatalf("unexpected negative arena delta: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
 	}
 }
+
+func TestUnicodeStubHashMatchesPyObjectHash(t *testing.T) {
+	arena := val.GetDefaultArena()
+	// Warm immortal singletons before capturing baseline live counts.
+	warm := append([]byte("w"), 0)
+	if ws := PyUnicode_FromString(unsafe.Pointer(&warm[0])); ws != nil {
+		_Py_DecRef(ws)
+	}
+	h0, c0, r0 := arena.LiveCounts()
+
+	for _, s := range []string{"", "a", "Content-Type", "caf\u00e9", "alpha-beta-gamma"} {
+		cs := append([]byte(s), 0)
+		stub := PyUnicode_FromString(unsafe.Pointer(&cs[0]))
+		if stub == nil {
+			t.Fatalf("PyUnicode_FromString(%q) returned nil", s)
+		}
+		inlineHash := *(*int64)(unsafe.Add(stub, 0x18))
+		apiHash := PyObject_Hash(stub)
+		if inlineHash == -1 || inlineHash != apiHash {
+			_Py_DecRef(stub)
+			t.Fatalf("hash mismatch for %q: inline=%d api=%d", s, inlineHash, apiHash)
+		}
+		_Py_DecRef(stub)
+	}
+
+	// Verify PyUnicode_New buffer materialization populates offset 0x18 as well.
+	buf := PyUnicode_New(3, 0x7f)
+	if buf == nil {
+		t.Fatal("PyUnicode_New returned nil")
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Add(buf, 0x28)), 3), "xyz")
+	apiHash := PyObject_Hash(buf)
+	inlineHash := *(*int64)(unsafe.Add(buf, 0x18))
+	if inlineHash == -1 || inlineHash != apiHash {
+		_Py_DecRef(buf)
+		t.Fatalf("PyUnicode_New hash mismatch: inline=%d api=%d", inlineHash, apiHash)
+	}
+	_Py_DecRef(buf)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("Unicode hash test leaked: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+func TestPySequenceContainsArgumentOrder(t *testing.T) {
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	hay := append([]byte("abcdefghijklmnopqrstuvwxyz"), 0)
+	needle := append([]byte("def"), 0)
+	hs := PyUnicode_FromString(unsafe.Pointer(&hay[0]))
+	ns := PyUnicode_FromString(unsafe.Pointer(&needle[0]))
+	if got := PySequence_Contains(hs, ns); got != 1 {
+		t.Fatalf("PySequence_Contains(hay, needle) = %d, want 1", got)
+	}
+	if got := PySequence_Contains(ns, hs); got != 0 {
+		t.Fatalf("PySequence_Contains(needle, hay) = %d, want 0", got)
+	}
+	_Py_DecRef(hs)
+	_Py_DecRef(ns)
+
+	lst := val.ArenaToStub(val.NewListVal(val.Int64Val(10), val.Int64Val(20)))
+	hit := val.ArenaToStub(val.Int64Val(20))
+	miss := val.ArenaToStub(val.Int64Val(99))
+	if got := PySequence_Contains(lst, hit); got != 1 {
+		t.Fatalf("PySequence_Contains(lst, 20) = %d, want 1", got)
+	}
+	if got := PySequence_Contains(lst, miss); got != 0 {
+		t.Fatalf("PySequence_Contains(lst, 99) = %d, want 0", got)
+	}
+	_Py_DecRef(lst)
+	_Py_DecRef(hit)
+	_Py_DecRef(miss)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PySequence_Contains test leaked: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+func TestPyCapsuleSurvivesObjectHeaderLookup(t *testing.T) {
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	var target int64 = 0x1234
+	cname := append([]byte("test.sig(void)"), 0)
+	capStub := PyCapsule_New(unsafe.Pointer(&target), unsafe.Pointer(&cname[0]), nil)
+	if capStub == nil {
+		t.Fatal("PyCapsule_New returned nil")
+	}
+	if got := PyCapsule_GetPointer(capStub, unsafe.Pointer(&cname[0])); got != unsafe.Pointer(&target) {
+		_Py_DecRef(capStub)
+		t.Fatalf("PyCapsule_GetPointer = %p, want %p", got, unsafe.Pointer(&target))
+	}
+	// Re-acquire a stub for the same underlying object and confirm GetCapsule resolves it.
+	capVal := val.ArenaFromStub(capStub)
+	altStub := val.ArenaToStub(capVal)
+	if got, _, ok := GetCapsule(altStub); !ok || got != unsafe.Pointer(&target) {
+		_Py_DecRef(altStub)
+		_Py_DecRef(capStub)
+		t.Fatalf("GetCapsule(altStub) = (%p, %v), want (%p, true)", got, ok, unsafe.Pointer(&target))
+	}
+	_Py_DecRef(altStub)
+	_Py_DecRef(capStub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("PyCapsule test leaked: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}
+
+func TestCAllocatedUnicodeSubclassPayloadPromotion(t *testing.T) {
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	sub := val.MustNewType("SubStr", []*val.PyType{val.StrType}, nil)
+	sub.Basicsize = 64
+	sub.RefreshInstanceFlags()
+	shadow := val.ArenaShadowType(sub)
+	if shadow == nil {
+		t.Fatal("failed to allocate shadow type")
+	}
+	stub := goTpAlloc(shadow, 0)
+	if stub == nil {
+		t.Fatal("goTpAlloc returned nil")
+	}
+	// Simulate a C str-subclass constructor copying a non-compact ASCII payload.
+	payload := []byte("Header-Name\x00")
+	var pinner runtime.Pinner
+	pinner.Pin(&payload[0])
+	defer pinner.Unpin()
+	*(*int64)(unsafe.Add(stub, 0x10)) = 11
+	*(*int64)(unsafe.Add(stub, 0x18)) = -1
+	*(*uint32)(unsafe.Add(stub, 0x20)) = (1 << 2) | (1 << 6) // kind=1, ASCII, compact=0
+	*(*int64)(unsafe.Add(stub, 0x28)) = 11
+	*(*unsafe.Pointer)(unsafe.Add(stub, 0x30)) = unsafe.Pointer(&payload[0])
+	*(*unsafe.Pointer)(unsafe.Add(stub, 0x38)) = unsafe.Pointer(&payload[0])
+
+	v := val.ArenaFromStub(stub)
+	if !v.IsAnyString() || v.AsString() != "Header-Name" {
+		_Py_DecRef(stub)
+		t.Fatalf("expected promoted string 'Header-Name', got kind=%v val=%v", v.Kind(), v)
+	}
+	if v.Type() != sub {
+		_Py_DecRef(stub)
+		t.Fatalf("expected subclass type %v, got %v", sub, v.Type())
+	}
+	subStub := PyUnicode_Substring(stub, 0, 6)
+	if subStub == nil {
+		_Py_DecRef(stub)
+		t.Fatal("PyUnicode_Substring returned nil on promoted str subclass")
+	}
+	if got := val.ArenaFromStub(subStub).AsString(); got != "Header" {
+		_Py_DecRef(subStub)
+		_Py_DecRef(stub)
+		t.Fatalf("PyUnicode_Substring = %q, want 'Header'", got)
+	}
+	_Py_DecRef(subStub)
+	_Py_DecRef(stub)
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("str subclass promotion test leaked: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

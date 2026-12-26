@@ -623,6 +623,7 @@ func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
 			syncs[i].snap = nil
 			continue
 		}
+		snap := s.snap
 		syncs[i].snap = nil
 		switch s.kind {
 		case C.CVM_OBJ_LIST:
@@ -635,11 +636,35 @@ func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
 		case C.CVM_OBJ_DICT:
 			gd := s.goVal.AsDict()
 			cd := (*C.CvmDict)(unsafe.Pointer(uintptr(s.cvmVal)))
-			C.cvm_dict_clear(v.cvm, cd)
-			for _, it := range gd.Items() {
-				ck := v.goValToCvmWithSyncs(it.Key, "", "", syncs)
-				cv := v.goValToCvmWithSyncs(it.Value, "", "", syncs)
-				C.cvm_dict_set_steal(v.cvm, cd, ck, cv)
+			if snap == nil {
+				C.cvm_dict_clear(v.cvm, cd)
+				for _, it := range gd.Items() {
+					ck := v.goValToCvmWithSyncs(it.Key, "", "", syncs)
+					cv := v.goValToCvmWithSyncs(it.Value, "", "", syncs)
+					C.cvm_dict_set_steal(v.cvm, cd, ck, cv)
+				}
+			} else {
+				for j := 0; j+1 < len(snap); j += 2 {
+					if _, still := gd.Get(snap[j]); !still {
+						ck := v.goValToCvmWithSyncs(snap[j], "", "", syncs)
+						C.cvm_dict_del(v.cvm, cd, ck)
+						C.cvm_decref(v.cvm, ck)
+					}
+				}
+				for _, it := range gd.Items() {
+					unchanged := false
+					for j := 0; j+1 < len(snap); j += 2 {
+						if snap[j] == it.Key && snap[j+1] == it.Value {
+							unchanged = true
+							break
+						}
+					}
+					if !unchanged {
+						ck := v.goValToCvmWithSyncs(it.Key, "", "", syncs)
+						cv := v.goValToCvmWithSyncs(it.Value, "", "", syncs)
+						C.cvm_dict_set_steal(v.cvm, cd, ck, cv)
+					}
+				}
 			}
 		case C.CVM_OBJ_SET:
 			gs := s.goVal.AsSet()
@@ -2047,11 +2072,6 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		if attr == "__class__" {
 			return val.TypeVal(obj.Type())
 		}
-		if inst := obj.AsInstanceChecked(); inst != nil {
-			if idx, ok := inst.Shape.Lookup(nameVal); ok && idx < len(inst.Slots) {
-				return inst.Slots[idx]
-			}
-		}
 		if attr == "__context__" || attr == "__cause__" || attr == "__traceback__" {
 			return val.NoneVal()
 		}
@@ -2071,7 +2091,13 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 				// instance crossed over, so it goes stale as soon as the
 				// instance is populated.
 				if dv := C.cvm_instance_dict_val(vmSelf.cvm, src); dv != C.cvm_val_unbound() {
-					return vmSelf.cvmValToGoVal(dv, nil)
+					var dictSyncs []mutContainerSync
+					gd := vmSelf.cvmValToGoVal(dv, &dictSyncs)
+					for _, s := range dictSyncs {
+						C.cvm_incref(s.cvmVal)
+						vmSelf.pendingGoToCvmSyncs = append(vmSelf.pendingGoToCvmSyncs, s)
+					}
+					return gd
 				}
 			}
 			d := val.NewDictVal(4)
@@ -2087,12 +2113,30 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		vmSelf.pendingMu.Lock()
 		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
 		vmSelf.pendingMu.Unlock()
+		if !hasSrc {
+			if inst := obj.AsInstanceChecked(); inst != nil {
+				if idx, ok := inst.Shape.Lookup(nameVal); ok && idx < len(inst.Slots) {
+					return inst.Slots[idx]
+				}
+			}
+		}
 		if hasSrc {
 			cn := vmSelf.newCvmString(attr)
 			res := C.cvm_getattr(vmSelf.cvm, src, cn)
 			C.cvm_decref(vmSelf.cvm, cn)
 			if res != C.cvm_val_unbound() {
-				gv := vmSelf.cvmValToGoVal(res, nil)
+				rk := C.cvm_val_kind_go(res)
+				var gv val.Value
+				if rk == C.CVM_OBJ_DICT || rk == C.CVM_OBJ_LIST || rk == C.CVM_OBJ_SET || rk == C.CVM_OBJ_BYTEARRAY {
+					var attrSyncs []mutContainerSync
+					gv = vmSelf.cvmValToGoVal(res, &attrSyncs)
+					for _, s := range attrSyncs {
+						C.cvm_incref(s.cvmVal)
+						vmSelf.pendingGoToCvmSyncs = append(vmSelf.pendingGoToCvmSyncs, s)
+					}
+				} else {
+					gv = vmSelf.cvmValToGoVal(res, nil)
+				}
 				C.cvm_decref(vmSelf.cvm, res)
 				return gv
 			}
@@ -2363,6 +2407,34 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	v.mirrorTypeCache[ct] = pt
 	v.mirrorTypeByGo[pt] = ct
 	v.pendingMu.Unlock()
+	if tp := (*C.CvmType)(ct); tp != nil && tp.dict != nil {
+		dv := C.cvm_dict_as_val(tp.dict)
+		capN := uint32(C.cvm_dict_cap(dv))
+		for i := range capN {
+			var ck, cv C.CvmValue
+			if C.cvm_dict_entry_at(dv, C.uint32_t(i), &ck, &cv) != 0 {
+				ks, ok := v.cvmValToGo(ck).(string)
+				if !ok || strings.HasPrefix(ks, "__") {
+					continue
+				}
+				kVal := val.InternString(ks)
+				if _, exists := pt.Dict.Get(kVal); exists {
+					continue
+				}
+				var gv val.Value
+				if C.cvm_val_kind_go(cv) == C.CVM_OBJ_INSTANCE {
+					if mr, ok := v.mirroredInstanceForGo(cv, nil); ok {
+						gv = mr
+					} else {
+						gv = v.cvmValToGoVal(cv, nil)
+					}
+				} else {
+					gv = v.cvmValToGoVal(cv, nil)
+				}
+				pt.Dict.Set(kVal, gv)
+			}
+		}
+	}
 	pt.InvalidateVersion()
 	return pt
 }
@@ -2939,7 +3011,21 @@ func (v *VM) wrapCvmCallableForGo(cv C.CvmValue) val.Value {
 		v.callbackHandles = append(v.callbackHandles, h)
 	}
 	v.pendingMu.Unlock()
-	bfVal := val.NewBuiltinFuncVal("cvm_callback", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	cbName := "cvm_callback"
+	if C.cvm_val_kind_go(cv) == C.CVM_OBJ_FUNC && v.cvm != nil {
+		kn := v.newCvmString("__name__")
+		nv := C.cvm_getattr(v.cvm, cv, kn)
+		C.cvm_decref(v.cvm, kn)
+		if nv != C.cvm_val_unbound() {
+			if s, ok := v.cvmValToGo(nv).(string); ok && s != "" {
+				cbName = s
+			}
+			C.cvm_decref(v.cvm, nv)
+		} else {
+			C.cvm_clear_exception(v.cvm)
+		}
+	}
+	bfVal := val.NewBuiltinFuncVal(cbName, func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if v.closed || v.cvm == nil {
 			return val.NoneVal()
 		}
@@ -3547,7 +3633,16 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 	switch uint8(op) {
 	case C.CVM_PROXY_GETATTR:
 		attrName := v.cvmValToGo(arg1).(string)
+		goSyncMark := len(v.pendingGoToCvmSyncs)
 		res := val.GetAttrCtx(ctx, pv, val.InternString(attrName))
+		if len(v.pendingGoToCvmSyncs) > goSyncMark {
+			tail := append([]mutContainerSync(nil), v.pendingGoToCvmSyncs[goSyncMark:]...)
+			v.pendingGoToCvmSyncs = v.pendingGoToCvmSyncs[:goSyncMark]
+			v.flushMutSyncs(tail)
+			for _, s := range tail {
+				C.cvm_decref(v.cvm, s.cvmVal)
+			}
+		}
 		if ctx.HasException() {
 			if attrName == "__getitem__" {
 				ctx.ClearException()

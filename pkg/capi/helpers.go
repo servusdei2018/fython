@@ -78,8 +78,9 @@ func pyErrSetOverflow(msg string)   { pyErrSetString(val.OverflowErrorType, msg)
 // Module state and capsule registries (protected by GIL, but use mutex for safety).
 
 var (
-	capsuleMu sync.Mutex
-	capsules  = make(map[unsafe.Pointer]capsuleInfo)
+	capsuleMu     sync.Mutex
+	capsules      = make(map[unsafe.Pointer]capsuleInfo)
+	capsulesByObj = make(map[*val.ObjectHeader]capsuleInfo)
 )
 
 type capsuleInfo struct {
@@ -88,15 +89,39 @@ type capsuleInfo struct {
 }
 
 func SetCapsule(caps unsafe.Pointer, ptr unsafe.Pointer, dtor unsafe.Pointer) {
+	info := capsuleInfo{ptr: ptr, destructor: dtor}
+	var obj *val.ObjectHeader
+	if caps != nil {
+		if v := val.ArenaFromStub(caps); v.HeaderPtr() != nil {
+			obj = v.HeaderPtr()
+		}
+	}
 	capsuleMu.Lock()
-	capsules[caps] = capsuleInfo{ptr: ptr, destructor: dtor}
+	capsules[caps] = info
+	if obj != nil {
+		capsulesByObj[obj] = info
+	}
 	capsuleMu.Unlock()
 }
 func GetCapsule(caps unsafe.Pointer) (unsafe.Pointer, unsafe.Pointer, bool) {
 	capsuleMu.Lock()
-	defer capsuleMu.Unlock()
-	info, ok := capsules[caps]
-	return info.ptr, info.destructor, ok
+	if info, ok := capsules[caps]; ok {
+		capsuleMu.Unlock()
+		return info.ptr, info.destructor, true
+	}
+	capsuleMu.Unlock()
+	if caps != nil {
+		if v := val.ArenaFromStub(caps); v.HeaderPtr() != nil {
+			obj := v.HeaderPtr()
+			capsuleMu.Lock()
+			info, ok := capsulesByObj[obj]
+			capsuleMu.Unlock()
+			if ok {
+				return info.ptr, info.destructor, true
+			}
+		}
+	}
+	return nil, nil, false
 }
 
 // PyModuleDef mirror for multi-phase init (CPython 3.15 layout).

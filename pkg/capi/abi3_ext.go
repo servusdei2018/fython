@@ -986,7 +986,7 @@ func PySequence_Contains(seqPtr, obPtr unsafe.Pointer) int32 {
 	ctx := CurrentContext()
 	seq := val.ArenaFromStub(seqPtr)
 	ob := val.ArenaFromStub(obPtr)
-	if found, ok := val.ContainsSeqOrStrFast(seq, ob); ok {
+	if found, ok := val.ContainsSeqOrStrFast(ob, seq); ok {
 		if found {
 			return 1
 		}

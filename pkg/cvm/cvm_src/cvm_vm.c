@@ -3846,14 +3846,12 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                     e->cached_val = CVM_UNBOUND;
                 } else if (cls_attr != CVM_UNBOUND && inst->dict == NULL &&
                            (!cvm_is_obj(cls_attr) ||
-                            (cvm_as_obj(cls_attr)->kind != CVM_OBJ_FUNC &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_METHOD_DESCR &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_MEMBER_DESCR &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_CLASSMETHOD &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_STATICMETHOD &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_PARTIAL &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_LRU_CACHE &&
-                             cvm_as_obj(cls_attr)->kind != CVM_OBJ_INSTANCE))) {
+                            ((1ULL << (cvm_as_obj(cls_attr)->kind & 63U)) &
+                             ((1ULL << CVM_OBJ_GO_PROXY) | (1ULL << CVM_OBJ_METHOD_DESCR) |
+                              (1ULL << CVM_OBJ_MEMBER_DESCR) | (1ULL << CVM_OBJ_INSTANCE) |
+                              (1ULL << CVM_OBJ_FUNC) | (1ULL << CVM_OBJ_PROPERTY) |
+                              (1ULL << CVM_OBJ_STATICMETHOD) | (1ULL << CVM_OBJ_CLASSMETHOD) |
+                              (1ULL << CVM_OBJ_PARTIAL) | (1ULL << CVM_OBJ_LRU_CACHE))) == 0)) {
                     e->kind = CVM_IC_CLASS_ATTR;
                     e->type_ver = tp->type_version;
                     e->shape_id = inst->hdr.aux;
@@ -3884,13 +3882,12 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                         return dv;
                     } else if (cls_attr != CVM_UNBOUND &&
                                (!cvm_is_obj(cls_attr) ||
-                                (cvm_as_obj(cls_attr)->kind != CVM_OBJ_FUNC &&
-                                 cvm_as_obj(cls_attr)->kind != CVM_OBJ_METHOD_DESCR &&
-                                 cvm_as_obj(cls_attr)->kind != CVM_OBJ_MEMBER_DESCR &&
-                                 cvm_as_obj(cls_attr)->kind != CVM_OBJ_CLASSMETHOD &&
-                                 cvm_as_obj(cls_attr)->kind != CVM_OBJ_STATICMETHOD &&
-                                 cvm_as_obj(cls_attr)->kind != CVM_OBJ_PARTIAL &&
-                                 cvm_as_obj(cls_attr)->kind != CVM_OBJ_LRU_CACHE))) {
+                                ((1ULL << (cvm_as_obj(cls_attr)->kind & 63U)) &
+                                 ((1ULL << CVM_OBJ_GO_PROXY) | (1ULL << CVM_OBJ_METHOD_DESCR) |
+                                  (1ULL << CVM_OBJ_MEMBER_DESCR) | (1ULL << CVM_OBJ_INSTANCE) |
+                                  (1ULL << CVM_OBJ_FUNC) | (1ULL << CVM_OBJ_PROPERTY) |
+                                  (1ULL << CVM_OBJ_STATICMETHOD) | (1ULL << CVM_OBJ_CLASSMETHOD) |
+                                  (1ULL << CVM_OBJ_PARTIAL) | (1ULL << CVM_OBJ_LRU_CACHE))) == 0)) {
                         e->kind = CVM_IC_DICT_ATTR;
                         e->type_ver = tp->type_version;
                         e->dict_ver = inst->dict->version;

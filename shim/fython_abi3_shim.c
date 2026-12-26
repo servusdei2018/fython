@@ -636,9 +636,12 @@ void *PyModule_GetState(PyObject *m) {
     if (!dispatch[49]) return NULL;
     return ((void *(*)(PyObject *))dispatch[49])(m);
 }
+static void fython_capsule_record(PyObject *cap, const char *name, void (*dtor)(PyObject *));
 PyObject *PyCapsule_New(void *ptr, const char *name, void (*dtor)(PyObject *)) {
     if (!dispatch[50]) return NULL;
-    return ((PyObject *(*)(void *, const char *, void *))dispatch[50])(ptr, name, (void *)dtor);
+    PyObject *cap = ((PyObject *(*)(void *, const char *, void *))dispatch[50])(ptr, name, (void *)dtor);
+    if (cap) fython_capsule_record(cap, name, dtor);
+    return cap;
 }
 void *PyCapsule_GetPointer(PyObject *caps, const char *name) {
     if (!dispatch[51]) return NULL;
@@ -2546,24 +2549,88 @@ PyObject *PyBytes_Join(PyObject *sep, PyObject *iterable) {
     return PyObject_CallMethod(sep, "join", "O", iterable);
 }
 
-const char *PyCapsule_GetName(PyObject *capsule) {
-    (void)capsule;
+typedef struct {
+    PyObject *cap;
+    const char *name;
+    void *ctx;
+    void (*dtor)(PyObject *);
+} FythonCapsuleMeta;
+
+static FythonCapsuleMeta *g_capsule_meta = NULL;
+static size_t g_capsule_meta_len = 0;
+static size_t g_capsule_meta_cap = 0;
+
+static FythonCapsuleMeta *fython_capsule_find(PyObject *cap) {
+    if (!cap) return NULL;
+    for (size_t i = g_capsule_meta_len; i > 0; i--) {
+        if (g_capsule_meta[i - 1].cap == cap) return &g_capsule_meta[i - 1];
+    }
     return NULL;
 }
+
+static void fython_capsule_record(PyObject *cap, const char *name, void (*dtor)(PyObject *)) {
+    FythonCapsuleMeta *m = fython_capsule_find(cap);
+    if (m) {
+        m->name = name;
+        m->dtor = dtor;
+        m->ctx = NULL;
+        return;
+    }
+    if (g_capsule_meta_len == g_capsule_meta_cap) {
+        size_t ncap = g_capsule_meta_cap ? g_capsule_meta_cap * 2 : 64;
+        FythonCapsuleMeta *nb = (FythonCapsuleMeta *)realloc(g_capsule_meta, ncap * sizeof(*nb));
+        if (!nb) return;
+        g_capsule_meta = nb;
+        g_capsule_meta_cap = ncap;
+    }
+    g_capsule_meta[g_capsule_meta_len].cap = cap;
+    g_capsule_meta[g_capsule_meta_len].name = name;
+    g_capsule_meta[g_capsule_meta_len].ctx = NULL;
+    g_capsule_meta[g_capsule_meta_len].dtor = dtor;
+    g_capsule_meta_len++;
+}
+
+const char *PyCapsule_GetName(PyObject *capsule) {
+    if (!capsule) return NULL;
+    FythonCapsuleMeta *m = fython_capsule_find(capsule);
+    if (m && m->name) return m->name;
+    PyObject *t = NULL, *v = NULL, *tb = NULL;
+    PyErr_Fetch(&t, &v, &tb);
+    PyObject *name_obj = PyObject_GetAttrString(capsule, "__capsule_name__");
+    if (!name_obj) {
+        PyErr_Clear();
+        PyErr_Restore(t, v, tb);
+        return NULL;
+    }
+    const char *s = PyUnicode_AsUTF8(name_obj);
+    char *copy = s ? strdup(s) : NULL;
+    if (copy) fython_capsule_record(capsule, copy, m ? m->dtor : NULL);
+    Py_DecRef(name_obj);
+    PyErr_Restore(t, v, tb);
+    return copy;
+}
 void *PyCapsule_GetContext(PyObject *capsule) {
-    (void)capsule;
-    return NULL;
+    FythonCapsuleMeta *m = fython_capsule_find(capsule);
+    return m ? m->ctx : NULL;
 }
 int PyCapsule_IsValid(PyObject *capsule, const char *name) {
     return PyCapsule_GetPointer(capsule, name) != NULL;
 }
 int PyCapsule_SetDestructor(PyObject *capsule, void (*dtor)(PyObject *)) {
-    (void)capsule; (void)dtor;
-    return 0;
+    FythonCapsuleMeta *m = fython_capsule_find(capsule);
+    if (m) {
+        m->dtor = dtor;
+        return 0;
+    }
+    return -1;
 }
 int PyCapsule_SetName(PyObject *capsule, const char *name) {
-    (void)capsule; (void)name;
-    return 0;
+    FythonCapsuleMeta *m = fython_capsule_find(capsule);
+    if (m) {
+        m->name = name;
+        return 0;
+    }
+    return -1;
 }
 
 PyObject *PyClassMethod_New(PyObject *callable) {

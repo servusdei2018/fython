@@ -1922,7 +1922,7 @@ func typeTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value)
 		}
 	}
 
-	if cls.Slots.TpCall != nil && cls.dunderCall.ptr == nil && ((cls.Flags&FlagHeapType) == 0 || ((cls.dunderNew.ptr == nil || cls.dunderNew.ptr == ObjectNewBuiltin.ptr) && !cls.HasInit())) {
+	if cls.Native == nil && cls.Slots.TpCall != nil && cls.dunderCall.ptr == nil && ((cls.Flags&FlagHeapType) == 0 || ((cls.dunderNew.ptr == nil || cls.dunderNew.ptr == ObjectNewBuiltin.ptr) && !cls.HasInit())) {
 		return cls.Slots.TpCall(ctx, callable, args, kwnames)
 	}
 

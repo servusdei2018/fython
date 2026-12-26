@@ -6398,3 +6398,24 @@ print(b.tag, b.emit(b"!"), b.tell())
 b.close()
 `)
 }
+
+func TestCvmStarredClassBasesAndEnumMirrorNoLeak(t *testing.T) {
+	runParityCaseNoLeak(t, `
+import enum
+
+class Mixin:
+    pass
+
+bases = (ValueError,)
+class Sub(Mixin, *bases):
+    pass
+
+print([c.__name__ for c in Sub.__mro__])
+
+class Kind(enum.IntEnum):
+    ONE = 1
+    TWO = 2
+
+print(Kind.ONE.value, Kind.TWO.name, int(Kind.TWO))
+`)
+}

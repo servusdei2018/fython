@@ -2952,14 +2952,11 @@ func (c *Compiler) compileClassDef(stmtID StmtID, stmt *ASTStmt) error {
 	_ = nameVal
 	c.emitOp(vm.OP_LOAD_CONST, 0, nameIdx)
 
-	// Push bases tuple
-	bases := c.arena.GetExprSlice(clsDef.Bases)
-	for _, bExpr := range bases {
-		if err := c.compileExpr(bExpr); err != nil {
-			return err
-		}
+	// Push bases tuple (supports *bases unpacking without changing FycVersion).
+	baseIDs := c.arena.ExprIDs[clsDef.Bases.Start : clsDef.Bases.Start+clsDef.Bases.Count]
+	if err := c.compileSequenceDisplay(baseIDs, vm.OP_BUILD_TUPLE); err != nil {
+		return err
 	}
-	c.emitOp(vm.OP_BUILD_TUPLE, 0, uint16(len(bases)))
 
 	// Check keywords (e.g. metaclass=Meta or kw=val)
 	kwNames := c.arena.GetIdentSlice(clsDef.KWNames)

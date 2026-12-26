@@ -269,6 +269,14 @@ func getBytesFromVal(ctx *val.ExecContext, v val.Value) ([]byte, bool) {
 	if v.IsByteArray() {
 		return v.AsByteArray().Data, true
 	}
+	if v.IsMemoryView() {
+		data, err := v.AsMemoryView().ContiguousBytes(false)
+		if err != nil {
+			ctx.Raise(val.NewException(val.BufferErrorType, err.Error()))
+			return nil, false
+		}
+		return data, true
+	}
 	if v.IsAnyString() {
 		return []byte(v.AsString()), true
 	}
