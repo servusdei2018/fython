@@ -227,6 +227,26 @@ func runBinaryOp(aPtr, bPtr unsafe.Pointer, op string) unsafe.Pointer {
 			res = val.FloorDivCtx(ctx, a, b)
 		case "*":
 			res = val.MulCtx(ctx, a, b)
+		case "iadd":
+			res = val.NotImplementedVal()
+			if ctx != nil {
+				if method, _, ok := a.Type().LookupMRO(val.DunderIAdd); ok {
+					res = ctx.Invoke2(method, a, b)
+				}
+			}
+			if (ctx == nil || !ctx.HasException()) && res.IsNotImplemented() {
+				res = val.AddCtx(ctx, a, b)
+			}
+		case "imul":
+			res = val.NotImplementedVal()
+			if ctx != nil {
+				if method, _, ok := a.Type().LookupMRO(val.DunderIMul); ok {
+					res = ctx.Invoke2(method, a, b)
+				}
+			}
+			if (ctx == nil || !ctx.HasException()) && res.IsNotImplemented() {
+				res = val.MulCtx(ctx, a, b)
+			}
 		}
 	}()
 	if rec != nil {
@@ -254,6 +274,12 @@ func PyNumber_FloorDivide(a, b unsafe.Pointer) unsafe.Pointer { return runBinary
 
 // PyNumber_Multiply implements a * b.
 func PyNumber_Multiply(a, b unsafe.Pointer) unsafe.Pointer { return runBinaryOp(a, b, "*") }
+
+// PyNumber_Add implements a + b.
+func PyNumber_Add(a, b unsafe.Pointer) unsafe.Pointer { return runBinaryOp(a, b, "+") }
+
+// PyNumber_InPlaceMultiply implements a *= b.
+func PyNumber_InPlaceMultiply(a, b unsafe.Pointer) unsafe.Pointer { return runBinaryOp(a, b, "imul") }
 
 // PyNumber_Power implements pow(a, b, c).
 func PyNumber_Power(aPtr, bPtr, cPtr unsafe.Pointer) unsafe.Pointer {
@@ -2179,6 +2205,52 @@ func PyDict_Update(mpPtr, otherPtr unsafe.Pointer) int32 {
 	return -1
 }
 
+// PyDict_Merge merges another mapping into dict. When override is false,
+// existing destination keys are preserved.
+func PyDict_Merge(dictPtr, otherPtr unsafe.Pointer, override int32) int32 {
+	if dictPtr == nil || otherPtr == nil {
+		pyErrSetTypeError("PyDict_Merge called with NULL")
+		return -1
+	}
+	destination := val.ArenaFromStub(dictPtr)
+	if !destination.IsDict() {
+		pyErrSetTypeError("PyDict_Merge expects dict")
+		return -1
+	}
+	if override != 0 {
+		rc := PyDict_Update(dictPtr, otherPtr)
+		val.ArenaSyncDictLen(dictPtr)
+		return rc
+	}
+
+	source := val.ArenaFromStub(otherPtr)
+	if source.IsDict() {
+		for _, item := range source.AsDict().Items() {
+			if _, exists := destination.AsDict().Get(item.Key); !exists {
+				destination.AsDict().Set(item.Key, item.Value)
+			}
+		}
+		val.ArenaSyncDictLen(dictPtr)
+		return 0
+	}
+
+	// Build a temporary dict so mappings and iterables use PyDict_Update, then
+	// copy only keys missing from the destination.
+	temporary := PyDict_New()
+	defer _Py_DecRef(temporary)
+	if rc := PyDict_Update(temporary, otherPtr); rc != 0 {
+		return -1
+	}
+	temporaryValue := val.ArenaFromStub(temporary)
+	for _, item := range temporaryValue.AsDict().Items() {
+		if _, exists := destination.AsDict().Get(item.Key); !exists {
+			destination.AsDict().Set(item.Key, item.Value)
+		}
+	}
+	val.ArenaSyncDictLen(dictPtr)
+	return 0
+}
+
 func getAttrNoErr(ctx *val.ExecContext, obj val.Value, name string) (val.Value, bool) {
 	var res val.Value
 	var rec any
@@ -3069,7 +3141,7 @@ func PyNumber_InPlaceAdd(aPtr, bPtr unsafe.Pointer) unsafe.Pointer {
 		pyErrSetTypeError("PyNumber_InPlaceAdd called with NULL")
 		return nil
 	}
-	return runBinaryOp(aPtr, bPtr, "+")
+	return runBinaryOp(aPtr, bPtr, "iadd")
 }
 
 func PyObject_ClearManagedDict(objPtr unsafe.Pointer) {

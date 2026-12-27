@@ -1366,6 +1366,36 @@ func fython_tramp_slot_265(a0 unsafe.Pointer, a1 int32, a2 byte) uintptr {
 	return uintptr(PyMemoryView_GetContiguous(a0, a1, a2))
 }
 
+//export fython_tramp_slot_266
+func fython_tramp_slot_266(a0 unsafe.Pointer) uintptr {
+	return uintptr(PyDictProxy_New(a0))
+}
+
+//export fython_tramp_slot_267
+func fython_tramp_slot_267(a0, a1 unsafe.Pointer, a2 int32) int32 {
+	return PyDict_Merge(a0, a1, a2)
+}
+
+//export fython_tramp_slot_268
+func fython_tramp_slot_268(a0, a1 unsafe.Pointer) int64 {
+	return PyLong_AsLongAndOverflow(a0, a1)
+}
+
+//export fython_tramp_slot_269
+func fython_tramp_slot_269(a0, a1 unsafe.Pointer) int64 {
+	return PyLong_AsLongLongAndOverflow(a0, a1)
+}
+
+//export fython_tramp_slot_270
+func fython_tramp_slot_270(a0, a1 unsafe.Pointer) uintptr {
+	return uintptr(PyNumber_Add(a0, a1))
+}
+
+//export fython_tramp_slot_271
+func fython_tramp_slot_271(a0, a1 unsafe.Pointer) uintptr {
+	return uintptr(PyNumber_InPlaceMultiply(a0, a1))
+}
+
 // Dynamic C-type slot trampolines (replacing genericTp*Cb purego.NewCallback sites).
 
 //export fython_tramp_tp_alloc

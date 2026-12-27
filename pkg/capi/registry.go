@@ -373,6 +373,12 @@ func BuildDispatchTable() []uintptr {
 		cb(PyContext_Enter),
 		cb(PyContext_Exit),
 		cb(PyMemoryView_GetContiguous),
+		cb(PyDictProxy_New),
+		cb(PyDict_Merge),
+		cb(PyLong_AsLongAndOverflow),
+		cb(PyLong_AsLongLongAndOverflow),
+		cb(PyNumber_Add),
+		cb(PyNumber_InPlaceMultiply),
 	}
 	overrideHotDispatchSlots(table)
 	return table
@@ -447,6 +453,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyExc_AttributeError":         val.AttributeErrorType,
 		"PyExc_BufferError":            val.BufferErrorType,
 		"PyExc_ImportError":            val.ImportErrorType,
+		"PyExc_ImportWarning":          val.ImportWarningType,
 		"PyExc_IndexError":             val.IndexErrorType,
 		"PyExc_KeyError":               val.KeyErrorType,
 		"PyExc_LookupError":            val.LookupErrorType,
@@ -469,6 +476,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyExc_UnboundLocalError":      val.UnboundLocalErrorType,
 		"PyExc_ModuleNotFoundError":    val.ModuleNotFoundErrorType,
 		"PyExc_UnicodeDecodeError":     val.UnicodeDecodeErrorType,
+		"PyExc_UnicodeEncodeError":     val.UnicodeEncodeErrorType,
 		"PyExc_Warning":                val.WarningType,
 		"PyExc_UserWarning":            val.UserWarningType,
 		"PyExc_DeprecationWarning":     val.DeprecationWarningType,
@@ -533,6 +541,8 @@ func BindToShim(shimHandle dynload.Handle) error {
 		{"PyFunction_Type", val.FunctionType},
 		{"PyMethod_Type", val.BoundMethodType},
 		{"PyFrozenDict_Type", val.FrozenDictType},
+		{"PyCapsule_Type", getCapsuleType()},
+		{"PyDictProxy_Type", val.MappingProxyType},
 		{"PyRange_Type", val.RangeType},
 		{"PyGen_Type", val.GeneratorType},
 		{"PyCoro_Type", val.CoroutineType},
@@ -652,11 +662,15 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	shimTypeNamePinner.Pin(&nameBytes[0])
 	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = unsafe.Pointer(&nameBytes[0])
 	bs := int64(32)
-	switch t.Name {
-	case "str", "bytes", "bytearray":
-		bs = 64
-	case "list", "dict", "tuple", "set", "module":
-		bs = 64
+	if t.CExtBasicsize > 0 {
+		bs = int64(t.CExtBasicsize)
+	} else {
+		switch t.Name {
+		case "str", "bytes", "bytearray":
+			bs = 64
+		case "list", "dict", "tuple", "set", "module":
+			bs = 64
+		}
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = bs
 	populateShadowTypeCallbacks(t)
@@ -689,6 +703,6 @@ func allBuiltinTypes() []*val.PyType {
 		val.StrType, val.ListType, val.DictType, val.TupleType, val.ModuleType, val.BytesType,
 		val.ByteArrayType, val.MemoryViewType, val.ComplexType, val.SliceType, val.WarningType, val.UserWarningType,
 		val.DeprecationWarningType, val.BaseExceptionGroupType, val.SetType, val.FrozenSetType,
-		val.FunctionType, val.FrozenDictType,
+		val.FunctionType, val.FrozenDictType, getCapsuleType(), val.MappingProxyType,
 	}
 }

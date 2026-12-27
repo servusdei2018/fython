@@ -236,10 +236,22 @@ func PyModule_GetState(m unsafe.Pointer) unsafe.Pointer {
 }
 
 // Capsule
+var (
+	capsuleType     *val.PyType
+	capsuleTypeOnce sync.Once
+)
+
+func getCapsuleType() *val.PyType {
+	capsuleTypeOnce.Do(func() {
+		t := val.MustNewType("PyCapsule", []*val.PyType{val.ObjectType}, nil)
+		t.CExtBasicsize = 64
+		capsuleType = t
+	})
+	return capsuleType
+}
+
 func PyCapsule_New(ptr unsafe.Pointer, name unsafe.Pointer, dtor unsafe.Pointer) unsafe.Pointer {
-	// Create a capsule object: use val.NewInstanceOfType(CapsuleType?) fython has no capsule type; emulate via Module? Use KindNative instance with capsule storage via global map.
-	// For MVP, create a dict? Better: create instance of ObjectType and store ptr in capsule map keyed by stub.
-	capsVal := val.NewInstanceOfType(val.ObjectType)
+	capsVal := val.NewInstanceOfType(getCapsuleType())
 	capsStub := val.ArenaToStub(capsVal)
 	capsuleName := ""
 	if name != nil {
@@ -252,7 +264,7 @@ func PyCapsule_New(ptr unsafe.Pointer, name unsafe.Pointer, dtor unsafe.Pointer)
 		// Register the capsule under its C name so PyCapsule_Import can resolve
 		// it without a module-attribute round-trip (which copies values across
 		// the CVM bridge and can lose mutations). Removed again on dealloc.
-		capsuleByName[capsuleName] = capsStub
+		RegisterCapsuleByName(capsuleName, capsStub)
 	}
 	return capsStub
 }
@@ -598,15 +610,20 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 var capsuleByName = make(map[string]unsafe.Pointer)
 
 func RegisterCapsuleByName(name string, stub unsafe.Pointer) {
+	capsuleMu.Lock()
 	capsuleByName[name] = stub
+	capsuleMu.Unlock()
 }
 
-// UnregisterCapsule drops every name that maps to the capsule being freed so
-// the registry cannot keep a dead stub alive.
+// UnregisterCapsule removes the names and stub entry for this capsule. An
+// alternate stub for the same object stays registered.
 func UnregisterCapsule(stub unsafe.Pointer) {
+	capsuleMu.Lock()
 	for name, s := range capsuleByName {
 		if s == stub {
 			delete(capsuleByName, name)
 		}
 	}
+	delete(capsules, stub)
+	capsuleMu.Unlock()
 }

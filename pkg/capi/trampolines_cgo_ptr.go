@@ -271,6 +271,12 @@ extern uintptr_t fython_tramp_slot_262(void);
 extern int32_t fython_tramp_slot_263(void * a0);
 extern int32_t fython_tramp_slot_264(void * a0);
 extern uintptr_t fython_tramp_slot_265(void * a0, int32_t a1, uint8_t a2);
+extern uintptr_t fython_tramp_slot_266(void * a0);
+extern int32_t fython_tramp_slot_267(void * a0, void * a1, int32_t a2);
+extern int64_t fython_tramp_slot_268(void * a0, void * a1);
+extern int64_t fython_tramp_slot_269(void * a0, void * a1);
+extern uintptr_t fython_tramp_slot_270(void * a0, void * a1);
+extern uintptr_t fython_tramp_slot_271(void * a0, void * a1);
 extern uintptr_t fython_tramp_tp_alloc(void *a0, int64_t a1);
 extern void fython_tramp_tp_free(void *a0);
 extern uintptr_t fython_tramp_tp_new(void *a0, void *a1, void *a2);
@@ -574,6 +580,12 @@ func overrideHotDispatchSlots(table []uintptr) {
 	set(263, C.fython_tramp_slot_263)
 	set(264, C.fython_tramp_slot_264)
 	set(265, C.fython_tramp_slot_265)
+	set(266, C.fython_tramp_slot_266)
+	set(267, C.fython_tramp_slot_267)
+	set(268, C.fython_tramp_slot_268)
+	set(269, C.fython_tramp_slot_269)
+	set(270, C.fython_tramp_slot_270)
+	set(271, C.fython_tramp_slot_271)
 }
 
 func initGenericTpCallbackPtrs() (alloc, free, tpNew, tpInit, dealloc, repr, str, hash, iterNext, descrGet uintptr) {

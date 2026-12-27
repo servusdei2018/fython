@@ -148,6 +148,57 @@ func PyLong_AsUnsignedLong(o unsafe.Pointer) uint64 {
 	return PyLong_AsSize_t(o)
 }
 
+// pyLongAsOverflow converts an integer for the C long and long long APIs.
+// It reports overflow through overflowPtr and leaves other errors pending.
+func pyLongAsOverflow(o unsafe.Pointer, overflowPtr unsafe.Pointer) (int64, bool) {
+	if overflowPtr != nil {
+		*(*int32)(overflowPtr) = 0
+	}
+	if o == nil {
+		pyErrSetTypeError("integer conversion called with NULL")
+		return -1, false
+	}
+	index := PyNumber_Index(o)
+	if index == nil {
+		return -1, false
+	}
+	defer _Py_DecRef(index)
+	value := val.ArenaFromStub(index)
+	if value.IsInt64() || value.IsBool() {
+		return value.AsInt64(), true
+	}
+	if value.Kind() != val.KindBigInt {
+		pyErrSetTypeError("__index__ returned non-integer")
+		return -1, false
+	}
+	integer := &value.AsBigInt().Val
+	if integer.IsInt64() {
+		return integer.Int64(), true
+	}
+	if overflowPtr != nil {
+		if integer.Sign() < 0 {
+			*(*int32)(overflowPtr) = -1
+		} else {
+			*(*int32)(overflowPtr) = 1
+		}
+	}
+	return -1, true
+}
+
+// PyLong_AsLongAndOverflow converts to a C long and reports overflow through
+// overflowPtr.
+func PyLong_AsLongAndOverflow(o unsafe.Pointer, overflowPtr unsafe.Pointer) int64 {
+	value, _ := pyLongAsOverflow(o, overflowPtr)
+	return value
+}
+
+// PyLong_AsLongLongAndOverflow converts to a signed 64-bit integer and reports
+// overflow through overflowPtr without raising OverflowError.
+func PyLong_AsLongLongAndOverflow(o unsafe.Pointer, overflowPtr unsafe.Pointer) int64 {
+	value, _ := pyLongAsOverflow(o, overflowPtr)
+	return value
+}
+
 func PyLong_AsInt(o unsafe.Pointer) int32 {
 	v := PyLong_AsLong(o)
 	if v == -1 && HasError() {

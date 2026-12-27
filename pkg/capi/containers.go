@@ -214,6 +214,21 @@ func PyList_Size(o unsafe.Pointer) int64 {
 func PyDict_New() unsafe.Pointer {
 	return val.ArenaToStub(val.NewDictVal(8))
 }
+
+// PyDictProxy_New returns a read-only proxy backed by the original dictionary.
+func PyDictProxy_New(dict unsafe.Pointer) unsafe.Pointer {
+	if dict == nil {
+		pyErrSetTypeError("PyDictProxy_New called with NULL")
+		return nil
+	}
+	value := val.ArenaFromStub(dict)
+	if !value.IsDict() {
+		pyErrSetTypeError("PyDictProxy_New argument must be dict")
+		return nil
+	}
+	return val.ArenaToStub(val.NewMappingProxyVal(value))
+}
+
 func PyDict_SetItemString(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Pointer) int32 {
 	if o == nil || key == nil || valPtr == nil {
 		pyErrSetTypeError("PyDict_SetItemString called with NULL")
