@@ -2762,6 +2762,13 @@ func PyObject_LengthHint(oPtr unsafe.Pointer, defaultVal int64) int64 {
 	return defaultVal
 }
 
+// PyUnstable_Object_IsUniqueReferencedTemporary returns 0 because the runtime
+// cannot prove that an object is a unique top-frame temporary.
+func PyUnstable_Object_IsUniqueReferencedTemporary(op unsafe.Pointer) int32 {
+	_ = op
+	return 0
+}
+
 func PyObject_Init(opPtr, tpPtr unsafe.Pointer) unsafe.Pointer {
 	if opPtr == nil {
 		return nil

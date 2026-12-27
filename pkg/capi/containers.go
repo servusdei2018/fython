@@ -688,6 +688,77 @@ func PyObject_Vectorcall(callable unsafe.Pointer, args unsafe.Pointer, nargsf in
 	return val.ArenaToStub(result)
 }
 
+// PyVectorcall_Call calls a vectorcall-capable object with a tuple and keyword
+// dictionary. Objects without vectorcall support get a TypeError.
+func PyVectorcall_Call(callable unsafe.Pointer, tuple unsafe.Pointer, dict unsafe.Pointer) unsafe.Pointer {
+	if callable == nil {
+		pyErrSetTypeError("PyVectorcall_Call called with NULL callable")
+		return nil
+	}
+	fn := val.ArenaFromStub(callable)
+	supported := fn.IsBuiltinFunc()
+	if fn.Type() != nil && fn.Type().Slots.TpCall != nil {
+		supported = true
+	}
+	if !supported {
+		name := "object"
+		if fn.Type() != nil {
+			name = fn.Type().Name
+		}
+		pyErrSetTypeError("'" + name + "' object does not support vectorcall")
+		return nil
+	}
+
+	var positional []val.Value
+	if tuple != nil {
+		tv := val.ArenaFromStub(tuple)
+		if !tv.IsTuple() {
+			pyErrSetTypeError("PyVectorcall_Call argument list must be a tuple")
+			return nil
+		}
+		positional = tv.AsTuple().Items
+	}
+	var keywords []val.Value
+	var keywordValues []val.Value
+	if dict != nil {
+		dv := val.ArenaFromStub(dict)
+		if !dv.IsDict() {
+			pyErrSetTypeError("PyVectorcall_Call kwargs must be a dict")
+			return nil
+		}
+		for _, item := range dv.AsDict().Items() {
+			keywords = append(keywords, item.Key)
+			keywordValues = append(keywordValues, item.Value)
+		}
+	}
+
+	total := len(positional) + len(keywordValues)
+	argPtrs := make([]unsafe.Pointer, total)
+	for i, item := range positional {
+		argPtrs[i] = val.ArenaToStub(item)
+	}
+	for i, item := range keywordValues {
+		argPtrs[len(positional)+i] = val.ArenaToStub(item)
+	}
+	// PyObject_Vectorcall borrows the argument pointers during the call.
+	// ToStub can allocate temporary stubs for unboxed values; release them here.
+	defer func() {
+		for _, arg := range argPtrs {
+			_Py_DecRef(arg)
+		}
+	}()
+	var namesStub unsafe.Pointer
+	if len(keywords) > 0 {
+		namesStub = val.ArenaToStub(val.NewTupleVal(keywords...))
+		defer _Py_DecRef(namesStub)
+	}
+	var argsPtr unsafe.Pointer
+	if total > 0 {
+		argsPtr = unsafe.Pointer(&argPtrs[0])
+	}
+	return PyObject_Vectorcall(callable, argsPtr, int64(len(positional)), namesStub)
+}
+
 func PyObject_GetAttrString(o unsafe.Pointer, name unsafe.Pointer) unsafe.Pointer {
 	if o == nil || name == nil {
 		pyErrSetTypeError("PyObject_GetAttrString called with NULL")

@@ -50,8 +50,10 @@ const pyVectorcallArgumentsOffset uint64 = 1 << 63
 // Additional method flag for PyCMethod_New (methodobject.h).
 const methMethod int32 = 0x0200
 
-// Single-interpreter sentinel for PyInterpreterState_Get.
+// The shim supplies the interpreter sentinel after binding; until then, Go
+// callers use this sentinel.
 var mainInterpreterSentinel int64
+var mainInterpreterFn func() unsafe.Pointer
 
 var (
 	modMetaMu  sync.Mutex
@@ -767,6 +769,9 @@ func _Py_DecRef(o unsafe.Pointer) {
 
 // PyInterpreterState_Get returns a stable sentinel pointer for the single interpreter.
 func PyInterpreterState_Get() unsafe.Pointer {
+	if mainInterpreterFn != nil {
+		return mainInterpreterFn()
+	}
 	return unsafe.Pointer(&mainInterpreterSentinel)
 }
 

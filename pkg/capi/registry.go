@@ -379,6 +379,11 @@ func BuildDispatchTable() []uintptr {
 		cb(PyLong_AsLongLongAndOverflow),
 		cb(PyNumber_Add),
 		cb(PyNumber_InPlaceMultiply),
+		cb(PyContextVar_New),
+		cb(PyContextVar_Get),
+		cb(PyContextVar_Set),
+		cb(PyVectorcall_Call),
+		cb(PyUnstable_Object_IsUniqueReferencedTemporary),
 	}
 	overrideHotDispatchSlots(table)
 	return table
@@ -404,6 +409,18 @@ func BindToShim(shimHandle dynload.Handle) error {
 	var bindFn func(table unsafe.Pointer, n int32) int32
 	dynload.RegisterFunc(&bindFn, sym)
 	_ = bindFn(unsafe.Pointer(&table[0]), int32(len(table)))
+
+	// Share the shim's interpreter sentinel with Go callers without calling back
+	// through PyInterpreterState_Get.
+	if interpreterSym, err := dynload.Sym(shimHandle, "fython_abi3_main_interpreter"); err == nil {
+		if hasDirectCgoCalls {
+			mainInterpreterFn = func() unsafe.Pointer { return cCallUintptrPtr0(interpreterSym) }
+		} else {
+			dynload.RegisterFunc(&mainInterpreterFn, interpreterSym)
+		}
+	} else {
+		mainInterpreterFn = nil
+	}
 
 	if getExcSym, err := dynload.Sym(shimHandle, "fython_abi3_get_tstate_exc"); err == nil {
 		if hasDirectCgoCalls {
@@ -551,6 +568,8 @@ func BindToShim(shimHandle dynload.Handle) error {
 		{"PyDictKeys_Type", val.DictKeysType},
 		{"PyMethodDescr_Type", getMethodDescrShimType()},
 		{"PyWrapperDescr_Type", getWrapperDescrShimType()},
+		{"PyGetSetDescr_Type", getGetSetDescrShimType()},
+		{"PyMemberDescr_Type", getMemberDescrShimType()},
 	}
 	// Initialize PyType_Type first so all other shim type blocks receive a non-NULL ob_type.
 	if addr, err := dynload.Sym(shimHandle, "PyType_Type"); err == nil && addr != 0 {
@@ -662,15 +681,17 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	shimTypeNamePinner.Pin(&nameBytes[0])
 	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = unsafe.Pointer(&nameBytes[0])
 	bs := int64(32)
-	if t.CExtBasicsize > 0 {
-		bs = int64(t.CExtBasicsize)
-	} else {
-		switch t.Name {
-		case "str", "bytes", "bytearray":
-			bs = 64
-		case "list", "dict", "tuple", "set", "module":
-			bs = 64
-		}
+	switch t.Name {
+	case "str", "bytes", "bytearray":
+		bs = 64
+	case "list", "dict", "tuple", "set", "module":
+		bs = 64
+	}
+	if explicit, ok := val.ExplicitTypeBasicsize(t); ok {
+		bs = int64(max(explicit, 16))
+	}
+	if t == val.TypeType && bs < 944 {
+		bs = 944
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = bs
 	populateShadowTypeCallbacks(t)
@@ -696,6 +717,34 @@ func getWrapperDescrShimType() *val.PyType {
 	return wrapperDescrShimType
 }
 
+func newDescriptorShimType(name string) *val.PyType {
+	t := val.MustNewType(name, []*val.PyType{val.ObjectType}, nil)
+	// PyDescr_COMMON plus the payload pointer is 48 bytes.
+	t.Basicsize = 48
+	t.Native = &val.NativeTypeInfo{}
+	t.RefreshInstanceFlags()
+	return t
+}
+
+var (
+	getSetDescrShimType *val.PyType
+	memberDescrShimType *val.PyType
+)
+
+func getGetSetDescrShimType() *val.PyType {
+	if getSetDescrShimType == nil {
+		getSetDescrShimType = newDescriptorShimType("getset_descriptor")
+	}
+	return getSetDescrShimType
+}
+
+func getMemberDescrShimType() *val.PyType {
+	if memberDescrShimType == nil {
+		memberDescrShimType = newDescriptorShimType("member_descriptor")
+	}
+	return memberDescrShimType
+}
+
 func allBuiltinTypes() []*val.PyType {
 	// Collect via builtinTypes? Not exported. Enumerate known exported vars.
 	return []*val.PyType{
@@ -704,5 +753,6 @@ func allBuiltinTypes() []*val.PyType {
 		val.ByteArrayType, val.MemoryViewType, val.ComplexType, val.SliceType, val.WarningType, val.UserWarningType,
 		val.DeprecationWarningType, val.BaseExceptionGroupType, val.SetType, val.FrozenSetType,
 		val.FunctionType, val.FrozenDictType, getCapsuleType(), val.MappingProxyType,
+		getGetSetDescrShimType(), getMemberDescrShimType(),
 	}
 }

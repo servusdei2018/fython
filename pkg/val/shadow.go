@@ -1173,6 +1173,30 @@ func effectiveBasicsize(tp *PyType) int {
 	return max(best, 16)
 }
 
+// ExplicitTypeBasicsize returns the largest explicit size in t's MRO. The
+// boolean is false when the type only has shadow defaults.
+func ExplicitTypeBasicsize(t *PyType) (int, bool) {
+	if t == nil {
+		return 0, false
+	}
+	best := 0
+	found := false
+	consider := func(cur *PyType) {
+		if cur == nil {
+			return
+		}
+		if cur.Basicsize > 0 || cur.CExtBasicsize > 0 {
+			found = true
+			best = max(best, cur.Basicsize, cur.CExtBasicsize)
+		}
+	}
+	consider(t)
+	for _, b := range t.MRO {
+		consider(b)
+	}
+	return best, found
+}
+
 func effectiveItemsize(tp *PyType) int {
 	if tp == nil {
 		return 0
@@ -1424,8 +1448,13 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 		bs = 944
 		is = 40
 	}
-	if int64(t.Basicsize) > bs {
-		bs = int64(t.Basicsize)
+	if explicit, ok := ExplicitTypeBasicsize(t); ok {
+		// Preserve the explicit C layout even when it is smaller than the shadow
+		// default. Internal allocation still uses effectiveBasicsize's minimum.
+		bs = int64(max(explicit, 16))
+	}
+	if t == TypeType && bs < 944 {
+		bs = 944
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = bs
 	// tp_flags @168 for FastSubclass checks; propagate from MRO bases so int subclasses pass PyLong_Check.

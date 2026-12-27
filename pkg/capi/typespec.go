@@ -2195,23 +2195,17 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
 		}
 	}
-	// tp_basicsize/itemsize reflect Go type (effective incl. C bases for Python subclasses),
-	// preserving any non-zero shadow default already set for builtin types.
+	// Use the Go type's layout and any explicit C size, even below the shadow
+	// default. Otherwise retain the existing builtin values.
 	existingBS := int(*(*int64)(unsafe.Add(blk, 32)))
-	eff := max(t.Basicsize, t.CExtBasicsize)
-	for _, b := range t.MRO {
-		if b == nil {
-			continue
-		}
-		eff = max(eff, b.Basicsize, b.CExtBasicsize)
+	eff, hasExplicit := val.ExplicitTypeBasicsize(t)
+	if !hasExplicit {
+		eff = existingBS
 	}
 	if t == val.TypeType && eff < 944 {
 		eff = 944
 	}
-	if eff < existingBS {
-		eff = existingBS
-	}
-	if eff == 0 {
+	if eff < 16 {
 		eff = 16
 	}
 	*(*int64)(unsafe.Add(blk, 32)) = int64(eff)

@@ -1396,6 +1396,31 @@ func fython_tramp_slot_271(a0, a1 unsafe.Pointer) uintptr {
 	return uintptr(PyNumber_InPlaceMultiply(a0, a1))
 }
 
+//export fython_tramp_slot_272
+func fython_tramp_slot_272(a0, a1 unsafe.Pointer) uintptr {
+	return uintptr(PyContextVar_New(a0, a1))
+}
+
+//export fython_tramp_slot_273
+func fython_tramp_slot_273(a0, a1, a2 unsafe.Pointer) int32 {
+	return PyContextVar_Get(a0, a1, a2)
+}
+
+//export fython_tramp_slot_274
+func fython_tramp_slot_274(a0, a1 unsafe.Pointer) uintptr {
+	return uintptr(PyContextVar_Set(a0, a1))
+}
+
+//export fython_tramp_slot_275
+func fython_tramp_slot_275(a0, a1, a2 unsafe.Pointer) uintptr {
+	return uintptr(PyVectorcall_Call(a0, a1, a2))
+}
+
+//export fython_tramp_slot_276
+func fython_tramp_slot_276(a0 unsafe.Pointer) int32 {
+	return PyUnstable_Object_IsUniqueReferencedTemporary(a0)
+}
+
 // Dynamic C-type slot trampolines (replacing genericTp*Cb purego.NewCallback sites).
 
 //export fython_tramp_tp_alloc

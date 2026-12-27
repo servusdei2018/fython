@@ -27,6 +27,10 @@
 // Opaque stubs for PyObject / PyTypeObject (stable layout: refcnt+type).
 struct _fython_object { void *a, *b; };
 struct _fython_typeobject { char dummy[512]; };
+typedef struct _fython_varobject {
+    PyObject ob_base;
+    Py_ssize_t ob_size;
+} PyVarObject;
 
 // Dispatch table
 static void *dispatch[FYTHON_SLOT_COUNT] = {0};
@@ -687,6 +691,47 @@ void PyErr_SetString(PyObject *exctype, const char *msg) {
     if (!dispatch[53]) return;
     ((void (*)(PyObject *, const char *))dispatch[53])(exctype, msg);
 }
+// Count output pointers for the formats the argument parser understands.
+// Other formats are rejected before reading the va_list.
+static int fython_arg_output_count(const char *fmt) {
+    if (!fmt) return -1;
+    int count = 0;
+    for (const char *p = fmt; *p; p++) {
+        char c = *p;
+        if (c == ':' || c == ';') break;
+        if (c == '|' || c == ' ' || c == '\t' || c == '\n' ||
+            c == '(' || c == ')' || c == '[' || c == ']' ||
+            c == '{' || c == '}' || c == ',') continue;
+        if (c == 'O' && p[1] == '!') {
+            count += 2;
+            p++;
+            continue;
+        }
+        if (c == '#' || (c == 'O' && p[1] == '&')) return -1;
+        if (!strchr("bBhHiIlLkKqQnNfdOsYzUtESc", c)) return -1;
+        count++;
+        if (count > 16) return -1;
+    }
+    return count;
+}
+
+int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kwargs,
+                                  const char *fmt, const char *const *kwlist,
+                                  va_list ap) {
+    if (!dispatch[40]) return 0;
+    int count = fython_arg_output_count(fmt);
+    if (count < 0) {
+        PyErr_SetString(PyExc_SystemError, "unsupported or excessive argument format");
+        return 0;
+    }
+    void *outArr[16] = {0};
+    va_list copy;
+    va_copy(copy, ap);
+    for (int i = 0; i < count; i++) outArr[i] = va_arg(copy, void *);
+    va_end(copy);
+    return ((int (*)(PyObject *, PyObject *, const char *, const char *const *, void *))dispatch[40])(args, kwargs, fmt, kwlist, outArr);
+}
+
 void PyErr_SetObject(PyObject *exctype, PyObject *value) {
     if (!dispatch[54]) return;
     ((void (*)(PyObject *, PyObject *))dispatch[54])(exctype, value);
@@ -1683,6 +1728,39 @@ PyObject *PyObject_Init(PyObject *op, PyTypeObject *tp) {
     if (!dispatch[201]) return op;
     return ((PyObject *(*)(PyObject *, PyTypeObject *))dispatch[201])(op, tp);
 }
+
+static int fython_var_layout(PyTypeObject *tp, Py_ssize_t *base, Py_ssize_t *itemsize) {
+    if (!tp) {
+        PyErr_SetString(PyExc_SystemError, "variable object requires a type");
+        return -1;
+    }
+    *base = *(Py_ssize_t *)((char *)tp + 32);
+    *itemsize = *(Py_ssize_t *)((char *)tp + 40);
+    if (*base < 24) {
+        PyErr_SetString(PyExc_SystemError, "variable object type is smaller than PyVarObject");
+        return -1;
+    }
+    return 0;
+}
+
+PyVarObject *PyObject_InitVar(PyVarObject *op, PyTypeObject *tp, Py_ssize_t nitems) {
+    if (!op) {
+        PyErr_SetString(PyExc_SystemError, "PyObject_InitVar called with NULL object");
+        return NULL;
+    }
+    if (nitems < 0) {
+        PyErr_SetString(PyExc_ValueError, "negative variable object size");
+        return NULL;
+    }
+    Py_ssize_t base, itemsize;
+    if (fython_var_layout(tp, &base, &itemsize) < 0) return NULL;
+    (void)base;
+    (void)itemsize;
+    if (!PyObject_Init((PyObject *)op, tp)) return NULL;
+    op->ob_size = nitems;
+    return op;
+}
+
 void PyObject_GC_Del(void *op) {
     if (!op) return;
     if (dispatch[62]) {
@@ -1788,6 +1866,25 @@ void PyObject_ClearWeakRefs(PyObject *op) {
 }
 PyObject *_PyObject_New(PyTypeObject *tp) {
     return PyType_GenericAlloc(tp, 0);
+}
+
+PyVarObject *_PyObject_NewVar(PyTypeObject *tp, Py_ssize_t nitems) {
+    if (nitems < 0) {
+        PyErr_SetString(PyExc_ValueError, "negative variable object size");
+        return NULL;
+    }
+    Py_ssize_t base, itemsize;
+    if (fython_var_layout(tp, &base, &itemsize) < 0) return NULL;
+    if (itemsize <= 0) itemsize = 8;
+    if (nitems > (INTPTR_MAX - base) / itemsize) {
+        PyErr_SetString(PyExc_OverflowError, "variable object size overflow");
+        return NULL;
+    }
+    PyObject *obj = PyType_GenericAlloc(tp, nitems);
+    if (!obj) return NULL;
+    PyVarObject *var = (PyVarObject *)obj;
+    var->ob_size = nitems;
+    return var;
 }
 
 // --- slots 217..231 ---
@@ -1916,11 +2013,24 @@ typedef struct _fython_err_stackitem {
 static _fython_err_stackitem _fython_dummy_exc_state = { NULL, NULL };
 static struct { uint64_t refcnt; void *ob_type; char pad[496]; } _fython_dummy_code = { 0xFFFFFFFFULL, &PyBaseObject_Type, {0} };
 static struct { uint64_t refcnt; void *ob_type; char pad[496]; } _fython_dummy_frame = { 0xFFFFFFFFULL, &PyBaseObject_Type, {0} };
+static struct { char dummy[1024]; } _fython_interp_stub;
+
+static void *fython_main_interpreter(void) {
+    return &_fython_interp_stub;
+}
+
+// Return the shared interpreter sentinel without re-entering dispatch[93].
+void *fython_abi3_main_interpreter(void) {
+    return fython_main_interpreter();
+}
+
 static void *_fython_ensure_tstate(void) {
     // offsetof(PyThreadState, current_exception) == 0x88, exc_info == 0x90 on CPython 3.15 (darwin/arm64).
+    // PyThreadState.interp is at offset 16 on CPython 3.15 (darwin/arm64).
     if (*(void **)(_fython_dummy_tstate.dummy + 0x90) == NULL) {
         *(void **)(_fython_dummy_tstate.dummy + 0x90) = &_fython_dummy_exc_state;
     }
+    *(void **)(_fython_dummy_tstate.dummy + 16) = fython_main_interpreter();
     return &_fython_dummy_tstate;
 }
 void *PyThreadState_Get(void) { return _fython_ensure_tstate(); }
@@ -2570,17 +2680,19 @@ int PyWeakref_GetRef(PyObject *ref, PyObject **pobj) {
 }
 
 /* Minimal interpreter/thread-state stubs for cffi callback bookkeeping */
-static int _fython_interp_stub = 1;
 static pthread_mutex_t _fython_tstate_mu = PTHREAD_MUTEX_INITIALIZER;
 static PyObject *_fython_tstate_dict = NULL;
 static PyObject *_fython_interp_dict = NULL;
 
 void *PyGILState_GetThisThreadState(void) {
-    return &_fython_interp_stub;
+    return _fython_ensure_tstate();
 }
 void *PyThreadState_GetInterpreter(void *tstate) {
     (void)tstate;
-    return &_fython_interp_stub;
+    return fython_main_interpreter();
+}
+void *PyInterpreterState_Main(void) {
+    return fython_main_interpreter();
 }
 void PyThreadState_Clear(void *tstate) { (void)tstate; }
 void PyThreadState_Delete(void *tstate) { (void)tstate; }
@@ -2607,6 +2719,8 @@ PyObject *_PyObject_GC_NewVar(PyTypeObject *tp, Py_ssize_t nitems) {
 // --- Pure-C helpers for Cython 3.x / SQLAlchemy / lxml (zero new dispatch slots) ---
 struct { char dummy[512]; } PyMethodDescr_Type;
 struct { char dummy[512]; } PyWrapperDescr_Type;
+struct { char dummy[512]; } PyGetSetDescr_Type;
+struct { char dummy[512]; } PyMemberDescr_Type;
 struct { char dummy[512]; } PyRange_Type;
 struct { char dummy[512]; } PyTraceBack_Type;
 struct { char dummy[512]; } PyGen_Type;
@@ -5979,4 +6093,29 @@ intptr_t _Py_HashDouble(PyObject *instance, double value) {
     hash = ((hash << exponent) & modulus) | (hash >> (61 - exponent));
     intptr_t result = (intptr_t)hash * sign;
     return result == -1 ? -2 : result;
+}
+
+PyObject *PyContextVar_New(const char *name, PyObject *default_value) {
+    if (!dispatch[272]) return NULL;
+    return ((PyObject *(*)(const char *, PyObject *))dispatch[272])(name, default_value);
+}
+
+int PyContextVar_Get(PyObject *var, PyObject *default_value, PyObject **value) {
+    if (!dispatch[273]) return -1;
+    return ((int (*)(PyObject *, PyObject *, PyObject **))dispatch[273])(var, default_value, value);
+}
+
+PyObject *PyContextVar_Set(PyObject *var, PyObject *value) {
+    if (!dispatch[274]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *))dispatch[274])(var, value);
+}
+
+PyObject *PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *dict) {
+    if (!dispatch[275]) return NULL;
+    return ((PyObject *(*)(PyObject *, PyObject *, PyObject *))dispatch[275])(callable, tuple, dict);
+}
+
+int PyUnstable_Object_IsUniqueReferencedTemporary(PyObject *op) {
+    if (!dispatch[276]) return 0;
+    return ((int (*)(PyObject *))dispatch[276])(op);
 }

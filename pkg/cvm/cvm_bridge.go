@@ -3675,7 +3675,9 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 
 	// Save outer Go ctx exception state in case of nested Go -> C -> Go re-entrancy.
 	savedExc := ctx.ActiveException
-	ctx.ClearException()
+	if ctx.HasException() {
+		ctx.ClearException()
+	}
 	var rc C.int
 
 	switch uint8(op) {

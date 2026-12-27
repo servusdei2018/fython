@@ -210,6 +210,75 @@ except ValueError as e:
 	}
 }
 
+func TestGoBridgeProxyExceptionSyncAndReentrancy(t *testing.T) {
+	v := NewVM()
+	identity := val.NewBuiltinFuncVal("proxy_identity", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 1 {
+			val.RaiseTypeError(ctx, "proxy_identity() takes exactly one argument")
+			return val.NoneVal()
+		}
+		return args[0]
+	})
+	v.RegisterGoValue("proxy_identity", identity, "testmod", "proxy_identity")
+
+	applyFn := val.NewBuiltinFuncVal("apply_once", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 1 {
+			val.RaiseTypeError(ctx, "apply_once() takes exactly one argument")
+			return val.NoneVal()
+		}
+		return ctx.Call(args[0], nil, nil)
+	})
+	v.RegisterGoValue("apply_once", applyFn, "testmod", "apply_once")
+
+	oldHook := val.ExceptionSyncHook
+	syncCalls := 0
+	val.ExceptionSyncHook = func(exc val.Value) {
+		syncCalls++
+		if oldHook != nil {
+			oldHook(exc)
+		}
+	}
+	defer func() { val.ExceptionSyncHook = oldHook }()
+
+	execPy(t, v, `result = proxy_identity(42)`)
+	if syncCalls != 0 {
+		t.Fatalf("successful proxy call synchronized %d empty exception states", syncCalls)
+	}
+	h, ok := v.GetGlobal("result")
+	if !ok {
+		t.Fatal("missing proxy result")
+	}
+	if got := h.ToGo(); got != int64(42) {
+		h.Release()
+		t.Fatalf("proxy result = %#v, want 42", got)
+	}
+	h.Release()
+
+	execPy(t, v, `
+def nested_failure():
+    raise ValueError("nested boom")
+caught = ""
+try:
+    apply_once(nested_failure)
+except ValueError as e:
+    caught = str(e)
+`)
+	h, ok = v.GetGlobal("caught")
+	if !ok {
+		t.Fatal("missing nested exception result")
+	}
+	if got := h.ToGo(); got != "nested boom" {
+		h.Release()
+		t.Fatalf("nested exception = %#v, want nested boom", got)
+	}
+	h.Release()
+
+	v.Close()
+	if v.LiveObjects() != 0 || v.LiveGoHandles() != 0 {
+		t.Fatalf("live counts after close = (%d, %d), want zero", v.LiveObjects(), v.LiveGoHandles())
+	}
+}
+
 func TestGoBridgeStringCachePinsAndEviction(t *testing.T) {
 	v := NewVM()
 	var seen []val.Value
