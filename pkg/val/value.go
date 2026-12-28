@@ -607,9 +607,9 @@ func unwrapBytesData(v Value) ([]byte, bool) {
 	case KindBytes:
 		return v.AsBytes().Data, true
 	case KindByteArray:
-		return v.AsByteArray().Data, true
+		return v.AsByteArray().Bytes(), true
 	case KindMemoryView:
-		return v.AsMemoryView().Buf, true
+		return v.AsMemoryView().Bytes(), true
 	case KindInstance:
 		inst := v.AsInstance()
 		if inst.Header.Type != nil && BytesType != nil && IsSubclass(inst.Header.Type, BytesType) &&
@@ -822,9 +822,9 @@ func (v Value) isTruthySlowCtx(ctx *ExecContext) bool {
 	case KindBytes:
 		return len(v.AsBytes().Data) > 0
 	case KindByteArray:
-		return len(v.AsByteArray().Data) > 0
+		return len(v.AsByteArray().Bytes()) > 0
 	case KindMemoryView:
-		return len(v.AsMemoryView().Buf) > 0
+		return len(v.AsMemoryView().Bytes()) > 0
 	case KindSlice:
 		return true
 	case KindComplex:
@@ -1621,7 +1621,7 @@ func (v Value) String() string {
 	case KindBytes:
 		return bytesRepr(v.AsBytes().Data)
 	case KindByteArray:
-		return "bytearray(" + bytesRepr(v.AsByteArray().Data) + ")"
+		return "bytearray(" + bytesRepr(v.AsByteArray().Bytes()) + ")"
 	case KindMemoryView:
 		return fmt.Sprintf("<memory at %p>", v.ptr)
 	case KindSlice:

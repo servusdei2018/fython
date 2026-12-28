@@ -32,7 +32,7 @@ func TestExplicitSmallCLayoutPreserved(t *testing.T) {
 	if stub == nil {
 		t.Fatal("custom stub allocation returned nil")
 	}
-	if got := arena.customAlloc[uintptr(stub)]; got < CustomPayloadPrefixSize+24 {
+	if got := arena.customStubs[uintptr(stub)].size; got < CustomPayloadPrefixSize+24 {
 		t.Fatalf("custom allocation = %d, want at least %d", got, CustomPayloadPrefixSize+24)
 	}
 	*stubRefcnt(stub) = 0

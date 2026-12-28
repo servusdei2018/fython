@@ -280,7 +280,7 @@ func mvEffectiveShape(mv *PyMemoryView) []int {
 	if is <= 0 {
 		is = 1
 	}
-	return []int{len(mv.Buf) / is}
+	return []int{len(mv.Bytes()) / is}
 }
 
 // mvEffectiveStrides returns strides, defaulting to C-contiguous.
@@ -356,7 +356,7 @@ func encodeValue(buf []byte, offset int, v Value, format string, itemSize int) {
 
 // mvSubview builds a zero-copy subview sharing Buf backing array with a byte offset.
 func mvSubview(mv *PyMemoryView, byteOffset int, shape, strides []int) Value {
-	buf := mv.Buf
+	buf := mv.Bytes()
 	if byteOffset > 0 {
 		if byteOffset >= len(buf) {
 			buf = buf[len(buf):len(buf):len(buf)]

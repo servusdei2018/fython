@@ -130,7 +130,7 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 				pyErrSetTypeError("argument must be " + expected.Name + ", not " + items[i].Type().Name)
 				return false
 			}
-			*((*unsafe.Pointer)(objOut)) = val.ArenaBorrowStub(items[i])
+			storeCPtr(objOut, val.ArenaBorrowStub(items[i]))
 			continue
 		}
 		if outIdx >= len(outPtrs) {
@@ -247,7 +247,7 @@ func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
 		pyErrSetTypeError("expected float")
 		return false
 	case 'O': // PyObject*
-		*((*unsafe.Pointer)(out)) = val.ArenaBorrowStub(v)
+		storeCPtr(out, val.ArenaBorrowStub(v))
 		return true
 	case 's', 'y', 'S': // string -> const char* (s) or bytes? For 's': converts to UTF-8 C string pointer (from arena), for 'y': bytes
 		// out is char**
@@ -259,19 +259,19 @@ func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
 		// For 's', if string contains NUL, error in CPython. We ignore.
 		stub := val.ArenaBorrowStub(v)
 		ptr := val.ArenaStubUTF8(stub)
-		*((*unsafe.Pointer)(out)) = ptr
+		storeCPtr(out, ptr)
 		return true
 	case 'z': // like s but NULL for None
 		if v.IsNone() {
-			*((*unsafe.Pointer)(out)) = nil
+			storeCPtr(out, nil)
 			return true
 		}
 		return convertOne(v, 's', out)
 	case 'U': // unicode -> PyObject* (string object)
-		*((*unsafe.Pointer)(out)) = val.ArenaBorrowStub(v)
+		storeCPtr(out, val.ArenaBorrowStub(v))
 		return true
 	case 'E': // error? Actually 'E' is like O but with exception handling? Treat as O.
-		*((*unsafe.Pointer)(out)) = val.ArenaBorrowStub(v)
+		storeCPtr(out, val.ArenaBorrowStub(v))
 		return true
 	case 't': // text buffer?
 		return convertOne(v, 's', out)
@@ -452,7 +452,7 @@ func PyArg_UnpackTuple(args unsafe.Pointer, name unsafe.Pointer, min int64, max 
 		if out == nil {
 			continue
 		}
-		*(*unsafe.Pointer)(out) = val.ArenaBorrowStub(items[i])
+		storeCPtr(out, val.ArenaBorrowStub(items[i]))
 	}
 	return 1
 }

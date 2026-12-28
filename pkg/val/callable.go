@@ -142,7 +142,7 @@ type PyBuiltinFunc struct {
 	NoBind bool
 	FastID uint8
 	Module Value
-	ML     unsafe.Pointer
+	ML     uintptr
 }
 
 // PyFunction represents a Python function object wrapping a KindCode bytecode object,
@@ -2555,7 +2555,7 @@ func bytesMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 }
 
 func byteArraySqLen(ctx *ExecContext, a Value) int64 {
-	return int64(len(a.AsByteArray().Data))
+	return int64(len(a.AsByteArray().Bytes()))
 }
 
 func byteArrayTpAsBuffer(ctx *ExecContext, obj Value, view *PyBuffer, flags int) error {
@@ -2566,7 +2566,7 @@ func byteArrayMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	ba := a.AsByteArray()
 	ba.mu.RLock()
 	defer ba.mu.RUnlock()
-	data := ba.Data
+	data := ba.Bytes()
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
 		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(data))
@@ -2606,7 +2606,7 @@ func byteArrayMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 	defer ba.mu.Unlock()
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Data))
+		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Bytes()))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2615,15 +2615,15 @@ func byteArrayMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 		case val.IsBytes():
 			rhsBytes = val.AsBytes().Data
 		case val.IsByteArray():
-			rhsBytes = val.AsByteArray().Data
+			rhsBytes = val.AsByteArray().Bytes()
 		case val.IsMemoryView():
-			rhsBytes = val.AsMemoryView().Buf
+			rhsBytes = val.AsMemoryView().Bytes()
 		default:
 			ctx.Raise(NewException(TypeErrorType, "can't set slice with non-bytes-like object"))
 			return NoneVal()
 		}
 		if step == 1 {
-			capacity := len(ba.Data) - sliceLen + len(rhsBytes)
+			capacity := len(ba.Bytes()) - sliceLen + len(rhsBytes)
 			var newData []byte
 			var mapping *byteMapping
 			if capacity >= LargeBufferThreshold {
@@ -2633,10 +2633,10 @@ func byteArrayMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 			} else {
 				newData = make([]byte, 0, capacity)
 			}
-			newData = append(newData, ba.Data[:start]...)
+			newData = append(newData, ba.Bytes()[:start]...)
 			newData = append(newData, rhsBytes...)
-			newData = append(newData, ba.Data[stop:]...)
-			ba.Data = newData
+			newData = append(newData, ba.Bytes()[stop:]...)
+			ba.SetBytes(newData)
 			if mapping != nil {
 				attachByteMapping(ba, mapping)
 			}
@@ -2648,16 +2648,16 @@ func byteArrayMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 		}
 		cur := start
 		for i := range sliceLen {
-			ba.Data[cur] = rhsBytes[i]
+			ba.Bytes()[cur] = rhsBytes[i]
 			cur += step
 		}
 		return NoneVal()
 	}
 	idx := int(idxVal.AsInt64())
 	if idx < 0 {
-		idx += len(ba.Data)
+		idx += len(ba.Bytes())
 	}
-	if idx < 0 || idx >= len(ba.Data) {
+	if idx < 0 || idx >= len(ba.Bytes()) {
 		ctx.Raise(NewException(IndexErrorType, "bytearray assignment index out of range"))
 		return NoneVal()
 	}
@@ -2666,7 +2666,7 @@ func byteArrayMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 		ctx.Raise(NewException(ValueErrorType, "byte must be in range(0, 256)"))
 		return NoneVal()
 	}
-	ba.Data[idx] = byte(b)
+	ba.Bytes()[idx] = byte(b)
 	return NoneVal()
 }
 
@@ -2676,9 +2676,9 @@ func memoryViewSqLen(ctx *ExecContext, a Value) int64 {
 		return int64(mv.Dim(0))
 	}
 	if mv.ItemSize > 1 {
-		return int64(len(mv.Buf) / mv.ItemSize)
+		return int64(len(mv.Bytes()) / mv.ItemSize)
 	}
-	return int64(len(mv.Buf))
+	return int64(len(mv.Bytes()))
 }
 
 func memoryViewTpAsBuffer(ctx *ExecContext, obj Value, view *PyBuffer, flags int) error {
@@ -2736,7 +2736,7 @@ func memoryViewMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 			if format == "" {
 				format = "B"
 			}
-			return decodeValue(mv.Buf, idx*itemSize, format, itemSize)
+			return decodeValue(mv.Bytes(), idx*itemSize, format, itemSize)
 		}
 	}
 	shape := mvEffectiveShape(mv)
@@ -2812,7 +2812,7 @@ func memoryViewMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	}
 	// Scalar access when all dims indexed; otherwise subview dropping leading dims.
 	if len(indices) == ndim {
-		return decodeValue(mv.Buf, offset, format, itemSize)
+		return decodeValue(mv.Bytes(), offset, format, itemSize)
 	}
 	// Subview: shape/strides from first unindexed dim onward.
 	return mvSubview(mv, offset, shape[len(indices):], strides[len(indices):])
@@ -2871,7 +2871,7 @@ func memoryViewMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 			if fmtCode == "" {
 				fmtCode = "B"
 			}
-			encodeValue(mv.Buf, idx*itemSize, val, fmtCode, itemSize)
+			encodeValue(mv.Bytes(), idx*itemSize, val, fmtCode, itemSize)
 			return NoneVal()
 		}
 	}
@@ -2901,9 +2901,9 @@ func memoryViewMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 		case val.IsBytes():
 			rhsBytes = val.AsBytes().Data
 		case val.IsByteArray():
-			rhsBytes = val.AsByteArray().Data
+			rhsBytes = val.AsByteArray().Bytes()
 		case val.IsMemoryView():
-			rhsBytes = val.AsMemoryView().Buf
+			rhsBytes = val.AsMemoryView().Bytes()
 		default:
 			ctx.Raise(NewException(TypeErrorType, "must assign bytes-like object"))
 			return NoneVal()
@@ -2920,14 +2920,14 @@ func memoryViewMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 		byteOff := start * strides[0]
 		// Fast path: contiguous 1D copy.
 		if IsCContiguous(shape, strides, itemSize) {
-			copy(mv.Buf[byteOff:byteOff+expected], rhsBytes)
+			copy(mv.Bytes()[byteOff:byteOff+expected], rhsBytes)
 			return NoneVal()
 		}
 		// Strided copy element by element.
 		for i := range sliceLen {
 			dstOff := byteOff + i*strides[0]
 			srcOff := i * itemSize
-			copy(mv.Buf[dstOff:dstOff+itemSize], rhsBytes[srcOff:srcOff+itemSize])
+			copy(mv.Bytes()[dstOff:dstOff+itemSize], rhsBytes[srcOff:srcOff+itemSize])
 		}
 		return NoneVal()
 	}
@@ -2966,7 +2966,7 @@ func memoryViewMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 		}
 		offset += idx * strides[dim]
 	}
-	encodeValue(mv.Buf, offset, val, fmtCode, itemSize)
+	encodeValue(mv.Bytes(), offset, val, fmtCode, itemSize)
 	return NoneVal()
 }
 
@@ -3103,7 +3103,7 @@ func bytesNbAdd(ctx *ExecContext, a, b Value) Value {
 	case b.IsBytes():
 		bBytes = b.AsBytes().Data
 	case b.IsByteArray():
-		bBytes = b.AsByteArray().Data
+		bBytes = b.AsByteArray().Bytes()
 	default:
 		ctx.Raise(NewException(TypeErrorType, "can't concat"+b.Type().Name+" to bytes"))
 		return NoneVal()
@@ -3117,7 +3117,7 @@ func byteArrayNbAdd(ctx *ExecContext, a, b Value) Value {
 	case a.IsByteArray():
 		ba := a.AsByteArray()
 		ba.mu.RLock()
-		aBytes = ba.Data
+		aBytes = ba.Bytes()
 		ba.mu.RUnlock()
 	case a.IsBytes():
 		aBytes = a.AsBytes().Data
@@ -3135,7 +3135,7 @@ func byteArrayNbAdd(ctx *ExecContext, a, b Value) Value {
 	case b.IsBytes():
 		bBytes = b.AsBytes().Data
 	case b.IsMemoryView():
-		bBytes = b.AsMemoryView().Buf
+		bBytes = b.AsMemoryView().Bytes()
 	default:
 		ctx.Raise(NewException(TypeErrorType, "can't concat"+b.Type().Name+" to bytearray"))
 		return NoneVal()
@@ -3170,13 +3170,13 @@ func byteArrayNbMul(ctx *ExecContext, a, b Value) Value {
 	case a.IsByteArray() && (b.IsInt64() || b.IsBool()):
 		ba := a.AsByteArray()
 		ba.mu.RLock()
-		data = ba.Data
+		data = ba.Bytes()
 		ba.mu.RUnlock()
 		n = b.AsInt64()
 	case (a.IsInt64() || a.IsBool()) && b.IsByteArray():
 		ba := b.AsByteArray()
 		ba.mu.RLock()
-		data = ba.Data
+		data = ba.Bytes()
 		ba.mu.RUnlock()
 		n = a.AsInt64()
 	default:
@@ -3206,11 +3206,11 @@ func bytesTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []Value
 	}
 	if arg.IsByteArray() {
 		ba := arg.AsByteArray()
-		return NewMappedBytesFromBytes(ba.Data)
+		return NewMappedBytesFromBytes(ba.Bytes())
 	}
 	if arg.IsMemoryView() {
 		mv := arg.AsMemoryView()
-		return NewMappedBytesFromBytes(mv.Buf)
+		return NewMappedBytesFromBytes(mv.Bytes())
 	}
 	if arg.IsAnyString() {
 		// bytes(str) without encoding is an error; with encoding, use codec
@@ -3332,11 +3332,11 @@ func byteArrayTpCall(ctx *ExecContext, callable Value, args []Value, kwnames []V
 	}
 	if arg.IsByteArray() {
 		ba := arg.AsByteArray()
-		return NewMappedByteArrayFromBytes(ba.Data)
+		return NewMappedByteArrayFromBytes(ba.Bytes())
 	}
 	if arg.IsMemoryView() {
 		mv := arg.AsMemoryView()
-		return NewMappedByteArrayFromBytes(mv.Buf)
+		return NewMappedByteArrayFromBytes(mv.Bytes())
 	}
 	if arg.IsAnyString() {
 		var encStr string
@@ -4984,7 +4984,7 @@ func ExtractIterableItems(ctx *ExecContext, arg Value) []Value {
 		return res
 	}
 	if arg.IsByteArray() {
-		data := arg.AsByteArray().Data
+		data := arg.AsByteArray().Bytes()
 		res := make([]Value, len(data))
 		for i, b := range data {
 			res[i] = Int64Val(int64(b))
@@ -5873,7 +5873,7 @@ func initTypes() {
 			case a.IsBytes():
 				s = strings.TrimSpace(string(a.AsBytes().Data))
 			default:
-				s = strings.TrimSpace(string(a.AsByteArray().Data))
+				s = strings.TrimSpace(string(a.AsByteArray().Bytes()))
 			}
 			if base == 16 {
 				switch {
@@ -6473,7 +6473,7 @@ func initTypes() {
 			return NoneVal()
 		}
 		if a.IsByteArray() {
-			b := a.AsByteArray().Data
+			b := a.AsByteArray().Bytes()
 			raw := string(b)
 			if f, ok := parsePyFloatString(raw); ok {
 				return Float64Val(f)
@@ -12267,7 +12267,7 @@ func initTypes() {
 			return NoneVal()
 		}
 		ba.mu.Lock()
-		ba.Data = append(ba.Data, byte(b))
+		ba.SetBytes(append(ba.Bytes(), byte(b)))
 		ba.mu.Unlock()
 		return NoneVal()
 	}))
@@ -12284,9 +12284,9 @@ func initTypes() {
 		case val.IsBytes():
 			toAppend = val.AsBytes().Data
 		case val.IsByteArray():
-			toAppend = val.AsByteArray().Data
+			toAppend = val.AsByteArray().Bytes()
 		case val.IsMemoryView():
-			toAppend = val.AsMemoryView().Buf
+			toAppend = val.AsMemoryView().Bytes()
 		case val.IsList():
 			for _, item := range val.AsList().Items {
 				b := item.AsInt64()
@@ -12301,7 +12301,7 @@ func initTypes() {
 			return NoneVal()
 		}
 		ba.mu.Lock()
-		ba.Data = append(ba.Data, toAppend...)
+		ba.SetBytes(append(ba.Bytes(), toAppend...))
 		ba.mu.Unlock()
 		return NoneVal()
 	}))
@@ -12328,8 +12328,8 @@ func initTypes() {
 		}
 		ba := args[0].AsByteArray()
 		ba.mu.RLock()
-		data := make([]byte, len(ba.Data))
-		copy(data, ba.Data)
+		data := make([]byte, len(ba.Bytes()))
+		copy(data, ba.Bytes())
 		ba.mu.RUnlock()
 		npos := len(args) - len(kwnames)
 		encStr := "utf-8"
@@ -12377,7 +12377,7 @@ func initTypes() {
 		self := args[0]
 		var data []byte
 		if self.IsByteArray() {
-			data = self.AsByteArray().Data
+			data = self.AsByteArray().Bytes()
 		} else if d, ok := unwrapBytesData(self); ok {
 			data = d
 		} else {
@@ -12419,7 +12419,7 @@ func initTypes() {
 		// Fast path: contiguous.
 		if len(shape) <= 1 || IsCContiguous(shape, strides, itemSize) {
 			res := make([]byte, nbytes)
-			copy(res, mv.Buf[:nbytes])
+			copy(res, mv.Bytes()[:nbytes])
 			return NewBytesVal(res)
 		}
 		// Gather in C order.
@@ -12427,7 +12427,7 @@ func initTypes() {
 		var walk func(dim, off int)
 		walk = func(dim, off int) {
 			if dim == len(shape) {
-				res = append(res, mv.Buf[off:off+itemSize]...)
+				res = append(res, mv.Bytes()[off:off+itemSize]...)
 				return
 			}
 			for i := range shape[dim] {
@@ -12460,7 +12460,7 @@ func initTypes() {
 		var walk func(dim, off int) Value
 		walk = func(dim, off int) Value {
 			if dim == len(shape) {
-				return decodeValue(mv.Buf, off, format, itemSize)
+				return decodeValue(mv.Bytes(), off, format, itemSize)
 			}
 			items := make([]Value, shape[dim])
 			for i := range shape[dim] {
@@ -12563,14 +12563,21 @@ func initTypes() {
 			newShape = []int{nbytes / newItemSize}
 		}
 		newStrides := CContiguousStrides(newShape, newItemSize)
+		foreign := mv.Foreign && mv.ForeignPtr != 0
 		obj := &PyMemoryView{
-			Header:   ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
-			Obj:      mv.Obj,
-			Buf:      mv.Buf,
-			ReadOnly: mv.ReadOnly,
-			ItemSize: newItemSize,
-			Format:   format,
-			NDim:     len(newShape),
+			Header:     ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
+			Obj:        mv.Obj,
+			Buf:        mv.Bytes(),
+			ReadOnly:   mv.ReadOnly,
+			ItemSize:   newItemSize,
+			Format:     format,
+			NDim:       len(newShape),
+			Foreign:    foreign,
+			ForeignPtr: mv.ForeignPtr,
+			ForeignLen: mv.ForeignLen,
+		}
+		if foreign {
+			obj.Buf = nil
 		}
 		obj.SetShape(newShape, newStrides)
 		return Value{num: 0, ptr: &obj.Header}

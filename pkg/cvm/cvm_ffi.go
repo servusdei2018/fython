@@ -53,11 +53,20 @@ type goHandleSlot struct {
 	isVal      bool
 	fn         GoCallable
 	pyVal      val.Value
-	nativeStub unsafe.Pointer
+	nativeStub uintptr
 	modName    string
 	symName    string
 	cacheKey   unsafe.Pointer
 	next       int32
+}
+
+func cvmPtrAddr(p unsafe.Pointer) uintptr { return uintptr(p) }
+
+func cvmAddrPtr(u uintptr) unsafe.Pointer {
+	if u == 0 {
+		return nil
+	}
+	return *(*unsafe.Pointer)(unsafe.Pointer(&u))
 }
 
 type cleanupArg struct {
@@ -172,8 +181,9 @@ type VM struct {
 	// no pointer into the buffer).
 	flatScratch []byte
 
-	pendingMu     sync.Mutex
-	pendingDecref []C.CvmValue
+	pendingMu      sync.Mutex
+	pendingDecref  []C.CvmValue
+	pendingDecrefN atomic.Int32
 	// pendingSharedBuffers holds the release hooks of borrowed CVM buffers
 	// that a native extension has not released yet. Each hook drops the
 	// reference that keeps the owner's backing storage alive. Close releases
@@ -182,10 +192,11 @@ type VM struct {
 	sharedBufferSeq      uint64
 	callbackHandles      []*Handle
 	cvmCallbacks         map[*val.PyBuiltinFunc]*Handle
+	cvmCallbacksActive   atomic.Bool
 	cvmExcBackrefs       map[unsafe.Pointer]C.CvmValue
-	mirrorTypeCache      map[unsafe.Pointer]*val.PyType
-	mirrorTypeByGo       map[*val.PyType]unsafe.Pointer
-	shadowGoType         map[unsafe.Pointer]*val.PyType
+	mirrorTypeCache      map[uintptr]*val.PyType
+	mirrorTypeByGo       map[*val.PyType]uintptr
+	shadowGoType         map[uintptr]*val.PyType
 	mirrorBackrefs       map[unsafe.Pointer]C.CvmValue
 	cinstOrigGetAttr     map[*val.PyType]func(*val.ExecContext, val.Value, val.Value) val.Value
 	cinstByCv            map[uintptr]val.Value
@@ -354,6 +365,7 @@ func (v *VM) Close() {
 	v.closed = true
 	pending := v.pendingDecref
 	v.pendingDecref = nil
+	v.pendingDecrefN.Store(0)
 	ctxRefs := v.ctxRefs
 	v.ctxRefs = nil
 	sharedReleases := v.pendingSharedBuffers
@@ -361,6 +373,7 @@ func (v *VM) Close() {
 	cbHandles := v.callbackHandles
 	v.callbackHandles = nil
 	v.cvmCallbacks = nil
+	v.cvmCallbacksActive.Store(false)
 	v.pendingMu.Unlock()
 
 	for _, ent := range ctxRefs {
@@ -448,12 +461,13 @@ func enqueueDecref(arg cleanupArg) {
 	v.pendingMu.Lock()
 	if !v.closed {
 		v.pendingDecref = append(v.pendingDecref, arg.val)
+		v.pendingDecrefN.Add(1)
 	}
 	v.pendingMu.Unlock()
 }
 
 func (v *VM) drainPendingDecrefs() {
-	if v.cvm == nil {
+	if v.cvm == nil || v.pendingDecrefN.Load() == 0 {
 		return
 	}
 	v.pendingMu.Lock()
@@ -463,6 +477,7 @@ func (v *VM) drainPendingDecrefs() {
 	}
 	pending := v.pendingDecref
 	v.pendingDecref = nil
+	v.pendingDecrefN.Store(0)
 	v.pendingMu.Unlock()
 
 	for _, cv := range pending {
@@ -496,6 +511,7 @@ func (v *VM) cleanupCtxRef(arg cvmCtxCleanupArg) {
 		delete(v.ctxRefs, arg.id)
 		if !v.closed {
 			v.pendingDecref = append(v.pendingDecref, ent.val)
+			v.pendingDecrefN.Add(1)
 		}
 	}
 	v.pendingMu.Unlock()
@@ -575,15 +591,18 @@ func (v *VM) lookupGoHandle(handleID uint64) (GoCallable, bool) {
 	idx := uint32(handleID)
 	gen := uint32(handleID >> 32)
 	v.handleMu.Lock()
-	defer v.handleMu.Unlock()
 	if int(idx) >= len(v.handles) {
+		v.handleMu.Unlock()
 		return nil, false
 	}
 	slot := &v.handles[idx]
 	if !slot.live || slot.gen != gen {
+		v.handleMu.Unlock()
 		return nil, false
 	}
-	return slot.fn, true
+	fn := slot.fn
+	v.handleMu.Unlock()
+	return fn, true
 }
 
 func (v *VM) releaseGoHandle(handleID uint64) {
@@ -606,7 +625,7 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 	slot.isVal = false
 	slot.fn = nil
 	slot.pyVal = val.NoneVal()
-	slot.nativeStub = nil
+	slot.nativeStub = 0
 	slot.modName = ""
 	slot.symName = ""
 	slot.cacheKey = nil
@@ -619,23 +638,23 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 		}
 	}
 	v.handleMu.Unlock()
-	if nativeStub != nil {
-		capi.Py_DecRef(nativeStub)
+	if nativeStub != 0 {
+		capi.Py_DecRef(cvmAddrPtr(nativeStub))
 	}
 }
 
 func (v *VM) clearAllGoHandles() {
 	v.handleMu.Lock()
-	var stubs []unsafe.Pointer
+	var stubs []uintptr
 	for i := range v.handles {
-		if v.handles[i].nativeStub != nil {
+		if v.handles[i].nativeStub != 0 {
 			stubs = append(stubs, v.handles[i].nativeStub)
 		}
 		v.handles[i].live = false
 		v.handles[i].isVal = false
 		v.handles[i].fn = nil
 		v.handles[i].pyVal = val.NoneVal()
-		v.handles[i].nativeStub = nil
+		v.handles[i].nativeStub = 0
 		v.handles[i].modName = ""
 		v.handles[i].symName = ""
 		v.handles[i].cacheKey = nil
@@ -646,7 +665,7 @@ func (v *VM) clearAllGoHandles() {
 	v.valueProxyCache = nil
 	v.handleMu.Unlock()
 	for _, stub := range stubs {
-		capi.Py_DecRef(stub)
+		capi.Py_DecRef(cvmAddrPtr(stub))
 	}
 }
 

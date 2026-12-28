@@ -123,9 +123,9 @@ func PyBytes_Size(o unsafe.Pointer) int64 {
 	case v.IsBytes():
 		return int64(len(v.AsBytes().Data))
 	case v.IsByteArray():
-		return int64(len(v.AsByteArray().Data))
+		return int64(len(v.AsByteArray().Bytes()))
 	case v.IsMemoryView():
-		return int64(len(v.AsMemoryView().Buf))
+		return int64(len(v.AsMemoryView().Bytes()))
 	default:
 		pyErrSetTypeError("PyBytes_Size argument must be bytes-like")
 		return -1
@@ -150,13 +150,13 @@ func PyBytes_FromObject(o unsafe.Pointer) unsafe.Pointer {
 		return val.ArenaToStub(v)
 	}
 	if v.IsByteArray() {
-		src := v.AsByteArray().Data
+		src := v.AsByteArray().Bytes()
 		cp := make([]byte, len(src))
 		copy(cp, src)
 		return val.ArenaToStub(val.NewBytesVal(cp))
 	}
 	if v.IsMemoryView() {
-		src := v.AsMemoryView().Buf
+		src := v.AsMemoryView().Bytes()
 		cp := make([]byte, len(src))
 		copy(cp, src)
 		return val.ArenaToStub(val.NewBytesVal(cp))
@@ -551,7 +551,7 @@ func PyBytes_Resize(pvPtr unsafe.Pointer, newSize int64) int32 {
 	if old == nil || newSize < 0 {
 		if old != nil {
 			_Py_DecRef(old)
-			*(*unsafe.Pointer)(pvPtr) = nil
+			storeCPtr(pvPtr, nil)
 		}
 		pyErrSetString(val.SystemErrorType, "bad argument to internal function _PyBytes_Resize")
 		return -1
@@ -559,12 +559,12 @@ func PyBytes_Resize(pvPtr unsafe.Pointer, newSize int64) int32 {
 	np, ok := val.ArenaResizeBytesStub(old, int(newSize))
 	if !ok {
 		_Py_DecRef(old)
-		*(*unsafe.Pointer)(pvPtr) = nil
+		storeCPtr(pvPtr, nil)
 		pyErrSetString(val.SystemErrorType, "_PyBytes_Resize expects a bytes object")
 		return -1
 	}
 	if np != old {
-		*(*unsafe.Pointer)(pvPtr) = np
+		storeCPtr(pvPtr, np)
 		_Py_DecRef(old)
 	}
 	return 0

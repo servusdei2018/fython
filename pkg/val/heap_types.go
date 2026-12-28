@@ -218,6 +218,11 @@ type PyByteArray struct {
 	// heap, for example a bytearray owned by the CVM. Such a bytearray is
 	// exported without pinning and its lifetime is tied to Release.
 	Foreign bool
+	// ForeignPtr/ForeignLen hold off-heap storage without placing a Go
+	// pointer to non-Go memory in the Go heap. Bytes reconstructs a slice
+	// only for the duration of a call.
+	ForeignPtr uintptr
+	ForeignLen int
 	// Release drops the reference that keeps the owner of a foreign bytearray
 	// alive. It must be safe to run more than once.
 	Release func()
@@ -275,6 +280,10 @@ type PyMemoryView struct {
 	// Go runtime refuses to pin a non-Go pointer, so such a view is exported
 	// without pinning and its lifetime is tied to Release.
 	Foreign bool
+	// ForeignPtr/ForeignLen hold off-heap storage without placing a Go
+	// pointer to non-Go memory in the Go heap.
+	ForeignPtr uintptr
+	ForeignLen int
 	// Release drops the reference that keeps the owner of a foreign view
 	// alive. It runs when the last buffer exported from this view is
 	// released, and must be safe to run more than once.
@@ -352,7 +361,7 @@ func (mv *PyMemoryView) SetShape(shape []int, strides []int) {
 		if len(shape) > 0 {
 			mv.Dim0 = shape[0]
 		} else if mv.NDim == 1 {
-			mv.Dim0 = len(mv.Buf) / itemSize
+			mv.Dim0 = len(mv.Bytes()) / itemSize
 		}
 		mv.Stride0 = itemSize
 		if len(strides) > 0 {
@@ -379,7 +388,7 @@ type PyCInstance struct {
 	Header        ObjectHeader
 	Dict          *PyDict // lazily created for Python subclass __dict__
 	DeallocCalled bool
-	ArenaPtr      unsafe.Pointer // off-heap PyObject* (base, prefix-adjusted view)
+	ArenaPtr      uintptr // off-heap PyObject* (base, prefix-adjusted view)
 }
 
 // PySlice represents a Python slice(start, stop, step) object.
@@ -1346,6 +1355,90 @@ func NewStridedMemoryViewVal(data []byte, length, stride int, readOnly bool) Val
 	return Value{num: 0, ptr: &obj.Header}
 }
 
+// Bytes returns the live bytearray storage. For an off-heap foreign
+// bytearray the slice is reconstructed from ForeignPtr for the duration of
+// the call; no Go pointer to non-Go memory is retained in the Go heap.
+func (ba *PyByteArray) Bytes() []byte {
+	if ba.Foreign && ba.ForeignPtr != 0 {
+		return unsafe.Slice((*byte)(addrPtr(ba.ForeignPtr)), ba.ForeignLen)
+	}
+	return ba.Data
+}
+
+// SetBytes replaces the bytearray storage. Resizing an off-heap foreign
+// bytearray detaches it from the foreign mapping and moves it to the Go heap.
+func (ba *PyByteArray) SetBytes(b []byte) {
+	if ba.Foreign && ba.ForeignPtr != 0 {
+		ba.Foreign = false
+		ba.ForeignPtr = 0
+		ba.ForeignLen = 0
+	}
+	ba.Data = b
+}
+
+// Bytes returns the live memoryview storage, reconstructing off-heap foreign
+// storage without retaining a Go pointer to non-Go memory.
+func (mv *PyMemoryView) Bytes() []byte {
+	if mv.Foreign && mv.ForeignPtr != 0 {
+		return unsafe.Slice((*byte)(addrPtr(mv.ForeignPtr)), mv.ForeignLen)
+	}
+	return mv.Buf
+}
+
+// SetBytes replaces the memoryview storage. Resizing an off-heap foreign view
+// detaches it from the foreign mapping and moves it to the Go heap.
+func (mv *PyMemoryView) SetBytes(b []byte) {
+	if mv.Foreign && mv.ForeignPtr != 0 {
+		mv.Foreign = false
+		mv.ForeignPtr = 0
+		mv.ForeignLen = 0
+	}
+	mv.Buf = b
+}
+
+// NewOffHeapByteArrayVal constructs a bytearray that aliases off-heap storage
+// identified by an integer address. The Go heap stores only the address and
+// length, never a Go pointer to the foreign mapping.
+func NewOffHeapByteArrayVal(ptr uintptr, length int, release func()) Value {
+	obj := &PyByteArray{
+		Header: ObjectHeader{
+			Kind: KindByteArray,
+			Type: ByteArrayType,
+		},
+		Foreign:    true,
+		ForeignPtr: ptr,
+		ForeignLen: length,
+		Release:    release,
+	}
+	if release != nil {
+		runtime.AddCleanup(obj, func(r func()) { r() }, release)
+	}
+	return Value{num: 0, ptr: &obj.Header}
+}
+
+// NewOffHeapMemoryViewVal constructs a memoryview that aliases off-heap
+// storage identified by an integer address.
+func NewOffHeapMemoryViewVal(ptr uintptr, length, stride int, readOnly bool, release func()) Value {
+	format := "B"
+	obj := &PyMemoryView{
+		Header:     ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
+		ReadOnly:   readOnly,
+		ItemSize:   1,
+		Format:     format,
+		NDim:       1,
+		Dim0:       length,
+		Stride0:    stride,
+		Foreign:    true,
+		ForeignPtr: ptr,
+		ForeignLen: length,
+		Release:    release,
+	}
+	if release != nil {
+		runtime.AddCleanup(obj, func(r func()) { r() }, release)
+	}
+	return Value{num: 0, ptr: &obj.Header}
+}
+
 // NewForeignByteArrayVal constructs a bytearray that aliases storage outside
 // the Go heap. release drops the reference that keeps the owner of that
 // storage alive; it runs when the bytearray becomes unreachable and must be
@@ -1636,18 +1729,27 @@ func NewMemoryViewVal(target Value) Value {
 	if tp == ByteArrayType {
 		ba := target.AsByteArray()
 		ba.mu.RLock()
-		data := ba.Data
+		data := ba.Bytes()
+		foreign := ba.Foreign && ba.ForeignPtr != 0
+		foreignPtr := ba.ForeignPtr
+		foreignLen := ba.ForeignLen
 		ba.mu.RUnlock()
 		obj := &PyMemoryView{
-			Header:   ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
-			Obj:      target,
-			Buf:      data,
-			ReadOnly: false,
-			ItemSize: 1,
-			Format:   "B",
-			NDim:     1,
-			Dim0:     len(data),
-			Stride0:  1,
+			Header:     ObjectHeader{Kind: KindMemoryView, Type: MemoryViewType},
+			Obj:        target,
+			Buf:        data,
+			ReadOnly:   false,
+			ItemSize:   1,
+			Format:     "B",
+			NDim:       1,
+			Dim0:       len(data),
+			Stride0:    1,
+			Foreign:    foreign,
+			ForeignPtr: foreignPtr,
+			ForeignLen: foreignLen,
+		}
+		if foreign {
+			obj.Buf = nil
 		}
 		return Value{num: 0, ptr: &obj.Header}
 	}
@@ -1721,7 +1823,7 @@ func (mv *PyMemoryView) ReleaseView() {
 		return
 	}
 	mv.released = true
-	mv.Buf = nil
+	mv.SetBytes(nil)
 	if mv.Release != nil {
 		r := mv.Release
 		mv.Release = nil
@@ -1752,13 +1854,14 @@ func (mv *PyMemoryView) ContiguousBytes(writable bool) ([]byte, error) {
 		if mv.Stride0 != 0 && mv.Stride0 != itemSize {
 			return nil, errors.New("memoryview: underlying buffer is not C-contiguous")
 		}
-		n := len(mv.Buf)
+		buf := mv.Bytes()
+		n := len(buf)
 		if mv.NDim == 1 {
 			if want := mv.Dim0 * itemSize; want < n {
 				n = want
 			}
 		}
-		return mv.Buf[:n], nil
+		return buf[:n], nil
 	}
 	shape := mv.Shape
 	strides := mv.Strides
@@ -1768,8 +1871,9 @@ func (mv *PyMemoryView) ContiguousBytes(writable bool) ([]byte, error) {
 	if !memoryViewIsCContiguous(shape, strides, itemSize) {
 		return nil, errors.New("memoryview: underlying buffer is not C-contiguous")
 	}
-	n := min(ShapeNumElements(shape)*itemSize, len(mv.Buf))
-	return mv.Buf[:n], nil
+	buf := mv.Bytes()
+	n := min(ShapeNumElements(shape)*itemSize, len(buf))
+	return buf[:n], nil
 }
 
 // NewSliceVal constructs a heap-allocated KindSlice Value.
@@ -1847,13 +1951,14 @@ func (b *PyBytes) ReleaseBuffer(view *PyBuffer) {
 func (ba *PyByteArray) GetBuffer(ctx *ExecContext, view *PyBuffer, flags int) error {
 	ba.mu.RLock()
 	defer ba.mu.RUnlock()
-	view.Buf = ba.Data
+	data := ba.Bytes()
+	view.Buf = data
 	view.ReadOnly = false
 	view.ItemSize = 1
 	view.Obj = ObjectVal(&ba.Header)
 	view.Format = "B"
 	view.NDim = 1
-	view.Shape = []int{len(ba.Data)}
+	view.Shape = []int{len(data)}
 	view.Strides = []int{1}
 	view.Foreign = ba.Foreign
 	return nil
@@ -1872,7 +1977,7 @@ func (mv *PyMemoryView) GetBuffer(ctx *ExecContext, view *PyBuffer, flags int) e
 	if mv.ReadOnly && (flags&PyBUF_WRITABLE) != 0 {
 		return errors.New("cannot create writable buffer view into read-only memoryview")
 	}
-	view.Buf = mv.Buf
+	view.Buf = mv.Bytes()
 	view.ReadOnly = mv.ReadOnly
 	view.ItemSize = mv.ItemSize
 	if view.ItemSize == 0 {
@@ -2964,7 +3069,7 @@ func (it *PyIter) NextCtx(ctx *ExecContext) (Value, bool) {
 		it.Idx++
 		return res, true
 	case IterKindByteArray:
-		b := it.Obj.AsByteArray().Data
+		b := it.Obj.AsByteArray().Bytes()
 		if it.Idx >= len(b) {
 			return NoneVal(), false
 		}

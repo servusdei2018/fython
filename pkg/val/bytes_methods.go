@@ -69,10 +69,10 @@ func bytesMethodArg(v Value) ([]byte, bool) {
 		return v.AsBytes().Data, true
 	}
 	if v.IsByteArray() {
-		return v.AsByteArray().Data, true
+		return v.AsByteArray().Bytes(), true
 	}
 	if v.IsMemoryView() {
-		return v.AsMemoryView().Buf, true
+		return v.AsMemoryView().Bytes(), true
 	}
 	if v.IsInstance() && len(v.AsInstance().Slots) > 0 {
 		return bytesMethodArg(v.AsInstance().Slots[0])
@@ -628,10 +628,10 @@ func initBytesMethods() {
 			return v.AsBytes().Data
 		}
 		if v.IsByteArray() {
-			return v.AsByteArray().Data
+			return v.AsByteArray().Bytes()
 		}
 		if v.IsMemoryView() {
-			return v.AsMemoryView().Buf
+			return v.AsMemoryView().Bytes()
 		}
 		if v.IsInt64() {
 			return []byte{byte(v.AsInt64())}

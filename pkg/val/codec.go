@@ -1281,12 +1281,12 @@ func unwrapBytesForCompare(v Value) ([]byte, bool) {
 	if v.IsByteArray() {
 		ba := v.AsByteArray()
 		ba.mu.RLock()
-		d := ba.Data
+		d := ba.Bytes()
 		ba.mu.RUnlock()
 		return d, true
 	}
 	if v.IsMemoryView() {
-		return v.AsMemoryView().Buf, true
+		return v.AsMemoryView().Bytes(), true
 	}
 	if v.IsInstance() && len(v.AsInstance().Slots) > 0 {
 		return unwrapBytesForCompare(v.AsInstance().Slots[0])
@@ -1417,10 +1417,10 @@ func ByteArraySingleByte(v Value) (byte, bool) {
 	ba := v.AsByteArray()
 	ba.mu.RLock()
 	defer ba.mu.RUnlock()
-	if len(ba.Data) != 1 {
+	if len(ba.Bytes()) != 1 {
 		return 0, false
 	}
-	return ba.Data[0], true
+	return ba.Bytes()[0], true
 }
 
 //go:noinline
@@ -1430,7 +1430,7 @@ func ByteArrayLen(v Value) int {
 	}
 	ba := v.AsByteArray()
 	ba.mu.RLock()
-	n := len(ba.Data)
+	n := len(ba.Bytes())
 	ba.mu.RUnlock()
 	return n
 }

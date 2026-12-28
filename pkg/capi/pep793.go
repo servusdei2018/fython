@@ -57,9 +57,9 @@ var mainInterpreterFn func() unsafe.Pointer
 
 var (
 	modMetaMu  sync.Mutex
-	modExecFns = map[unsafe.Pointer][]unsafe.Pointer{}
-	modTokens  = map[unsafe.Pointer]unsafe.Pointer{}
-	modFreeFns = map[unsafe.Pointer]unsafe.Pointer{}
+	modExecFns = map[uintptr][]uintptr{}
+	modTokens  = map[uintptr]uintptr{}
+	modFreeFns = map[uintptr]uintptr{}
 )
 
 // parsedModuleSlots holds values gathered from a PEP 793 PySlot array.
@@ -245,22 +245,24 @@ func PyModule_FromSlotsAndSpec(slots unsafe.Pointer, spec unsafe.Pointer) unsafe
 	if parsed.stateSize > 0 {
 		buf := make([]byte, parsed.stateSize)
 		modMetaMu.Lock()
-		modStates[modStub] = buf
+		modStates[cPtrAddr(modStub)] = buf
 		modMetaMu.Unlock()
 	}
 
 	// Store token and optional free callback.
 	modMetaMu.Lock()
 	if parsed.hasToken {
-		modTokens[modStub] = parsed.token
+		modTokens[cPtrAddr(modStub)] = cPtrAddr(parsed.token)
 	}
 	if parsed.freeFn != nil {
-		modFreeFns[modStub] = parsed.freeFn
+		modFreeFns[cPtrAddr(modStub)] = cPtrAddr(parsed.freeFn)
 	}
 	if len(parsed.execFns) > 0 {
-		fns := make([]unsafe.Pointer, len(parsed.execFns))
-		copy(fns, parsed.execFns)
-		modExecFns[modStub] = fns
+		fns := make([]uintptr, len(parsed.execFns))
+		for i, fn := range parsed.execFns {
+			fns[i] = cPtrAddr(fn)
+		}
+		modExecFns[cPtrAddr(modStub)] = fns
 	}
 	modMetaMu.Unlock()
 
@@ -277,15 +279,15 @@ func PyModule_Exec(m unsafe.Pointer) int32 {
 		return -1
 	}
 	modMetaMu.Lock()
-	fns := modExecFns[m]
-	delete(modExecFns, m)
+	fns := modExecFns[cPtrAddr(m)]
+	delete(modExecFns, cPtrAddr(m))
 	modMetaMu.Unlock()
 
-	for _, fnPtr := range fns {
-		if fnPtr == nil {
+	for _, fnAddr := range fns {
+		if fnAddr == 0 {
 			continue
 		}
-		ret := cCallPtr1I32(fnPtr, m)
+		ret := cCallPtr1I32(cAddrPtr(fnAddr), m)
 		if ret != 0 || HasError() {
 			return -1
 		}
@@ -354,9 +356,9 @@ func PyCMethod_New(ml unsafe.Pointer, self unsafe.Pointer, module unsafe.Pointer
 			npos = len(args)
 			nkw = 0
 		}
-		stubs := make([]unsafe.Pointer, len(args))
+		stubs := make([]uintptr, len(args))
 		for i, a := range args {
-			stubs[i] = val.ArenaBorrowStub(a)
+			stubs[i] = cPtrAddr(val.ArenaBorrowStub(a))
 		}
 		var arrPtr unsafe.Pointer
 		if len(stubs) > 0 {
@@ -1353,5 +1355,5 @@ func PyUnicode_InternInPlace(stringPtr unsafe.Pointer) {
 		return
 	}
 	interned := val.InternString(v.AsString())
-	*(*unsafe.Pointer)(stringPtr) = val.ArenaToStub(interned)
+	storeCPtr(stringPtr, val.ArenaToStub(interned))
 }

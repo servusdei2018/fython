@@ -913,7 +913,7 @@ func PyObject_IsTrue(oPtr unsafe.Pointer) int32 {
 		return 0
 	}
 	if o.IsByteArray() {
-		if len(o.AsByteArray().Data) > 0 {
+		if len(o.AsByteArray().Bytes()) > 0 {
 			return 1
 		}
 		return 0
@@ -1389,9 +1389,9 @@ func PyUnicode_FromEncodedObject(objPtr, encPtr, errPtr unsafe.Pointer) unsafe.P
 	case v.IsBytes():
 		data = v.AsBytes().Data
 	case v.IsByteArray():
-		data = v.AsByteArray().Data
+		data = v.AsByteArray().Bytes()
 	case v.IsMemoryView():
-		data = v.AsMemoryView().Buf
+		data = v.AsMemoryView().Bytes()
 	default:
 		pyErrSetTypeError("argument must be bytes-like")
 		return nil
@@ -1426,13 +1426,13 @@ func PyByteArray_Size(oPtr unsafe.Pointer) int64 {
 		pyErrSetTypeError("expected bytearray object")
 		return -1
 	}
-	return int64(len(v.AsByteArray().Data))
+	return int64(len(v.AsByteArray().Bytes()))
 }
 
 // PyDict_GetItemRef returns 1 (found, strong ref), 0 (not found), or -1 (error).
 func PyDict_GetItemRef(dPtr, kPtr, resultPtr unsafe.Pointer) int32 {
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = nil
+		storeCPtr(resultPtr, nil)
 	}
 	if dPtr == nil || kPtr == nil {
 		pyErrSetTypeError("PyDict_GetItemRef called with NULL")
@@ -1449,7 +1449,7 @@ func PyDict_GetItemRef(dPtr, kPtr, resultPtr unsafe.Pointer) int32 {
 		return 0
 	}
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(got)
+		storeCPtr(resultPtr, val.ArenaToStub(got))
 	}
 	return 1
 }
@@ -1457,7 +1457,7 @@ func PyDict_GetItemRef(dPtr, kPtr, resultPtr unsafe.Pointer) int32 {
 // PyIter_NextItem returns 1 (next item, strong ref), 0 (exhausted), or -1 (error).
 func PyIter_NextItem(iterPtr, itemPtr unsafe.Pointer) int32 {
 	if itemPtr != nil {
-		*(*unsafe.Pointer)(itemPtr) = nil
+		storeCPtr(itemPtr, nil)
 	}
 	if iterPtr == nil {
 		pyErrSetTypeError("PyIter_NextItem called with NULL")
@@ -1509,7 +1509,7 @@ func PyIter_NextItem(iterPtr, itemPtr unsafe.Pointer) int32 {
 		return 0
 	}
 	if itemPtr != nil {
-		*(*unsafe.Pointer)(itemPtr) = val.ArenaToStub(next)
+		storeCPtr(itemPtr, val.ArenaToStub(next))
 	}
 	return 1
 }
@@ -1578,22 +1578,22 @@ func PyByteArray_Resize(baPtr unsafe.Pointer, newLen int64) int32 {
 		return -1
 	}
 	ba := v.AsByteArray()
-	cur := len(ba.Data)
+	cur := len(ba.Bytes())
 	n := int(newLen)
 	if n < cur {
-		ba.Data = ba.Data[:n]
+		ba.SetBytes(ba.Bytes()[:n])
 	} else if n > cur {
-		if cap(ba.Data) >= n+1 {
-			ba.Data = ba.Data[:n]
-			clear(ba.Data[cur:n])
+		if cap(ba.Bytes()) >= n+1 {
+			ba.SetBytes(ba.Bytes()[:n])
+			clear(ba.Bytes()[cur:n])
 		} else {
 			nb := make([]byte, n, n+1)
-			copy(nb, ba.Data)
-			ba.Data = nb
+			copy(nb, ba.Bytes())
+			ba.SetBytes(nb)
 		}
 	}
-	if cap(ba.Data) > n {
-		ba.Data[:n+1][n] = 0
+	if cap(ba.Bytes()) > n {
+		ba.Bytes()[:n+1][n] = 0
 	}
 	val.ArenaSyncByteArrayStub(baPtr)
 	return 0
@@ -2658,7 +2658,7 @@ func PyObject_GenericSetAttr(oPtr, namePtr, valPtr unsafe.Pointer) int32 {
 // -1 and *result = NULL on non-AttributeError exception.
 func PyObject_GetOptionalAttr(oPtr, namePtr unsafe.Pointer, resultPtr unsafe.Pointer) int32 {
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = nil
+		storeCPtr(resultPtr, nil)
 	}
 	if oPtr == nil || namePtr == nil {
 		pyErrSetTypeError("PyObject_GetOptionalAttr called with NULL")
@@ -2717,7 +2717,7 @@ func PyObject_GetOptionalAttr(oPtr, namePtr unsafe.Pointer, resultPtr unsafe.Poi
 		if resultPtr != nil {
 			st := val.ArenaToStub(mres)
 			syncMethodStub(st, mres)
-			*(*unsafe.Pointer)(resultPtr) = st
+			storeCPtr(resultPtr, st)
 		}
 		return 1
 	}
@@ -2742,7 +2742,7 @@ func PyObject_GetOptionalAttr(oPtr, namePtr unsafe.Pointer, resultPtr unsafe.Poi
 	if resultPtr != nil {
 		st := val.ArenaToStub(res)
 		syncMethodStub(st, res)
-		*(*unsafe.Pointer)(resultPtr) = st
+		storeCPtr(resultPtr, st)
 	}
 	return 1
 }
@@ -2809,7 +2809,7 @@ func PyObject_Init(opPtr, tpPtr unsafe.Pointer) unsafe.Pointer {
 	}
 	*(*int64)(opPtr) = 1
 	if tpPtr != nil {
-		*(*unsafe.Pointer)(unsafe.Add(opPtr, 8)) = tpPtr
+		storeCPtr(unsafe.Add(opPtr, 8), tpPtr)
 	}
 	var tp *val.PyType
 	if tpPtr != nil {
@@ -2885,7 +2885,7 @@ func Py_HashBuffer(ptr unsafe.Pointer, length int64) int64 {
 
 var (
 	pyImportModulesFallback = val.NewDictVal(16)
-	pyModuleNameCache       = map[unsafe.Pointer][]byte{}
+	pyModuleNameCache       = map[uintptr][]byte{}
 )
 
 func PyImport_GetModuleDict() unsafe.Pointer {
@@ -3118,10 +3118,10 @@ func syncMethodStub(stub unsafe.Pointer, v val.Value) {
 	// Only write im_func/im_self when the stub has a custom payload (prefix
 	// holds the handle, leaving offsets +16 and +24 free for PyMethodObject).
 	if *(*unsafe.Pointer)(unsafe.Add(stub, 16)) == nil && !bm.Func.IsNone() {
-		*(*unsafe.Pointer)(unsafe.Add(stub, 16)) = val.ArenaToStub(bm.Func)
+		storeCPtr(unsafe.Add(stub, 16), val.ArenaToStub(bm.Func))
 	}
 	if *(*unsafe.Pointer)(unsafe.Add(stub, 24)) == nil && !bm.Self.IsNone() {
-		*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = val.ArenaToStub(bm.Self)
+		storeCPtr(unsafe.Add(stub, 24), val.ArenaToStub(bm.Self))
 	}
 }
 
@@ -3138,8 +3138,8 @@ func PyMethod_New(funcPtr, selfPtr unsafe.Pointer) unsafe.Pointer {
 	stub := val.ArenaToStub(val.NewBoundMethodVal(self, fn))
 	// Populate CPython PyMethodObject fields (im_func @ +16, im_self @ +24)
 	// so inline PyMethod_GET_FUNCTION / PyMethod_GET_SELF read valid pointers.
-	*(*unsafe.Pointer)(unsafe.Add(stub, 16)) = funcPtr
-	*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = selfPtr
+	storeCPtr(unsafe.Add(stub, 16), funcPtr)
+	storeCPtr(unsafe.Add(stub, 24), selfPtr)
 	return stub
 }
 
@@ -3159,7 +3159,7 @@ func PyModule_GetName(modPtr unsafe.Pointer) unsafe.Pointer {
 	}
 	s := v.AsString()
 	b := append([]byte(s), 0)
-	pyModuleNameCache[modPtr] = b
+	pyModuleNameCache[cPtrAddr(modPtr)] = b
 	shimTypeNamePinner.Pin(&b[0])
 	return unsafe.Pointer(&b[0])
 }
@@ -3235,10 +3235,10 @@ func PyType_FromMetaclass(metaclassPtr, modulePtr, specPtr, basesPtr unsafe.Poin
 		return nil
 	}
 	if metaclassPtr != nil {
-		*(*unsafe.Pointer)(unsafe.Add(res, 8)) = metaclassPtr
+		storeCPtr(unsafe.Add(res, 8), metaclassPtr)
 	} else if *(*unsafe.Pointer)(unsafe.Add(res, 8)) == nil {
 		if mt := val.ArenaShadowType(val.TypeType); mt != nil {
-			*(*unsafe.Pointer)(unsafe.Add(res, 8)) = mt
+			storeCPtr(unsafe.Add(res, 8), mt)
 		}
 	}
 	t := val.ArenaTypeFromShadow(res)

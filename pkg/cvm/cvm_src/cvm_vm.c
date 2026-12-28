@@ -8195,7 +8195,6 @@ CVM_OP_CC static CvmValue cvm_op_return_cold(CvmVM *vm, const uint32_t *ip, CvmV
     }
     for (uint16_t i = 0; i < nloc; i++) {
         cvm_decref(vm, locals[i]);
-        locals[i] = CVM_UNBOUND;
     }
     if (CVM_UNLIKELY(f->active_gen != NULL)) {
         CvmGenerator *gen = f->active_gen;
@@ -8207,7 +8206,9 @@ CVM_OP_CC static CvmValue cvm_op_return_cold(CvmVM *vm, const uint32_t *ip, CvmV
          * or materializes a real StopIteration for direct send/next. */
         gen->gen_return_val = ret;
         gen->has_return_val = 1;
-        cvm_exc_pop_owned(vm, fp + 1U);
+        if (CVM_UNLIKELY(vm->exc_top_fp >= fp + 1U)) {
+            cvm_exc_pop_owned(vm, fp + 1U);
+        }
         return CVM_UNBOUND;
     }
     if (CVM_UNLIKELY(f->cells_owned)) {
@@ -8219,7 +8220,9 @@ CVM_OP_CC static CvmValue cvm_op_return_cold(CvmVM *vm, const uint32_t *ip, CvmV
             cvm_frame_free_cells(vm, f);
         }
     }
-    cvm_exc_pop_owned(vm, fp + 1U);
+    if (CVM_UNLIKELY(vm->exc_top_fp >= fp + 1U)) {
+        cvm_exc_pop_owned(vm, fp + 1U);
+    }
     if (CVM_UNLIKELY(f->stop_on_return)) {
         return ret;
     }

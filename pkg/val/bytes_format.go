@@ -16,10 +16,10 @@ func bytesAsBufferLike(ctx *ExecContext, v Value, conv byte) ([]byte, bool) {
 	case v.IsBytes():
 		return v.AsBytes().Data, true
 	case v.IsByteArray():
-		return v.AsByteArray().Data, true
+		return v.AsByteArray().Bytes(), true
 	case v.IsMemoryView():
 		mv := v.AsMemoryView()
-		return mv.Buf, true
+		return mv.Bytes(), true
 	}
 	tryBytesDunder := func(useCtx *ExecContext) (Value, bool) {
 		fn, _, ok := v.Type().LookupMRO(InternString("__bytes__"))
@@ -48,7 +48,7 @@ func bytesAsBufferLike(ctx *ExecContext, v Value, conv byte) ([]byte, bool) {
 				return res.AsBytes().Data, true
 			}
 			if res.IsByteArray() {
-				return res.AsByteArray().Data, true
+				return res.AsByteArray().Bytes(), true
 			}
 		}
 	case AcquireExecContextHook != nil:
@@ -66,7 +66,7 @@ func bytesAsBufferLike(ctx *ExecContext, v Value, conv byte) ([]byte, bool) {
 				return res.AsBytes().Data, true
 			}
 			if res.IsByteArray() {
-				return res.AsByteArray().Data, true
+				return res.AsByteArray().Bytes(), true
 			}
 		}
 	default:
@@ -79,7 +79,7 @@ func bytesAsBufferLike(ctx *ExecContext, v Value, conv byte) ([]byte, bool) {
 					return res.AsBytes().Data, true
 				}
 				if res.IsByteArray() {
-					return res.AsByteArray().Data, true
+					return res.AsByteArray().Bytes(), true
 				}
 			}
 		}
@@ -278,7 +278,7 @@ func formatBytesModCtx(ctx *ExecContext, fmtBytes []byte, arg Value, wantByteArr
 				}
 				buf = append(buf, d[0])
 			case curVal.IsByteArray():
-				d := curVal.AsByteArray().Data
+				d := curVal.AsByteArray().Bytes()
 				if len(d) != 1 {
 					return raiseTypeError(ctx, "format argument: %c requires an integer in range(256) or a single byte, not a bytearray object of length "+strconv.Itoa(len(d)))
 				}

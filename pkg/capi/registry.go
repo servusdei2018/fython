@@ -525,7 +525,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 		populateShadowTypeCallbacks(t)
 		// addr is a C data symbol address (uintptr from dlsym). Convert to unsafe.Pointer via memory reinterpret.
 		ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
-		*(*unsafe.Pointer)(ptr) = shadow
+		storeCPtr(ptr, shadow)
 	}
 
 	// Alias builtin type objects in deterministic order so ArenaShadowType(t) never
@@ -679,11 +679,11 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	*(*uint64)(unsafe.Add(blk, 168)) = cflags
 	// ob_type for TypeType points to self, others to TypeType's shadow
 	if t == val.TypeType {
-		*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = blk
+		storeCPtr(unsafe.Add(blk, 8), blk)
 	} else {
 		// Use shim PyType_Type address if available? For now leave as arena shadow of TypeType.
 		if mt := val.ArenaShadowType(val.TypeType); mt != nil {
-			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
+			storeCPtr(unsafe.Add(blk, 8), mt)
 		}
 	}
 	// tp_name: need stable C string. Allocate Go bytes, pin with a package-level
@@ -692,7 +692,7 @@ func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	// Keep alive forever
 	shimTypeNamePool = append(shimTypeNamePool, nameBytes)
 	shimTypeNamePinner.Pin(&nameBytes[0])
-	*(*unsafe.Pointer)(unsafe.Add(blk, 24)) = unsafe.Pointer(&nameBytes[0])
+	storeCPtr(unsafe.Add(blk, 24), unsafe.Pointer(&nameBytes[0]))
 	bs := int64(32)
 	switch t.Name {
 	case "str", "bytes", "bytearray":

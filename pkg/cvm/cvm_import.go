@@ -4596,9 +4596,9 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 	case srcVal.IsBytes():
 		srcBytes = srcVal.AsBytes().Data
 	case srcVal.IsByteArray():
-		srcBytes = append([]byte(nil), srcVal.AsByteArray().Data...)
+		srcBytes = append([]byte(nil), srcVal.AsByteArray().Bytes()...)
 	case srcVal.IsMemoryView():
-		srcBytes = append([]byte(nil), srcVal.AsMemoryView().Buf...)
+		srcBytes = append([]byte(nil), srcVal.AsMemoryView().Bytes()...)
 	default:
 		// AST / code objects and other compile() source forms are handled
 		// by the Go builtins.compile implementation.

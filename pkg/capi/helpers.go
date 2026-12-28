@@ -9,6 +9,16 @@ import (
 
 // C string helpers (pure Go, no array bounds panic on bad pointers).
 
+// storeCPtr writes p to the off-heap address dst without a Go write barrier.
+// C API out-parameters and arena stubs live outside the Go heap. Writing them
+// through *unsafe.Pointer makes the Go compiler emit a write barrier that
+// records the old value at dst; that old value can be arbitrary C stack data
+// or a stale pointer, and the GC may then mark an unrelated Go heap object.
+// Off-heap memory is not scanned by the Go GC, so no write barrier is needed.
+func storeCPtr(dst, p unsafe.Pointer) {
+	*(*uintptr)(dst) = uintptr(p)
+}
+
 // GoString reads a NUL-terminated C string. Nil pointer returns "".
 func GoString(p unsafe.Pointer) string {
 	if p == nil {
@@ -79,17 +89,17 @@ func pyErrSetOverflow(msg string)   { pyErrSetString(val.OverflowErrorType, msg)
 
 var (
 	capsuleMu     sync.Mutex
-	capsules      = make(map[unsafe.Pointer]capsuleInfo)
+	capsules      = make(map[uintptr]capsuleInfo)
 	capsulesByObj = make(map[uintptr]capsuleInfo)
 )
 
 type capsuleInfo struct {
-	ptr        unsafe.Pointer
-	destructor unsafe.Pointer // C function pointer (stored, not called automatically)
+	ptr        uintptr
+	destructor uintptr // C function pointer (stored, not called automatically)
 }
 
 func SetCapsule(caps unsafe.Pointer, ptr unsafe.Pointer, dtor unsafe.Pointer) {
-	info := capsuleInfo{ptr: ptr, destructor: dtor}
+	info := capsuleInfo{ptr: cPtrAddr(ptr), destructor: cPtrAddr(dtor)}
 	var obj uintptr
 	if caps != nil {
 		if v := val.ArenaFromStub(caps); v.HeaderPtr() != nil {
@@ -97,7 +107,7 @@ func SetCapsule(caps unsafe.Pointer, ptr unsafe.Pointer, dtor unsafe.Pointer) {
 		}
 	}
 	capsuleMu.Lock()
-	capsules[caps] = info
+	capsules[cPtrAddr(caps)] = info
 	if obj != 0 {
 		capsulesByObj[obj] = info
 	}
@@ -105,9 +115,9 @@ func SetCapsule(caps unsafe.Pointer, ptr unsafe.Pointer, dtor unsafe.Pointer) {
 }
 func GetCapsule(caps unsafe.Pointer) (unsafe.Pointer, unsafe.Pointer, bool) {
 	capsuleMu.Lock()
-	if info, ok := capsules[caps]; ok {
+	if info, ok := capsules[cPtrAddr(caps)]; ok {
 		capsuleMu.Unlock()
-		return info.ptr, info.destructor, true
+		return cAddrPtr(info.ptr), cAddrPtr(info.destructor), true
 	}
 	capsuleMu.Unlock()
 	if caps != nil {
@@ -117,7 +127,7 @@ func GetCapsule(caps unsafe.Pointer) (unsafe.Pointer, unsafe.Pointer, bool) {
 			info, ok := capsulesByObj[obj]
 			capsuleMu.Unlock()
 			if ok {
-				return info.ptr, info.destructor, true
+				return cAddrPtr(info.ptr), cAddrPtr(info.destructor), true
 			}
 		}
 	}

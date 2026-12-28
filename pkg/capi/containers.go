@@ -423,7 +423,7 @@ func PyArg_ValidateKeywordArguments(kw unsafe.Pointer) int32 {
 // 0 if missing (storing NULL in *result if non-NULL), or -1 on error.
 func PyDict_Pop(dictPtr, keyPtr, resultPtr unsafe.Pointer) int32 {
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = nil
+		storeCPtr(resultPtr, nil)
 	}
 	if dictPtr == nil || keyPtr == nil {
 		pyErrSetTypeError("PyDict_Pop called with NULL")
@@ -447,7 +447,7 @@ func PyDict_Pop(dictPtr, keyPtr, resultPtr unsafe.Pointer) int32 {
 	d.Delete(k)
 	val.ArenaSyncDictLen(dictPtr)
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = resultStub
+		storeCPtr(resultPtr, resultStub)
 	}
 	return 1
 }
@@ -479,7 +479,7 @@ func PyDict_SetDefault(mpPtr, keyPtr, defPtr unsafe.Pointer) unsafe.Pointer {
 // storing a new reference in *result when result is non-NULL.
 func PyDict_SetDefaultRef(mpPtr, keyPtr, defPtr, resultPtr unsafe.Pointer) int32 {
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = nil
+		storeCPtr(resultPtr, nil)
 	}
 	if mpPtr == nil || keyPtr == nil || defPtr == nil {
 		pyErrSetTypeError("PyDict_SetDefaultRef called with NULL")
@@ -496,11 +496,11 @@ func PyDict_SetDefaultRef(mpPtr, keyPtr, defPtr, resultPtr unsafe.Pointer) int32
 		if resultPtr != nil {
 			if got.IsType() {
 				if sh := val.ArenaShadowType(got.AsType()); sh != nil {
-					*(*unsafe.Pointer)(resultPtr) = sh
+					storeCPtr(resultPtr, sh)
 					return 1
 				}
 			}
-			*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(got)
+			storeCPtr(resultPtr, val.ArenaToStub(got))
 		}
 		return 1
 	}
@@ -511,11 +511,11 @@ func PyDict_SetDefaultRef(mpPtr, keyPtr, defPtr, resultPtr unsafe.Pointer) int32
 	if resultPtr != nil {
 		if defVal.IsType() {
 			if sh := val.ArenaShadowType(defVal.AsType()); sh != nil {
-				*(*unsafe.Pointer)(resultPtr) = sh
+				storeCPtr(resultPtr, sh)
 				return 0
 			}
 		}
-		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(defVal)
+		storeCPtr(resultPtr, val.ArenaToStub(defVal))
 	}
 	return 0
 }
@@ -543,8 +543,8 @@ func PyDict_Next(o unsafe.Pointer, pos unsafe.Pointer, keyPtr unsafe.Pointer, va
 		return 0
 	}
 	*p = int64(nextIdx)
-	*((*unsafe.Pointer)(keyPtr)) = val.ArenaBorrowStub(it.Key)
-	*((*unsafe.Pointer)(valPtr)) = val.ArenaBorrowStub(it.Value)
+	storeCPtr(keyPtr, val.ArenaBorrowStub(it.Key))
+	storeCPtr(valPtr, val.ArenaBorrowStub(it.Value))
 	return 1
 }
 
@@ -733,18 +733,18 @@ func PyVectorcall_Call(callable unsafe.Pointer, tuple unsafe.Pointer, dict unsaf
 	}
 
 	total := len(positional) + len(keywordValues)
-	argPtrs := make([]unsafe.Pointer, total)
+	argPtrs := make([]uintptr, total)
 	for i, item := range positional {
-		argPtrs[i] = val.ArenaToStub(item)
+		argPtrs[i] = cPtrAddr(val.ArenaToStub(item))
 	}
 	for i, item := range keywordValues {
-		argPtrs[len(positional)+i] = val.ArenaToStub(item)
+		argPtrs[len(positional)+i] = cPtrAddr(val.ArenaToStub(item))
 	}
 	// PyObject_Vectorcall borrows the argument pointers during the call.
 	// ToStub can allocate temporary stubs for unboxed values; release them here.
 	defer func() {
 		for _, arg := range argPtrs {
-			_Py_DecRef(arg)
+			_Py_DecRef(cAddrPtr(arg))
 		}
 	}()
 	var namesStub unsafe.Pointer

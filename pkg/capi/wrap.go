@@ -48,7 +48,7 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 		selfStub := val.ArenaBorrowStub(selfVal)
 
 		var resultStub unsafe.Pointer
-		var tempStubs []unsafe.Pointer
+		var tempStubs []uintptr
 		var recovered any
 
 		func() {
@@ -102,24 +102,24 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 	return val.NewModuleFuncVal(name, wrapper)
 }
 
-func releaseTempStubs(tempStubs []unsafe.Pointer) {
+func releaseTempStubs(tempStubs []uintptr) {
 	for _, ts := range tempStubs {
-		if ts != nil {
-			_Py_DecRef(ts)
+		if ts != 0 {
+			_Py_DecRef(cAddrPtr(ts))
 		}
 	}
 }
 
 type capsuleCleanupArg struct {
-	stub unsafe.Pointer
+	stub uintptr
 	obj  uintptr
 }
 
-func finishCResult(resultStub unsafe.Pointer, tempStubs []unsafe.Pointer) val.Value {
+func finishCResult(resultStub unsafe.Pointer, tempStubs []uintptr) val.Value {
 	resultVal := val.ArenaFromStub(resultStub)
 	releaseTempStubs(tempStubs)
 	if resultVal.Kind() != val.KindNative && val.ArenaTypeFromShadow(resultStub) == nil {
-		isTemp := slices.Contains(tempStubs, resultStub)
+		isTemp := slices.Contains(tempStubs, cPtrAddr(resultStub))
 		if !isTemp {
 			if _, _, isCapsule := GetCapsule(resultStub); isCapsule && resultVal.HeaderPtr() != nil {
 				// A C function returned a new reference to a capsule. Transfer
@@ -127,10 +127,10 @@ func finishCResult(resultStub unsafe.Pointer, tempStubs []unsafe.Pointer) val.Va
 				// cannot run while Python/Go still holds the capsule (e.g. in a
 				// ContextVar or container). The cleanup releases it on GC if the
 				// stub is still the live reverse stub for this object.
-				arg := capsuleCleanupArg{stub: resultStub, obj: uintptr(unsafe.Pointer(resultVal.HeaderPtr()))}
+				arg := capsuleCleanupArg{stub: cPtrAddr(resultStub), obj: uintptr(unsafe.Pointer(resultVal.HeaderPtr()))}
 				runtime.AddCleanup(resultVal.HeaderPtr(), func(a capsuleCleanupArg) {
-					if val.ArenaStubMatchesValueAddr(a.stub, a.obj) {
-						_Py_DecRef(a.stub)
+					if val.ArenaStubMatchesValueAddr(cAddrPtr(a.stub), a.obj) {
+						_Py_DecRef(cAddrPtr(a.stub))
 					}
 				}, arg)
 			} else {
@@ -141,12 +141,12 @@ func finishCResult(resultStub unsafe.Pointer, tempStubs []unsafe.Pointer) val.Va
 	return resultVal
 }
 
-func invokeVarargsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) (unsafe.Pointer, []unsafe.Pointer) {
+func invokeVarargsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) (unsafe.Pointer, []uintptr) {
 	tupVal := val.NewTupleVal(args...)
 	tupStub := val.ArenaToStub(tupVal)
-	return cCallPtr2(cAddr, selfStub, tupStub), []unsafe.Pointer{tupStub}
+	return cCallPtr2(cAddr, selfStub, tupStub), []uintptr{cPtrAddr(tupStub)}
 }
-func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) (unsafe.Pointer, []unsafe.Pointer) {
+func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) (unsafe.Pointer, []uintptr) {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	var posArgs []val.Value
@@ -164,18 +164,18 @@ func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, arg
 	posTuple := val.NewTupleVal(posArgs...)
 	posStub := val.ArenaToStub(posTuple)
 	kwStub := val.ArenaToStub(val.DictVal(kwDict))
-	return cCallPtr3(cAddr, selfStub, posStub, kwStub), []unsafe.Pointer{posStub, kwStub}
+	return cCallPtr3(cAddr, selfStub, posStub, kwStub), []uintptr{cPtrAddr(posStub), cPtrAddr(kwStub)}
 }
 func invokeFastCallPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
-	var stackBuf [8]unsafe.Pointer
-	var stubs []unsafe.Pointer
+	var stackBuf [8]uintptr
+	var stubs []uintptr
 	if len(args) <= len(stackBuf) {
 		stubs = stackBuf[:len(args)]
 	} else {
-		stubs = make([]unsafe.Pointer, len(args))
+		stubs = make([]uintptr, len(args))
 	}
 	for i, a := range args {
-		stubs[i] = val.ArenaBorrowStub(a)
+		stubs[i] = cPtrAddr(val.ArenaBorrowStub(a))
 	}
 	var arrPtr unsafe.Pointer
 	if len(stubs) > 0 {
@@ -183,33 +183,33 @@ func invokeFastCallPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val
 	}
 	return cCallFastCall(cAddr, selfStub, arrPtr, int64(len(args)))
 }
-func invokeFastCallKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) (unsafe.Pointer, []unsafe.Pointer) {
+func invokeFastCallKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) (unsafe.Pointer, []uintptr) {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	if npos < 0 {
 		npos = len(args)
 		nkw = 0
 	}
-	var stackBuf [8]unsafe.Pointer
-	var stubs []unsafe.Pointer
+	var stackBuf [8]uintptr
+	var stubs []uintptr
 	if len(args) <= len(stackBuf) {
 		stubs = stackBuf[:len(args)]
 	} else {
-		stubs = make([]unsafe.Pointer, len(args))
+		stubs = make([]uintptr, len(args))
 	}
 	for i, a := range args {
-		stubs[i] = val.ArenaBorrowStub(a)
+		stubs[i] = cPtrAddr(val.ArenaBorrowStub(a))
 	}
 	var arrPtr unsafe.Pointer
 	if len(stubs) > 0 {
 		arrPtr = unsafe.Pointer(&stubs[0])
 	}
 	var kwTupleStub unsafe.Pointer
-	var tempStubs []unsafe.Pointer
+	var tempStubs []uintptr
 	if nkw > 0 {
 		t := val.NewTupleVal(kwnames...)
 		kwTupleStub = val.ArenaToStub(t)
-		tempStubs = []unsafe.Pointer{kwTupleStub}
+		tempStubs = []uintptr{cPtrAddr(kwTupleStub)}
 	}
 	return cCallFastCallKw(cAddr, selfStub, arrPtr, int64(npos), kwTupleStub), tempStubs
 }

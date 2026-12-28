@@ -383,7 +383,7 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 		rel := AcquireGIL(ctx)
 		defer rel()
 		var resultStub unsafe.Pointer
-		var tempStubs []unsafe.Pointer
+		var tempStubs []uintptr
 		var recovered any
 		func() {
 			defer func() { recovered = recover() }()
@@ -460,12 +460,12 @@ func memberBase(self val.Value) unsafe.Pointer {
 		return val.ArenaShadowType(self.AsType())
 	}
 	ci := self.AsCInstance()
-	if ci == nil || ci.ArenaPtr == nil {
+	if ci == nil || ci.ArenaPtr == 0 {
 		// Lazy alloc (should not happen via tp_new, but safe).
 		_ = val.AllocCInstanceStub(self)
 		ci = self.AsCInstance()
 	}
-	return ci.ArenaPtr
+	return cAddrPtr(ci.ArenaPtr)
 }
 
 func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Value {
@@ -577,9 +577,9 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 					}
 				}
 				if v.IsNone() || v.HeaderPtr() == nil {
-					*(*unsafe.Pointer)(addr) = nil
+					storeCPtr(addr, nil)
 				} else {
-					*(*unsafe.Pointer)(addr) = val.ArenaToStub(v)
+					storeCPtr(addr, val.ArenaToStub(v))
 				}
 			}
 			return val.NoneVal()
@@ -589,17 +589,18 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 }
 
 var cstrMu sync.Mutex
-var cstrStore = make(map[unsafe.Pointer]map[int64][]byte)
+var cstrStore = make(map[uintptr]map[int64][]byte)
 
 func storeCString(base unsafe.Pointer, offset int64, s string) {
 	cstrMu.Lock()
 	defer cstrMu.Unlock()
-	if cstrStore[base] == nil {
-		cstrStore[base] = make(map[int64][]byte)
+	baseKey := cPtrAddr(base)
+	if cstrStore[baseKey] == nil {
+		cstrStore[baseKey] = make(map[int64][]byte)
 	}
 	b := append([]byte(s), 0)
-	cstrStore[base][offset] = b
-	*(*unsafe.Pointer)(unsafe.Add(base, offset)) = unsafe.Pointer(&b[0])
+	cstrStore[baseKey][offset] = b
+	storeCPtr(unsafe.Add(base, offset), unsafe.Pointer(&b[0]))
 }
 
 func makeGetSetProperty(getPtr, setPtr, closure unsafe.Pointer, doc string) val.Value {
@@ -788,17 +789,26 @@ func PyType_FromSpecWithBases(spec unsafe.Pointer, bases unsafe.Pointer) unsafe.
 
 var (
 	typeModuleMu  sync.RWMutex
-	typeModuleMap = make(map[*val.PyType]unsafe.Pointer)
+	typeModuleMap = make(map[*val.PyType]uintptr)
 	modDefMu      sync.RWMutex
-	modDefMap     = make(map[*val.PyModule]unsafe.Pointer)
+	modDefMap     = make(map[*val.PyModule]uintptr)
 )
+
+func cPtrAddr(p unsafe.Pointer) uintptr { return uintptr(p) }
+
+func cAddrPtr(u uintptr) unsafe.Pointer {
+	if u == 0 {
+		return nil
+	}
+	return *(*unsafe.Pointer)(unsafe.Pointer(&u))
+}
 
 func recordTypeModule(t *val.PyType, modStub unsafe.Pointer) {
 	if t == nil || modStub == nil {
 		return
 	}
 	typeModuleMu.Lock()
-	typeModuleMap[t] = modStub
+	typeModuleMap[t] = cPtrAddr(modStub)
 	typeModuleMu.Unlock()
 }
 
@@ -809,7 +819,7 @@ func lookupTypeModule(t *val.PyType) unsafe.Pointer {
 	typeModuleMu.RLock()
 	p := typeModuleMap[t]
 	typeModuleMu.RUnlock()
-	return p
+	return cAddrPtr(p)
 }
 
 func recordModDef(m *val.PyModule, defPtr unsafe.Pointer) {
@@ -817,7 +827,7 @@ func recordModDef(m *val.PyModule, defPtr unsafe.Pointer) {
 		return
 	}
 	modDefMu.Lock()
-	modDefMap[m] = defPtr
+	modDefMap[m] = cPtrAddr(defPtr)
 	modDefMu.Unlock()
 }
 
@@ -828,7 +838,7 @@ func lookupModDef(m *val.PyModule) unsafe.Pointer {
 	modDefMu.RLock()
 	p := modDefMap[m]
 	modDefMu.RUnlock()
-	return p
+	return cAddrPtr(p)
 }
 
 // PyType_FromModuleAndSpec creates a heap type and adds it to module.
@@ -1404,7 +1414,7 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 		inst := val.NewInstanceOfType(cls)
 		instStub := val.AllocCInstanceStub(inst)
 		if stubType := val.ArenaShadowType(cls); stubType != nil {
-			*(*unsafe.Pointer)(unsafe.Add(instStub, 8)) = stubType
+			storeCPtr(unsafe.Add(instStub, 8), stubType)
 		}
 		return inst
 	})
@@ -1621,7 +1631,7 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 		for _, bt := range gt.MRO[1:] {
 			if bt != nil && bt.Native != nil && bt.Native.CInit != nil {
 				gt.Native.CInit = bt.Native.CInit
-				*(*unsafe.Pointer)(unsafe.Add(t, 296)) = bt.Native.CInit
+				storeCPtr(unsafe.Add(t, 296), bt.Native.CInit)
 				installCInit(gt, bt.Native.CInit)
 				break
 			}
@@ -1801,26 +1811,26 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 					npos = len(args)
 					nkw = 0
 				}
-				var stackBuf [8]unsafe.Pointer
-				var stubs []unsafe.Pointer
+				var stackBuf [8]uintptr
+				var stubs []uintptr
 				if len(args) <= len(stackBuf) {
 					stubs = stackBuf[:len(args)]
 				} else {
-					stubs = make([]unsafe.Pointer, len(args))
+					stubs = make([]uintptr, len(args))
 				}
 				for i, a := range args {
-					stubs[i] = val.ArenaBorrowStub(a)
+					stubs[i] = cPtrAddr(val.ArenaBorrowStub(a))
 				}
 				var arrPtr unsafe.Pointer
 				if len(stubs) > 0 {
 					arrPtr = unsafe.Pointer(&stubs[0])
 				}
 				var kwTupleStub unsafe.Pointer
-				var tempStubs []unsafe.Pointer
+				var tempStubs []uintptr
 				if nkw > 0 {
 					tup := val.NewTupleVal(kwnames...)
 					kwTupleStub = val.ArenaToStub(tup)
-					tempStubs = []unsafe.Pointer{kwTupleStub}
+					tempStubs = []uintptr{cPtrAddr(kwTupleStub)}
 				}
 				res := cCallFastCallKw(vcPtr, selfStub, arrPtr, int64(npos), kwTupleStub)
 				if res == nil {
@@ -2436,7 +2446,7 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			}
 		}
 		if inhNew != nil {
-			*(*unsafe.Pointer)(unsafe.Add(blk, 312)) = inhNew
+			storeCPtr(unsafe.Add(blk, 312), inhNew)
 		}
 	}
 	setIfNil(312, tpNewCallbackFor(t))
@@ -2453,7 +2463,7 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			}
 		}
 		if inhInit != nil {
-			*(*unsafe.Pointer)(unsafe.Add(blk, 296)) = inhInit
+			storeCPtr(unsafe.Add(blk, 296), inhInit)
 		}
 	}
 	setIfNil(296, genericTpInitCb)
@@ -2476,7 +2486,7 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 	}
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 8)) == nil {
 		if mt := val.ArenaShadowType(val.TypeType); mt != nil && t != val.TypeType {
-			*(*unsafe.Pointer)(unsafe.Add(blk, 8)) = mt
+			storeCPtr(unsafe.Add(blk, 8), mt)
 		}
 	}
 	// Use the Go type's layout and any explicit C size, even below the shadow
@@ -2515,11 +2525,11 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 	}
 	// tp_dict @264
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 264)) == nil && t.Dict != nil {
-		*(*unsafe.Pointer)(unsafe.Add(blk, 264)) = val.ArenaBorrowStub(val.ObjectVal(&t.Dict.Header))
+		storeCPtr(unsafe.Add(blk, 264), val.ArenaBorrowStub(val.ObjectVal(&t.Dict.Header)))
 	}
 	// tp_base @256
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 256)) == nil && len(t.Bases) > 0 && t.Bases[0] != nil {
-		*(*unsafe.Pointer)(unsafe.Add(blk, 256)) = val.ArenaShadowType(t.Bases[0])
+		storeCPtr(unsafe.Add(blk, 256), val.ArenaShadowType(t.Bases[0]))
 	}
 	// tp_bases @336
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 336)) == nil {
@@ -2532,7 +2542,7 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 		if len(baseVals) == 0 && t != val.ObjectType && val.ObjectType != nil {
 			baseVals = []val.Value{val.TypeVal(val.ObjectType)}
 		}
-		*(*unsafe.Pointer)(unsafe.Add(blk, 336)) = val.ArenaBorrowStub(val.NewTupleVal(baseVals...))
+		storeCPtr(unsafe.Add(blk, 336), val.ArenaBorrowStub(val.NewTupleVal(baseVals...)))
 	}
 	// tp_base @256
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 256)) == nil && t != val.ObjectType {
@@ -2543,7 +2553,7 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 			base = val.ObjectType
 		}
 		if base != nil {
-			*(*unsafe.Pointer)(unsafe.Add(blk, 256)) = val.ArenaShadowType(base)
+			storeCPtr(unsafe.Add(blk, 256), val.ArenaShadowType(base))
 		}
 	}
 	// tp_mro @344
@@ -2557,7 +2567,7 @@ func populateTypeMetaFields(t *val.PyType, blk unsafe.Pointer) {
 		if len(mroVals) == 0 {
 			mroVals = []val.Value{val.TypeVal(t)}
 		}
-		*(*unsafe.Pointer)(unsafe.Add(blk, 344)) = val.ArenaBorrowStub(val.NewTupleVal(mroVals...))
+		storeCPtr(unsafe.Add(blk, 344), val.ArenaBorrowStub(val.NewTupleVal(mroVals...)))
 	}
 	// tp_flags @168: ensure Py_TPFLAGS_READY and propagate subclass flags.
 	flags := *(*uint64)(unsafe.Add(blk, 168)) | pyTPFlagsReady
@@ -2707,13 +2717,13 @@ type bufferPin struct {
 	strides    []int64
 	suboffsets []int64
 	format     []byte // NUL-terminated
-	bufPtr     unsafe.Pointer
+	bufPtr     uintptr
 	// Off-heap Py_buffer for C-buffer providers (kept alive until Release).
 	cView    []byte
-	cViewPtr unsafe.Pointer
-	objStub  unsafe.Pointer
+	cViewPtr uintptr
+	objStub  uintptr
 	// Off-heap metadata block (format/shape/strides/suboffsets) exposed to C.
-	offheap     unsafe.Pointer
+	offheap     uintptr
 	offheapSize int
 	id          uintptr
 	// keepAlive holds a Go value that owns the exported storage, for example
@@ -2856,8 +2866,8 @@ func getBufferViaBufferHook(obj val.Value, view unsafe.Pointer, flags int) (bool
 func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, view unsafe.Pointer) int32 {
 	pin := &bufferPin{
 		pinner:    &val.PinnerState{},
-		bufPtr:    nil,
-		objStub:   val.ArenaToStub(owner), // owned ref; released on PyBuffer_Release
+		bufPtr:    0,
+		objStub:   cPtrAddr(val.ArenaToStub(owner)), // owned ref; released on PyBuffer_Release
 		keepAlive: keepAlive,
 		release:   pybuf.Release,
 	}
@@ -2868,7 +2878,7 @@ func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, vi
 		if !pybuf.Foreign {
 			pin.pinner.Pin(pybuf.Buf)
 		}
-		pin.bufPtr = unsafe.Pointer(&pybuf.Buf[0])
+		pin.bufPtr = cPtrAddr(unsafe.Pointer(&pybuf.Buf[0]))
 	}
 	// Prepare format C string.
 	fmtStr := pybuf.Format
@@ -2923,20 +2933,20 @@ func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, vi
 		readonly = 1
 	}
 	off, offSize, fmtPtr, shapePtr, stridesPtr, suboffsetsPtr := allocBufferMetadata(fmtStr, pin.shape, pin.strides, pin.suboffsets)
-	pin.offheap = off
+	pin.offheap = cPtrAddr(off)
 	pin.offheapSize = offSize
 	pin.id = nextBufferID.Add(1)
 	// Write C Py_buffer @ view.
-	*(*unsafe.Pointer)(unsafe.Add(view, 0)) = pin.bufPtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 8)) = pin.objStub
+	storeCPtr(unsafe.Add(view, 0), cAddrPtr(pin.bufPtr))
+	storeCPtr(unsafe.Add(view, 8), cAddrPtr(pin.objStub))
 	*(*int64)(unsafe.Add(view, 16)) = total
 	*(*int64)(unsafe.Add(view, 24)) = int64(itemSize)
 	*(*int32)(unsafe.Add(view, 32)) = int32(readonly)
 	*(*int32)(unsafe.Add(view, 36)) = int32(ndim)
-	*(*unsafe.Pointer)(unsafe.Add(view, 40)) = fmtPtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 48)) = shapePtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 56)) = stridesPtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 64)) = suboffsetsPtr
+	storeCPtr(unsafe.Add(view, 40), fmtPtr)
+	storeCPtr(unsafe.Add(view, 48), shapePtr)
+	storeCPtr(unsafe.Add(view, 56), stridesPtr)
+	storeCPtr(unsafe.Add(view, 64), suboffsetsPtr)
 	*(*uintptr)(unsafe.Add(view, 72)) = pin.id
 	bufMu.Lock()
 	liveBuffers[pin.id] = pin
@@ -2964,9 +2974,9 @@ func PyBuffer_Release(view unsafe.Pointer) {
 		if pin.pinner != nil {
 			pin.pinner.Unpin()
 		}
-		if pin.offheap != nil {
-			val.FreeOffHeap(pin.offheap, pin.offheapSize)
-			pin.offheap = nil
+		if pin.offheap != 0 {
+			val.FreeOffHeap(cAddrPtr(pin.offheap), pin.offheapSize)
+			pin.offheap = 0
 		}
 		// Run the provider's release hook. It drops the reference that keeps
 		// a foreign buffer's owner alive and is safe to run more than once.
@@ -3059,8 +3069,8 @@ func PyBuffer_FillInfo(view, o, buf unsafe.Pointer, length int64, readonly int32
 		return -1
 	}
 	// Fill as contiguous unsigned bytes (like PyBuffer_FillInfo).
-	*(*unsafe.Pointer)(unsafe.Add(view, 0)) = buf
-	*(*unsafe.Pointer)(unsafe.Add(view, 8)) = o
+	storeCPtr(unsafe.Add(view, 0), buf)
+	storeCPtr(unsafe.Add(view, 8), o)
 	*(*int64)(unsafe.Add(view, 16)) = length
 	*(*int64)(unsafe.Add(view, 24)) = 1
 	*(*int32)(unsafe.Add(view, 32)) = readonly
@@ -3068,11 +3078,11 @@ func PyBuffer_FillInfo(view, o, buf unsafe.Pointer, length int64, readonly int32
 	shape := []int64{length}
 	strides := []int64{1}
 	off, offSize, fmtPtr, shapePtr, stridesPtr, _ := allocBufferMetadata("B", shape, strides, nil)
-	pin := &bufferPin{offheap: off, offheapSize: offSize, id: nextBufferID.Add(1)}
-	*(*unsafe.Pointer)(unsafe.Add(view, 40)) = fmtPtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 48)) = shapePtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 56)) = stridesPtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 64)) = nil
+	pin := &bufferPin{offheap: cPtrAddr(off), offheapSize: offSize, id: nextBufferID.Add(1)}
+	storeCPtr(unsafe.Add(view, 40), fmtPtr)
+	storeCPtr(unsafe.Add(view, 48), shapePtr)
+	storeCPtr(unsafe.Add(view, 56), stridesPtr)
+	storeCPtr(unsafe.Add(view, 64), nil)
 	*(*uintptr)(unsafe.Add(view, 72)) = pin.id
 	bufMu.Lock()
 	liveBuffers[pin.id] = pin
@@ -3190,7 +3200,7 @@ func makeCBufferSlot(cGetPtr unsafe.Pointer, native *val.NativeTypeInfo) val.Buf
 			}
 		}
 		// Keep cView alive until Release.
-		pin := &bufferPin{cView: cView, cViewPtr: cViewPtr, bufPtr: bufPtr}
+		pin := &bufferPin{cView: cView, cViewPtr: cPtrAddr(cViewPtr), bufPtr: cPtrAddr(bufPtr)}
 		view.Release = func() {
 			// Release callback is stored separately (Py_bf_releasebuffer). We do not have it here;
 			// the common case releases in-place copy view.

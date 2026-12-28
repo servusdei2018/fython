@@ -12,7 +12,7 @@ var arenaOwnershipActive atomic.Bool
 
 type childRef struct {
 	count int
-	stub  unsafe.Pointer
+	stub  uintptr
 }
 
 type ownerLedger struct {
@@ -119,7 +119,7 @@ func (a *ShadowArena) dropLedgerLocked(ownerPtr uintptr, l *ownerLedger) {
 
 func (a *ShadowArena) queueDeallocLocked(stub unsafe.Pointer) {
 	if stub != nil {
-		a.pendingDealloc = append(a.pendingDealloc, stub)
+		a.pendingDealloc = append(a.pendingDealloc, ptrAddr(stub))
 	}
 }
 
@@ -136,7 +136,7 @@ func (a *ShadowArena) drainPendingDealloc() {
 		a.pendingDealloc = nil
 		a.mu.Unlock()
 		for _, p := range pending {
-			a.DeallocStub(p)
+			a.DeallocStub(addrPtr(p))
 		}
 	}
 }
@@ -166,14 +166,14 @@ func (a *ShadowArena) reconcileOwnerLocked(owner Value, desired map[Value]int) {
 			cr.count = want
 			l.children[child] = cr
 		}
-		if cr.stub != nil {
-			rc := *stubRefcnt(cr.stub)
+		if cr.stub != 0 {
+			rc := *stubRefcnt(addrPtr(cr.stub))
 			if rc > 0 && rc < ImmortalRefcnt {
 				dec := min(int64(diff), rc)
 				rc -= dec
-				*stubRefcnt(cr.stub) = rc
+				*stubRefcnt(addrPtr(cr.stub)) = rc
 				if rc == 0 {
-					a.queueDeallocLocked(cr.stub)
+					a.queueDeallocLocked(addrPtr(cr.stub))
 				}
 			}
 		}
@@ -187,9 +187,9 @@ func (a *ShadowArena) reconcileOwnerLocked(owner Value, desired map[Value]int) {
 			continue
 		}
 		diff := want - cr.count
-		stub := cr.stub
+		stub := addrPtr(cr.stub)
 		if stub == nil {
-			if s, ok := a.reverse[child]; ok {
+			if s, ok := a.reverseStub(child); ok {
 				stub = s
 			} else {
 				continue
@@ -200,7 +200,7 @@ func (a *ShadowArena) reconcileOwnerLocked(owner Value, desired map[Value]int) {
 			*stubRefcnt(stub) = rc + int64(diff)
 		}
 		cr.count = want
-		cr.stub = stub
+		cr.stub = ptrAddr(stub)
 		l.children[child] = cr
 	}
 	if len(l.children) == 0 {
@@ -244,18 +244,18 @@ func (a *ShadowArena) ownerCleanup(ownerPtr uintptr) {
 	a.visibleOwners.Delete(ownerPtr)
 	type rel struct {
 		child Value
-		stub  unsafe.Pointer
+		stub  uintptr
 		count int
 	}
 	rels := make([]rel, 0, len(l.children))
 	for child, cr := range l.children {
-		if cr.count > 0 && cr.stub != nil {
+		if cr.count > 0 && cr.stub != 0 {
 			rels = append(rels, rel{child, cr.stub, cr.count})
 		}
 	}
 	a.mu.Unlock()
 	for _, r := range rels {
-		a.releaseStubRefs(r.child, r.stub, r.count)
+		a.releaseStubRefs(r.child, addrPtr(r.stub), r.count)
 	}
 }
 
@@ -266,22 +266,22 @@ func (a *ShadowArena) releaseStubRefs(child Value, stub unsafe.Pointer, count in
 	if stub == nil || count <= 0 {
 		return
 	}
-	var toDealloc []unsafe.Pointer
+	var toDealloc []uintptr
 	a.mu.Lock()
-	if cur, ok := a.reverse[child]; ok && cur == stub {
+	if cur, ok := a.reverseStub(child); ok && cur == stub {
 		rc := *stubRefcnt(stub)
 		if rc > 0 && rc < ImmortalRefcnt {
 			dec := min(int64(count), rc)
 			rc -= dec
 			*stubRefcnt(stub) = rc
 			if rc == 0 {
-				toDealloc = append(toDealloc, stub)
+				toDealloc = append(toDealloc, ptrAddr(stub))
 			}
 		}
 	}
 	a.mu.Unlock()
 	for _, p := range toDealloc {
-		a.DeallocStub(p)
+		a.DeallocStub(addrPtr(p))
 	}
 }
 
@@ -305,7 +305,7 @@ func (a *ShadowArena) ownSetCount(owner, child Value, desired int) {
 		if l != nil {
 			if cr, ok := l.children[child]; ok {
 				cur = cr.count
-				stub = cr.stub
+				stub = addrPtr(cr.stub)
 			}
 		}
 		if desired == cur {
@@ -342,12 +342,12 @@ func (a *ShadowArena) ownSetCount(owner, child Value, desired int) {
 			l = a.ensureLedgerLocked(owner)
 			cr := l.children[child]
 			cr.count = desired
-			cr.stub = stub
+			cr.stub = ptrAddr(stub)
 			l.children[child] = cr
 			a.mu.Unlock()
 			return
 		}
-		if s, ok := a.reverse[child]; ok {
+		if s, ok := a.reverseStub(child); ok {
 			rc := *stubRefcnt(s)
 			if rc >= ImmortalRefcnt {
 				a.mu.Unlock()
@@ -355,7 +355,7 @@ func (a *ShadowArena) ownSetCount(owner, child Value, desired int) {
 			}
 			*stubRefcnt(s) = rc + int64(desired)
 			l = a.ensureLedgerLocked(owner)
-			l.children[child] = childRef{count: desired, stub: s}
+			l.children[child] = childRef{count: desired, stub: ptrAddr(s)}
 			a.mu.Unlock()
 			return
 		}
@@ -378,7 +378,7 @@ func (a *ShadowArena) ownSetCount(owner, child Value, desired int) {
 		l = a.ensureLedgerLocked(owner)
 		cr := l.children[child]
 		cr.count++
-		cr.stub = s
+		cr.stub = ptrAddr(s)
 		l.children[child] = cr
 		a.mu.Unlock()
 		// Loop to acquire any remaining references.
@@ -425,23 +425,23 @@ func (a *ShadowArena) ownAdjust(owner, child Value, delta int) {
 				a.dropLedgerLocked(ownerPtr, l)
 			}
 			a.mu.Unlock()
-			a.releaseStubRefs(child, cr.stub, n)
+			a.releaseStubRefs(child, addrPtr(cr.stub), n)
 			return
 		}
 		// delta > 0
-		if cr.stub != nil {
-			rc := *stubRefcnt(cr.stub)
+		if cr.stub != 0 {
+			rc := *stubRefcnt(addrPtr(cr.stub))
 			if rc >= ImmortalRefcnt {
 				a.mu.Unlock()
 				return
 			}
-			*stubRefcnt(cr.stub) = rc + int64(delta)
+			*stubRefcnt(addrPtr(cr.stub)) = rc + int64(delta)
 			cr.count += delta
 			l.children[child] = cr
 			a.mu.Unlock()
 			return
 		}
-		if s, ok := a.reverse[child]; ok {
+		if s, ok := a.reverseStub(child); ok {
 			rc := *stubRefcnt(s)
 			if rc >= ImmortalRefcnt {
 				a.mu.Unlock()
@@ -454,7 +454,7 @@ func (a *ShadowArena) ownAdjust(owner, child Value, delta int) {
 			*stubRefcnt(s) = rc + add
 			l = a.ensureLedgerLocked(owner)
 			cr.count += delta
-			cr.stub = s
+			cr.stub = ptrAddr(s)
 			l.children[child] = cr
 			a.mu.Unlock()
 			return
@@ -477,7 +477,7 @@ func (a *ShadowArena) ownAdjust(owner, child Value, delta int) {
 		l = a.ensureLedgerLocked(owner)
 		cr = l.children[child]
 		cr.count++
-		cr.stub = s
+		cr.stub = ptrAddr(s)
 		l.children[child] = cr
 		a.mu.Unlock()
 		delta--
@@ -536,8 +536,8 @@ func (a *ShadowArena) OwnSteal(owner, child Value, stub unsafe.Pointer) {
 	}
 	l := a.ensureLedgerLocked(owner)
 	cr := l.children[child]
-	if cr.stub == nil {
-		cr.stub = stub
+	if cr.stub == 0 {
+		cr.stub = ptrAddr(stub)
 	}
 	cr.count++
 	l.children[child] = cr
@@ -586,9 +586,9 @@ func (a *ShadowArena) OwnPop(owner, child Value) unsafe.Pointer {
 			if len(l.children) == 0 {
 				a.dropLedgerLocked(ownerPtr, l)
 			}
-			stub := cr.stub
+			stub := addrPtr(cr.stub)
 			if stub != nil {
-				if cur, ok := a.reverse[child]; ok && cur == stub {
+				if cur, ok := a.reverseStub(child); ok && cur == stub {
 					a.mu.Unlock()
 					return stub
 				}
@@ -615,19 +615,19 @@ func (a *ShadowArena) OwnClear(owner Value) {
 	}
 	type rel struct {
 		child Value
-		stub  unsafe.Pointer
+		stub  uintptr
 		count int
 	}
 	rels := make([]rel, 0, len(l.children))
 	for child, cr := range l.children {
-		if cr.count > 0 && cr.stub != nil {
+		if cr.count > 0 && cr.stub != 0 {
 			rels = append(rels, rel{child, cr.stub, cr.count})
 		}
 	}
 	a.dropLedgerLocked(ownerPtr, l)
 	a.mu.Unlock()
 	for _, r := range rels {
-		a.releaseStubRefs(r.child, r.stub, r.count)
+		a.releaseStubRefs(r.child, addrPtr(r.stub), r.count)
 	}
 }
 
@@ -648,7 +648,7 @@ func (a *ShadowArena) OwnDeactivate(owner Value) {
 	}
 	type rel struct {
 		child Value
-		stub  unsafe.Pointer
+		stub  uintptr
 		count int
 	}
 	rels := make([]rel, 0, len(l.children))
@@ -656,7 +656,7 @@ func (a *ShadowArena) OwnDeactivate(owner Value) {
 		if child.Kind() == KindNative {
 			continue
 		}
-		if cr.stub != nil && cr.count > 0 {
+		if cr.stub != 0 && cr.count > 0 {
 			rels = append(rels, rel{child, cr.stub, cr.count})
 		}
 		delete(l.children, child)
@@ -666,7 +666,7 @@ func (a *ShadowArena) OwnDeactivate(owner Value) {
 	}
 	a.mu.Unlock()
 	for _, r := range rels {
-		a.releaseStubRefs(r.child, r.stub, r.count)
+		a.releaseStubRefs(r.child, addrPtr(r.stub), r.count)
 	}
 	a.reconcileKindNativeChildren(owner)
 }
@@ -811,7 +811,7 @@ func (a *ShadowArena) stubForChildLocked(v Value) unsafe.Pointer {
 	if v.IsType() {
 		return a.shadowTypeLocked(v.AsType())
 	}
-	if s, ok := a.reverse[v]; ok {
+	if s, ok := a.reverseStub(v); ok {
 		return s
 	}
 	return nil
@@ -840,14 +840,14 @@ func (a *ShadowArena) reconcileOwner(owner Value, counts map[Value]int) {
 
 func (a *ShadowArena) fillListTupleMirror(owner Value, items []Value) {
 	a.mu.Lock()
-	stub, ok := a.reverse[owner]
+	stub, ok := a.reverseStub(owner)
 	if !ok {
 		a.mu.Unlock()
 		return
 	}
 	switch owner.Kind() {
 	case KindList:
-		if a.customKind[uintptr(stub)] != customKindList {
+		if a.customStubs[uintptr(stub)].kind != customKindList {
 			a.mu.Unlock()
 			return
 		}
@@ -856,19 +856,19 @@ func (a *ShadowArena) fillListTupleMirror(owner Value, items []Value) {
 		if itemsPtr != nil {
 			limit := min(n, len(items))
 			for i := range limit {
-				*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = a.stubForChildLocked(items[i])
+				storeOffHeapPtr(unsafe.Add(itemsPtr, i*8), a.stubForChildLocked(items[i]))
 			}
 		}
 		a.listMirrorReady[uintptr(stub)] = struct{}{}
 	case KindTuple:
-		if a.customKind[uintptr(stub)] != customKindTuple {
+		if a.customStubs[uintptr(stub)].kind != customKindTuple {
 			a.mu.Unlock()
 			return
 		}
 		n := int(*(*int64)(unsafe.Add(stub, pyTupleSizeOff)))
 		limit := min(n, len(items))
 		for i := range limit {
-			*(*unsafe.Pointer)(unsafe.Add(stub, pyTupleItemsOff+i*8)) = a.stubForChildLocked(items[i])
+			storeOffHeapPtr(unsafe.Add(stub, pyTupleItemsOff+i*8), a.stubForChildLocked(items[i]))
 		}
 	}
 	a.mu.Unlock()

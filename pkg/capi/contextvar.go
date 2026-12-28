@@ -111,10 +111,8 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 		pyErrSetTypeError("PyContextVar_Get called with NULL variable")
 		return -1
 	}
-	var out *unsafe.Pointer
 	if value != nil {
-		out = (*unsafe.Pointer)(value)
-		*out = nil
+		storeCPtr(value, nil)
 	}
 	ctx := CurrentContext()
 	if ctx == nil {
@@ -129,8 +127,8 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 			return -1
 		}
 		result = val.UnwrapContextValue(result)
-		if out != nil {
-			*out = val.ArenaToStub(result)
+		if value != nil {
+			storeCPtr(value, val.ArenaToStub(result))
 		}
 		return 0
 	}
@@ -140,8 +138,8 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 	}
 	if result != contextVarMissingSentinel {
 		result = val.UnwrapContextValue(result)
-		if out != nil {
-			*out = val.ArenaToStub(result)
+		if value != nil {
+			storeCPtr(value, val.ArenaToStub(result))
 		}
 		return 0
 	}
@@ -154,8 +152,8 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 		return -1
 	}
 	result = val.UnwrapContextValue(result)
-	if out != nil {
-		*out = val.ArenaToStub(result)
+	if value != nil {
+		storeCPtr(value, val.ArenaToStub(result))
 	}
 	return 0
 }

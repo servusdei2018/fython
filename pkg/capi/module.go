@@ -21,7 +21,7 @@ func PyModuleDef_Init(def unsafe.Pointer) unsafe.Pointer {
 
 // ModuleState for multi-phase state size: allocate state buffer via Go heap and keep alive.
 // Map mod stub -> state pointer (Go slice backing array or mmap? Use Go []byte pinned via map).
-var modStates = map[unsafe.Pointer][]byte{}
+var modStates = map[uintptr][]byte{}
 
 // PyModule_Create2: single-phase legacy init. def is PyModuleDef*, state is int (ignored for fython state size handling).
 func PyModule_Create2(def unsafe.Pointer, _ int32) unsafe.Pointer {
@@ -46,7 +46,7 @@ func PyModule_Create2(def unsafe.Pointer, _ int32) unsafe.Pointer {
 		buf := make([]byte, size)
 		// store temporarily; will bind to stub below
 		stub := val.ArenaToStub(modVal)
-		modStates[stub] = buf
+		modStates[cPtrAddr(stub)] = buf
 		// Also need to handle m_methods/m_slots for single-phase Create2 in Python 3.15: PyModule_Create2 ignores m_methods? Actually single-phase legacy: methods are added via PyModule_AddObject inside PyInit, not via def? But some single-phase modules set def.m_methods.
 		// Process methods if present.
 		if methods != nil {
@@ -223,7 +223,7 @@ func PyModule_GetState(m unsafe.Pointer) unsafe.Pointer {
 	if m == nil {
 		return nil
 	}
-	if buf, ok := modStates[m]; ok {
+	if buf, ok := modStates[cPtrAddr(m)]; ok {
 		if len(buf) == 0 {
 			return nil
 		}
@@ -299,7 +299,7 @@ func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
 	}
 	// Direct registry hit: a C extension registered the dotted name explicitly.
 	if stub, ok := capsuleByName[nameStr]; ok {
-		if ptr, _, ok := GetCapsule(stub); ok {
+		if ptr, _, ok := GetCapsule(cAddrPtr(stub)); ok {
 			return ptr
 		}
 	}
@@ -336,12 +336,12 @@ func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
 
 // pyDateTimeCAPI matches CPython 3.15 Include/datetime.h PyDateTime_CAPI (15 pointers).
 type pyDateTimeCAPI struct {
-	DateType                      unsafe.Pointer
-	DateTimeType                  unsafe.Pointer
-	TimeType                      unsafe.Pointer
-	DeltaType                     unsafe.Pointer
-	TZInfoType                    unsafe.Pointer
-	TimeZoneUTC                   unsafe.Pointer
+	DateType                      uintptr
+	DateTimeType                  uintptr
+	TimeType                      uintptr
+	DeltaType                     uintptr
+	TZInfoType                    uintptr
+	TimeZoneUTC                   uintptr
 	DateFromDate                  uintptr
 	DateTimeFromDateAndTime       uintptr
 	TimeFromTime                  uintptr
@@ -582,12 +582,12 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 	}
 	dateFromDate, dtFromDT, timeFromTime, deltaFromDelta, tzFromTZ, dtFromTS, dateFromTS, dtFromDTFold, timeFromTimeFold := initDateTimeCAPICallbackPtrs()
 	c := &pyDateTimeCAPI{
-		DateType:                      toTypePtr(dtDateCls, 32),
-		DateTimeType:                  toTypePtr(dtDTCls, 48),
-		TimeType:                      toTypePtr(dtTimeCls, 40),
-		DeltaType:                     toTypePtr(dtDeltaCls, 40),
-		TZInfoType:                    toTypePtr(tzInfoCls, 0),
-		TimeZoneUTC:                   val.ArenaBorrowStub(utcVal),
+		DateType:                      cPtrAddr(toTypePtr(dtDateCls, 32)),
+		DateTimeType:                  cPtrAddr(toTypePtr(dtDTCls, 48)),
+		TimeType:                      cPtrAddr(toTypePtr(dtTimeCls, 40)),
+		DeltaType:                     cPtrAddr(toTypePtr(dtDeltaCls, 40)),
+		TZInfoType:                    cPtrAddr(toTypePtr(tzInfoCls, 0)),
+		TimeZoneUTC:                   cPtrAddr(val.ArenaBorrowStub(utcVal)),
 		DateFromDate:                  dateFromDate,
 		DateTimeFromDateAndTime:       dtFromDT,
 		TimeFromTime:                  timeFromTime,
@@ -604,11 +604,11 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 }
 
 // capsule name registry for Import
-var capsuleByName = make(map[string]unsafe.Pointer)
+var capsuleByName = make(map[string]uintptr)
 
 func RegisterCapsuleByName(name string, stub unsafe.Pointer) {
 	capsuleMu.Lock()
-	capsuleByName[name] = stub
+	capsuleByName[name] = cPtrAddr(stub)
 	capsuleMu.Unlock()
 }
 
@@ -623,11 +623,11 @@ func UnregisterCapsule(stub unsafe.Pointer) {
 	}
 	capsuleMu.Lock()
 	for name, s := range capsuleByName {
-		if s == stub {
+		if s == cPtrAddr(stub) {
 			delete(capsuleByName, name)
 		}
 	}
-	delete(capsules, stub)
+	delete(capsules, cPtrAddr(stub))
 	if obj != 0 {
 		delete(capsulesByObj, obj)
 	}

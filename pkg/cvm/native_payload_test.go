@@ -89,7 +89,7 @@ func TestContextValueUnwrapZeroLeak(t *testing.T) {
 	gd.AsDict().Set(val.InternString("k"), val.Int64Val(7))
 	cv := v.goValToCvm(gd, "", "")
 	ref := v.makeCtxRefValue(cv)
-	v.pendingDecref = append(v.pendingDecref, cv)
+	enqueueDecref(cleanupArg{vm: v, val: cv})
 	v.drainPendingDecrefs()
 
 	unwrapped := val.UnwrapContextValue(ref)

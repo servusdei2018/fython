@@ -1592,7 +1592,7 @@ func ModCtx(ctx *ExecContext, a, b Value) Value {
 		return formatBytesModCtx(ctx, a.AsBytes().Data, b, false)
 	}
 	if a.IsByteArray() {
-		return formatBytesModCtx(ctx, a.AsByteArray().Data, b, true)
+		return formatBytesModCtx(ctx, a.AsByteArray().Bytes(), b, true)
 	}
 	if a.Kind() == KindComplex || b.Kind() == KindComplex {
 		return raiseTypeError(ctx, "can't take modulo of complex number")
@@ -1923,9 +1923,9 @@ func InCtx(ctx *ExecContext, item, container Value) Value {
 		case container.IsBytes():
 			buf = container.AsBytes().Data
 		case container.IsByteArray():
-			buf = container.AsByteArray().Data
+			buf = container.AsByteArray().Bytes()
 		default:
-			buf = container.AsMemoryView().Buf
+			buf = container.AsMemoryView().Bytes()
 		}
 		if item.IsInt64() {
 			v := item.AsInt64()
@@ -1938,7 +1938,7 @@ func InCtx(ctx *ExecContext, item, container Value) Value {
 			return BoolVal(bytes.Contains(buf, item.AsBytes().Data))
 		}
 		if item.IsByteArray() {
-			return BoolVal(bytes.Contains(buf, item.AsByteArray().Data))
+			return BoolVal(bytes.Contains(buf, item.AsByteArray().Bytes()))
 		}
 		return raiseTypeError(ctx, "a bytes-like object is required, not '"+item.Type().Name+"'")
 	}
@@ -3390,7 +3390,7 @@ func init() {
 		ba := args[0].AsByteArray()
 		key := args[1]
 		if key.IsInt64() {
-			n := len(ba.Data)
+			n := len(ba.Bytes())
 			idx := int(key.AsInt64())
 			if idx < 0 {
 				idx += n
@@ -3399,12 +3399,12 @@ func init() {
 				ctx.Raise(NewIndexError("bytearray index out of range"))
 				return NoneVal()
 			}
-			ba.Data = append(ba.Data[:idx], ba.Data[idx+1:]...)
+			ba.SetBytes(append(ba.Bytes()[:idx], ba.Bytes()[idx+1:]...))
 			return NoneVal()
 		}
 		if key.IsSlice() {
 			sl := key.AsSlice()
-			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Data))
+			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Bytes()))
 			if err != nil {
 				ctx.Raise(NewValueError(err.Error()))
 				return NoneVal()
@@ -3413,23 +3413,23 @@ func init() {
 				return NoneVal()
 			}
 			if step == 1 {
-				ba.Data = append(ba.Data[:start], ba.Data[stop:]...)
+				ba.SetBytes(append(ba.Bytes()[:start], ba.Bytes()[stop:]...))
 				return NoneVal()
 			}
-			del := make([]bool, len(ba.Data))
+			del := make([]bool, len(ba.Bytes()))
 			cur := start
 			for range sliceLen {
 				del[cur] = true
 				cur += step
 			}
 			dst := 0
-			for i, b := range ba.Data {
+			for i, b := range ba.Bytes() {
 				if !del[i] {
-					ba.Data[dst] = b
+					ba.Bytes()[dst] = b
 					dst++
 				}
 			}
-			ba.Data = ba.Data[:dst]
+			ba.SetBytes(ba.Bytes()[:dst])
 			return NoneVal()
 		}
 		ctx.Raise(NewTypeError("bytearray indices must be integers or slices, not " + key.Type().Name))
