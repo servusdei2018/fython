@@ -225,6 +225,8 @@ func runBinaryOp(aPtr, bPtr unsafe.Pointer, op string) unsafe.Pointer {
 			res = val.BitAnd(ctx, a, b)
 		case "//":
 			res = val.FloorDivCtx(ctx, a, b)
+		case "/":
+			res = val.TrueDivCtx(ctx, a, b)
 		case "*":
 			res = val.MulCtx(ctx, a, b)
 		case "iadd":
@@ -431,6 +433,24 @@ func PyObject_GetItem(oPtr, kPtr unsafe.Pointer) unsafe.Pointer {
 		return nil
 	}
 	return val.ArenaToStub(res)
+}
+
+// PySeqIter_New creates a sequence iterator that calls __getitem__/sq_item with
+// increasing integer indices, matching CPython's PySeqIter_New. It must not
+// delegate to PyObject_GetIter, which would recurse through tp_iter.
+func PySeqIter_New(sequence unsafe.Pointer) unsafe.Pointer {
+	if sequence == nil {
+		pyErrSetTypeError("PySeqIter_New called with NULL")
+		return nil
+	}
+	ctx := CurrentContext()
+	o := val.ArenaFromStub(sequence)
+	it := val.NewSeqIterForce(ctx, o)
+	if it.IsNone() {
+		pyErrSetTypeError("PySeqIter_New: object is not iterable")
+		return nil
+	}
+	return val.ArenaToStub(it)
 }
 
 // PyObject_GetIter implements iter(o).
@@ -1149,6 +1169,7 @@ func PySet_Add(setPtr, keyPtr unsafe.Pointer) int32 {
 		return -1
 	}
 	k := val.ArenaFromStub(keyPtr)
+	val.ArenaOwnActivate(s)
 	var rec any
 	func() {
 		defer func() { rec = recover() }()
@@ -1813,6 +1834,13 @@ func PyObject_GenericGetDict(objPtr, context unsafe.Pointer) unsafe.Pointer {
 	if v.IsModule() {
 		return val.ArenaToStub(val.DictVal(v.AsModule().Dict))
 	}
+	if v.IsCInstance() {
+		ci := v.AsCInstance()
+		if ci.Dict == nil {
+			ci.Dict = val.NewDictVal(4).AsDict()
+		}
+		return val.ArenaToStub(val.DictVal(ci.Dict))
+	}
 	if v.IsInstance() {
 		ctx := CurrentContext()
 		var res val.Value
@@ -1857,6 +1885,10 @@ func PyObject_GenericSetDict(objPtr, valPtr, context unsafe.Pointer) int32 {
 	}
 	if obj.IsModule() {
 		obj.AsModule().Dict = dv.AsDict()
+		return 0
+	}
+	if obj.IsCInstance() {
+		obj.AsCInstance().Dict = dv.AsDict()
 		return 0
 	}
 	if obj.IsInstance() {
@@ -2142,6 +2174,7 @@ func PyDict_Update(mpPtr, otherPtr unsafe.Pointer) int32 {
 		return -1
 	}
 	d := v.AsDict()
+	val.ArenaOwnActivate(v)
 	other := val.ArenaFromStub(otherPtr)
 	if other.IsDict() {
 		for _, it := range other.AsDict().Items() {
@@ -2224,6 +2257,7 @@ func PyDict_Merge(dictPtr, otherPtr unsafe.Pointer, override int32) int32 {
 	}
 
 	source := val.ArenaFromStub(otherPtr)
+	val.ArenaOwnActivate(destination)
 	if source.IsDict() {
 		for _, item := range source.AsDict().Items() {
 			if _, exists := destination.AsDict().Get(item.Key); !exists {

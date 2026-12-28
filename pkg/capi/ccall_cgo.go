@@ -75,6 +75,8 @@ import "C"
 
 import "unsafe"
 
+const cgoCallbacksSupported = true
+
 const hasDirectCgoCalls = true
 
 func cCallUintptrPtr0(fn uintptr) unsafe.Pointer {

@@ -388,19 +388,31 @@ int PyObject_SetAttrString(PyObject *o, const char *name, PyObject *v) {
 
 // --- Arg parsing (variadic: shim collects varargs into array of MAX=16 void*) ---
 // Forward to Go handlers with same signature as registry (args, fmt, outArr).
+void PyErr_SetString(PyObject *exctype, const char *msg);
+static int fython_arg_output_count(const char *fmt);
 int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
     if (!dispatch[39]) return 0;
+    int count = fython_arg_output_count(fmt);
+    if (count < 0) {
+        PyErr_SetString(PyExc_SystemError, "unsupported or excessive argument format");
+        return 0;
+    }
     void *outArr[16] = {0};
     va_list ap; va_start(ap, fmt);
-    for (int i = 0; i < 16; i++) outArr[i] = va_arg(ap, void *);
+    for (int i = 0; i < count; i++) outArr[i] = va_arg(ap, void *);
     va_end(ap);
     return ((int (*)(PyObject *, const char *, void *))dispatch[39])(args, fmt, outArr);
 }
 int PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kwargs, const char *fmt, const char *const *kwlist, ...) {
     if (!dispatch[40]) return 0;
+    int count = fython_arg_output_count(fmt);
+    if (count < 0) {
+        PyErr_SetString(PyExc_SystemError, "unsupported or excessive argument format");
+        return 0;
+    }
     void *outArr[16] = {0};
     va_list ap; va_start(ap, kwlist);
-    for (int i = 0; i < 16; i++) outArr[i] = va_arg(ap, void *);
+    for (int i = 0; i < count; i++) outArr[i] = va_arg(ap, void *);
     va_end(ap);
     return ((int (*)(PyObject *, PyObject *, const char *, const char *const *, void *))dispatch[40])(args, kwargs, fmt, kwlist, outArr);
 }
@@ -615,6 +627,10 @@ PyObject *Py_BuildValue(const char *fmt, ...)
                 unsigned long long v = va_arg(ap, unsigned long long);
                 args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
             }
+            case 'c': {
+                int v = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
             case 'f': case 'd': {
                 double v = va_arg(ap, double);
                 args[count].tag = BA_DOUBLE; args[count].bits = 0; args[count].ptr = NULL; args[count].d = v; count++; break;
@@ -692,14 +708,15 @@ void PyErr_SetString(PyObject *exctype, const char *msg) {
     ((void (*)(PyObject *, const char *))dispatch[53])(exctype, msg);
 }
 // Count output pointers for the formats the argument parser understands.
-// Other formats are rejected before reading the va_list.
+// Mirrors the Go-side format scanner: unknown characters are ignored, and '#'
+// consumes the extra length-pointer slot supplied by CPython callers.
 static int fython_arg_output_count(const char *fmt) {
     if (!fmt) return -1;
     int count = 0;
     for (const char *p = fmt; *p; p++) {
         char c = *p;
         if (c == ':' || c == ';') break;
-        if (c == '|' || c == ' ' || c == '\t' || c == '\n' ||
+        if (c == '|' || c == '$' || c == ' ' || c == '\t' || c == '\n' ||
             c == '(' || c == ')' || c == '[' || c == ']' ||
             c == '{' || c == '}' || c == ',') continue;
         if (c == 'O' && p[1] == '!') {
@@ -707,8 +724,17 @@ static int fython_arg_output_count(const char *fmt) {
             p++;
             continue;
         }
-        if (c == '#' || (c == 'O' && p[1] == '&')) return -1;
-        if (!strchr("bBhHiIlLkKqQnNfdOsYzUtESc", c)) return -1;
+        if (c == 'O' && p[1] == '&') {
+            count += 2;
+            p++;
+            continue;
+        }
+        if (c == '#') {
+            count++;
+            if (count > 16) return -1;
+            continue;
+        }
+        if (!strchr("bBhHiIlLkKqQnNfdOsYzUtESc", c)) continue;
         count++;
         if (count > 16) return -1;
     }
@@ -3568,7 +3594,8 @@ int PyCapsule_SetContext(PyObject *capsule, void *context) {
 }
 
 PyObject *PySeqIter_New(PyObject *sequence) {
-    return PyObject_GetIter(sequence);
+    if (!dispatch[110]) return NULL;
+    return ((PyObject *(*)(PyObject *))dispatch[110])(sequence);
 }
 
 PyObject *PySequence_Concat(PyObject *left, PyObject *right) {

@@ -1471,6 +1471,7 @@ func (v *VM) wrapCvmModuleForGo(name string, cvModule C.CvmValue) val.Value {
 	v.pendingMu.Unlock()
 
 	goMod := val.NewModuleVal(name, "")
+	goMod.AsModule().LiveGetAttr = true
 	gd := goMod.AsModule().Dict
 	gd.Set(val.InternString("__name__"), val.NewStringVal(name))
 
@@ -3251,6 +3252,10 @@ class finalize:
 	return C.cvm_module_as_val(cMod), nil
 }
 
+func compileSourceNormalized(src []byte, filename string, mode compiler.CompileMode, opt int) (*vm.CodeObject, error) {
+	return compiler.CompileSourceModeWithOptimize(vm.NormalizePythonSource(src), filename, mode, opt)
+}
+
 func (v *VM) loadOrCompileDiskPy(filePath string) (*vm.CodeObject, error) {
 	info, err := os.Stat(filePath)
 	if err != nil {
@@ -3287,7 +3292,7 @@ func (v *VM) loadOrCompileDiskPy(filePath string) (*vm.CodeObject, error) {
 	if err != nil {
 		return nil, err
 	}
-	co, err := compiler.CompileSourceModeWithOptimize(src, filePath, compiler.ModeExec, opt)
+	co, err := compileSourceNormalized(src, filePath, compiler.ModeExec, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -3319,7 +3324,7 @@ func (v *VM) loadOrCompileStdlibPy(vfsPath string) (*vm.CodeObject, error) {
 			return co, nil
 		}
 	}
-	co, err := compiler.CompileSourceModeWithOptimize(src, "<stdlib>/"+vfsPath, compiler.ModeExec, opt)
+	co, err := compileSourceNormalized(src, "<stdlib>/"+vfsPath, compiler.ModeExec, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -3888,6 +3893,16 @@ func (v *VM) execPurePythonModuleC(currName, filePath, pkgDir string, isPkg bool
 	return C.cvm_module_as_val(cMod), nil
 }
 
+func newCvmModuleNotFoundError(name, msg string) *val.ImportErrorInfo {
+	return &val.ImportErrorInfo{
+		Msg:            msg,
+		Name:           val.InternString(name),
+		HasMsg:         true,
+		HasName:        true,
+		ModuleNotFound: true,
+	}
+}
+
 //export cvmGoImportModule
 func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 	returnLeaf C.uint8_t, globals *C.CvmDict, outMod *C.CvmValue) C.int {
@@ -3911,8 +3926,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 
 	canonical, err := v.resolveRelativeImportC(rawName, int(level), globals)
 	if err != nil {
-		excType, excMsg := splitGoErr(err)
-		setCvmException(v.cvm, excType, excMsg)
+		setCvmGoError(v, err)
 		return -1
 	}
 	if canonical == "" {
@@ -3926,7 +3940,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 	if existing, ok := v.lookupCachedModule(canonical); ok {
 		if existing == C.cvm_val_none() {
 			C.cvm_decref(v.cvm, existing)
-			setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("import of %s halted; None in sys.modules", canonical))
+			setCvmGoError(v, newCvmModuleNotFoundError(canonical, fmt.Sprintf("import of %s halted; None in sys.modules", canonical)))
 			return -1
 		}
 		if returnLeaf != 0 || len(parts) == 1 {
@@ -3956,9 +3970,9 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				C.cvm_decref(v.cvm, existing)
 				if i < len(parts)-1 {
 					childName := currName + "." + parts[i+1]
-					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'; '%s' is not a package", childName, currName))
+					setCvmGoError(v, newCvmModuleNotFoundError(childName, fmt.Sprintf("No module named '%s'; '%s' is not a package", childName, currName)))
 				} else {
-					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("import of %s halted; None in sys.modules", currName))
+					setCvmGoError(v, newCvmModuleNotFoundError(currName, fmt.Sprintf("import of %s halted; None in sys.modules", currName)))
 				}
 				return -1
 			}
@@ -4021,8 +4035,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 			} else {
 				modV, err := v.materializeGoExtensionModule(currName)
 				if err != nil {
-					excType, excMsg := splitGoErr(err)
-					setCvmException(v.cvm, excType, excMsg)
+					setCvmGoError(v, err)
 					return -1
 				}
 				loaded = modV
@@ -4071,8 +4084,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		} else if currName == "itertools" {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
-				excType, excMsg := splitGoErr(err)
-				setCvmException(v.cvm, excType, excMsg)
+				setCvmGoError(v, err)
 				return -1
 			}
 			C.cvm_itertools_install(v.cvm, modV)
@@ -4081,8 +4093,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		} else if currName == "_thread" || currName == "threading" {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
-				excType, excMsg := splitGoErr(err)
-				setCvmException(v.cvm, excType, excMsg)
+				setCvmGoError(v, err)
 				return -1
 			}
 			C.cvm_thread_install(v.cvm, modV)
@@ -4090,8 +4101,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		} else if currName == "io" {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
-				excType, excMsg := splitGoErr(err)
-				setCvmException(v.cvm, excType, excMsg)
+				setCvmGoError(v, err)
 				return -1
 			}
 			loaded = modV
@@ -4106,8 +4116,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 		} else if goExtensionModules[currName] {
 			modV, err := v.materializeGoExtensionModule(currName)
 			if err != nil {
-				excType, excMsg := splitGoErr(err)
-				setCvmException(v.cvm, excType, excMsg)
+				setCvmGoError(v, err)
 				return -1
 			}
 			loaded = modV
@@ -4147,8 +4156,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				// 2a-sub. Nested submodule created by a native extension via PyModule_FromSlotsAndSpec.
 				modV, err := v.materializeGoExtensionModule(currName)
 				if err != nil {
-					excType, excMsg := splitGoErr(err)
-					setCvmException(v.cvm, excType, excMsg)
+					setCvmGoError(v, err)
 					return -1
 				}
 				loaded = modV
@@ -4158,8 +4166,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				recordNativeExtModule(currName)
 				modV, err := v.materializeNativeExtensionDirect(currName, extPath)
 				if err != nil {
-					excType, excMsg := splitGoErr(err)
-					setCvmException(v.cvm, excType, excMsg)
+					setCvmGoError(v, err)
 					return -1
 				}
 				loaded = modV
@@ -4169,7 +4176,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				if v.hasRuntimeCfg {
 					opt = v.runtimeCfg.Optimize
 				}
-				co, err := compiler.CompileSourceModeWithOptimize(zSrc, zOrigin, compiler.ModeExec, opt)
+				co, err := compileSourceNormalized(zSrc, zOrigin, compiler.ModeExec, opt)
 				if err != nil {
 					setCvmException(v.cvm, "SyntaxError", err.Error())
 					return -1
@@ -4211,7 +4218,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 						break
 					}
 				}
-				co, err := compiler.CompileSourceModeWithOptimize([]byte(shimSrc), "<stdlib>/"+currName+".py", compiler.ModeExec, 0)
+				co, err := compileSourceNormalized([]byte(shimSrc), "<stdlib>/"+currName+".py", compiler.ModeExec, 0)
 				if err != nil {
 					setCvmException(v.cvm, "ImportError", err.Error())
 					return -1
@@ -4225,8 +4232,7 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				// Fallback when no on-disk Lib/re is on sys.path: Go-host re bridge.
 				modV, err := v.materializeGoExtensionModule(currName)
 				if err != nil {
-					excType, excMsg := splitGoErr(err)
-					setCvmException(v.cvm, excType, excMsg)
+					setCvmGoError(v, err)
 					return -1
 				}
 				loaded = modV
@@ -4239,11 +4245,11 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 					if modV, merr := v.materializeGoExtensionModule(currName); merr == nil {
 						loaded = modV
 					} else {
-						setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
+						setCvmGoError(v, newCvmModuleNotFoundError(currName, fmt.Sprintf("No module named '%s'", currName)))
 						return -1
 					}
 				} else {
-					setCvmException(v.cvm, "ModuleNotFoundError", fmt.Sprintf("No module named '%s'", currName))
+					setCvmGoError(v, newCvmModuleNotFoundError(currName, fmt.Sprintf("No module named '%s'", currName)))
 					return -1
 				}
 			}
@@ -4648,7 +4654,7 @@ func cvmGoCompileSource(vmID C.uint64_t, source C.CvmValue, filename C.CvmValue,
 	if v.hasRuntimeCfg {
 		opt = v.runtimeCfg.Optimize
 	}
-	co, err := compiler.CompileSourceModeWithOptimize(decodedSrc, fnameStr, compMode, opt)
+	co, err := compileSourceNormalized(decodedSrc, fnameStr, compMode, opt)
 	if err != nil {
 		msg := err.Error()
 		excName := "SyntaxError"

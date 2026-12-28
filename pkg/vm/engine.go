@@ -1270,10 +1270,10 @@ func (e *Engine) SetDynamicCompileOptimizeHook(fn func(src []byte, filename stri
 // CompileDynamic compiles Python source bytes dynamically using the configured hook.
 func (e *Engine) CompileDynamic(src []byte, filename string, mode int) (*CodeObject, error) {
 	if e.dynamicCompileHook != nil {
-		return e.dynamicCompileHook(src, filename, mode)
+		return e.dynamicCompileHook(normalizePythonSource(src), filename, mode)
 	}
 	if defaultDynamicCompileHook != nil {
-		return defaultDynamicCompileHook(src, filename, mode)
+		return defaultDynamicCompileHook(normalizePythonSource(src), filename, mode)
 	}
 	return nil, errors.New("Engine: dynamic compilation hook not set")
 }
@@ -1281,10 +1281,10 @@ func (e *Engine) CompileDynamic(src []byte, filename string, mode int) (*CodeObj
 // CompileDynamicWithOptimize compiles Python source bytes dynamically with an explicit optimize level.
 func (e *Engine) CompileDynamicWithOptimize(src []byte, filename string, mode, optimize int) (*CodeObject, error) {
 	if e.dynamicCompileOptimizeHook != nil {
-		return e.dynamicCompileOptimizeHook(src, filename, mode, optimize)
+		return e.dynamicCompileOptimizeHook(normalizePythonSource(src), filename, mode, optimize)
 	}
 	if defaultDynamicCompileOptimizeHook != nil {
-		return defaultDynamicCompileOptimizeHook(src, filename, mode, optimize)
+		return defaultDynamicCompileOptimizeHook(normalizePythonSource(src), filename, mode, optimize)
 	}
 	return e.CompileDynamic(src, filename, mode)
 }

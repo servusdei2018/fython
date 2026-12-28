@@ -340,6 +340,21 @@ static inline CvmValue cvm_native_io_type_val(CvmVM *vm, int which) {
     return v;
 }
 
+static inline int cvm_val_complex_parts(CvmVM *vm, CvmValue v, double *re, double *im) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return 0;
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(v);
+    if (vm->type_complex == NULL || !cvm_type_is_subclass(inst->type, vm->type_complex)) return 0;
+    CvmValue bv = inst->base_val;
+    if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_TUPLE) return 0;
+    CvmTuple *t = (CvmTuple *)cvm_as_obj(bv);
+    if (t->len != 2) return 0;
+    if (!cvm_is_obj(t->items[0]) || cvm_as_obj(t->items[0])->kind != CVM_OBJ_FLOAT) return 0;
+    if (!cvm_is_obj(t->items[1]) || cvm_as_obj(t->items[1])->kind != CVM_OBJ_FLOAT) return 0;
+    *re = ((CvmFloat *)cvm_as_obj(t->items[0]))->val;
+    *im = ((CvmFloat *)cvm_as_obj(t->items[1]))->val;
+    return 1;
+}
+
 static inline int cvm_instance_mirror_needed(CvmValue v) {
     if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return 0;
     const CvmInstance *inst = (const CvmInstance *)cvm_as_obj(v);

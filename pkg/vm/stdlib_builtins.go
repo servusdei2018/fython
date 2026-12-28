@@ -165,7 +165,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 	d.Set(val.InternString("property"), val.TypeVal(val.PropertyType))
 
 	// PEP 695 Type Parameters
-	d.Set(val.InternString("TypeVar"), val.TypeVal(val.TypeVarType))
+	d.Set(val.InternString("TypeVar"), val.NewBuiltinFuncVal("TypeVar", builtinTypeVarCall))
 	d.Set(val.InternString("TypeVarTuple"), val.TypeVal(val.TypeVarTupleType))
 	d.Set(val.InternString("ParamSpec"), val.TypeVal(val.ParamSpecType))
 	d.Set(val.InternString("TypeAliasType"), val.TypeVal(val.TypeAliasTypeType))
@@ -1824,7 +1824,7 @@ func (vm *VM) populateAllBuiltins(d *val.PyDict) {
 			return val.RaiseExceptionVal(ctx, exc)
 		}
 		if err != nil {
-			return val.RaiseExceptionVal(ctx, panicToPyException(err.Error()))
+			return val.RaiseExceptionVal(ctx, panicToPyException(err))
 		}
 
 		if len(fromList) > 0 {

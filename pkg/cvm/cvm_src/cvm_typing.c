@@ -439,93 +439,6 @@ static CvmValue typing_m_repr_var(CvmVM *vm, const CvmValue *args, uint32_t argc
     return out;
 }
 
-/* --- TypeVar --- */
-
-__attribute__((noinline, cold))
-static CvmValue typevar_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    if (argc < 1) {
-        cvm_set_exception(vm, "TypeError", "TypeVar() missing required argument 'name'");
-        return CVM_UNBOUND;
-    }
-    char tmp[8]; const char *np = NULL; uint32_t nl = 0;
-    if (!cvm_str_view(args[0], tmp, &np, &nl)) {
-        cvm_set_exception(vm, "TypeError", "TypeVar() name must be a str");
-        return CVM_UNBOUND;
-    }
-    CvmValue bound = CVM_NONE;
-    bool covariant = false;
-    bool contravariant = false;
-    bool infer_variance = false;
-    CvmValue defval = vm->typing_nodefault;
-    if (kw != NULL && kw->count > 0) {
-        uint32_t nk = cvm_dict_nentries(kw);
-        for (uint32_t i = 0; i < nk; i++) {
-            CvmValue k = CVM_UNBOUND, v = CVM_UNBOUND;
-            if (!cvm_dict_entry_at_idx(kw, i, &k, &v)) continue;
-            char kt[8]; const char *kp = NULL; uint32_t kl = 0;
-            if (!cvm_str_view(k, kt, &kp, &kl)) continue;
-            if (kl == 5 && memcmp(kp, "bound", 5) == 0) {
-                bound = v;
-            } else if (kl == 9 && memcmp(kp, "covariant", 9) == 0) {
-                covariant = cvm_val_truthy_full(vm, v);
-                if (vm->exc_pending) return CVM_UNBOUND;
-            } else if (kl == 13 && memcmp(kp, "contravariant", 13) == 0) {
-                contravariant = cvm_val_truthy_full(vm, v);
-                if (vm->exc_pending) return CVM_UNBOUND;
-            } else if (kl == 14 && memcmp(kp, "infer_variance", 14) == 0) {
-                infer_variance = cvm_val_truthy_full(vm, v);
-                if (vm->exc_pending) return CVM_UNBOUND;
-            } else if (kl == 7 && memcmp(kp, "default", 7) == 0) {
-                defval = v;
-            } else {
-                cvm_set_exception(vm, "TypeError", "TypeVar() got an unexpected keyword argument");
-                return CVM_UNBOUND;
-            }
-        }
-    }
-    if (covariant && contravariant) {
-        cvm_set_exception(vm, "ValueError", "Bivariant types are not supported.");
-        return CVM_UNBOUND;
-    }
-    if (infer_variance && (covariant || contravariant)) {
-        cvm_set_exception(vm, "ValueError", "Variance cannot be specified with infer_variance.");
-        return CVM_UNBOUND;
-    }
-    uint32_t ncons = argc - 1;
-    if (ncons == 1) {
-        cvm_set_exception(vm, "TypeError", "A single constraint is not allowed");
-        return CVM_UNBOUND;
-    }
-    if (ncons > 0 && bound != CVM_NONE) {
-        cvm_set_exception(vm, "TypeError", "Constraints cannot be combined with bound=...");
-        return CVM_UNBOUND;
-    }
-
-    CvmTuple *cons = cvm_tuple_new(vm, ncons);
-    for (uint32_t i = 0; i < ncons; i++) {
-        CvmValue c = (args[i + 1] == CVM_NONE) ? cvm_from_obj(vm->type_none) : args[i + 1];
-        cvm_incref(c);
-        cons->items[i] = c;
-    }
-    cvm_tuple_finalize_gc(vm, cons);
-
-    CvmType *t = (CvmType *)cvm_as_obj(cls);
-    CvmInstance *inst = cvm_instance_new(vm, t);
-    CvmValue self = cvm_from_obj(inst);
-    CvmValue mod = typing_caller_module(vm);
-    typing_set_attr_cstr(vm, self, "__name__", args[0]);
-    typing_set_attr_cstr(vm, self, "__bound__", bound);
-    typing_set_attr_cstr(vm, self, "__constraints__", cvm_from_obj(cons));
-    typing_set_attr_cstr(vm, self, "__covariant__", cvm_from_bool(covariant));
-    typing_set_attr_cstr(vm, self, "__contravariant__", cvm_from_bool(contravariant));
-    typing_set_attr_cstr(vm, self, "__infer_variance__", cvm_from_bool(infer_variance));
-    typing_set_attr_cstr(vm, self, "__default__", defval);
-    typing_set_attr_cstr(vm, self, "__module__", mod);
-    cvm_decref(vm, mod);
-    cvm_decref(vm, cvm_from_obj(cons));
-    return self;
-}
-
 __attribute__((noinline, cold))
 static CvmValue typevar_m_eval_bound(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
@@ -957,7 +870,7 @@ __attribute__((noinline, cold))
 static void cvm_typing_patch_generic_alias(CvmVM *vm);
 
 __attribute__((noinline, cold))
-static void cvm_typing_init_types(CvmVM *vm) {
+void cvm_typing_init_types(CvmVM *vm) {
     if (vm->type_typing_typevar != NULL) return;
 
     /* Patch vm->type_union with Union[...] support, __parameters__, and __getitem__. */
@@ -982,7 +895,7 @@ static void cvm_typing_init_types(CvmVM *vm) {
     /* TypeVar */
     vm->type_typing_typevar = typing_make_type(vm, "TypeVar", "typing", 0);
     if (vm->type_typing_typevar != NULL) {
-        vm->type_typing_typevar->tp_call = typevar_ctor;
+        vm->type_typing_typevar->tp_call = cvm_typevar_ctor;
         typing_reg_method(vm, vm->type_typing_typevar, "has_default", typing_m_has_default);
         typing_reg_method(vm, vm->type_typing_typevar, "evaluate_bound", typevar_m_eval_bound);
         typing_reg_method(vm, vm->type_typing_typevar, "evaluate_constraints", typevar_m_eval_cons);

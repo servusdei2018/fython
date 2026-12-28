@@ -357,6 +357,8 @@ func proxyOpName(op uint8) string {
 		return "binary_op"
 	case C.CVM_PROXY_MEMORYVIEW:
 		return "memoryview"
+	case C.CVM_PROXY_TOBYTES:
+		return "tobytes"
 	default:
 		return fmt.Sprintf("op_%d", op)
 	}
@@ -388,6 +390,10 @@ func (v *VM) closeGoHost() {
 }
 
 func (v *VM) allocGoValHandle(pv val.Value, modName, symName string, cacheKey unsafe.Pointer) uint64 {
+	var nativeStub unsafe.Pointer
+	if pv.Kind() == val.KindNative {
+		nativeStub = val.ArenaToStub(pv)
+	}
 	v.handleMu.Lock()
 	defer v.handleMu.Unlock()
 
@@ -402,6 +408,7 @@ func (v *VM) allocGoValHandle(pv val.Value, modName, symName string, cacheKey un
 		v.handles[idx].live = true
 		v.handles[idx].fn = nil
 		v.handles[idx].pyVal = pv
+		v.handles[idx].nativeStub = nativeStub
 		v.handles[idx].isVal = true
 		v.handles[idx].modName = modName
 		v.handles[idx].symName = symName
@@ -410,14 +417,15 @@ func (v *VM) allocGoValHandle(pv val.Value, modName, symName string, cacheKey un
 	} else {
 		idx = int32(len(v.handles))
 		v.handles = append(v.handles, goHandleSlot{
-			gen:      1,
-			live:     true,
-			pyVal:    pv,
-			isVal:    true,
-			modName:  modName,
-			symName:  symName,
-			cacheKey: cacheKey,
-			next:     -1,
+			gen:        1,
+			live:       true,
+			pyVal:      pv,
+			nativeStub: nativeStub,
+			isVal:      true,
+			modName:    modName,
+			symName:    symName,
+			cacheKey:   cacheKey,
+			next:       -1,
 		})
 	}
 	v.liveGoCnt++
@@ -1544,6 +1552,12 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		C.cvm_decref(v.cvm, drained)
 		return val.NewListVal(items...)
 	case C.CVM_OBJ_INSTANCE:
+		{
+			var re, im C.double
+			if C.cvm_val_complex_parts(v.cvm, cv, &re, &im) != 0 {
+				return val.NewComplexVal(float64(re), float64(im))
+			}
+		}
 		// Native deque/StringIO/BytesIO cross as delegating mirrors when
 		// possible so Go consumers that dispatch methods generically
 		// (e.g. TextIOWrapper over a BytesIO buffer) share the CVM
@@ -4168,6 +4182,26 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		rc = 0
 		goto done
 
+	case C.CVM_PROXY_TOBYTES:
+		if pv.IsMemoryView() {
+			data, err := pv.AsMemoryView().ContiguousBytes(false)
+			if err != nil {
+				setCvmException(v.cvm, "BufferError", err.Error())
+				rc = -1
+				goto done
+			}
+			*outRes = v.goValToCvm(val.NewBytesVal(data), modName, symName)
+			rc = 0
+			goto done
+		}
+		if pv.IsBytes() || pv.IsByteArray() {
+			*outRes = v.goValToCvm(pv, modName, symName)
+			rc = 0
+			goto done
+		}
+		rc = 1
+		goto done
+
 	case C.CVM_PROXY_MEMORYVIEW:
 		var mv val.Value
 		var mvErr string
@@ -4491,6 +4525,8 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			res = val.ModCtx(ctx, a, b)
 		case C.CVM_OP_BINARY_POW:
 			res = val.PowCtx(ctx, a, b)
+		case C.CVM_OP_BINARY_MATMUL:
+			res = val.MatMul(ctx, a, b)
 		case C.CVM_OP_BINARY_AND:
 			res = val.BitAnd(ctx, a, b)
 		case C.CVM_OP_BINARY_OR:

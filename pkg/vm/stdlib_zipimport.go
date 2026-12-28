@@ -519,7 +519,7 @@ func initZipImportTypes() {
 					if ctx != nil && ctx.HasException() {
 						panic(ctx.ActiveException)
 					}
-					ctx.Raise(val.NewImportError(err.Error()))
+					ctx.Raise(val.NewImportErrorFromError(err))
 					return val.NoneVal()
 				}
 				return val.NoneVal()

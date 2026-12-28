@@ -582,7 +582,7 @@ func (vm *VM) dispatchColdOpcode(st *loopState, op Opcode, inst uint32, ip, sp i
 							if pic[k].Shape == instShape && pic[k].TypeVer == typeVer32 {
 								slotIdx := pic[k].SlotIndex
 								if uint(slotIdx) < uint(len(instObj.Slots)) {
-									instObj.Slots[slotIdx] = v
+									instObj.SetSlotOwned(int(slotIdx), v)
 									sp--
 									ip += 2
 									return ip, sp, ctlNext
@@ -596,7 +596,7 @@ func (vm *VM) dispatchColdOpcode(st *loopState, op Opcode, inst uint32, ip, sp i
 							(entry.Kind == ICKindSlotMember || (entry.Kind == ICKindInstanceSlot && instShape.ID == entry.ExpectedShapeID)) {
 							slotIdx := entry.SlotIndex
 							if uint(slotIdx) < uint(len(instObj.Slots)) {
-								instObj.Slots[slotIdx] = v
+								instObj.SetSlotOwned(int(slotIdx), v)
 								sp--
 								ip += 2
 								return ip, sp, ctlNext
@@ -749,7 +749,7 @@ func (vm *VM) dispatchColdOpcode(st *loopState, op Opcode, inst uint32, ip, sp i
 							if pic[k].Shape == instShape && pic[k].TypeVer == uint32(typeVer) {
 								slotIdx := pic[k].SlotIndex
 								if uint(slotIdx) < uint(len(instObj.Slots)) {
-									instObj.Slots[slotIdx] = v
+									instObj.SetSlotOwned(int(slotIdx), v)
 									return ip + 1, sp - 2, ctlNext
 								}
 							}
@@ -760,14 +760,14 @@ func (vm *VM) dispatchColdOpcode(st *loopState, op Opcode, inst uint32, ip, sp i
 						if entry.Kind == ICKindSlotMember {
 							slotIdx := entry.SlotIndex
 							if uint(slotIdx) < uint(len(instObj.Slots)) {
-								instObj.Slots[slotIdx] = v
+								instObj.SetSlotOwned(int(slotIdx), v)
 								return ip + 1, sp - 2, ctlNext
 							}
 						} else if instShape.ID == entry.ExpectedShapeID {
 							if entry.Kind == ICKindInstanceSlot {
 								slotIdx := entry.SlotIndex
 								if uint(slotIdx) < uint(len(instObj.Slots)) {
-									instObj.Slots[slotIdx] = v
+									instObj.SetSlotOwned(int(slotIdx), v)
 									return ip + 1, sp - 2, ctlNext
 								}
 							} else if entry.Kind == ICKindInstanceTransition && uint(ip) < uint(len(st.cache.transitionIC)) {

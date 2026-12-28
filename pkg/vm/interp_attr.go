@@ -934,7 +934,7 @@ func (vm *VM) opStoreAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int,
 						slotIdx := int(pic[k].SlotIndex)
 						if !isMT {
 							if uint(slotIdx) < uint(len(instObj.Slots)) {
-								instObj.Slots[slotIdx] = v
+								instObj.SetSlotOwned(slotIdx, v)
 								recordAttrPICHit()
 								return ip + 1, sp - 2, ctlNext
 							}
@@ -952,7 +952,7 @@ func (vm *VM) opStoreAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int,
 					slotIdx := int(entry.SlotIndex)
 					if !isMT {
 						if uint(slotIdx) < uint(len(instObj.Slots)) {
-							instObj.Slots[slotIdx] = v
+							instObj.SetSlotOwned(slotIdx, v)
 							recordICSlowHit(ICKindSlotMember)
 							return ip + 1, sp - 2, ctlNext
 						}
@@ -995,7 +995,7 @@ func (vm *VM) opStoreAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int,
 						slotIdx := int(entry.SlotIndex)
 						if !isMT {
 							if uint(slotIdx) < uint(len(instObj.Slots)) {
-								instObj.Slots[slotIdx] = v
+								instObj.SetSlotOwned(slotIdx, v)
 								recordICSlowHit(ICKindInstanceSlot)
 								return ip + 1, sp - 2, ctlNext
 							}

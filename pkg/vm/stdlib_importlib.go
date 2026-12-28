@@ -185,7 +185,7 @@ func initImportlibTypes() {
 			vmInstance := ctx.VM.(*VM)
 			modVal, err := vmInstance.ImportModule(args[1].AsString(), 0, true, nil)
 			if err != nil {
-				ctx.Raise(val.NewImportError(err.Error()))
+				ctx.Raise(val.NewImportErrorFromError(err))
 				return val.NoneVal()
 			}
 			return modVal
@@ -306,7 +306,7 @@ func initImportlibTypes() {
 			}
 			data, err := readLoaderFileBytes(p.AsString())
 			if err != nil {
-				ctx.Raise(val.NewImportError(err.Error()))
+				ctx.Raise(val.NewImportErrorFromError(err))
 				return val.NoneVal()
 			}
 			return val.NewStringVal(string(data))
@@ -326,7 +326,7 @@ func initImportlibTypes() {
 			vmInstance := ctx.VM.(*VM)
 			co, err := vmInstance.engine.LoadOrCompileModule(p.AsString(), modName)
 			if err != nil {
-				ctx.Raise(val.NewImportError(err.Error()))
+				ctx.Raise(val.NewImportErrorFromError(err))
 				return val.NoneVal()
 			}
 			return NewCodeVal(co)
@@ -362,7 +362,7 @@ func initImportlibTypes() {
 			vmInstance := ctx.VM.(*VM)
 			co, err := vmInstance.engine.LoadOrCompileModule(filePath, mod.Name)
 			if err != nil {
-				ctx.Raise(val.NewImportError(err.Error()))
+				ctx.Raise(val.NewImportErrorFromError(err))
 				return val.NoneVal()
 			}
 			vmInstance.RunCodeWithGlobals(co, mod.Dict)

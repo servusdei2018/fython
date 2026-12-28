@@ -91,3 +91,65 @@ func TestImportPurePythonStdlibModules(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceNormalizeFloatLiteralNoFractionExponentZeroLeak(t *testing.T) {
+	v := NewVM()
+	execPy(t, v, `
+ns = {}
+code = compile("x = 1.e-5\ny = 2.E+3\n", "<norm>", "exec")
+exec(code, ns)
+norm_x = ns["x"]
+norm_y = ns["y"]
+`)
+	check := func(name string, want float64) {
+		t.Helper()
+		h, ok := v.GetGlobal(name)
+		if !ok {
+			t.Fatalf("missing global %s", name)
+		}
+		got := h.ToGo()
+		h.Release()
+		if got != want {
+			t.Fatalf("%s = %#v (%T), want %#v", name, got, got, want)
+		}
+	}
+	check("norm_x", 1e-5)
+	check("norm_y", 2000.0)
+	v.Close()
+	if got := v.LiveObjects(); got != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", got)
+	}
+	if got := v.LiveGoHandles(); got != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", got)
+	}
+}
+
+func TestPEP695TypeAliasBuiltinZeroLeak(t *testing.T) {
+	v := NewVM()
+	execPy(t, v, `
+type A[T] = list[T]
+type B[T: int] = list[T]
+class Box[T]:
+    pass
+alias = A[int]
+pep695_ok = (alias.__origin__ is A and alias.__args__ == (int,) and len(A.__type_params__) == 1 and len(B.__type_params__) == 1 and len(Box.__parameters__) == 1 and Box.__parameters__[0].__name__ == "T")
+`)
+	h, ok := v.GetGlobal("pep695_ok")
+	if !ok {
+		v.Close()
+		t.Fatal("missing pep695_ok")
+	}
+	got := h.ToGo()
+	h.Release()
+	if got != true {
+		v.Close()
+		t.Fatalf("pep695_ok = %#v, want true", got)
+	}
+	v.Close()
+	if got := v.LiveObjects(); got != 0 {
+		t.Fatalf("LiveObjects after Close = %d, want 0", got)
+	}
+	if got := v.LiveGoHandles(); got != 0 {
+		t.Fatalf("LiveGoHandles after Close = %d, want 0", got)
+	}
+}

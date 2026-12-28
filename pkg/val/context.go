@@ -151,3 +151,18 @@ var ContextBridgeHooks struct {
 	Enter       func(ctx *ExecContext, cobj Value) error
 	Exit        func(ctx *ExecContext, cobj Value) error
 }
+
+// ContextValueUnwrapHook lets a bridge unwrap its internal context-value
+// wrapper when a ContextVar value crosses back to C.
+var ContextValueUnwrapHook func(Value) (Value, bool)
+
+// UnwrapContextValue returns the bridge-visible value for v when a bridge
+// registered an unwrap hook, otherwise v unchanged.
+func UnwrapContextValue(v Value) Value {
+	if ContextValueUnwrapHook != nil {
+		if u, ok := ContextValueUnwrapHook(v); ok {
+			return u
+		}
+	}
+	return v
+}

@@ -80,7 +80,7 @@ func pyErrSetOverflow(msg string)   { pyErrSetString(val.OverflowErrorType, msg)
 var (
 	capsuleMu     sync.Mutex
 	capsules      = make(map[unsafe.Pointer]capsuleInfo)
-	capsulesByObj = make(map[*val.ObjectHeader]capsuleInfo)
+	capsulesByObj = make(map[uintptr]capsuleInfo)
 )
 
 type capsuleInfo struct {
@@ -90,15 +90,15 @@ type capsuleInfo struct {
 
 func SetCapsule(caps unsafe.Pointer, ptr unsafe.Pointer, dtor unsafe.Pointer) {
 	info := capsuleInfo{ptr: ptr, destructor: dtor}
-	var obj *val.ObjectHeader
+	var obj uintptr
 	if caps != nil {
 		if v := val.ArenaFromStub(caps); v.HeaderPtr() != nil {
-			obj = v.HeaderPtr()
+			obj = uintptr(unsafe.Pointer(v.HeaderPtr()))
 		}
 	}
 	capsuleMu.Lock()
 	capsules[caps] = info
-	if obj != nil {
+	if obj != 0 {
 		capsulesByObj[obj] = info
 	}
 	capsuleMu.Unlock()
@@ -112,7 +112,7 @@ func GetCapsule(caps unsafe.Pointer) (unsafe.Pointer, unsafe.Pointer, bool) {
 	capsuleMu.Unlock()
 	if caps != nil {
 		if v := val.ArenaFromStub(caps); v.HeaderPtr() != nil {
-			obj := v.HeaderPtr()
+			obj := uintptr(unsafe.Pointer(v.HeaderPtr()))
 			capsuleMu.Lock()
 			info, ok := capsulesByObj[obj]
 			capsuleMu.Unlock()

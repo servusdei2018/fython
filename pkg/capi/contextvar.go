@@ -128,6 +128,7 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 		if !ok {
 			return -1
 		}
+		result = val.UnwrapContextValue(result)
 		if out != nil {
 			*out = val.ArenaToStub(result)
 		}
@@ -138,6 +139,7 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 		return -1
 	}
 	if result != contextVarMissingSentinel {
+		result = val.UnwrapContextValue(result)
 		if out != nil {
 			*out = val.ArenaToStub(result)
 		}
@@ -151,6 +153,7 @@ func PyContextVar_Get(varObj unsafe.Pointer, defaultValue unsafe.Pointer, value 
 		}
 		return -1
 	}
+	result = val.UnwrapContextValue(result)
 	if out != nil {
 		*out = val.ArenaToStub(result)
 	}

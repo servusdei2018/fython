@@ -21,6 +21,7 @@ const formatUnitChars = "bBhHiIlLkKqQnNfdOsYzUtESc"
 type formatUnit struct {
 	conv      byte
 	checkType bool // true for O! (expects an extra PyTypeObject* slot before PyObject**)
+	converter bool // true for O& (expects converter fn + address slots)
 }
 
 func parseFormatUnits(format string) (units []formatUnit, reqCount int, hasOptional bool) {
@@ -35,7 +36,15 @@ func parseFormatUnits(format string) (units []formatUnit, reqCount int, hasOptio
 			seenOpt = true
 			continue
 		}
-		if c == ' ' {
+		if c == ' ' || c == '$' {
+			continue
+		}
+		if c == 'O' && i+1 < len(format) && format[i+1] == '&' {
+			units = append(units, formatUnit{conv: 'O', converter: true})
+			if !seenOpt {
+				reqCount++
+			}
+			i++
 			continue
 		}
 		if c == 'O' && i+1 < len(format) && format[i+1] == '!' {
@@ -78,6 +87,26 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 	for i, u := range units {
 		if i >= len(items) {
 			break
+		}
+		if u.converter {
+			if outIdx+1 >= len(outPtrs) {
+				pyErrSetTypeError("missing output pointer for O&")
+				return false
+			}
+			convPtr := outPtrs[outIdx]
+			addr := outPtrs[outIdx+1]
+			outIdx += 2
+			if convPtr == nil || addr == nil {
+				pyErrSetTypeError("NULL output pointer for O&")
+				return false
+			}
+			objStub := val.ArenaToStub(items[i])
+			rc := cCallPtr2I32(convPtr, objStub, addr)
+			_Py_DecRef(objStub)
+			if rc == 0 {
+				return false
+			}
+			continue
 		}
 		if u.checkType {
 			if outIdx+1 >= len(outPtrs) {
@@ -272,6 +301,34 @@ func readPtrArray(base unsafe.Pointer, n int) []unsafe.Pointer {
 	return out
 }
 
+// readPtrArrayUntilNil reads a NULL-terminated C pointer array without
+// touching slots past the terminator (which may hold unrelated stack data).
+func readPtrArrayUntilNil(base unsafe.Pointer, max int) []unsafe.Pointer {
+	out := make([]unsafe.Pointer, 0, max)
+	for i := range max {
+		p := *(*unsafe.Pointer)(unsafe.Add(base, i*8))
+		if p == nil {
+			break
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// formatOutputCount returns the number of output-pointer varargs consumed by
+// the parsed format units (O& and O! consume two slots each).
+func formatOutputCount(units []formatUnit) int {
+	n := 0
+	for _, u := range units {
+		if u.converter || u.checkType {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
 func PyArg_ParseTuple(args unsafe.Pointer, format unsafe.Pointer, outArr unsafe.Pointer) int32 {
 	if args == nil || format == nil || outArr == nil {
 		pyErrSetTypeError("PyArg_ParseTuple called with NULL")
@@ -283,7 +340,8 @@ func PyArg_ParseTuple(args unsafe.Pointer, format unsafe.Pointer, outArr unsafe.
 		return 0
 	}
 	formatStr := GoString(format)
-	outPtrs := readPtrArray(outArr, maxVarArgs)
+	units, _, _ := parseFormatUnits(formatStr)
+	outPtrs := readPtrArray(outArr, min(formatOutputCount(units), maxVarArgs))
 	if unpackTuple(argsVal, formatStr, outPtrs) {
 		return 1
 	}
@@ -304,21 +362,18 @@ func PyArg_ParseTupleAndKeywords(args unsafe.Pointer, kwargs unsafe.Pointer, for
 		return 0
 	}
 	formatStr := GoString(format)
-	outPtrs := readPtrArray(outArr, maxVarArgs)
+	units, _, hasOptional := parseFormatUnits(formatStr)
+	outPtrs := readPtrArray(outArr, min(formatOutputCount(units), maxVarArgs))
 
 	// Handle keywords: build positional list + kw dict mapping
 	items := argsVal.AsTuple().Items
-	units, _, hasOptional := parseFormatUnits(formatStr)
 	// If kwargs present and kwlist present, map by name
 	if kwargs != nil && kwlist != nil {
 		kwVal := val.ArenaFromStub(kwargs)
 		if kwVal.IsDict() {
 			// kwlist: array of char* until NULL
 			var names []string
-			for _, p := range readPtrArray(kwlist, maxVarArgs) {
-				if p == nil {
-					break
-				}
+			for _, p := range readPtrArrayUntilNil(kwlist, maxVarArgs) {
 				names = append(names, GoString(p))
 			}
 			dmap := make(map[string]val.Value)
@@ -470,6 +525,13 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			i++
 			continue
 		}
+		if c == 'c' {
+			_, bits, _, _ := get(argIdx)
+			argIdx++
+			stack = append(stack, val.NewStringVal(string(rune(byte(bits)))))
+			i++
+			continue
+		}
 		if c == 'f' || c == 'd' {
 			_, _, _, d := get(argIdx)
 			argIdx++
@@ -612,7 +674,7 @@ func countBuildUnits(format string) int64 {
 		if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ';' || c == ':' || c == ',' || c == ' ' {
 			continue
 		}
-		if strings.ContainsRune("ilLkKnNfOdouslyzST", rune(c)) {
+		if strings.ContainsRune("ilLkKnNfOdouslyzSTc", rune(c)) {
 			n++
 		}
 	}

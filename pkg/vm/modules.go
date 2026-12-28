@@ -315,7 +315,7 @@ func (e *Engine) LoadOrCompileModule(filePath, moduleName string) (*CodeObject, 
 			if e.compileHook == nil {
 				return nil, fmt.Errorf("Engine: no compileHook set to compile virtual module '%s'", moduleName)
 			}
-			co, err := e.compileHook([]byte(srcStr))
+			co, err := e.compileHook(normalizePythonSource([]byte(srcStr)))
 			if err != nil {
 				return nil, err
 			}
@@ -336,14 +336,14 @@ func (e *Engine) LoadOrCompileModule(filePath, moduleName string) (*CodeObject, 
 			}
 			src, err := stdlib.ReadModule(vfsPath)
 			if err != nil {
-				return nil, fmt.Errorf("ModuleNotFoundError: No module named '%s' (%v)", moduleName, err)
+				return nil, newModuleNotFoundError(moduleName, fmt.Sprintf("No module named '%s' (%v)", moduleName, err))
 			}
 			var co *CodeObject
 			switch {
 			case e.compileWithFilenameHook != nil:
-				co, err = e.compileWithFilenameHook(src, filePath)
+				co, err = e.compileWithFilenameHook(normalizePythonSource(src), filePath)
 			case e.compileHook != nil:
-				co, err = e.compileHook(src)
+				co, err = e.compileHook(normalizePythonSource(src))
 			default:
 				return nil, fmt.Errorf("Engine: no compileHook set to compile stdlib file '%s'", filePath)
 			}
@@ -358,22 +358,22 @@ func (e *Engine) LoadOrCompileModule(filePath, moduleName string) (*CodeObject, 
 		}
 
 		if filePath == "" {
-			return nil, fmt.Errorf("ModuleNotFoundError: No module named '%s'", moduleName)
+			return nil, newModuleNotFoundError(moduleName, fmt.Sprintf("No module named '%s'", moduleName))
 		}
 
 		// Check if filePath points inside a .zip or .whl archive
 		if _, innerPath, arch, ok := splitZipArchivePath(filePath); ok && arch != nil && innerPath != "" {
 			src, found := arch.readEntry(innerPath)
 			if !found {
-				return nil, fmt.Errorf("ModuleNotFoundError: No module named '%s'", moduleName)
+				return nil, newModuleNotFoundError(moduleName, fmt.Sprintf("No module named '%s'", moduleName))
 			}
 			var co *CodeObject
 			var err error
 			switch {
 			case e.compileWithFilenameHook != nil:
-				co, err = e.compileWithFilenameHook(src, filePath)
+				co, err = e.compileWithFilenameHook(normalizePythonSource(src), filePath)
 			case e.compileHook != nil:
-				co, err = e.compileHook(src)
+				co, err = e.compileHook(normalizePythonSource(src))
 			default:
 				return nil, fmt.Errorf("Engine: no compileHook set to compile zip module '%s'", filePath)
 			}
@@ -387,7 +387,7 @@ func (e *Engine) LoadOrCompileModule(filePath, moduleName string) (*CodeObject, 
 		// Stat source file
 		info, err := os.Stat(filePath)
 		if err != nil {
-			return nil, fmt.Errorf("ModuleNotFoundError: No module named '%s' (%v)", moduleName, err)
+			return nil, newModuleNotFoundError(moduleName, fmt.Sprintf("No module named '%s' (%v)", moduleName, err))
 		}
 
 		// Determine .fyc bytecode cache path
@@ -413,9 +413,9 @@ func (e *Engine) LoadOrCompileModule(filePath, moduleName string) (*CodeObject, 
 		var co *CodeObject
 		switch {
 		case e.compileWithFilenameHook != nil:
-			co, err = e.compileWithFilenameHook(src, filePath)
+			co, err = e.compileWithFilenameHook(normalizePythonSource(src), filePath)
 		case e.compileHook != nil:
-			co, err = e.compileHook(src)
+			co, err = e.compileHook(normalizePythonSource(src))
 		default:
 			return nil, fmt.Errorf("Engine: no compileHook set to compile source file '%s'", filePath)
 		}
@@ -432,6 +432,16 @@ func (e *Engine) LoadOrCompileModule(filePath, moduleName string) (*CodeObject, 
 		e.codeCache.Store(cacheKey, co)
 		return co, nil
 	})
+}
+
+func newModuleNotFoundError(name, msg string) *val.ImportErrorInfo {
+	return &val.ImportErrorInfo{
+		Msg:            msg,
+		Name:           val.InternString(name),
+		HasMsg:         true,
+		HasName:        true,
+		ModuleNotFound: true,
+	}
 }
 
 // ImportModule imports the specified module into the VM's module namespace.
@@ -479,7 +489,7 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 	internedFull := val.InternString(canonicalName)
 	if existing, ok := vm.modules.Get(internedFull); ok {
 		if existing.IsNone() {
-			return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: import of %s halted; None in sys.modules", canonicalName)
+			return val.NoneVal(), newModuleNotFoundError(canonicalName, fmt.Sprintf("import of %s halted; None in sys.modules", canonicalName))
 		}
 		if returnLeaf {
 			return existing, nil
@@ -509,9 +519,9 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 			if existing.IsNone() {
 				if i < len(parts)-1 {
 					child := currName + "." + parts[i+1]
-					return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: No module named '%s'; '%s' is not a package", child, currName)
+					return val.NoneVal(), newModuleNotFoundError(child, fmt.Sprintf("No module named '%s'; '%s' is not a package", child, currName))
 				}
-				return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: import of %s halted; None in sys.modules", currName)
+				return val.NoneVal(), newModuleNotFoundError(currName, fmt.Sprintf("import of %s halted; None in sys.modules", currName))
 			}
 			if i > 0 && parentVal.IsModule() {
 				leafName := val.InternString(parts[i])
@@ -775,7 +785,7 @@ func (vm *VM) ImportModule(name string, level int, returnLeaf bool, callerGlobal
 		}
 
 		if !found {
-			return val.NoneVal(), fmt.Errorf("ModuleNotFoundError: No module named '%s'", currName)
+			return val.NoneVal(), newModuleNotFoundError(currName, fmt.Sprintf("No module named '%s'", currName))
 		}
 
 		// Extension fast-path: .so/.pyd modules load via execExtensionModule (no bytecode)
@@ -1076,7 +1086,24 @@ func (vm *VM) ImportFrom(modVal val.Value, symbolName string, callerGlobals *val
 		}
 	}
 
-	return val.NoneVal(), fmt.Errorf("ImportError: cannot import name '%s' from '%s'", symbolName, modName)
+	msg := fmt.Sprintf("cannot import name '%s' from '%s'", symbolName, modName)
+	info := &val.ImportErrorInfo{Msg: msg, HasMsg: true}
+	if modName != "" {
+		info.Name = val.InternString(modName)
+		info.HasName = true
+	}
+	modFile := ""
+	if modVal.IsModule() {
+		modFile = modVal.AsModule().File
+	} else if fileVal, ok := val.LookupAttrOptional(&vm.execCtx, modVal, nameFile); ok && fileVal.IsAnyString() {
+		modFile = fileVal.AsString()
+	}
+	if modFile != "" {
+		info.Msg = msg + " (" + modFile + ")"
+		info.Path = val.InternString(modFile)
+		info.HasPath = true
+	}
+	return val.NoneVal(), info
 }
 
 // ImportStar copies exported symbols from modVal into callerGlobals.

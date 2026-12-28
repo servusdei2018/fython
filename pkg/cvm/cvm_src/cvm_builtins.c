@@ -5664,6 +5664,7 @@ void cvm_builtins_init(CvmVM *vm) {
     reg_bi(vm, "locals", bi_locals);
     reg_bi(vm, "sentinel", bi_sentinel);
     cvm_module_register_builtins(vm);
+    cvm_typing_register_builtins(vm);
 }
 
 void cvm_builtins_destroy(CvmVM *vm) {

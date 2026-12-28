@@ -8,6 +8,7 @@ import (
 	"github.com/servusdei2018/fython/pkg/dynload"
 )
 
+const cgoCallbacksSupported = false
 const hasDirectCgoCalls = false
 
 func cCallUintptrPtr0(fn uintptr) unsafe.Pointer {

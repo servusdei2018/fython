@@ -158,12 +158,15 @@ func PyModule_AddObject(m unsafe.Pointer, name unsafe.Pointer, obj unsafe.Pointe
 		return -1
 	}
 	key := GoString(name)
+	val.ArenaOwnActivate(val.DictVal(modVal.AsModule().Dict))
 	// Steals reference. Static PyTypeObject* pointers live in typeReverse, not handleTable.
 	if t := val.ArenaTypeFromShadow(obj); t != nil {
 		modVal.AsModule().Dict.Set(val.InternString(key), val.TypeVal(t))
 		return 0
 	}
-	modVal.AsModule().Dict.Set(val.InternString(key), val.ArenaFromStub(obj))
+	objVal := val.ArenaFromStub(obj)
+	modVal.AsModule().Dict.Set(val.InternString(key), objVal)
+	_Py_DecRef(obj)
 	return 0
 }
 func PyModule_AddObjectRef(m unsafe.Pointer, name unsafe.Pointer, obj unsafe.Pointer) int32 {
@@ -179,13 +182,7 @@ func PyModule_AddObjectRef(m unsafe.Pointer, name unsafe.Pointer, obj unsafe.Poi
 		return -1
 	}
 	key := GoString(name)
-	// Incref the object stub
-	if obj != nil {
-		rc := *(*int64)(obj)
-		if rc < val.ImmortalRefcnt {
-			*(*int64)(obj) = rc + 1
-		}
-	}
+	val.ArenaOwnActivate(val.DictVal(modVal.AsModule().Dict))
 	if t := val.ArenaTypeFromShadow(obj); t != nil {
 		modVal.AsModule().Dict.Set(val.InternString(key), val.TypeVal(t))
 		return 0
@@ -618,6 +615,12 @@ func RegisterCapsuleByName(name string, stub unsafe.Pointer) {
 // UnregisterCapsule removes the names and stub entry for this capsule. An
 // alternate stub for the same object stays registered.
 func UnregisterCapsule(stub unsafe.Pointer) {
+	var obj uintptr
+	if stub != nil {
+		if v := val.ArenaFromStub(stub); v.HeaderPtr() != nil {
+			obj = uintptr(unsafe.Pointer(v.HeaderPtr()))
+		}
+	}
 	capsuleMu.Lock()
 	for name, s := range capsuleByName {
 		if s == stub {
@@ -625,5 +628,8 @@ func UnregisterCapsule(stub unsafe.Pointer) {
 		}
 	}
 	delete(capsules, stub)
+	if obj != 0 {
+		delete(capsulesByObj, obj)
+	}
 	capsuleMu.Unlock()
 }

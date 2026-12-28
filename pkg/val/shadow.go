@@ -1,6 +1,7 @@
 package val
 
 import (
+	"maps"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,7 @@ const (
 	StubOffHandle  = 16
 	StubOffFlags   = 24
 	ImmortalRefcnt = int64(1) << 30
-	TypeBlockSize  = 512
+	TypeBlockSize  = 1024
 	// CustomPayloadPrefixSize is the off-heap prefix before a C instance's PyObject*.
 	// Layout: [handle uint64][magic uint64][PyObject basicsize bytes].
 	CustomPayloadPrefixSize = 16
@@ -91,6 +92,7 @@ type ShadowArena struct {
 	customAlloc     map[uintptr]int // base -> total size incl. prefix
 	customHandles   map[uintptr]uint64
 	customKind      map[uintptr]uint8
+	listMirrorReady map[uintptr]struct{}
 	customPinners   map[uintptr]*PinnerState
 	typeDataOffsets map[*PyType]int
 	// Deferred stub free list keeps non-custom PyObject* addresses unique
@@ -106,6 +108,10 @@ type ShadowArena struct {
 	dictTypeBlk  unsafe.Pointer
 	intTypeBlk   unsafe.Pointer
 	floatTypeBlk unsafe.Pointer
+	// Go-side ownership ledger: owner header address -> retained child refs.
+	ledger         map[uintptr]*ownerLedger
+	visibleOwners  sync.Map // owner header address -> struct{}
+	pendingDealloc []unsafe.Pointer
 }
 
 func (a *ShadowArena) cacheBuiltinTypeBlkLocked(t *PyType, blk unsafe.Pointer) {
@@ -294,8 +300,10 @@ func NewShadowArena() *ShadowArena {
 		customAlloc:     make(map[uintptr]int),
 		customHandles:   make(map[uintptr]uint64),
 		customKind:      make(map[uintptr]uint8),
+		listMirrorReady: make(map[uintptr]struct{}),
 		customPinners:   make(map[uintptr]*PinnerState),
 		typeDataOffsets: make(map[*PyType]int),
+		ledger:          make(map[uintptr]*ownerLedger),
 	}
 	return a
 }
@@ -705,12 +713,12 @@ func (a *ShadowArena) allocCompactLongLocked(v Value) unsafe.Pointer {
 // allocCompactDictLocked lays out a CPython 3.15 PyDictObject header with
 // ma_used at offset 16 so extensions reading PyDict_GET_SIZE / ma_used directly
 // see the exact dictionary length instead of an arena handle index.
-func (a *ShadowArena) allocCompactDictLocked(v Value) unsafe.Pointer {
+func (a *ShadowArena) allocCompactDictLocked(v Value, length int) unsafe.Pointer {
 	const total = 48
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
 	*stubTypePtr(stub) = a.shadowTypeLocked(DictType)
-	*(*int64)(unsafe.Add(stub, 16)) = int64(v.AsDict().Len())
+	*(*int64)(unsafe.Add(stub, 16)) = int64(length)
 	hidx := a.allocHandleLocked(v)
 	a.customAlloc[uintptr(stub)] = total
 	a.customHandles[uintptr(stub)] = hidx
@@ -853,9 +861,6 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 		}
 		return stub
 	}
-	if v.IsDict() && v.Type() == DictType {
-		return a.allocCompactDictLocked(v)
-	}
 	if v.IsMemoryView() {
 		return a.allocCompactMemoryViewLocked(v)
 	}
@@ -882,12 +887,6 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	if v.IsAnyString() {
 		return a.allocCompactUnicodeLocked(v)
 	}
-	if v.IsTuple() {
-		return a.allocCompactTupleLocked(v)
-	}
-	if v.IsList() {
-		return a.allocCompactListLocked(v)
-	}
 	if needsCustomLocked(v) {
 		stub := a.allocCustomLocked(v)
 		a.reverse[v] = stub
@@ -902,8 +901,7 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	return stub
 }
 
-func (a *ShadowArena) allocCompactTupleLocked(v Value) unsafe.Pointer {
-	items := v.AsTuple().Items
+func (a *ShadowArena) allocCompactTupleLocked(v Value, items []Value) unsafe.Pointer {
 	total := (pyTupleItemsOff + len(items)*8 + 7) &^ 7
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
@@ -918,25 +916,11 @@ func (a *ShadowArena) allocCompactTupleLocked(v Value) unsafe.Pointer {
 	a.customHandles[uintptr(stub)] = hidx
 	a.customKind[uintptr(stub)] = customKindTuple
 	a.reverse[v] = stub
-	for i, it := range items {
-		var itStub unsafe.Pointer
-		if existing, ok := a.reverse[it]; ok {
-			rc := *stubRefcnt(existing)
-			if rc < ImmortalRefcnt {
-				*stubRefcnt(existing) = rc + 1
-			}
-			itStub = existing
-		} else {
-			itStub = a.borrowStubNoLockCheck(it)
-		}
-		*(*unsafe.Pointer)(unsafe.Add(stub, pyTupleItemsOff+i*8)) = itStub
-	}
 	return stub
 }
 
-func (a *ShadowArena) allocCompactListLocked(v Value) unsafe.Pointer {
-	lst := v.AsList()
-	n := lst.Len()
+func (a *ShadowArena) allocCompactListLocked(v Value, items []Value) unsafe.Pointer {
+	n := len(items)
 	total := 40
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
@@ -949,20 +933,6 @@ func (a *ShadowArena) allocCompactListLocked(v Value) unsafe.Pointer {
 	if n > 0 {
 		itemsBuf := a.allocCustomBytesLocked(n * 8)
 		*(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff)) = itemsBuf
-		for i := range n {
-			it, _ := lst.Get(i)
-			var itStub unsafe.Pointer
-			if existing, ok := a.reverse[it]; ok {
-				rc := *stubRefcnt(existing)
-				if rc < ImmortalRefcnt {
-					*stubRefcnt(existing) = rc + 1
-				}
-				itStub = existing
-			} else {
-				itStub = a.borrowStubNoLockCheck(it)
-			}
-			*(*unsafe.Pointer)(unsafe.Add(itemsBuf, i*8)) = itStub
-		}
 	}
 	hidx := a.allocHandleLocked(v)
 	a.customAlloc[uintptr(stub)] = total
@@ -979,36 +949,134 @@ func (a *ShadowArena) syncListFromStubLocked(stub unsafe.Pointer, v Value) {
 	if !v.IsList() {
 		return
 	}
+	if _, ok := a.listMirrorReady[uintptr(stub)]; !ok {
+		return
+	}
 	n := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
 	if n < 0 {
 		return
 	}
 	lst := v.AsList()
-	if n == 0 {
-		for lst.Len() > 0 {
-			lst.Pop()
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	newItems := make([]Value, 0, n)
+	if n > 0 && itemsPtr != nil {
+		for i := range n {
+			elPtr := *(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
+			if elPtr == nil {
+				newItems = append(newItems, NoneVal())
+				continue
+			}
+			newItems = append(newItems, a.fromStubLocked(elPtr))
 		}
+	}
+	lst.mu.Lock()
+	if cap(lst.Items) < len(newItems) {
+		grown := make([]Value, len(newItems))
+		copy(grown, newItems)
+		lst.Items = grown
+	} else {
+		lst.Items = lst.Items[:len(newItems)]
+		copy(lst.Items, newItems)
+	}
+	lst.mu.Unlock()
+	desired := make(map[Value]int, len(newItems))
+	for _, it := range newItems {
+		if isImmortalValue(it) || it.IsType() {
+			continue
+		}
+		desired[it]++
+	}
+	a.reconcileOwnerLocked(v, desired)
+}
+
+// syncListFromStubValue mirrors direct C writes into PyListObject.ob_item back
+// into the Go list without holding the arena lock. It is used when a list stub
+// is deallocated.
+func (a *ShadowArena) syncListFromStubValue(stub unsafe.Pointer, v Value, mirrorReady bool) {
+	if !v.IsList() || !mirrorReady {
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
+	if n < 0 {
 		return
 	}
 	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
-	if itemsPtr == nil {
-		return
-	}
-	for i := range n {
-		elPtr := *(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
-		if elPtr == nil {
-			continue
-		}
-		elVal := a.fromStubLocked(elPtr)
-		if i < lst.Len() {
-			lst.Set(i, elVal)
-		} else {
-			lst.Append(elVal)
+	newItems := make([]Value, 0, n)
+	if n > 0 && itemsPtr != nil {
+		for i := range n {
+			elPtr := *(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
+			if elPtr == nil {
+				newItems = append(newItems, NoneVal())
+				continue
+			}
+			newItems = append(newItems, a.FromStub(elPtr))
 		}
 	}
-	for lst.Len() > n {
-		lst.Pop()
+	lst := v.AsList()
+	lst.mu.Lock()
+	if cap(lst.Items) < len(newItems) {
+		grown := make([]Value, len(newItems))
+		copy(grown, newItems)
+		lst.Items = grown
+	} else {
+		lst.Items = lst.Items[:len(newItems)]
+		copy(lst.Items, newItems)
 	}
+	lst.mu.Unlock()
+}
+
+func (a *ShadowArena) isNormalStubPointerLocked(p unsafe.Pointer) bool {
+	addr := uintptr(p)
+	for i := range a.pages {
+		pg := &a.pages[i]
+		if addr >= pg.base && addr < pg.base+uintptr(len(pg.data)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *ShadowArena) isArenaPointerLocked(p unsafe.Pointer) bool {
+	addr := uintptr(p)
+	for i := range a.pages {
+		pg := &a.pages[i]
+		if addr >= pg.base && addr < pg.base+uintptr(len(pg.data)) {
+			return true
+		}
+	}
+	for i := range a.customPages {
+		pg := &a.customPages[i]
+		base := uintptr(unsafe.Pointer(&pg.data[0]))
+		if addr >= base && addr < base+uintptr(len(pg.data)) {
+			return true
+		}
+	}
+	for i := range a.typePages {
+		pg := &a.typePages[i]
+		base := uintptr(unsafe.Pointer(&pg.data[0]))
+		if addr >= base && addr < base+uintptr(len(pg.data)) {
+			return true
+		}
+	}
+	return false
+}
+
+// registerExternalObjectLocked wraps an arbitrary C PyObject* whose ob_type
+// resolves to a known shadow type. This covers static or C-malloc'd objects
+// that were never allocated through the arena.
+func (a *ShadowArena) registerExternalObjectLocked(p unsafe.Pointer) Value {
+	tp := a.typeReverse[uintptr(*stubTypePtr(p))]
+	if tp == nil {
+		return NoneVal()
+	}
+	v := NewCInstanceVal(tp)
+	v.AsCInstance().ArenaPtr = p
+	idx := a.allocHandleLocked(v)
+	a.customHandles[uintptr(p)] = idx
+	a.customAlloc[uintptr(p)] = 0
+	a.customKind[uintptr(p)] = customKindNone
+	a.reverse[v] = p
+	return v
 }
 
 func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
@@ -1085,7 +1153,15 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 	}
 	idx := *stubHandle(p)
 	if idx >= uint64(len(a.handleTable)) {
+		if !a.isArenaPointerLocked(p) {
+			return a.registerExternalObjectLocked(p)
+		}
 		return NoneVal()
+	}
+	if a.handleTable[idx].IsUnbound() {
+		if !a.isArenaPointerLocked(p) {
+			return a.registerExternalObjectLocked(p)
+		}
 	}
 	return a.handleTable[idx]
 }
@@ -1217,6 +1293,7 @@ func (a *ShadowArena) ToVarStub(v Value, nitems int64) unsafe.Pointer {
 	if nitems <= 0 {
 		return a.ToStub(v)
 	}
+	arenaOwnershipActive.Store(true)
 	a.mu.Lock()
 	if !needsCustomLocked(v) && effectiveItemsize(v.Type()) <= 0 {
 		a.mu.Unlock()
@@ -1224,6 +1301,7 @@ func (a *ShadowArena) ToVarStub(v Value, nitems int64) unsafe.Pointer {
 	}
 	stub := a.allocCustomVarLocked(v, nitems)
 	a.mu.Unlock()
+	a.activateOwner(v)
 	return stub
 }
 
@@ -1284,10 +1362,24 @@ func (a *ShadowArena) allocCustomVarLocked(v Value, nitems int64) unsafe.Pointer
 		v.AsCInstance().ArenaPtr = stub
 	}
 	if v.ptr != nil && v.ptr.Kind == KindBuiltinFunc {
-		if ml := builtinFuncMLPtr.Load(); ml != 0 {
-			*(*uintptr)(unsafe.Add(stub, 16)) = ml
-			*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = stub
+		bf := v.AsBuiltinFunc()
+		if bf.ML == nil {
+			ml := a.allocCustomBytesLocked(32)
+			nameBuf := a.allocCustomBytesLocked(len(bf.Name) + 1)
+			copy(unsafe.Slice((*byte)(nameBuf), len(bf.Name)), bf.Name)
+			*(*byte)(unsafe.Add(nameBuf, len(bf.Name))) = 0
+			*(*unsafe.Pointer)(ml) = nameBuf
+			var tramp unsafe.Pointer
+			if fallback := builtinFuncMLPtr.Load(); fallback != nil {
+				tramp = *(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(fallback), 8))
+			}
+			*(*unsafe.Pointer)(unsafe.Add(ml, 8)) = tramp
+			*(*int32)(unsafe.Add(ml, 16)) = 0x0001 | 0x0002
+			*(*unsafe.Pointer)(unsafe.Add(ml, 24)) = nil
+			bf.ML = ml
 		}
+		*(*unsafe.Pointer)(unsafe.Add(stub, 16)) = bf.ML
+		*(*unsafe.Pointer)(unsafe.Add(stub, 24)) = stub
 	}
 	return stub
 }
@@ -1299,6 +1391,7 @@ func (a *ShadowArena) RegisterExternalStub(stub unsafe.Pointer, tp *PyType) Valu
 	if stub == nil {
 		return NoneVal()
 	}
+	arenaOwnershipActive.Store(true)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if idx, ok := a.customHandles[uintptr(stub)]; ok && idx < uint64(len(a.handleTable)) {
@@ -1320,12 +1413,12 @@ func RegisterExternalStub(stub unsafe.Pointer, tp *PyType) Value {
 	return GetDefaultArena().RegisterExternalStub(stub, tp)
 }
 
-var builtinFuncMLPtr atomic.Uintptr
+var builtinFuncMLPtr atomic.Pointer[byte]
 
 // SetBuiltinFuncMLPtr registers the C shim's fallback PyMethodDef pointer
 // populated on PyCFunctionObject shadow stubs (offset +16).
 func SetBuiltinFuncMLPtr(p unsafe.Pointer) {
-	builtinFuncMLPtr.Store(uintptr(p))
+	builtinFuncMLPtr.Store((*byte)(p))
 }
 
 func (a *ShadowArena) allocHandleLocked(v Value) uint64 {
@@ -1571,11 +1664,51 @@ func (a *ShadowArena) shadowTypeLocked(t *PyType) unsafe.Pointer {
 	return blk
 }
 
-// ToStub returns PyObject* for v with new reference (refcnt inc).
-func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
+// toStubRaw creates or increments a stub for v without activating owner
+// hydration. Callers that expose the stub to C must call activateOwner.
+func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
 	}
+	arenaOwnershipActive.Store(true)
+	a.mu.Lock()
+	a.ensureImmortalsLocked()
+	if v.IsType() {
+		t := v.AsType()
+		blk, existed := a.typeMap[t]
+		if !existed {
+			blk = a.shadowTypeLocked(t)
+		}
+		a.mu.Unlock()
+		if !existed && ShadowTypeInitHook != nil {
+			ShadowTypeInitHook(t)
+		}
+		return blk
+	}
+	if stub, ok := a.reverse[v]; ok {
+		rc := *stubRefcnt(stub)
+		if rc < ImmortalRefcnt {
+			*stubRefcnt(stub) = rc + 1
+		}
+		a.mu.Unlock()
+		return stub
+	}
+	a.mu.Unlock()
+
+	var listItems []Value
+	var tupleItems []Value
+	dictLen := 0
+	switch v.Kind() {
+	case KindList:
+		listItems = snapshotListItems(v)
+	case KindTuple:
+		tupleItems = snapshotTupleItems(v)
+	case KindDict:
+		if v.Type() == DictType {
+			dictLen = v.AsDict().Len()
+		}
+	}
+
 	a.mu.Lock()
 	a.ensureImmortalsLocked()
 	if v.IsType() {
@@ -1624,17 +1757,17 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		return stub
 	}
 	if v.IsTuple() {
-		stub := a.allocCompactTupleLocked(v)
+		stub := a.allocCompactTupleLocked(v, tupleItems)
 		a.mu.Unlock()
 		return stub
 	}
 	if v.IsList() {
-		stub := a.allocCompactListLocked(v)
+		stub := a.allocCompactListLocked(v, listItems)
 		a.mu.Unlock()
 		return stub
 	}
 	if v.IsDict() && v.Type() == DictType {
-		stub := a.allocCompactDictLocked(v)
+		stub := a.allocCompactDictLocked(v, dictLen)
 		a.mu.Unlock()
 		return stub
 	}
@@ -1648,6 +1781,10 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 		dtKind, data, fold, tz := extractDateTimeFields(v)
 		a.mu.Lock()
 		if stub, ok := a.reverse[v]; ok {
+			rc := *stubRefcnt(stub)
+			if rc < ImmortalRefcnt {
+				*stubRefcnt(stub) = rc + 1
+			}
 			a.mu.Unlock()
 			return stub
 		}
@@ -1673,11 +1810,54 @@ func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
 	return stub
 }
 
-// BorrowStub returns PyObject* without inc ref (borrowed).
-func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
+// ToStub returns PyObject* for v with new reference (refcnt inc).
+func (a *ShadowArena) ToStub(v Value) unsafe.Pointer {
+	stub := a.toStubRaw(v)
+	if stub != nil {
+		a.activateOwner(v)
+	}
+	return stub
+}
+
+func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
 	}
+	arenaOwnershipActive.Store(true)
+	a.mu.Lock()
+	a.ensureImmortalsLocked()
+	if v.IsType() {
+		t := v.AsType()
+		blk, existed := a.typeMap[t]
+		if !existed {
+			blk = a.shadowTypeLocked(t)
+		}
+		a.mu.Unlock()
+		if !existed && ShadowTypeInitHook != nil {
+			ShadowTypeInitHook(t)
+		}
+		return blk
+	}
+	if stub, ok := a.reverse[v]; ok {
+		a.mu.Unlock()
+		return stub
+	}
+	a.mu.Unlock()
+
+	var listItems []Value
+	var tupleItems []Value
+	dictLen := 0
+	switch v.Kind() {
+	case KindList:
+		listItems = snapshotListItems(v)
+	case KindTuple:
+		tupleItems = snapshotTupleItems(v)
+	case KindDict:
+		if v.Type() == DictType {
+			dictLen = v.AsDict().Len()
+		}
+	}
+
 	a.mu.Lock()
 	a.ensureImmortalsLocked()
 	if v.IsType() {
@@ -1722,17 +1902,17 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 		return stub
 	}
 	if v.IsTuple() {
-		stub := a.allocCompactTupleLocked(v)
+		stub := a.allocCompactTupleLocked(v, tupleItems)
 		a.mu.Unlock()
 		return stub
 	}
 	if v.IsList() {
-		stub := a.allocCompactListLocked(v)
+		stub := a.allocCompactListLocked(v, listItems)
 		a.mu.Unlock()
 		return stub
 	}
 	if v.IsDict() && v.Type() == DictType {
-		stub := a.allocCompactDictLocked(v)
+		stub := a.allocCompactDictLocked(v, dictLen)
 		a.mu.Unlock()
 		return stub
 	}
@@ -1771,14 +1951,34 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 	return stub
 }
 
+// BorrowStub returns PyObject* without inc ref (borrowed).
+func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
+	if v.ptr == nil {
+		return nil
+	}
+	a.mu.Lock()
+	_, existed := a.reverse[v]
+	a.mu.Unlock()
+	_ = existed
+	stub := a.toBorrowRaw(v)
+	if stub != nil {
+		if v.Kind() == KindList || v.Kind() == KindTuple {
+			a.activateOwner(v)
+		}
+	}
+	return stub
+}
+
 // FromStub returns Value for PyObject*.
 func (a *ShadowArena) FromStub(p unsafe.Pointer) Value {
 	if p == nil {
 		return NoneVal()
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.fromStubLocked(p)
+	v := a.fromStubLocked(p)
+	a.mu.Unlock()
+	a.drainPendingDealloc()
+	return v
 }
 
 // IsImmortal reports whether stub is immortal.
@@ -1820,37 +2020,43 @@ func (a *ShadowArena) EndCScope() {
 			}
 		}
 	}
-	if len(a.deferredFreeStubs) == 0 {
-		a.mu.Unlock()
-		return
-	}
-	pending := a.deferredFreeStubs
-	a.deferredFreeStubs = a.deferredFreeStubs[:0]
-	for _, loc := range pending {
-		p := a.stubPtrLocked(loc)
-		flags := *stubFlags(p) &^ stubFlagDeferredFree
-		*stubFlags(p) = flags
-		if *stubRefcnt(p) != 0 {
-			continue
+	var freedOwners []Value
+	if len(a.deferredFreeStubs) > 0 {
+		pending := a.deferredFreeStubs
+		a.deferredFreeStubs = a.deferredFreeStubs[:0]
+		for _, loc := range pending {
+			p := a.stubPtrLocked(loc)
+			flags := *stubFlags(p) &^ stubFlagDeferredFree
+			*stubFlags(p) = flags
+			if *stubRefcnt(p) != 0 {
+				continue
+			}
+			idx := *stubHandle(p)
+			var v Value
+			if idx < uint64(len(a.handleTable)) {
+				v = a.handleTable[idx]
+				a.handleTable[idx] = UnboundVal()
+				a.freeHandles = append(a.freeHandles, idx)
+			}
+			if v.ptr != nil || v.num != 0 {
+				delete(a.reverse, v)
+			}
+			delete(a.strCache, uintptr(p))
+			*stubRefcnt(p) = 0
+			*stubTypePtr(p) = nil
+			*stubHandle(p) = 0
+			*stubFlags(p) = 0
+			a.freeStubs = append(a.freeStubs, loc)
+			if isOwnerKind(v.Kind()) {
+				freedOwners = append(freedOwners, v)
+			}
 		}
-		idx := *stubHandle(p)
-		var v Value
-		if idx < uint64(len(a.handleTable)) {
-			v = a.handleTable[idx]
-			a.handleTable[idx] = NoneVal()
-			a.freeHandles = append(a.freeHandles, idx)
-		}
-		if v.ptr != nil || v.num != 0 {
-			delete(a.reverse, v)
-		}
-		delete(a.strCache, uintptr(p))
-		*stubRefcnt(p) = 0
-		*stubTypePtr(p) = nil
-		*stubHandle(p) = 0
-		*stubFlags(p) = 0
-		a.freeStubs = append(a.freeStubs, loc)
 	}
 	a.mu.Unlock()
+	for _, v := range freedOwners {
+		a.OwnDeactivate(v)
+	}
+	a.drainPendingDealloc()
 }
 
 // DeallocStub is called by _Py_Dealloc when refcnt hits 0.
@@ -1877,76 +2083,52 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	} else {
 		idx = *stubHandle(p)
 	}
+	if !isCustom && !a.isNormalStubPointerLocked(p) {
+		// Already-freed custom stub, type block, or external object: never
+		// treat it as a normal arena stub (would panic while holding a.mu).
+		a.mu.Unlock()
+		return
+	}
 	if !isCustom && a.deferFreeDepth > 0 {
 		if (*stubFlags(p) & stubFlagDeferredFree) == 0 {
 			*stubFlags(p) |= stubFlagDeferredFree
 			a.deferredFreeStubs = append(a.deferredFreeStubs, a.stubLocLocked(p))
 		}
+		var dv Value
+		if idx < uint64(len(a.handleTable)) {
+			dv = a.handleTable[idx]
+		}
 		a.mu.Unlock()
+		if isOwnerKind(dv.Kind()) {
+			a.OwnDeactivate(dv)
+		}
 		return
 	}
 	var v Value
 	if idx < uint64(len(a.handleTable)) {
 		v = a.handleTable[idx]
-		a.handleTable[idx] = NoneVal()
+		a.handleTable[idx] = UnboundVal()
 		a.freeHandles = append(a.freeHandles, idx)
 	}
 	if isCustom {
 		kind := a.customKind[uintptr(p)]
-		var tupleChildren []unsafe.Pointer
-		if kind == customKindTuple {
-			n := int(*(*int64)(unsafe.Add(p, pyTupleSizeOff)))
-			if n > 0 {
-				tupleChildren = make([]unsafe.Pointer, n)
-				for i := range n {
-					tupleChildren[i] = *(*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8))
-					*(*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8)) = nil
-				}
-			}
-		}
 		if kind == customKindByteArray {
 			*(*int64)(unsafe.Add(p, pyByteArraySizeOff)) = 0
 			*(*int64)(unsafe.Add(p, pyByteArrayAllocOff)) = 0
 			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayBytesOff)) = nil
 			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayStartOff)) = nil
-		}
-		if kind == customKindList {
-			a.syncListFromStubLocked(p, v)
-			n := int(*(*int64)(unsafe.Add(p, pyListSizeOff)))
-			itemsPtr := *(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff))
-			if n > 0 && itemsPtr != nil {
-				tupleChildren = make([]unsafe.Pointer, n)
-				for i := range n {
-					tupleChildren[i] = *(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
-					*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = nil
-				}
-			}
 		}
 		if ps, ok := a.customPinners[uintptr(p)]; ok {
 			ps.Unpin()
 			delete(a.customPinners, uintptr(p))
 		}
+		_, mirrorReady := a.listMirrorReady[uintptr(p)]
 		delete(a.customHandles, uintptr(p))
 		delete(a.customAlloc, uintptr(p))
 		delete(a.customKind, uintptr(p))
+		delete(a.listMirrorReady, uintptr(p))
 		delete(a.reverse, v)
-		if buf, ok := a.strCache[uintptr(p)]; ok {
-			_ = buf
-			delete(a.strCache, uintptr(p))
-		}
-		if kind == customKindByteArray {
-			*(*int64)(unsafe.Add(p, pyByteArraySizeOff)) = 0
-			*(*int64)(unsafe.Add(p, pyByteArrayAllocOff)) = 0
-			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayBytesOff)) = nil
-			*(*unsafe.Pointer)(unsafe.Add(p, pyByteArrayStartOff)) = nil
-		}
-		if kind == customKindList {
-			*(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff)) = nil
-			*(*int64)(unsafe.Add(p, pyListSizeOff)) = 0
-			*(*int64)(unsafe.Add(p, pyListAllocatedOff)) = 0
-		}
-		// Mark payload zeroed; block is leaked (append-only arena) to avoid use-after-free
-		// with C code retaining the pointer during tp_dealloc. Call tp_dealloc hook, then release.
+		delete(a.strCache, uintptr(p))
 		if v.ptr != nil && v.ptr.Kind == KindNative {
 			ci := v.AsCInstance()
 			if ci != nil && !ci.DeallocCalled {
@@ -1955,17 +2137,14 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		}
 		hook := CDeallocHook
 		a.mu.Unlock()
-		for _, child := range tupleChildren {
-			if child != nil {
-				rc := *stubRefcnt(child)
-				if rc > 0 && rc < ImmortalRefcnt {
-					rc--
-					*stubRefcnt(child) = rc
-					if rc == 0 {
-						a.DeallocStub(child)
-					}
-				}
-			}
+		if kind == customKindList {
+			a.syncListFromStubValue(p, v, mirrorReady)
+			*(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff)) = nil
+			*(*int64)(unsafe.Add(p, pyListSizeOff)) = 0
+			*(*int64)(unsafe.Add(p, pyListAllocatedOff)) = 0
+		}
+		if isOwnerKind(v.Kind()) {
+			a.OwnDeactivate(v)
 		}
 		if kind == customKindNone && hook != nil && v.ptr != nil {
 			hook(v)
@@ -1973,52 +2152,23 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		return
 	}
 	// Non-custom path: lock still held from top (no re-acquire). Release at end.
-	// delete reverse entry (find by value)
 	if v.ptr != nil || v.num != 0 {
 		delete(a.reverse, v)
 	}
-	// delete string cache
-	if buf, ok := a.strCache[uintptr(p)]; ok {
-		_ = buf
-		delete(a.strCache, uintptr(p))
+	if ps, ok := a.customPinners[uintptr(p)]; ok {
+		ps.Unpin()
+		delete(a.customPinners, uintptr(p))
 	}
-	// zero stub for reuse
+	delete(a.strCache, uintptr(p))
 	*stubRefcnt(p) = 0
 	*stubTypePtr(p) = nil
 	*stubHandle(p) = 0
 	*stubFlags(p) = 0
 	a.freeStubs = append(a.freeStubs, a.stubLocLocked(p))
-	// decref children to avoid leaks (tuple/list/dict/set)
-	if v.ptr != nil && v.Kind() == KindTuple {
-		for _, it := range v.AsTuple().Items {
-			if it.ptr != nil {
-				if stub, ok := a.reverse[it]; ok {
-					rc := *stubRefcnt(stub)
-					if rc < ImmortalRefcnt {
-						if rc-1 == 0 {
-							// recursive dealloc (unlock would deadlock if calling DeallocStub directly;
-							// inline free here)
-							*stubRefcnt(stub) = 0
-							idx2 := *stubHandle(stub)
-							if idx2 < uint64(len(a.handleTable)) {
-								a.handleTable[idx2] = NoneVal()
-								a.freeHandles = append(a.freeHandles, idx2)
-							}
-							delete(a.reverse, it)
-							delete(a.strCache, uintptr(stub))
-							*stubTypePtr(stub) = nil
-							*stubHandle(stub) = 0
-							*stubFlags(stub) = 0
-							a.freeStubs = append(a.freeStubs, a.stubLocLocked(stub))
-						} else {
-							*stubRefcnt(stub) = rc - 1
-						}
-					}
-				}
-			}
-		}
-	}
 	a.mu.Unlock()
+	if isOwnerKind(v.Kind()) {
+		a.OwnDeactivate(v)
+	}
 }
 
 // ShadowType returns PyTypeObject* for t.
@@ -2039,6 +2189,17 @@ func (a *ShadowArena) TypeFromShadow(p unsafe.Pointer) *PyType {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.typeReverse[uintptr(p)]
+}
+
+func (a *ShadowArena) pinStrCacheLocked(p unsafe.Pointer, b []byte) {
+	ps, ok := a.customPinners[uintptr(p)]
+	if !ok {
+		ps = &PinnerState{}
+		a.customPinners[uintptr(p)] = ps
+	} else {
+		ps.Unpin()
+	}
+	ps.Pin(b)
 }
 
 // StubUTF8 returns cached NUL-terminated pointer for string/bytes Value behind stub.
@@ -2082,6 +2243,7 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 			nb[n] = 0
 			ba.mu.Unlock()
 			a.strCache[uintptr(p)] = nb
+			a.pinStrCacheLocked(p, nb)
 			return unsafe.Pointer(&nb[0])
 		}
 		return unsafe.Pointer(&b[0])
@@ -2153,6 +2315,7 @@ func (a *ShadowArena) StubUTF8(p unsafe.Pointer) unsafe.Pointer {
 		b = []byte{0}
 	}
 	a.strCache[uintptr(p)] = b
+	a.pinStrCacheLocked(p, b)
 	return unsafe.Pointer(&b[0])
 }
 
@@ -2172,6 +2335,35 @@ func ArenaBorrowStub(v Value) unsafe.Pointer   { return GetDefaultArena().Borrow
 func ArenaFromStub(p unsafe.Pointer) Value     { return GetDefaultArena().FromStub(p) }
 func ArenaDealloc(p unsafe.Pointer)            { GetDefaultArena().DeallocStub(p) }
 func ArenaShadowType(t *PyType) unsafe.Pointer { return GetDefaultArena().ShadowType(t) }
+
+// ArenaAllocTypeBlock returns zeroed off-heap storage suitable for a synthetic
+// C PyTypeObject block in tests. The memory is not Go-heap allocated, so
+// cgocheck2 permits C-visible type pointers to be stored in it.
+func ArenaAllocTypeBlock() unsafe.Pointer {
+	a := GetDefaultArena()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allocCustomBytesLocked(TypeBlockSize)
+}
+
+// ArenaAllocBytes returns zeroed off-heap storage of n bytes.
+func ArenaAllocBytes(n int) unsafe.Pointer {
+	a := GetDefaultArena()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allocCustomBytesLocked(n)
+}
+
+// ArenaAllocCString copies s into off-heap NUL-terminated storage.
+func ArenaAllocCString(s string) unsafe.Pointer {
+	a := GetDefaultArena()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p := a.allocCustomBytesLocked(len(s) + 1)
+	copy(unsafe.Slice((*byte)(p), len(s)), s)
+	*(*byte)(unsafe.Add(p, len(s))) = 0
+	return p
+}
 func ArenaTypeFromShadow(p unsafe.Pointer) *PyType {
 	return GetDefaultArena().TypeFromShadow(p)
 }
@@ -2265,6 +2457,9 @@ func AliasShadowStub(a *ShadowArena, v Value, blk unsafe.Pointer) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.ensureImmortalsLocked()
+	if a.reverse[v] == blk {
+		return
+	}
 	*stubRefcnt(blk) = ImmortalRefcnt
 	*stubTypePtr(blk) = a.shadowTypeLocked(v.Type())
 	idx := a.allocHandleLocked(v)
@@ -2294,8 +2489,9 @@ func (a *ShadowArena) ForgetStubForValue(v Value) {
 				delete(a.customHandles, uintptr(stub))
 				delete(a.customAlloc, uintptr(stub))
 				delete(a.customKind, uintptr(stub))
+				delete(a.listMirrorReady, uintptr(stub))
 				if h < uint64(len(a.handleTable)) {
-					a.handleTable[h] = NoneVal()
+					a.handleTable[h] = UnboundVal()
 					a.freeHandles = append(a.freeHandles, h)
 				}
 				*stubRefcnt(stub) = 0
@@ -2303,7 +2499,7 @@ func (a *ShadowArena) ForgetStubForValue(v Value) {
 				return
 			}
 			if idx := *stubHandle(stub); idx < uint64(len(a.handleTable)) {
-				a.handleTable[idx] = NoneVal()
+				a.handleTable[idx] = UnboundVal()
 				a.freeHandles = append(a.freeHandles, idx)
 			}
 			*stubRefcnt(stub) = 0
@@ -2352,10 +2548,11 @@ func (a *ShadowArena) SyncListStub(p unsafe.Pointer) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if idx, ok := a.customHandles[uintptr(p)]; ok && a.customKind[uintptr(p)] == customKindList && idx < uint64(len(a.handleTable)) {
 		a.syncListFromStubLocked(p, a.handleTable[idx])
 	}
+	a.mu.Unlock()
+	a.drainPendingDealloc()
 }
 
 // SetListStubItem mirrors a PyList_SetItem write into the custom PyListObject.ob_item slot.
@@ -2375,19 +2572,8 @@ func (a *ShadowArena) SetListStubItem(p unsafe.Pointer, i int, itemStub unsafe.P
 		return
 	}
 	slot := (*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8))
-	old := *slot
 	*slot = itemStub
 	a.mu.Unlock()
-	if old != nil {
-		rc := *stubRefcnt(old)
-		if rc > 0 && rc < ImmortalRefcnt {
-			rc--
-			*stubRefcnt(old) = rc
-			if rc == 0 {
-				a.DeallocStub(old)
-			}
-		}
-	}
 }
 
 // AppendListStubItem mirrors a PyList_Append write into a compact PyListObject
@@ -2417,12 +2603,85 @@ func (a *ShadowArena) AppendListStubItem(p unsafe.Pointer, itemStub unsafe.Point
 		*(*unsafe.Pointer)(unsafe.Add(p, pyListItemsPtrOff)) = itemsPtr
 		*(*int64)(unsafe.Add(p, pyListAllocatedOff)) = int64(newCap)
 	}
-	rc := *stubRefcnt(itemStub)
-	if rc < ImmortalRefcnt {
-		*stubRefcnt(itemStub) = rc + 1
-	}
 	*(*unsafe.Pointer)(unsafe.Add(itemsPtr, n*8)) = itemStub
 	*(*int64)(unsafe.Add(p, pyListSizeOff)) = int64(n + 1)
+	a.mu.Unlock()
+}
+
+func (a *ShadowArena) listAppendMirror(owner Value, item Value) {
+	a.mu.Lock()
+	stub, ok := a.reverse[owner]
+	if !ok || a.customKind[uintptr(stub)] != customKindList {
+		a.mu.Unlock()
+		return
+	}
+	if _, ready := a.listMirrorReady[uintptr(stub)]; !ready {
+		a.mu.Unlock()
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
+	allocated := int(*(*int64)(unsafe.Add(stub, pyListAllocatedOff)))
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	if itemsPtr == nil || n >= allocated {
+		newCap := max(allocated*2, 4)
+		if newCap <= n {
+			newCap = n + 1
+		}
+		newBuf := a.allocCustomBytesLocked(newCap * 8)
+		if itemsPtr != nil && n > 0 {
+			copy(unsafe.Slice((*unsafe.Pointer)(newBuf), n), unsafe.Slice((*unsafe.Pointer)(itemsPtr), n))
+		}
+		itemsPtr = newBuf
+		*(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff)) = itemsPtr
+		*(*int64)(unsafe.Add(stub, pyListAllocatedOff)) = int64(newCap)
+	}
+	*(*unsafe.Pointer)(unsafe.Add(itemsPtr, n*8)) = a.stubForChildLocked(item)
+	*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(n + 1)
+	a.mu.Unlock()
+}
+
+func (a *ShadowArena) listSetMirror(owner Value, idx int, item Value) {
+	a.mu.Lock()
+	stub, ok := a.reverse[owner]
+	if !ok || a.customKind[uintptr(stub)] != customKindList {
+		a.mu.Unlock()
+		return
+	}
+	if _, ready := a.listMirrorReady[uintptr(stub)]; !ready {
+		a.mu.Unlock()
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	if itemsPtr == nil || idx < 0 || idx >= n {
+		a.mu.Unlock()
+		return
+	}
+	*(*unsafe.Pointer)(unsafe.Add(itemsPtr, idx*8)) = a.stubForChildLocked(item)
+	a.mu.Unlock()
+}
+
+func (a *ShadowArena) listPopMirror(owner Value) {
+	a.mu.Lock()
+	stub, ok := a.reverse[owner]
+	if !ok || a.customKind[uintptr(stub)] != customKindList {
+		a.mu.Unlock()
+		return
+	}
+	if _, ready := a.listMirrorReady[uintptr(stub)]; !ready {
+		a.mu.Unlock()
+		return
+	}
+	n := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
+	if n <= 0 {
+		a.mu.Unlock()
+		return
+	}
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	if itemsPtr != nil {
+		*(*unsafe.Pointer)(unsafe.Add(itemsPtr, (n-1)*8)) = nil
+	}
+	*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(n - 1)
 	a.mu.Unlock()
 }
 
@@ -2445,6 +2704,51 @@ func (a *ShadowArena) ReverseListStub(p unsafe.Pointer) {
 		}
 	}
 	a.mu.Unlock()
+}
+
+// StubMatchesValue reports whether stub is still the current reverse stub for
+// the object at obj. It is used by deferred cleanup callbacks that must not
+// decref a stub that was already released explicitly.
+func (a *ShadowArena) StubMatchesValue(stub unsafe.Pointer, obj *ObjectHeader) bool {
+	if stub == nil || obj == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.reverse[Value{ptr: obj}]
+	return ok && s == stub
+}
+
+func ArenaStubMatchesValue(stub unsafe.Pointer, obj *ObjectHeader) bool {
+	return GetDefaultArena().StubMatchesValue(stub, obj)
+}
+
+// ArenaStubMatchesValueAddr is the uintptr-address form used by GC cleanup
+// callbacks that must not retain a Go pointer to the object.
+func ArenaStubMatchesValueAddr(stub unsafe.Pointer, addr uintptr) bool {
+	a := GetDefaultArena()
+	if stub == nil || addr == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var idx uint64
+	if h, ok := a.customHandles[uintptr(stub)]; ok {
+		idx = h
+	} else if a.isNormalStubPointerLocked(stub) {
+		idx = *stubHandle(stub)
+	} else {
+		return false
+	}
+	if idx >= uint64(len(a.handleTable)) {
+		return false
+	}
+	v := a.handleTable[idx]
+	if v.ptr == nil || uintptr(unsafe.Pointer(v.ptr)) != addr {
+		return false
+	}
+	s, ok := a.reverse[v]
+	return ok && s == stub
 }
 
 // ArenaStats exposes counts for GC/leak tests.
@@ -2645,74 +2949,68 @@ func arenaSyncListFromGo(v Value, retain Value, hasRetain bool) {
 	if a == nil || !v.IsList() {
 		return
 	}
+	items := snapshotListItems(v)
+	tempStubs := make([]unsafe.Pointer, len(items))
+	tempCounts := make(map[Value]int, len(items))
+	for i, it := range items {
+		s := a.toStubRaw(it)
+		tempStubs[i] = s
+		if !isImmortalValue(it) && !it.IsType() {
+			tempCounts[it]++
+		}
+	}
 	a.mu.Lock()
-	var retainStub unsafe.Pointer
-	if hasRetain {
-		retainStub = a.reverse[retain]
-	}
-	toDecref := a.syncListFromGoLocked(v)
-	a.mu.Unlock()
-	skippedRetain := false
-	for _, old := range toDecref {
-		if old == nil {
-			continue
-		}
-		if hasRetain && !skippedRetain && old == retainStub {
-			skippedRetain = true
-			continue
-		}
-		rc := *stubRefcnt(old)
-		if rc > 0 && rc < ImmortalRefcnt {
-			rc--
-			*stubRefcnt(old) = rc
-			if rc == 0 {
-				a.DeallocStub(old)
-			}
-		}
-	}
-}
-
-func (a *ShadowArena) syncListFromGoLocked(v Value) []unsafe.Pointer {
 	stub, ok := a.reverse[v]
 	if !ok || a.customKind[uintptr(stub)] != customKindList {
-		return nil
+		a.mu.Unlock()
+		for i, it := range items {
+			if tempStubs[i] != nil {
+				a.releaseStubRefs(it, tempStubs[i], 1)
+			}
+		}
+		a.drainPendingDealloc()
+		return
 	}
-	lst := v.AsList()
-	n := lst.Len()
 	oldN := int(*(*int64)(unsafe.Add(stub, pyListSizeOff)))
 	allocated := int(*(*int64)(unsafe.Add(stub, pyListAllocatedOff)))
-	oldItems := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
-	var toDecref []unsafe.Pointer
-	if oldItems != nil && oldN > 0 {
-		toDecref = make([]unsafe.Pointer, oldN)
-		copy(toDecref, unsafe.Slice((*unsafe.Pointer)(oldItems), oldN))
-	}
-	itemsPtr := oldItems
-	if n > allocated {
-		newCap := max(allocated*2, n)
+	itemsPtr := *(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff))
+	if len(items) > allocated {
+		newCap := max(allocated*2, len(items))
 		itemsPtr = a.allocCustomBytesLocked(newCap * 8)
 		*(*unsafe.Pointer)(unsafe.Add(stub, pyListItemsPtrOff)) = itemsPtr
 		*(*int64)(unsafe.Add(stub, pyListAllocatedOff)) = int64(newCap)
 	}
-	for i := range n {
-		it, _ := lst.Get(i)
-		var itStub unsafe.Pointer
-		if existing, ok := a.reverse[it]; ok {
-			rc := *stubRefcnt(existing)
-			if rc < ImmortalRefcnt {
-				*stubRefcnt(existing) = rc + 1
-			}
-			itStub = existing
-		} else {
-			itStub = a.borrowStubNoLockCheck(it)
+	if itemsPtr != nil {
+		for i, s := range tempStubs {
+			*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = s
 		}
-		*(*unsafe.Pointer)(unsafe.Add(itemsPtr, i*8)) = itStub
+		if len(items) < oldN {
+			clear(unsafe.Slice((*unsafe.Pointer)(itemsPtr), oldN)[len(items):])
+		}
 	}
-	if itemsPtr == oldItems && n < oldN && itemsPtr != nil {
-		clear(unsafe.Slice((*unsafe.Pointer)(itemsPtr), oldN)[n:])
+	*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(len(items))
+	a.listMirrorReady[uintptr(stub)] = struct{}{}
+	desired := make(map[Value]int, len(tempCounts))
+	maps.Copy(desired, tempCounts)
+	if hasRetain && !isImmortalValue(retain) && !retain.IsType() {
+		desired[retain]++
 	}
-	*(*int64)(unsafe.Add(stub, pyListSizeOff)) = int64(n)
-	return toDecref
+	a.reconcileOwnerLocked(v, desired)
+	a.mu.Unlock()
+	for i, it := range items {
+		if tempStubs[i] != nil {
+			a.releaseStubRefs(it, tempStubs[i], 1)
+		}
+	}
+	for _, it := range items {
+		if isOwnerKind(it.Kind()) {
+			a.activateOwner(it)
+		}
+	}
+	if hasRetain && !isImmortalValue(retain) && !retain.IsType() {
+		a.ownTransfer(v, retain)
+	}
+	a.drainPendingDealloc()
 }
 
 // ArenaTupleSetItemStub updates ob_item[i] in a compact tuple stub, transferring
@@ -2730,17 +3028,6 @@ func ArenaTupleSetItemStub(p unsafe.Pointer, i int, itemStub unsafe.Pointer) {
 		return
 	}
 	slot := (*unsafe.Pointer)(unsafe.Add(p, pyTupleItemsOff+i*8))
-	old := *slot
 	*slot = itemStub
 	a.mu.Unlock()
-	if old != nil {
-		rc := *stubRefcnt(old)
-		if rc > 0 && rc < ImmortalRefcnt {
-			rc--
-			*stubRefcnt(old) = rc
-			if rc == 0 {
-				a.DeallocStub(old)
-			}
-		}
-	}
 }

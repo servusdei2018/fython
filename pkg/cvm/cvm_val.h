@@ -1329,6 +1329,7 @@ typedef enum : uint8_t {
     CVM_PROXY_NEW_INSTANCE = 19,
     CVM_PROXY_ISSUBCLASS   = 20,
     CVM_PROXY_MEMORYVIEW   = 21,
+    CVM_PROXY_TOBYTES      = 22,
 } CvmProxyOp;
 
 /* Return codes for CvmGoProxyOpFn:
@@ -2356,6 +2357,25 @@ CVM_COLD_HELPER bool     cvm_proxy_setitem(CvmVM *vm, CvmGoProxy *p, CvmValue ke
 CVM_COLD_HELPER bool     cvm_proxy_delitem(CvmVM *vm, CvmGoProxy *p, CvmValue key);
 CVM_COLD_HELPER int64_t  cvm_proxy_len(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_memoryview(CvmVM *vm, CvmGoProxy *p);
+__attribute__((noinline, cold)) CvmValue cvm_proxy_tobytes(CvmVM *vm, CvmGoProxy *p);
+__attribute__((noinline, cold)) CvmValue cvm_try_import_error_call(CvmVM *vm, CvmType *t, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
+__attribute__((noinline, cold)) void cvm_apply_pep695_type_params(CvmVM *vm, CvmDict *ns, CvmDict *cls_dict);
+__attribute__((noinline, cold)) void cvm_module_missing_name_msg(CvmVM *vm, const char *name, uint32_t len, const char *msg);
+__attribute__((noinline, cold)) void cvm_module_import_halted_error(CvmVM *vm, const char *p, uint32_t l);
+__attribute__((noinline, cold)) void cvm_module_missing_name(CvmVM *vm, const char *name, uint32_t len);
+__attribute__((noinline, cold)) void cvm_module_missing_value(CvmVM *vm, CvmValue name, const char *msg);
+__attribute__((noinline, cold)) void cvm_module_import_from_error(CvmVM *vm, CvmValue mod, CvmValue mod_name, CvmValue sym);
+__attribute__((noinline, cold)) CvmValue cvm_import_error_new(CvmVM *vm, CvmType *cls, const CvmValue *args, uint32_t argc, CvmDict *kwargs);
+__attribute__((noinline, cold)) void cvm_set_import_exception(CvmVM *vm, const char *exc_type, const char *msg, CvmValue name, CvmValue path);
+__attribute__((noinline, cold)) CvmValue cvm_bytes_from_proxy(CvmVM *vm, CvmValue arg, bool as_ba);
+__attribute__((noinline, cold)) void cvm_typing_init_types(CvmVM *vm);
+__attribute__((noinline, cold)) CvmValue cvm_typevar_ctor(CvmVM *vm, CvmValue cls, const CvmValue *args, uint32_t argc, CvmDict *kw);
+__attribute__((noinline, cold)) CvmValue cvm_builtin_typevar_ctor(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
+__attribute__((noinline, cold)) void cvm_typing_register_builtins(CvmVM *vm);
+CvmValue cvm_proxy_binop_try(CvmVM *vm, CvmValue a, CvmValue b, uint8_t op, const char *sym);
+__attribute__((noinline, cold)) CvmValue cvm_matmul_proxy(CvmVM *vm, CvmValue a, CvmValue b);
+CVM_COLD_HELPER CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmValue b, const char *dunder, const char *rdunder);
+CVM_COLD_HELPER CvmValue cvm_matmul_slow(CvmVM *vm, CvmValue a, CvmValue b);
 CVM_COLD_HELPER bool     cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
                                            uint8_t cmp_op, bool a_is_proxy);
@@ -2392,6 +2412,7 @@ void     cvm_ast_destroy(CvmVM *vm);
 
 /* Native _typing module (cvm_typing.c) */
 CvmValue cvm_typing_module_new(CvmVM *vm);
+void cvm_typing_register_builtins(CvmVM *vm);
 void     cvm_typing_destroy(CvmVM *vm);
 
 /* VM lifecycle */

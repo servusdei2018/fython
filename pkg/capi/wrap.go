@@ -1,6 +1,8 @@
 package capi
 
 import (
+	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/servusdei2018/fython/pkg/val"
@@ -46,6 +48,7 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 		selfStub := val.ArenaBorrowStub(selfVal)
 
 		var resultStub unsafe.Pointer
+		var tempStubs []unsafe.Pointer
 		var recovered any
 
 		func() {
@@ -55,11 +58,11 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 			}
 			switch {
 			case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
-				resultStub = invokeFastCallKeywordsPtr(cAddr, selfStub, args, kwnames)
+				resultStub, tempStubs = invokeFastCallKeywordsPtr(cAddr, selfStub, args, kwnames)
 			case flags&METH_FASTCALL != 0:
 				resultStub = invokeFastCallPtr(cAddr, selfStub, args)
 			case flags&METH_KEYWORDS != 0:
-				resultStub = invokeVarargsKeywordsPtr(cAddr, selfStub, args, kwnames)
+				resultStub, tempStubs = invokeVarargsKeywordsPtr(cAddr, selfStub, args, kwnames)
 			case flags&METH_NOARGS != 0:
 				resultStub = cCallPtr2(cAddr, selfStub, val.ArenaBorrowStub(val.NoneVal()))
 			case flags&METH_O != 0:
@@ -69,10 +72,11 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 				}
 				resultStub = cCallPtr2(cAddr, selfStub, val.ArenaBorrowStub(args[0]))
 			default:
-				resultStub = invokeVarargsPtr(cAddr, selfStub, args)
+				resultStub, tempStubs = invokeVarargsPtr(cAddr, selfStub, args)
 			}
 		}()
 		if recovered != nil {
+			releaseTempStubs(tempStubs)
 			if ev, ok := recovered.(val.Value); ok {
 				SetError(ev)
 			} else {
@@ -81,6 +85,7 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 			return val.NoneVal()
 		}
 		if resultStub == nil {
+			releaseTempStubs(tempStubs)
 			if CurrentContext() != nil && CurrentContext().HasException() {
 				// Return None as placeholder; VM will see exception via HasException and unwind.
 				return val.NoneVal()
@@ -89,7 +94,7 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 			pyErrSetString(val.RuntimeErrorType, "C function returned NULL")
 			return val.NoneVal()
 		}
-		return val.ArenaFromStub(resultStub)
+		return finishCResult(resultStub, tempStubs)
 	}
 
 	// Use NewModuleFuncVal for module functions (no binding) — correct for PyMethodDef on modules.
@@ -97,12 +102,51 @@ func WrapPyCFunction(cfn unsafe.Pointer, flags int32, selfVal val.Value, namePtr
 	return val.NewModuleFuncVal(name, wrapper)
 }
 
-func invokeVarargsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
+func releaseTempStubs(tempStubs []unsafe.Pointer) {
+	for _, ts := range tempStubs {
+		if ts != nil {
+			_Py_DecRef(ts)
+		}
+	}
+}
+
+type capsuleCleanupArg struct {
+	stub unsafe.Pointer
+	obj  uintptr
+}
+
+func finishCResult(resultStub unsafe.Pointer, tempStubs []unsafe.Pointer) val.Value {
+	resultVal := val.ArenaFromStub(resultStub)
+	releaseTempStubs(tempStubs)
+	if resultVal.Kind() != val.KindNative && val.ArenaTypeFromShadow(resultStub) == nil {
+		isTemp := slices.Contains(tempStubs, resultStub)
+		if !isTemp {
+			if _, _, isCapsule := GetCapsule(resultStub); isCapsule && resultVal.HeaderPtr() != nil {
+				// A C function returned a new reference to a capsule. Transfer
+				// that reference to the Go capsule object so its destructor
+				// cannot run while Python/Go still holds the capsule (e.g. in a
+				// ContextVar or container). The cleanup releases it on GC if the
+				// stub is still the live reverse stub for this object.
+				arg := capsuleCleanupArg{stub: resultStub, obj: uintptr(unsafe.Pointer(resultVal.HeaderPtr()))}
+				runtime.AddCleanup(resultVal.HeaderPtr(), func(a capsuleCleanupArg) {
+					if val.ArenaStubMatchesValueAddr(a.stub, a.obj) {
+						_Py_DecRef(a.stub)
+					}
+				}, arg)
+			} else {
+				_Py_DecRef(resultStub)
+			}
+		}
+	}
+	return resultVal
+}
+
+func invokeVarargsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) (unsafe.Pointer, []unsafe.Pointer) {
 	tupVal := val.NewTupleVal(args...)
 	tupStub := val.ArenaToStub(tupVal)
-	return cCallPtr2(cAddr, selfStub, tupStub)
+	return cCallPtr2(cAddr, selfStub, tupStub), []unsafe.Pointer{tupStub}
 }
-func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
+func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) (unsafe.Pointer, []unsafe.Pointer) {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	var posArgs []val.Value
@@ -120,7 +164,7 @@ func invokeVarargsKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, arg
 	posTuple := val.NewTupleVal(posArgs...)
 	posStub := val.ArenaToStub(posTuple)
 	kwStub := val.ArenaToStub(val.DictVal(kwDict))
-	return cCallPtr3(cAddr, selfStub, posStub, kwStub)
+	return cCallPtr3(cAddr, selfStub, posStub, kwStub), []unsafe.Pointer{posStub, kwStub}
 }
 func invokeFastCallPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value) unsafe.Pointer {
 	var stackBuf [8]unsafe.Pointer
@@ -139,7 +183,7 @@ func invokeFastCallPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val
 	}
 	return cCallFastCall(cAddr, selfStub, arrPtr, int64(len(args)))
 }
-func invokeFastCallKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) unsafe.Pointer {
+func invokeFastCallKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, args []val.Value, kwnames []val.Value) (unsafe.Pointer, []unsafe.Pointer) {
 	nkw := len(kwnames)
 	npos := len(args) - nkw
 	if npos < 0 {
@@ -161,11 +205,13 @@ func invokeFastCallKeywordsPtr(cAddr unsafe.Pointer, selfStub unsafe.Pointer, ar
 		arrPtr = unsafe.Pointer(&stubs[0])
 	}
 	var kwTupleStub unsafe.Pointer
+	var tempStubs []unsafe.Pointer
 	if nkw > 0 {
 		t := val.NewTupleVal(kwnames...)
 		kwTupleStub = val.ArenaToStub(t)
+		tempStubs = []unsafe.Pointer{kwTupleStub}
 	}
-	return cCallFastCallKw(cAddr, selfStub, arrPtr, int64(npos), kwTupleStub)
+	return cCallFastCallKw(cAddr, selfStub, arrPtr, int64(npos), kwTupleStub), tempStubs
 }
 
 // CallCapsuleDestructor calls a capsule destructor C function: void (*)(PyObject*)

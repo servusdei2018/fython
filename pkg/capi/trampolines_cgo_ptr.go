@@ -344,7 +344,6 @@ func overrideHotDispatchSlots(table []uintptr) {
 	set(98, C.fython_tramp_py_type)
 	set(105, C.fython_tramp_object_getattr)
 	set(106, C.fython_tramp_object_setattr)
-	set(110, C.fython_tramp_type_get_flags)
 	set(114, C.fython_tramp_type_get_slot)
 	set(117, C.fython_tramp_unicode_eq_utf8_size)
 	set(136, C.fython_tramp_object_isinstance)

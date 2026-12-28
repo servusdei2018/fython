@@ -613,6 +613,8 @@ var (
 	BuiltinFuncType       *PyType
 	BoundMethodType       *PyType
 	PropertyType          *PyType
+	MemberDescriptorType  *PyType
+	GetSetDescriptorType  *PyType
 	ClassMethodType       *PyType
 	StaticMethodType      *PyType
 	SuperType             *PyType
@@ -2421,10 +2423,10 @@ func defaultObjectGetAttrCore(ctx *ExecContext, obj, name Value, allowGetattr bo
 				resolved, err := ResolveLazyImportHook(vm, mod, interned, v)
 				if err != nil {
 					if ctx != nil {
-						ctx.Raise(NewImportError(err.Error()))
+						ctx.Raise(NewImportErrorFromError(err))
 						return NoneVal(), false
 					}
-					ctx.Raise(NewException(ImportErrorType, err.Error()))
+					ctx.Raise(NewImportErrorFromError(err))
 					return NoneVal(), false
 				}
 				return resolved, true
@@ -2763,6 +2765,14 @@ func objectSetAttrCore(ctx *ExecContext, obj, name, value Value, allowCustom boo
 		return NoneVal()
 	}
 
+	if obj.IsBuiltinFunc() {
+		if interned == strModule {
+			obj.AsBuiltinFunc().Module = value
+			return NoneVal()
+		}
+		return RaiseAttributeErrorMsg(ctx, "attribute '"+interned.AsString()+"' of '"+tp.Name+"' objects is not writable")
+	}
+
 	return RaiseAttributeErrorMsg(ctx, "'"+tp.Name+"' object cannot set attribute '"+interned.AsString()+"'")
 }
 
@@ -2783,6 +2793,15 @@ func typeGetAttr(ctx *ExecContext, typeObj, name Value) Value {
 	return v
 }
 
+// typeBaseAttr returns the primary base exposed by the built-in type.__base__
+// descriptor. Classes without bases, including object itself, expose None.
+func typeBaseAttr(cls *PyType) Value {
+	if cls == nil || len(cls.Bases) == 0 || cls.Bases[0] == nil {
+		return NoneVal()
+	}
+	return TypeVal(cls.Bases[0])
+}
+
 // typeGetAttrOptional resolves attribute lookup on a *PyType object without panicking on miss.
 func typeGetAttrOptional(ctx *ExecContext, typeObj, name Value) (Value, bool) {
 	cls := typeObj.AsType()
@@ -2799,6 +2818,16 @@ func typeGetAttrOptional(ctx *ExecContext, typeObj, name Value) (Value, bool) {
 			if descrType.Slots.TpDescrGet != nil {
 				return descrType.Slots.TpDescrGet(ctx, descr, typeObj, meta), true
 			}
+		}
+	}
+
+	// The built-in type.__base__ member descriptor is data descriptor
+	// behavior: when the metaclass does not provide its own attribute, it
+	// wins over class-dict entries. A custom metaclass attribute must continue
+	// through the ordinary metaclass/class lookup below.
+	if interned == strBase {
+		if _, _, ok := meta.LookupMRO(interned); !ok {
+			return typeBaseAttr(cls), true
 		}
 	}
 
@@ -3232,10 +3261,10 @@ func defaultModuleGetAttrOptional(ctx *ExecContext, obj, interned Value) (Value,
 			resolved, err := ResolveLazyImportHook(vm, mod, interned, v)
 			if err != nil {
 				if ctx != nil {
-					ctx.Raise(NewImportError(err.Error()))
+					ctx.Raise(NewImportErrorFromError(err))
 					return NoneVal(), false
 				}
-				ctx.Raise(NewException(ImportErrorType, err.Error()))
+				ctx.Raise(NewImportErrorFromError(err))
 				return NoneVal(), false
 			}
 			return resolved, true
@@ -3245,6 +3274,36 @@ func defaultModuleGetAttrOptional(ctx *ExecContext, obj, interned Value) (Value,
 
 	if interned == strDict {
 		return DictVal(mod.Dict), true
+	}
+
+	if mod.LiveGetAttr {
+		if ga, ok := mod.Dict.Get(InternString("__getattr__")); ok && !ga.IsNone() {
+			var res Value
+			var rec any
+			func() {
+				defer func() { rec = recover() }()
+				res = ctx.Invoke1(ga, interned)
+			}()
+			if rec == nil && (ctx == nil || !ctx.HasException()) {
+				return res, true
+			}
+			if rec != nil {
+				if ev, ok := rec.(Value); ok && IsInstance(ev, AttributeErrorType) {
+					rec = nil
+				} else {
+					panic(rec)
+				}
+			}
+			if ctx != nil && ctx.HasException() {
+				if IsInstance(ctx.ActiveException, AttributeErrorType) {
+					exc := ctx.ActiveException
+					ctx.ClearException()
+					ReleaseLazyAttributeErrorCtx(ctx, exc)
+				} else {
+					return NoneVal(), false
+				}
+			}
+		}
 	}
 
 	// 3. Non-data descriptors on class MRO

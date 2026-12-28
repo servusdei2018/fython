@@ -751,6 +751,10 @@ func _Py_IncRef(o unsafe.Pointer) {
 	}
 }
 
+// Py_DecRef decrements an object stub's refcount for cross-package bridge
+// owners that retain a C payload stub directly.
+func Py_DecRef(o unsafe.Pointer) { _Py_DecRef(o) }
+
 // _Py_DecRef decrements an object stub's refcount, preserving immortal sentinels and calling _Py_Dealloc at 0.
 func _Py_DecRef(o unsafe.Pointer) {
 	if o == nil {
@@ -999,6 +1003,7 @@ func PyObject_SetAttr(o unsafe.Pointer, attrName unsafe.Pointer, valPtr unsafe.P
 		return 0
 	}
 	newVal := val.ArenaFromStub(valPtr)
+	val.ArenaOwnActivate(v)
 	var rec any
 	func() {
 		defer func() { rec = recover() }()
@@ -1027,6 +1032,7 @@ func PyObject_SetItem(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Pointe
 	k := val.ArenaFromStub(key)
 	v := val.ArenaFromStub(valPtr)
 	if obj.IsDict() {
+		val.ArenaOwnActivate(obj)
 		obj.AsDict().Set(k, v)
 		return 0
 	}

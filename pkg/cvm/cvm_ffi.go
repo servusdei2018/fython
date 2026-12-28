@@ -8,6 +8,8 @@ package cvm
 
 #include "cvm_cgo_helpers.h"
 
+extern void cvm_set_import_exception(CvmVM *vm, const char *exc_type, const char *msg,
+                                     CvmValue name, CvmValue path);
 extern int cvmInvokeGoHandle(uint64_t vm_id, uint64_t handle_id,
                              CvmValue *args, uint32_t argc, CvmValue *out_res);
 
@@ -33,6 +35,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/capi"
 	"github.com/servusdei2018/fython/pkg/unicodedata"
 	"github.com/servusdei2018/fython/pkg/val"
 	"github.com/servusdei2018/fython/pkg/vm"
@@ -45,15 +48,16 @@ const Available = true
 type GoCallable func(v *VM, args []any) (any, error)
 
 type goHandleSlot struct {
-	gen      uint32
-	live     bool
-	isVal    bool
-	fn       GoCallable
-	pyVal    val.Value
-	modName  string
-	symName  string
-	cacheKey unsafe.Pointer
-	next     int32
+	gen        uint32
+	live       bool
+	isVal      bool
+	fn         GoCallable
+	pyVal      val.Value
+	nativeStub unsafe.Pointer
+	modName    string
+	symName    string
+	cacheKey   unsafe.Pointer
+	next       int32
 }
 
 type cleanupArg struct {
@@ -87,10 +91,28 @@ func getCvmCtxRefType() *val.PyType {
 	return cvmCtxRefType
 }
 
+func init() {
+	val.ContextValueUnwrapHook = func(pv val.Value) (val.Value, bool) {
+		if cvmCtxRefType == nil || pv.HeaderPtr() == nil || pv.Type() != cvmCtxRefType {
+			return val.Value{}, false
+		}
+		ref := (*cvmCtxRef)(unsafe.Pointer(pv.HeaderPtr()))
+		if ref.vm == nil || ref.vm.cvm == nil {
+			return val.Value{}, false
+		}
+		cv, ok := ref.vm.lookupCtxRef(pv)
+		if !ok {
+			return val.Value{}, false
+		}
+		return ref.vm.cvmValToGoVal(cv, nil), true
+	}
+}
+
 // cvmCtxRef is a tiny Go-native wrapper whose address identifies a stored
 // CvmValue in ctxRefs. It is never exposed to Python bytecode.
 type cvmCtxRef struct {
 	Header val.ObjectHeader
+	vm     *VM
 }
 
 // Handle owns a single C refcount on an exported CvmValue.
@@ -410,11 +432,11 @@ func (v *VM) Close() {
 	v.strCache = [8]strBridgeCacheEntry{}
 	v.strCacheNext = 0
 
+	v.clearAllGoHandles()
 	C.cvm_bridge_free_tables(v.cvm)
 	C.cvm_vm_destroy(v.cvm)
 	v.lastLiveObjects = uint64(C.cvm_live_objects(v.cvm))
 	v.lastJitLiveArenas = uint64(C.cvm_jit_live_arenas(v.cvm))
-	v.clearAllGoHandles()
 	v.closeGoHost()
 
 	C.free(unsafe.Pointer(v.cvm))
@@ -450,7 +472,7 @@ func (v *VM) drainPendingDecrefs() {
 
 func (v *VM) makeCtxRefValue(cv C.CvmValue) val.Value {
 	C.cvm_incref(cv)
-	ref := &cvmCtxRef{Header: val.ObjectHeader{Kind: val.KindNative, Type: getCvmCtxRefType()}}
+	ref := &cvmCtxRef{Header: val.ObjectHeader{Kind: val.KindNative, Type: getCvmCtxRefType()}, vm: v}
 	id := uintptr(unsafe.Pointer(ref))
 	cleanup := runtime.AddCleanup(ref, v.cleanupCtxRef, cvmCtxCleanupArg{vm: v, id: id, val: cv})
 	v.pendingMu.Lock()
@@ -568,20 +590,23 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 	idx := uint32(handleID)
 	gen := uint32(handleID >> 32)
 	v.handleMu.Lock()
-	defer v.handleMu.Unlock()
 	if int(idx) >= len(v.handles) {
+		v.handleMu.Unlock()
 		return
 	}
 	slot := &v.handles[idx]
 	if !slot.live || slot.gen != gen {
+		v.handleMu.Unlock()
 		return
 	}
 	wasVal := slot.isVal
 	cacheKey := slot.cacheKey
+	nativeStub := slot.nativeStub
 	slot.live = false
 	slot.isVal = false
 	slot.fn = nil
 	slot.pyVal = val.NoneVal()
+	slot.nativeStub = nil
 	slot.modName = ""
 	slot.symName = ""
 	slot.cacheKey = nil
@@ -593,16 +618,24 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 			delete(v.valueProxyCache, cacheKey)
 		}
 	}
+	v.handleMu.Unlock()
+	if nativeStub != nil {
+		capi.Py_DecRef(nativeStub)
+	}
 }
 
 func (v *VM) clearAllGoHandles() {
 	v.handleMu.Lock()
-	defer v.handleMu.Unlock()
+	var stubs []unsafe.Pointer
 	for i := range v.handles {
+		if v.handles[i].nativeStub != nil {
+			stubs = append(stubs, v.handles[i].nativeStub)
+		}
 		v.handles[i].live = false
 		v.handles[i].isVal = false
 		v.handles[i].fn = nil
 		v.handles[i].pyVal = val.NoneVal()
+		v.handles[i].nativeStub = nil
 		v.handles[i].modName = ""
 		v.handles[i].symName = ""
 		v.handles[i].cacheKey = nil
@@ -611,6 +644,10 @@ func (v *VM) clearAllGoHandles() {
 	v.liveGoCnt = 0
 	v.typeHandleCache = nil
 	v.valueProxyCache = nil
+	v.handleMu.Unlock()
+	for _, stub := range stubs {
+		capi.Py_DecRef(stub)
+	}
 }
 
 func (v *VM) drainDeadGoHandles() {
@@ -780,8 +817,7 @@ func cvmInvokeGoHandle(vmID C.uint64_t, handleID C.uint64_t, args *C.CvmValue, a
 
 	res, err := fn(v, goArgs)
 	if err != nil {
-		excType, excMsg := splitGoErr(err)
-		setCvmException(v.cvm, excType, excMsg)
+		setCvmGoError(v, err)
 		return -1
 	}
 
@@ -800,6 +836,41 @@ func setCvmException(cvm *C.CvmVM, excType, msg string) {
 	C.cvm_set_exception(cvm, ct, cm)
 	C.free(unsafe.Pointer(ct))
 	C.free(unsafe.Pointer(cm))
+}
+
+func setCvmImportErrorInfo(v *VM, info *val.ImportErrorInfo) {
+	excType := "ImportError"
+	if info.ModuleNotFound {
+		excType = "ModuleNotFoundError"
+	}
+	ct := C.CString(excType)
+	defer C.free(unsafe.Pointer(ct))
+	var cm *C.char
+	if info.HasMsg {
+		cm = C.CString(info.Msg)
+		defer C.free(unsafe.Pointer(cm))
+	}
+	name := C.cvm_val_unbound()
+	if info.HasName {
+		name = v.goValToCvm(info.Name, "", "")
+		defer C.cvm_decref(v.cvm, name)
+	}
+	path := C.cvm_val_unbound()
+	if info.HasPath {
+		path = v.goValToCvm(info.Path, "", "")
+		defer C.cvm_decref(v.cvm, path)
+	}
+	C.cvm_set_import_exception(v.cvm, ct, cm, name, path)
+}
+
+func setCvmGoError(v *VM, err error) {
+	var info *val.ImportErrorInfo
+	if errors.As(err, &info) {
+		setCvmImportErrorInfo(v, info)
+		return
+	}
+	excType, excMsg := splitGoErr(err)
+	setCvmException(v.cvm, excType, excMsg)
 }
 
 func splitGoErr(err error) (string, string) {
@@ -827,6 +898,8 @@ func (v *VM) goToCvmVal(x any) (C.CvmValue, error) {
 		return C.cvm_float_new(v.cvm, C.double(val)), nil
 	case string:
 		return v.newCvmString(val), nil
+	case val.Value:
+		return v.goValToCvm(val, "", ""), nil
 	default:
 		return 0, fmt.Errorf("unsupported Go value type %T", x)
 	}

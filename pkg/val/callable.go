@@ -141,6 +141,8 @@ type PyBuiltinFunc struct {
 	Fn     VectorcallFunc
 	NoBind bool
 	FastID uint8
+	Module Value
+	ML     unsafe.Pointer
 }
 
 // PyFunction represents a Python function object wrapping a KindCode bytecode object,
@@ -278,7 +280,9 @@ func newSmallTuple(cls *PyType, n int) *PyTuple {
 func newSmallTupleVal(cls *PyType, src []Value) Value {
 	obj := newSmallTuple(cls, len(src))
 	copy(obj.Items, src)
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewSmallTupleStorage returns a zero-valued *PyTuple whose Items slice is
@@ -349,35 +353,45 @@ func NewTupleFromSlice(src []Value) Value {
 		b.buf[2] = src[2]
 		b.buf[3] = src[3]
 		b.t.Items = b.buf[:4]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	case n <= 6:
 		b := &tupleBundle6{
 			t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 		}
 		copy(b.buf[:n], src)
 		b.t.Items = b.buf[:n]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	case n <= 8:
 		b := &tupleBundle8{
 			t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 		}
 		copy(b.buf[:n], src)
 		b.t.Items = b.buf[:n]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	case n <= 12:
 		b := &tupleBundle12{
 			t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 		}
 		copy(b.buf[:n], src)
 		b.t.Items = b.buf[:n]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	case n <= 16:
 		b := &tupleBundle16{
 			t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 		}
 		copy(b.buf[:n], src)
 		b.t.Items = b.buf[:n]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	}
 	items := make([]Value, n)
 	copy(items, src)
@@ -413,21 +427,27 @@ func NewTupleFromOwnedSlice(src []Value) Value {
 		b.buf[2] = src[2]
 		b.buf[3] = src[3]
 		b.t.Items = b.buf[:4]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	case n <= 6:
 		b := &tupleBundle6{
 			t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 		}
 		copy(b.buf[:n], src)
 		b.t.Items = b.buf[:n]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	case n <= 8:
 		b := &tupleBundle8{
 			t: PyTuple{Header: ObjectHeader{Kind: KindTuple, Type: TupleType}},
 		}
 		copy(b.buf[:n], src)
 		b.t.Items = b.buf[:n]
-		return Value{num: 0, ptr: &b.t.Header}
+		v := Value{num: 0, ptr: &b.t.Header}
+		ownInitial(v)
+		return v
 	}
 	obj := &PyTuple{
 		Header: ObjectHeader{
@@ -689,7 +709,9 @@ func NewFunctionVal(name string, codeVal Value, defaults ...Value) Value {
 		Code:     codeVal,
 		Defaults: defaults,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewFunctionValWithClosure constructs a heap-allocated KindFunction Value with closure cells.
@@ -712,7 +734,9 @@ func NewFunctionValWithClosure(name string, codeVal Value, defaults []Value, clo
 		Closure:  closure,
 		CellPtrs: cellPtrs,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewFunctionValWithGlobals constructs a heap-allocated KindFunction Value bound to module globals.
@@ -727,7 +751,9 @@ func NewFunctionValWithGlobals(name string, codeVal Value, defaults []Value, glo
 		Defaults: defaults,
 		Globals:  globals,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewFunctionValWithCellPtrs constructs a heap-allocated KindFunction Value
@@ -747,7 +773,9 @@ func NewFunctionValWithCellPtrs(name string, codeVal Value, defaults []Value, ce
 			Defaults: defaults,
 			Globals:  globals,
 		}
-		return Value{num: 0, ptr: &obj.Header}
+		v := Value{num: 0, ptr: &obj.Header}
+		ownInitial(v)
+		return v
 	}
 	if n <= len(PyFunction{}.inlineCellPtrs) {
 		obj := &PyFunction{
@@ -765,7 +793,9 @@ func NewFunctionValWithCellPtrs(name string, codeVal Value, defaults []Value, ce
 			obj.inlineCellPtrs[i] = cellVals[i].AsCell()
 		}
 		obj.CellPtrs = obj.inlineCellPtrs[:n]
-		return Value{num: 0, ptr: &obj.Header}
+		v := Value{num: 0, ptr: &obj.Header}
+		ownInitial(v)
+		return v
 	}
 	if n <= 4 {
 		b := &pyFuncCellBundle4{
@@ -785,7 +815,9 @@ func NewFunctionValWithCellPtrs(name string, codeVal Value, defaults []Value, ce
 			b.ptrs[i] = cellVals[i].AsCell()
 		}
 		b.fn.CellPtrs = b.ptrs[:n]
-		return Value{num: 0, ptr: &b.fn.Header}
+		v := Value{num: 0, ptr: &b.fn.Header}
+		ownInitial(v)
+		return v
 	}
 	cellPtrs := make([]*PyCell, n)
 	for i, c := range cellVals {
@@ -803,7 +835,9 @@ func NewFunctionValWithCellPtrs(name string, codeVal Value, defaults []Value, ce
 		CellPtrs: cellPtrs,
 		Globals:  globals,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewFunctionValWithDirectCaptures constructs a heap-allocated KindFunction Value
@@ -829,7 +863,9 @@ func NewFunctionValWithDirectCaptures(name string, codeVal Value, defaults []Val
 		}
 		copy(b.vals[:n], directVals)
 		b.fn.Closure = b.vals[:n]
-		return Value{num: 0, ptr: &b.fn.Header}
+		v := Value{num: 0, ptr: &b.fn.Header}
+		ownInitial(v)
+		return v
 	}
 	vals := make([]Value, n)
 	copy(vals, directVals)
@@ -844,7 +880,9 @@ func NewFunctionValWithDirectCaptures(name string, codeVal Value, defaults []Val
 		Closure:  vals,
 		Globals:  globals,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewFunctionValWithGlobalsAndClosure constructs a heap-allocated KindFunction Value bound to module globals and closure cells.
@@ -889,7 +927,9 @@ func NewBoundMethodVal(self, fn Value) Value {
 		Self: self,
 		Func: fn,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsBoundMethod performs a zero-cost offset-0 downcast from Value to *PyBoundMethod.
@@ -899,17 +939,26 @@ func (v Value) AsBoundMethod() *PyBoundMethod {
 
 // NewPropertyVal constructs a heap-allocated KindProperty data descriptor Value.
 func NewPropertyVal(fget, fset, fdel Value) Value {
+	return NewPropertyValOfType(PropertyType, fget, fset, fdel)
+}
+
+// NewPropertyValOfType constructs a heap-allocated KindProperty data descriptor
+// Value with an explicit descriptor type (property, member_descriptor, or
+// getset_descriptor).
+func NewPropertyValOfType(tp *PyType, fget, fset, fdel Value) Value {
 	obj := &PyProperty{
 		Header: ObjectHeader{
 			Kind:  KindProperty,
 			Flags: FlagDataDescriptor,
-			Type:  PropertyType,
+			Type:  tp,
 		},
 		FGet: fget,
 		FSet: fset,
 		FDel: fdel,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsProperty performs a zero-cost offset-0 downcast from Value to *PyProperty.
@@ -927,7 +976,9 @@ func NewSuperVal(thisClass *PyType, self Value) Value {
 		ThisClass: thisClass,
 		Self:      self,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsSuper performs a zero-cost offset-0 downcast from Value to *PySuper.
@@ -957,7 +1008,9 @@ func NewMemberDescr(owner *PyType, name Value, slotIndex int) Value {
 		Name:      name,
 		SlotIndex: slotIndex,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsMemberDescr performs a zero-cost offset-0 downcast from Value to *PyMemberDescr.
@@ -1112,13 +1165,14 @@ func memberDescrTpDescrSet(ctx *ExecContext, descr, obj, value Value) {
 		ctx.Raise(NewException(AttributeErrorType, "'"+md.Owner.Name+"' object has no attribute '"+md.Name.AsString()+"'"))
 		return
 	}
-	inst.Slots[md.SlotIndex] = value
+	inst.SetSlotOwned(md.SlotIndex, value)
 }
 
 // PyClassMethod represents a Python classmethod descriptor.
 type PyClassMethod struct {
-	Header   ObjectHeader
-	Callable Value
+	Header      ObjectHeader
+	Callable    Value
+	BindBuiltin bool
 }
 
 var _ [0 - unsafe.Offsetof(PyClassMethod{}.Header)]byte
@@ -1132,7 +1186,26 @@ func NewClassMethodVal(fn Value) Value {
 		},
 		Callable: fn,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
+}
+
+// NewBuiltinClassMethodVal constructs a classmethod descriptor for a C
+// METH_CLASS method. Binding it yields a builtin_function_or_method, matching
+// CPython's C-method binding rather than a Python method object.
+func NewBuiltinClassMethodVal(fn Value) Value {
+	obj := &PyClassMethod{
+		Header: ObjectHeader{
+			Kind: KindClassMethod,
+			Type: ClassMethodType,
+		},
+		Callable:    fn,
+		BindBuiltin: true,
+	}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsClassMethod performs a zero-cost offset-0 downcast from Value to *PyClassMethod.
@@ -1150,6 +1223,20 @@ func classMethodDescrGet(ctx *ExecContext, descr, obj Value, owner *PyType) Valu
 		selfType = obj.Type()
 	default:
 		selfType = ObjectType
+	}
+	if cm.BindBuiltin {
+		clsVal := TypeVal(selfType)
+		callable := cm.Callable
+		name := "cmethod"
+		if callable.Kind() == KindBuiltinFunc {
+			name = callable.AsBuiltinFunc().Name
+		}
+		return NewBuiltinFuncVal(name, func(ctx *ExecContext, _ Value, args []Value, kwnames []Value) Value {
+			callArgs := make([]Value, 0, len(args)+1)
+			callArgs = append(callArgs, clsVal)
+			callArgs = append(callArgs, args...)
+			return ctx.Call(callable, callArgs, kwnames)
+		})
 	}
 	return NewBoundMethodVal(TypeVal(selfType), cm.Callable)
 }
@@ -1179,7 +1266,9 @@ func NewStaticMethodVal(fn Value) Value {
 		},
 		Callable: fn,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsStaticMethod performs a zero-cost offset-0 downcast from Value to *PyStaticMethod.
@@ -2348,6 +2437,7 @@ func listMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 			newItems = append(newItems, rhsItems...)
 			newItems = append(newItems, l.Items[stop:]...)
 			l.Items = newItems
+			ArenaSyncListFromGo(a)
 			return NoneVal()
 		}
 		if len(rhsItems) != sliceLen {
@@ -2359,6 +2449,7 @@ func listMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 			l.Items[cur] = rhsItems[i]
 			cur += step
 		}
+		ArenaSyncListFromGo(a)
 		return NoneVal()
 	}
 	return listSqAssItem(ctx, a, idxVal, val)
@@ -5463,7 +5554,7 @@ func initTypes() {
 				instInst.Slots = []Value{v}
 			}
 		} else {
-			instInst.Slots[0] = v
+			instInst.SetSlotOwned(0, v)
 		}
 		return inst
 	})
@@ -5817,26 +5908,26 @@ func initTypes() {
 				len(inst.Slots) > 0 && (inst.Slots[0].IsInt64() || inst.Slots[0].Kind() == KindBigInt) {
 				return inst.Slots[0]
 			}
-			if fn, _, ok := a.Type().LookupMRO(strInt); ok {
-				if !fn.IsFunction() && !fn.IsBuiltinFunc() {
-					bound := BindDunder(ctx, fn, a)
-					if ctx.HasException() {
-						return NoneVal()
-					}
-					return ctx.Invoke0(bound)
-				}
-				return ctx.Invoke1(fn, a)
+		}
+		if res, found, hadExc := invokeUnaryDunderPct(ctx, a, strInt); found {
+			if hadExc {
+				return NoneVal()
 			}
-			if fn, _, ok := a.Type().LookupMRO(strIndex); ok {
-				if !fn.IsFunction() && !fn.IsBuiltinFunc() {
-					bound := BindDunder(ctx, fn, a)
-					if ctx.HasException() {
-						return NoneVal()
-					}
-					return ctx.Invoke0(bound)
-				}
-				return ctx.Invoke1(fn, a)
+			if iv, ok := pctExtractIntResult(res); ok {
+				return iv
 			}
+			ctx.Raise(NewException(TypeErrorType, "__int__ returned non-int"))
+			return NoneVal()
+		}
+		if res, found, hadExc := invokeUnaryDunderPct(ctx, a, strIndex); found {
+			if hadExc {
+				return NoneVal()
+			}
+			if iv, ok := pctExtractIntResult(res); ok {
+				return iv
+			}
+			ctx.Raise(NewException(TypeErrorType, "__index__ returned non-int"))
+			return NoneVal()
 		}
 		ctx.Raise(NewException(TypeErrorType, "int() argument must be a string or number"))
 		return NoneVal()
@@ -6124,7 +6215,7 @@ func initTypes() {
 		if len(instInst.Slots) == 0 {
 			instInst.Slots = []Value{Float64Val(f)}
 		} else {
-			instInst.Slots[0] = Float64Val(f)
+			instInst.SetSlotOwned(0, Float64Val(f))
 		}
 		return inst
 	})
@@ -6399,6 +6490,42 @@ func initTypes() {
 				return NoneVal()
 			}
 		}
+		if res, found, hadExc := invokeUnaryDunderPct(ctx, a, strFloat); found {
+			if hadExc {
+				return NoneVal()
+			}
+			if res.IsFloat64() {
+				return res
+			}
+			if res.IsInstance() {
+				inst := res.AsInstance()
+				if inst.Header.Type != nil && IsSubclass(inst.Header.Type, FloatType) &&
+					len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
+					return Float64Val(inst.Slots[0].AsFloat64())
+				}
+			}
+			ctx.Raise(NewException(TypeErrorType, "__float__ returned non-float"))
+			return NoneVal()
+		}
+		if res, found, hadExc := invokeUnaryDunderPct(ctx, a, strIndex); found {
+			if hadExc {
+				return NoneVal()
+			}
+			iv, ok := pctExtractIntResult(res)
+			if !ok {
+				ctx.Raise(NewException(TypeErrorType, "__index__ returned non-int"))
+				return NoneVal()
+			}
+			if iv.Kind() == KindBigInt {
+				f, _ := new(big.Float).SetInt(&iv.AsBigInt().Val).Float64()
+				if math.IsInf(f, 0) {
+					ctx.Raise(NewException(OverflowErrorType, "int too large to convert to float"))
+					return NoneVal()
+				}
+				return Float64Val(f)
+			}
+			return Float64Val(float64(iv.AsInt64()))
+		}
 		ctx.Raise(NewException(TypeErrorType, "float() argument must be a string or number"))
 		return NoneVal()
 	}
@@ -6546,7 +6673,7 @@ func initTypes() {
 				instInst.Slots = []Value{s}
 			}
 		} else {
-			instInst.Slots[0] = s
+			instInst.SetSlotOwned(0, s)
 		}
 		return inst
 	})
@@ -6747,7 +6874,7 @@ func initTypes() {
 					instInst.Slots = []Value{s}
 				}
 			} else {
-				instInst.Slots[0] = s
+				instInst.SetSlotOwned(0, s)
 			}
 			return inst
 		}
@@ -7472,6 +7599,7 @@ func initTypes() {
 		l := args[0].AsList()
 		if len(args) <= 1 {
 			l.Items = l.Items[:0]
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		src := args[1]
@@ -7479,6 +7607,7 @@ func initTypes() {
 			cp := make([]Value, len(l.Items))
 			copy(cp, l.Items)
 			l.Items = cp
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		l.Items = l.Items[:0]
@@ -7493,6 +7622,7 @@ func initTypes() {
 				}
 				l.Items = items
 			}
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		if src.IsHeapRange() {
@@ -7506,6 +7636,7 @@ func initTypes() {
 				}
 				l.Items = items
 			}
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		if src.IsList() {
@@ -7519,10 +7650,12 @@ func initTypes() {
 			} else {
 				l.Items = append(l.Items, o.Items...)
 			}
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		if src.IsTuple() {
 			l.Items = append(l.Items, src.AsTuple().Items...)
+			ArenaSyncListFromGo(args[0])
 			return NoneVal()
 		}
 		if src.IsIter() {
@@ -7539,11 +7672,13 @@ func initTypes() {
 						it.Cur = it.Stop
 						l.Items = items
 					}
+					ArenaSyncListFromGo(args[0])
 					return NoneVal()
 				}
 			}
 		}
 		l.Items = append(l.Items, ExtractIterableItems(ctx, src)...)
+		ArenaSyncListFromGo(args[0])
 		return NoneVal()
 	})
 	ListType.Dict.Set(DunderInit, listInitBuiltin)
@@ -8835,6 +8970,9 @@ func initTypes() {
 			case "__qualname__":
 				return InternString(bf.Name)
 			case "__module__":
+				if bf.Module.ptr != nil {
+					return bf.Module
+				}
 				return strBuiltins
 			}
 		}
@@ -9102,6 +9240,23 @@ func initTypes() {
 		propertyDescrSet(ctx, args[0], args[1], UnboundVal())
 		return NoneVal()
 	}))
+
+	// C-extension member/getset descriptors share the property payload and
+	// descriptor protocol but are distinct types, matching CPython's
+	// isinstance(member_descriptor_obj, property) == False invariant.
+	MemberDescriptorType = MustNewType("member_descriptor", []*PyType{ObjectType}, nil)
+	GetSetDescriptorType = MustNewType("getset_descriptor", []*PyType{ObjectType}, nil)
+	for _, dt := range []*PyType{MemberDescriptorType, GetSetDescriptorType} {
+		dt.Slots.TpDescrGet = propertyDescrGet
+		dt.Slots.TpDescrSet = propertyDescrSet
+		dt.Slots.TpGetAttr = PropertyType.Slots.TpGetAttr
+		dt.Slots.TpSetAttr = PropertyType.Slots.TpSetAttr
+		for _, name := range []string{"__get__", "__set__", "__delete__"} {
+			if fn, ok := PropertyType.Dict.Get(InternString(name)); ok {
+				dt.Dict.Set(InternString(name), fn)
+			}
+		}
+	}
 
 	typeAnnotationsGetter := NewBuiltinFuncVal("type.__annotations__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
@@ -10939,6 +11094,9 @@ func initTypes() {
 					nameVal = v
 				case kw.StringEquals("path"):
 					pathVal = v
+				default:
+					ctx.Raise(NewException(TypeErrorType, "ImportError() got an unexpected keyword argument '"+kw.String()+"'"))
+					return NoneVal()
 				}
 			}
 			inst.SetAttr(strAttrName, nameVal)
@@ -12813,6 +12971,14 @@ func initTypes() {
 			}
 			return Int64Val(flags)
 		}), NoneVal(), NoneVal()))
+	TypeType.Dict.Set(strBase, NewPropertyVal(
+		NewBuiltinFuncVal("type.__base__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+			if len(args) < 1 || !args[0].IsType() {
+				ctx.Raise(NewException(TypeErrorType, "descriptor '__base__' for 'type' objects doesn't apply to a non-type object"))
+				return NoneVal()
+			}
+			return typeBaseAttr(args[0].AsType())
+		}), NoneVal(), NoneVal()))
 	TypeType.dunderNew = typeNewBuiltin
 	TypeType.Dict.Set(DunderSetAttr, NewBuiltinFuncVal("type.__setattr__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 3 || !args[0].IsType() {
@@ -13038,6 +13204,14 @@ func initTypes() {
 				ci.Dict = NewDictVal(4).AsDict()
 			}
 			ci.Dict.Set(interned, value)
+			return NoneVal()
+		}
+		if obj.IsBuiltinFunc() {
+			if interned == strModule {
+				obj.AsBuiltinFunc().Module = value
+				return NoneVal()
+			}
+			ctx.Raise(NewAttributeError("attribute '" + interned.AsString() + "' of '" + tp.Name + "' objects is not writable"))
 			return NoneVal()
 		}
 		ctx.Raise(NewAttributeError("'" + tp.Name + "' object cannot set attribute '" + interned.AsString() + "'"))
@@ -13362,10 +13536,10 @@ func newPrimSubInstance(subcls *PyType, prim Value) Value {
 	n := max(int(m.rootN), 1)
 	capHint := max(int(m.slotCap), n)
 	obj := allocInstanceBundle(subcls, m.shape, n, capHint)
-	obj.Slots[0] = prim
+	obj.SetSlotOwned(0, prim)
 	if n > 1 {
 		for i := 1; i < n; i++ {
-			obj.Slots[i] = UnboundVal()
+			obj.SetSlotOwned(i, UnboundVal())
 		}
 	}
 	return Value{num: 0, ptr: &obj.Header}

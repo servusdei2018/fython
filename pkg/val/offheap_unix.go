@@ -53,3 +53,25 @@ func attachByteMapping[T any](obj *T, m *byteMapping) {
 		_ = unix.MunmapPtr(unsafe.Pointer(m.base), uintptr(m.size))
 	}, *m)
 }
+
+// AllocOffHeap returns zeroed off-heap memory of n bytes. The caller must
+// release it with FreeOffHeap.
+func AllocOffHeap(n int) unsafe.Pointer {
+	if n <= 0 {
+		n = 1
+	}
+	base, err := unix.MmapPtr(-1, 0, nil, uintptr(n),
+		unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		panic("val: off-heap allocation failed: " + err.Error())
+	}
+	return base
+}
+
+// FreeOffHeap releases memory returned by AllocOffHeap.
+func FreeOffHeap(p unsafe.Pointer, n int) {
+	if p == nil || n <= 0 {
+		return
+	}
+	_ = unix.MunmapPtr(p, uintptr(n))
+}

@@ -598,7 +598,7 @@ func (vm *VM) runRegLoop(st *loopState, rc *RegCode, entryFrameIdx int) (val.Val
 									if pic[k].Shape == instShape && pic[k].TypeVer == tv32 {
 										slotIdx := pic[k].SlotIndex
 										if uint(slotIdx) < uint(len(instObj.Slots)) {
-											instObj.Slots[slotIdx] = v
+											instObj.SetSlotOwned(int(slotIdx), v)
 											ip++
 											continue innerLoop
 										}
@@ -610,13 +610,13 @@ func (vm *VM) runRegLoop(st *loopState, rc *RegCode, entryFrameIdx int) (val.Val
 								if entry.ExpectedTypeVer == typeVer {
 									if entry.Kind == ICKindSlotMember {
 										if uint(entry.SlotIndex) < uint(len(instObj.Slots)) {
-											instObj.Slots[entry.SlotIndex] = v
+											instObj.SetSlotOwned(int(entry.SlotIndex), v)
 											ip++
 											continue
 										}
 									} else if entry.Kind == ICKindInstanceSlot && instShape.ID == entry.ExpectedShapeID {
 										if uint(entry.SlotIndex) < uint(len(instObj.Slots)) {
-											instObj.Slots[entry.SlotIndex] = v
+											instObj.SetSlotOwned(int(entry.SlotIndex), v)
 											ip++
 											continue
 										}
@@ -891,7 +891,7 @@ func (vm *VM) runRegLoop(st *loopState, rc *RegCode, entryFrameIdx int) (val.Val
 				lst := (*val.Value)(unsafe.Add(regsPtr, uintptr(uint8(inst>>48))*16)).AsList()
 				item := *(*val.Value)(unsafe.Add(regsPtr, uintptr(uint8(inst>>40))*16))
 				ihdr := item.HeaderPtr()
-				if len(lst.Items) > 0 && len(lst.Items) < cap(lst.Items) && (ihdr == nil || ((ihdr.Flags&val.FlagEphemeralAll) == 0 && ihdr.Kind != val.KindMemoryView && (ihdr.Kind != val.KindString || (*val.PyString)(unsafe.Pointer(ihdr)).Buf == nil))) {
+				if !val.OwnershipActive() && len(lst.Items) > 0 && len(lst.Items) < cap(lst.Items) && (ihdr == nil || ((ihdr.Flags&val.FlagEphemeralAll) == 0 && ihdr.Kind != val.KindMemoryView && (ihdr.Kind != val.KindString || (*val.PyString)(unsafe.Pointer(ihdr)).Buf == nil))) {
 					n := len(lst.Items)
 					lst.Items = lst.Items[:n+1]
 					lst.Items[n] = item
@@ -1661,7 +1661,7 @@ func (vm *VM) dispatchRegCold(st *loopState, rc *RegCode, inst RegInst, ip, entr
 				resolved, err := vm.resolveLazyImport(nil, name, v)
 				st.stack = st.syncStackFromExecCtx(vm, st.stack)
 				if err != nil {
-					st.raiseExc = val.NewException(val.ImportErrorType, err.Error())
+					st.raiseExc = val.NewImportErrorFromError(err)
 					return ip, rc, ctlRaise
 				}
 				st.globals.Set(name, resolved)

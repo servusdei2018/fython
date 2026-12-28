@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -232,8 +234,10 @@ func callCBinary(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value) val.
 	rel := AcquireGIL(ctx)
 	defer rel()
 	// direct Cgo call helper (or nocgo fallback)
-	aStub := val.ArenaBorrowStub(a)
-	bStub := val.ArenaBorrowStub(b)
+	aStub := val.ArenaToStub(a)
+	bStub := val.ArenaToStub(b)
+	defer _Py_DecRef(aStub)
+	defer _Py_DecRef(bStub)
 	var result unsafe.Pointer
 	var recovered any
 	func() {
@@ -258,14 +262,15 @@ func callCBinary(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value) val.
 		return val.NotImplementedVal()
 	}
 	syncErrorFromTstate()
-	return val.ArenaFromStub(result)
+	return finishCResult(result, nil)
 }
 
 func callCUnary(ctx *val.ExecContext, cptr unsafe.Pointer, a val.Value) val.Value {
 	rel := AcquireGIL(ctx)
 	defer rel()
 	// direct Cgo call helper (or nocgo fallback)
-	aStub := val.ArenaBorrowStub(a)
+	aStub := val.ArenaToStub(a)
+	defer _Py_DecRef(aStub)
 	var result unsafe.Pointer
 	var recovered any
 	func() {
@@ -286,15 +291,46 @@ func callCUnary(ctx *val.ExecContext, cptr unsafe.Pointer, a val.Value) val.Valu
 		return val.NoneVal()
 	}
 	syncErrorFromTstate()
-	return val.ArenaFromStub(result)
+	return finishCResult(result, nil)
+}
+
+func callCUnaryNewRef(ctx *val.ExecContext, cptr unsafe.Pointer, a val.Value) val.Value {
+	rel := AcquireGIL(ctx)
+	defer rel()
+	aStub := val.ArenaToStub(a)
+	defer _Py_DecRef(aStub)
+	var result unsafe.Pointer
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		result = cCallPtr1(cptr, aStub)
+	}()
+	if recovered != nil {
+		if ev, ok := recovered.(val.Value); ok {
+			SetError(ev)
+		}
+		return val.NoneVal()
+	}
+	if result == nil {
+		pullErrorFromTstate(ctx)
+		return val.NoneVal()
+	}
+	syncErrorFromTstate()
+	v := val.ArenaFromStub(result)
+	if v.Kind() != val.KindNative && val.ArenaTypeFromShadow(result) == nil {
+		_Py_DecRef(result)
+	}
+	return v
 }
 
 func callCBinaryForOp(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value, op int) val.Value {
 	rel := AcquireGIL(ctx)
 	defer rel()
 	// direct Cgo call helper (or nocgo fallback)
-	aStub := val.ArenaBorrowStub(a)
-	bStub := val.ArenaBorrowStub(b)
+	aStub := val.ArenaToStub(a)
+	bStub := val.ArenaToStub(b)
+	defer _Py_DecRef(aStub)
+	defer _Py_DecRef(bStub)
 	var result unsafe.Pointer
 	var recovered any
 	func() {
@@ -312,7 +348,7 @@ func callCBinaryForOp(ctx *val.ExecContext, cptr unsafe.Pointer, a, b val.Value,
 		return val.NotImplementedVal()
 	}
 	syncErrorFromTstate()
-	return val.ArenaFromStub(result)
+	return finishCResult(result, nil)
 }
 
 // WrapPyCMethod creates a builtin function for a type method (binds self as args[0]).
@@ -347,6 +383,7 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 		rel := AcquireGIL(ctx)
 		defer rel()
 		var resultStub unsafe.Pointer
+		var tempStubs []unsafe.Pointer
 		var recovered any
 		func() {
 			defer func() { recovered = recover() }()
@@ -355,11 +392,11 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 			}
 			switch {
 			case flags&METH_FASTCALL != 0 && flags&METH_KEYWORDS != 0:
-				resultStub = invokeFastCallKeywordsPtr(cAddr, selfStub, callArgs, kwnames)
+				resultStub, tempStubs = invokeFastCallKeywordsPtr(cAddr, selfStub, callArgs, kwnames)
 			case flags&METH_FASTCALL != 0:
 				resultStub = invokeFastCallPtr(cAddr, selfStub, callArgs)
 			case flags&METH_KEYWORDS != 0:
-				resultStub = invokeVarargsKeywordsPtr(cAddr, selfStub, callArgs, kwnames)
+				resultStub, tempStubs = invokeVarargsKeywordsPtr(cAddr, selfStub, callArgs, kwnames)
 			case flags&METH_NOARGS != 0:
 				resultStub = cCallPtr2(cAddr, selfStub, val.ArenaBorrowStub(val.NoneVal()))
 			case flags&METH_O != 0:
@@ -369,10 +406,11 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 				}
 				resultStub = cCallPtr2(cAddr, selfStub, val.ArenaBorrowStub(callArgs[0]))
 			default:
-				resultStub = invokeVarargsPtr(cAddr, selfStub, callArgs)
+				resultStub, tempStubs = invokeVarargsPtr(cAddr, selfStub, callArgs)
 			}
 		}()
 		if recovered != nil {
+			releaseTempStubs(tempStubs)
 			if ev, ok := recovered.(val.Value); ok {
 				SetError(ev)
 			} else {
@@ -381,6 +419,7 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 			return val.NoneVal()
 		}
 		if resultStub == nil {
+			releaseTempStubs(tempStubs)
 			if CurrentContext() != nil && CurrentContext().HasException() {
 				return val.NoneVal()
 			}
@@ -388,7 +427,7 @@ func wrapPyCMethodInternal(cfn unsafe.Pointer, flags int32, namePtr unsafe.Point
 			return val.NoneVal()
 		}
 		syncErrorFromTstate()
-		return val.ArenaFromStub(resultStub)
+		return finishCResult(resultStub, tempStubs)
 	}
 	return val.NewBuiltinFuncVal(name, wrapper)
 }
@@ -401,6 +440,7 @@ const (
 	memberT_FLOAT          = 3
 	memberT_DOUBLE         = 4
 	memberT_STRING         = 5
+	memberT_OBJECT         = 6
 	memberT_OBJECT_EX      = 16
 	memberT_LONGLONG       = 17
 	memberT_ULONGLONG      = 18
@@ -415,27 +455,36 @@ const (
 	memberT_BOOL           = 14
 )
 
+func memberBase(self val.Value) unsafe.Pointer {
+	if self.IsType() {
+		return val.ArenaShadowType(self.AsType())
+	}
+	ci := self.AsCInstance()
+	if ci == nil || ci.ArenaPtr == nil {
+		// Lazy alloc (should not happen via tp_new, but safe).
+		_ = val.AllocCInstanceStub(self)
+		ci = self.AsCInstance()
+	}
+	return ci.ArenaPtr
+}
+
 func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Value {
 	getter := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			panic("TypeError: member descriptor missing self")
 		}
 		self := args[0]
-		ci := self.AsCInstance()
-		if ci == nil || ci.ArenaPtr == nil {
-			// Lazy alloc (should not happen via tp_new, but safe).
-			_ = val.AllocCInstanceStub(self)
-			ci = self.AsCInstance()
-		}
-		base := ci.ArenaPtr
+		base := memberBase(self)
 		addr := unsafe.Add(base, offset)
 		switch typ {
 		case memberT_BOOL:
 			return val.BoolVal(*(*byte)(addr) != 0)
 		case memberT_BYTE:
 			return val.Int64Val(int64(int8(*(*byte)(addr))))
-		case memberT_UBYTE, memberT_CHAR:
+		case memberT_UBYTE:
 			return val.Int64Val(int64(*(*byte)(addr)))
+		case memberT_CHAR:
+			return val.NewStringVal(string(rune(*(*byte)(addr))))
 		case memberT_SHORT:
 			return val.Int64Val(int64(*(*int16)(addr)))
 		case memberT_USHORT:
@@ -458,7 +507,7 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 				return val.NoneVal()
 			}
 			return val.NewStringVal(GoString(p))
-		case memberT_OBJECT_EX:
+		case memberT_OBJECT, memberT_OBJECT_EX:
 			ob := *(*unsafe.Pointer)(addr)
 			if ob == nil {
 				return val.NoneVal()
@@ -479,12 +528,7 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 			}
 			self := args[0]
 			v := args[1]
-			ci := self.AsCInstance()
-			if ci == nil || ci.ArenaPtr == nil {
-				_ = val.AllocCInstanceStub(self)
-				ci = self.AsCInstance()
-			}
-			base := ci.ArenaPtr
+			base := memberBase(self)
 			addr := unsafe.Add(base, offset)
 			switch typ {
 			case memberT_BOOL:
@@ -494,8 +538,14 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 				}
 			case memberT_BYTE:
 				*(*byte)(addr) = byte(int8(v.AsInt64()))
-			case memberT_UBYTE, memberT_CHAR:
+			case memberT_UBYTE:
 				*(*byte)(addr) = byte(v.AsInt64())
+			case memberT_CHAR:
+				if v.IsAnyString() && len(v.AsString()) == 1 {
+					*(*byte)(addr) = v.AsString()[0]
+				} else {
+					*(*byte)(addr) = byte(v.AsInt64())
+				}
 			case memberT_SHORT:
 				*(*int16)(addr) = int16(v.AsInt64())
 			case memberT_USHORT:
@@ -516,7 +566,7 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 				// Store NUL-terminated copy in payload if inplace, else allocate? For char* field, copy via PyMem? Simplistic: leak Go bytes.
 				// Keep a per-instance cache would be needed; for MVP, store bytes in a Go global map keyed by base+offset.
 				storeCString(base, offset, v.AsString())
-			case memberT_OBJECT_EX:
+			case memberT_OBJECT, memberT_OBJECT_EX:
 				old := *(*unsafe.Pointer)(addr)
 				if old != nil {
 					// DECREF old (balance: C owns it, so DECREF via refcount)
@@ -535,7 +585,7 @@ func makeMemberProperty(typ int, offset int64, flags int32, doc string) val.Valu
 			return val.NoneVal()
 		})
 	}
-	return val.NewPropertyVal(val.NewBuiltinFuncVal("get", getter), setter, val.NoneVal())
+	return val.NewPropertyValOfType(val.MemberDescriptorType, val.NewBuiltinFuncVal("get", getter), setter, val.NoneVal())
 }
 
 var cstrMu sync.Mutex
@@ -573,7 +623,7 @@ func makeGetSetProperty(getPtr, setPtr, closure unsafe.Pointer, doc string) val.
 				}
 				return val.NoneVal()
 			}
-			return val.ArenaFromStub(res)
+			return finishCResult(res, nil)
 		})
 	}
 	setter := val.NoneVal()
@@ -601,7 +651,7 @@ func makeGetSetProperty(getPtr, setPtr, closure unsafe.Pointer, doc string) val.
 			return val.NoneVal()
 		})
 	}
-	return val.NewPropertyVal(getter, setter, val.NoneVal())
+	return val.NewPropertyValOfType(val.GetSetDescriptorType, getter, setter, val.NoneVal())
 }
 
 // PyType_FromSpec creates a heap type from a PyType_Spec.
@@ -908,7 +958,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					return val.NoneVal()
 				}
 				syncErrorFromTstate()
-				return val.ArenaFromStub(res)
+				return finishCResult(res, nil)
 			}
 			t.Slots.TpCall = callFn
 			t.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal(t.Name+".__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -994,7 +1044,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					return val.NoneVal(), val.IterExhausted
 				}
 				syncErrorFromTstate()
-				return val.ArenaFromStub(result), val.IterYielded
+				return finishCResult(result, nil), val.IterYielded
 			}
 			t.Slots.TpIterNext = iterNextFn
 			t.Dict.Set(val.InternString("__next__"), val.NewBuiltinFuncVal(t.Name+".__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1058,7 +1108,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					}
 					return args[0]
 				}
-				return val.ArenaFromStub(res)
+				return finishCResult(res, nil)
 			}))
 		case slot_tp_descr_set:
 			_ = s.pfunc
@@ -1121,7 +1171,7 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 					return val.NoneVal()
 				}
 				syncErrorFromTstate()
-				return val.ArenaFromStub(res)
+				return finishCResult(res, nil)
 			}
 			t.Slots.SqItem = itemFn
 			t.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal(t.Name+".__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1433,7 +1483,7 @@ func addMethodsToType(t *val.PyType, methodsPtr unsafe.Pointer) {
 		if flags&METH_STATIC != 0 {
 			fn = val.NewStaticMethodVal(fn)
 		} else if flags&METH_CLASS != 0 {
-			fn = val.NewClassMethodVal(fn)
+			fn = val.NewBuiltinClassMethodVal(fn)
 		}
 		t.Dict.Set(val.InternString(name), fn)
 	}
@@ -1527,7 +1577,13 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 		}
 	}
 	dict := val.NewDictVal(16).AsDict()
-	gt, err := val.NewType(name, baseTypes, dict)
+	metaType := val.TypeType
+	if metaPtr := *(*unsafe.Pointer)(unsafe.Add(t, 8)); metaPtr != nil && metaPtr != t {
+		if mt := val.ArenaTypeFromShadow(metaPtr); mt != nil {
+			metaType = mt
+		}
+	}
+	gt, err := val.NewTypeWithMeta(name, baseTypes, dict, metaType)
 	if err != nil {
 		pyErrSetString(val.RuntimeErrorType, "PyType_Ready: "+err.Error())
 		return -1
@@ -1601,7 +1657,7 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 				return val.NoneVal()
 			}
 			syncErrorFromTstate()
-			return val.ArenaFromStub(res)
+			return finishCResult(res, nil)
 		}
 	}
 	// tp_repr @88, tp_str @136, tp_hash @120, tp_richcompare @200, tp_iter @216, tp_iternext @224
@@ -1637,7 +1693,7 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 				return val.NoneVal()
 			}
 			syncErrorFromTstate()
-			return val.ArenaFromStub(res)
+			return finishCResult(res, nil)
 		}))
 	}
 	// tp_methods @232, tp_members @240, tp_getset @248
@@ -1664,7 +1720,7 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	} else if len(baseTypes) > 0 && baseTypes[0] != nil && baseTypes[0].Slots.TpGetAttr != nil {
 		gt.Slots.TpGetAttr = baseTypes[0].Slots.TpGetAttr
 	}
-	if sp := *(*unsafe.Pointer)(unsafe.Add(t, 152)); sp != nil {
+	if sp := *(*unsafe.Pointer)(unsafe.Add(t, 152)); sp != nil && uintptr(sp) != genericSetAttrAddr {
 		gt.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, name, value val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
@@ -1723,37 +1779,94 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 	}
 	if cp := *(*unsafe.Pointer)(unsafe.Add(t, 128)); cp != nil {
 		cptr := cp
-		callFn := func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			rel := AcquireGIL(ctx)
-			defer rel()
-			var npos int
-			var kwDict val.Value
-			if len(kwnames) > 0 {
-				npos = len(args) - len(kwnames)
-				d := val.NewDictVal(len(kwnames)).AsDict()
-				for i, kw := range kwnames {
-					d.Set(kw, args[npos+i])
+		var callFn func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value
+		if uintptr(cptr) == vectorcallCallAddr {
+			vcOffset := *(*int64)(unsafe.Add(t, 56))
+			callFn = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				rel := AcquireGIL(ctx)
+				defer rel()
+				selfStub := val.ArenaBorrowStub(callable)
+				if vcOffset <= 0 || selfStub == nil {
+					pyErrSetTypeError(gt.Name + " object has no vectorcall slot")
+					return val.NoneVal()
 				}
-				kwDict = val.DictVal(d)
-			} else {
-				npos = len(args)
-			}
-			tup := val.NewTupleFromSlice(args[:npos])
-			tupStub := val.ArenaBorrowStub(tup)
-			var kwStub unsafe.Pointer
-			if kwDict.IsDict() {
-				kwStub = val.ArenaBorrowStub(kwDict)
-			}
-			res := cCallPtr3(cptr, val.ArenaBorrowStub(callable), tupStub, kwStub)
-			if res == nil {
-				pullErrorFromTstate(ctx)
-				if ctx == nil || !ctx.HasException() {
-					pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
+				vcPtr := *(*unsafe.Pointer)(unsafe.Add(selfStub, vcOffset))
+				if vcPtr == nil {
+					pyErrSetTypeError(gt.Name + " object has no vectorcall function")
+					return val.NoneVal()
 				}
-				return val.NoneVal()
+				nkw := len(kwnames)
+				npos := len(args) - nkw
+				if npos < 0 {
+					npos = len(args)
+					nkw = 0
+				}
+				var stackBuf [8]unsafe.Pointer
+				var stubs []unsafe.Pointer
+				if len(args) <= len(stackBuf) {
+					stubs = stackBuf[:len(args)]
+				} else {
+					stubs = make([]unsafe.Pointer, len(args))
+				}
+				for i, a := range args {
+					stubs[i] = val.ArenaBorrowStub(a)
+				}
+				var arrPtr unsafe.Pointer
+				if len(stubs) > 0 {
+					arrPtr = unsafe.Pointer(&stubs[0])
+				}
+				var kwTupleStub unsafe.Pointer
+				var tempStubs []unsafe.Pointer
+				if nkw > 0 {
+					tup := val.NewTupleVal(kwnames...)
+					kwTupleStub = val.ArenaToStub(tup)
+					tempStubs = []unsafe.Pointer{kwTupleStub}
+				}
+				res := cCallFastCallKw(vcPtr, selfStub, arrPtr, int64(npos), kwTupleStub)
+				if res == nil {
+					releaseTempStubs(tempStubs)
+					pullErrorFromTstate(ctx)
+					if ctx == nil || !ctx.HasException() {
+						pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
+					}
+					return val.NoneVal()
+				}
+				syncErrorFromTstate()
+				return finishCResult(res, tempStubs)
 			}
-			syncErrorFromTstate()
-			return val.ArenaFromStub(res)
+		} else {
+			callFn = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				rel := AcquireGIL(ctx)
+				defer rel()
+				var npos int
+				var kwDict val.Value
+				if len(kwnames) > 0 {
+					npos = len(args) - len(kwnames)
+					d := val.NewDictVal(len(kwnames)).AsDict()
+					for i, kw := range kwnames {
+						d.Set(kw, args[npos+i])
+					}
+					kwDict = val.DictVal(d)
+				} else {
+					npos = len(args)
+				}
+				tup := val.NewTupleFromSlice(args[:npos])
+				tupStub := val.ArenaBorrowStub(tup)
+				var kwStub unsafe.Pointer
+				if kwDict.IsDict() {
+					kwStub = val.ArenaBorrowStub(kwDict)
+				}
+				res := cCallPtr3(cptr, val.ArenaBorrowStub(callable), tupStub, kwStub)
+				if res == nil {
+					pullErrorFromTstate(ctx)
+					if ctx == nil || !ctx.HasException() {
+						pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
+					}
+					return val.NoneVal()
+				}
+				syncErrorFromTstate()
+				return finishCResult(res, nil)
+			}
 		}
 		gt.Slots.TpCall = callFn
 		gt.Dict.Set(val.DunderCall, val.NewBuiltinFuncVal(gt.Name+".__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1836,7 +1949,7 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 				return val.NoneVal(), val.IterExhausted
 			}
 			syncErrorFromTstate()
-			return val.ArenaFromStub(result), val.IterYielded
+			return finishCResult(result, nil), val.IterYielded
 		}
 		gt.Slots.TpIterNext = nextFn
 		gt.Dict.Set(val.DunderNext, val.NewBuiltinFuncVal(gt.Name+".__next__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1883,27 +1996,6 @@ func applyNumberMethods(gt *val.PyType, num unsafe.Pointer) {
 	get := func(idx int) unsafe.Pointer {
 		return *(*unsafe.Pointer)(unsafe.Add(num, idx*8))
 	}
-	if p := get(0); p != nil {
-		cptr := p
-		gt.Slots.NbAdd = func(ctx *val.ExecContext, a, b val.Value) val.Value { return callCBinary(ctx, cptr, a, b) }
-		gt.Dict.Set(val.InternString("__add__"), val.NewBuiltinFuncVal(gt.Name+".__add__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return callCBinary(ctx, cptr, args[0], args[1])
-		}))
-	}
-	if p := get(1); p != nil {
-		cptr := p
-		gt.Slots.NbSub = func(ctx *val.ExecContext, a, b val.Value) val.Value { return callCBinary(ctx, cptr, a, b) }
-		gt.Dict.Set(val.InternString("__sub__"), val.NewBuiltinFuncVal(gt.Name+".__sub__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return callCBinary(ctx, cptr, args[0], args[1])
-		}))
-	}
-	if p := get(2); p != nil {
-		cptr := p
-		gt.Slots.NbMul = func(ctx *val.ExecContext, a, b val.Value) val.Value { return callCBinary(ctx, cptr, a, b) }
-		gt.Dict.Set(val.InternString("__mul__"), val.NewBuiltinFuncVal(gt.Name+".__mul__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return callCBinary(ctx, cptr, args[0], args[1])
-		}))
-	}
 	if p := get(8); p != nil {
 		cptr := p
 		gt.Slots.NbAbs = func(ctx *val.ExecContext, a val.Value) val.Value { return callCUnary(ctx, cptr, a) }
@@ -1916,7 +2008,9 @@ func applyNumberMethods(gt *val.PyType, num unsafe.Pointer) {
 		gt.Dict.Set(val.InternString("__bool__"), val.NewBuiltinFuncVal(gt.Name+".__bool__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
-			r := cCallPtr1I32(cptr, val.ArenaBorrowStub(args[0]))
+			aStub := val.ArenaToStub(args[0])
+			defer _Py_DecRef(aStub)
+			r := cCallPtr1I32(cptr, aStub)
 			return val.BoolVal(r != 0)
 		}))
 	}
@@ -1928,10 +2022,149 @@ func applyNumberMethods(gt *val.PyType, num unsafe.Pointer) {
 			}))
 		}
 	}
-	if p := get(34); p != nil { // nb_matrix_multiply
+	setBinPair := func(idx int, fwd, rev string) {
+		if p := get(idx); p != nil {
+			cptr := p
+			gt.Dict.Set(val.InternString(fwd), val.NewBuiltinFuncVal(gt.Name+"."+fwd, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				return callCBinary(ctx, cptr, args[0], args[1])
+			}))
+			if rev != "" {
+				gt.Dict.Set(val.InternString(rev), val.NewBuiltinFuncVal(gt.Name+"."+rev, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+					return callCBinary(ctx, cptr, args[1], args[0])
+				}))
+			}
+		}
+	}
+	setBin := func(idx int, name string) { setBinPair(idx, name, "") }
+	setUn := func(idx int, name string) {
+		if p := get(idx); p != nil {
+			cptr := p
+			gt.Dict.Set(val.InternString(name), val.NewBuiltinFuncVal(gt.Name+"."+name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				return callCUnary(ctx, cptr, args[0])
+			}))
+		}
+	}
+	setBinPair(0, "__add__", "__radd__")
+	setBinPair(1, "__sub__", "__rsub__")
+	setBinPair(2, "__mul__", "__rmul__")
+	setBinPair(3, "__mod__", "__rmod__")
+	setBinPair(4, "__divmod__", "__rdivmod__")
+	setBinPair(11, "__lshift__", "__rlshift__")
+	setBinPair(12, "__rshift__", "__rrshift__")
+	setBinPair(13, "__and__", "__rand__")
+	setBinPair(14, "__xor__", "__rxor__")
+	setBinPair(15, "__or__", "__ror__")
+	setBinPair(29, "__floordiv__", "__rfloordiv__")
+	setBinPair(30, "__truediv__", "__rtruediv__")
+	setBinPair(34, "__matmul__", "__rmatmul__")
+	setBin(20, "__isub__")
+	setBin(21, "__imul__")
+	setBin(22, "__imod__")
+	setBin(24, "__ilshift__")
+	setBin(25, "__irshift__")
+	setBin(26, "__iand__")
+	setBin(27, "__ixor__")
+	setBin(28, "__ior__")
+	setBin(31, "__ifloordiv__")
+	setBin(32, "__itruediv__")
+	setBin(35, "__imatmul__")
+	setUn(6, "__neg__")
+	setUn(7, "__pos__")
+	setUn(10, "__invert__")
+	if p := get(5); p != nil { // nb_power
 		cptr := p
-		gt.Dict.Set(val.InternString("__matmul__"), val.NewBuiltinFuncVal(gt.Name+".__matmul__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			return callCBinary(ctx, cptr, args[0], args[1])
+		gt.Dict.Set(val.InternString("__pow__"), val.NewBuiltinFuncVal(gt.Name+".__pow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			rel := AcquireGIL(ctx)
+			defer rel()
+			aStub := val.ArenaToStub(args[0])
+			bStub := val.ArenaToStub(args[1])
+			defer _Py_DecRef(aStub)
+			defer _Py_DecRef(bStub)
+			var cStub unsafe.Pointer
+			if len(args) >= 3 && !args[2].IsNone() && args[2].HeaderPtr() != nil {
+				cStub = val.ArenaToStub(args[2])
+				defer _Py_DecRef(cStub)
+			}
+			res := cCallPtr3(cptr, aStub, bStub, cStub)
+			if res == nil {
+				pullErrorFromTstate(ctx)
+				return val.NoneVal()
+			}
+			syncErrorFromTstate()
+			return finishCResult(res, nil)
+		}))
+	}
+	if p := get(5); p != nil { // nb_power reflected
+		cptr := p
+		gt.Dict.Set(val.InternString("__rpow__"), val.NewBuiltinFuncVal(gt.Name+".__rpow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			rel := AcquireGIL(ctx)
+			defer rel()
+			aStub := val.ArenaToStub(args[0])
+			bStub := val.ArenaToStub(args[1])
+			defer _Py_DecRef(aStub)
+			defer _Py_DecRef(bStub)
+			var cStub unsafe.Pointer
+			if len(args) >= 3 && !args[2].IsNone() && args[2].HeaderPtr() != nil {
+				cStub = val.ArenaToStub(args[2])
+				defer _Py_DecRef(cStub)
+			}
+			res := cCallPtr3(cptr, bStub, aStub, cStub)
+			if res == nil {
+				pullErrorFromTstate(ctx)
+				return val.NoneVal()
+			}
+			syncErrorFromTstate()
+			return finishCResult(res, nil)
+		}))
+	}
+	if p := get(23); p != nil { // nb_inplace_power
+		cptr := p
+		gt.Dict.Set(val.InternString("__ipow__"), val.NewBuiltinFuncVal(gt.Name+".__ipow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			rel := AcquireGIL(ctx)
+			defer rel()
+			aStub := val.ArenaToStub(args[0])
+			bStub := val.ArenaToStub(args[1])
+			defer _Py_DecRef(aStub)
+			defer _Py_DecRef(bStub)
+			var cStub unsafe.Pointer
+			if len(args) >= 3 && !args[2].IsNone() && args[2].HeaderPtr() != nil {
+				cStub = val.ArenaToStub(args[2])
+				defer _Py_DecRef(cStub)
+			}
+			res := cCallPtr3(cptr, aStub, bStub, cStub)
+			if res == nil {
+				pullErrorFromTstate(ctx)
+				return val.NoneVal()
+			}
+			syncErrorFromTstate()
+			return finishCResult(res, nil)
+		}))
+	}
+	if p := get(16); p != nil { // nb_int
+		cptr := p
+		gt.Dict.Set(val.InternString("__int__"), val.NewBuiltinFuncVal(gt.Name+".__int__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) == 0 {
+				return val.NoneVal()
+			}
+			return callCUnaryNewRef(ctx, cptr, args[0])
+		}))
+	}
+	if p := get(33); p != nil { // nb_index
+		cptr := p
+		gt.Dict.Set(val.InternString("__index__"), val.NewBuiltinFuncVal(gt.Name+".__index__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) == 0 {
+				return val.NoneVal()
+			}
+			return callCUnaryNewRef(ctx, cptr, args[0])
+		}))
+	}
+	if p := get(18); p != nil { // nb_float
+		cptr := p
+		gt.Dict.Set(val.InternString("__float__"), val.NewBuiltinFuncVal(gt.Name+".__float__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) == 0 {
+				return val.NoneVal()
+			}
+			return callCUnaryNewRef(ctx, cptr, args[0])
 		}))
 	}
 }
@@ -1943,7 +2176,9 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 		sqLen := func(ctx *val.ExecContext, a val.Value) int64 {
 			rel := AcquireGIL(ctx)
 			defer rel()
-			res := cCallPtr1I64(cptr, val.ArenaBorrowStub(a))
+			aStub := val.ArenaToStub(a)
+			defer _Py_DecRef(aStub)
+			res := cCallPtr1I64(cptr, aStub)
 			if res < 0 {
 				pullErrorFromTstate(ctx)
 				return -1
@@ -1961,7 +2196,9 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 		sqItem := func(ctx *val.ExecContext, a, b val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
-			r := cCallPtrI64Ptr(cptr, val.ArenaBorrowStub(a), b.AsInt64())
+			aStub := val.ArenaToStub(a)
+			defer _Py_DecRef(aStub)
+			r := cCallPtrI64Ptr(cptr, aStub, b.AsInt64())
 			if r == nil {
 				pullErrorFromTstate(ctx)
 				if ctx == nil || !ctx.HasException() {
@@ -1970,7 +2207,7 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 				return val.NoneVal()
 			}
 			syncErrorFromTstate()
-			return val.ArenaFromStub(r)
+			return finishCResult(r, nil)
 		}
 		gt.Slots.SqItem = sqItem
 		if _, exists := gt.Dict.Get(val.DunderGetItem); !exists {
@@ -1984,11 +2221,14 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 		sqAssItem := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
+			aStub := val.ArenaToStub(a)
+			defer _Py_DecRef(aStub)
 			var vs unsafe.Pointer
 			if !c.IsNone() && c.HeaderPtr() != nil {
-				vs = val.ArenaBorrowStub(c)
+				vs = val.ArenaToStub(c)
+				defer _Py_DecRef(vs)
 			}
-			ret := cCallPtrI64PtrI32(cptr, val.ArenaBorrowStub(a), b.AsInt64(), vs)
+			ret := cCallPtrI64PtrI32(cptr, aStub, b.AsInt64(), vs)
 			if ret < 0 {
 				pullErrorFromTstate(ctx)
 				return val.NoneVal()
@@ -2023,7 +2263,11 @@ func applySequenceMethods(gt *val.PyType, seq unsafe.Pointer) {
 		gt.Dict.Set(val.InternString("__contains__"), val.NewBuiltinFuncVal(gt.Name+".__contains__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
-			r := cCallPtr2I32(cptr, val.ArenaBorrowStub(args[0]), val.ArenaBorrowStub(args[1]))
+			aStub := val.ArenaToStub(args[0])
+			bStub := val.ArenaToStub(args[1])
+			defer _Py_DecRef(aStub)
+			defer _Py_DecRef(bStub)
+			r := cCallPtr2I32(cptr, aStub, bStub)
 			if r < 0 {
 				pullErrorFromTstate(ctx)
 				return val.BoolVal(false)
@@ -2059,11 +2303,16 @@ func applyMappingMethods(gt *val.PyType, mp unsafe.Pointer) {
 		mpAss := func(ctx *val.ExecContext, a, b, c val.Value) val.Value {
 			rel := AcquireGIL(ctx)
 			defer rel()
+			aStub := val.ArenaToStub(a)
+			bStub := val.ArenaToStub(b)
+			defer _Py_DecRef(aStub)
+			defer _Py_DecRef(bStub)
 			var vs unsafe.Pointer
 			if c != (val.Value{}) {
-				vs = val.ArenaBorrowStub(c)
+				vs = val.ArenaToStub(c)
+				defer _Py_DecRef(vs)
 			}
-			cCallPtr3I32(cptr, val.ArenaBorrowStub(a), val.ArenaBorrowStub(b), vs)
+			cCallPtr3I32(cptr, aStub, bStub, vs)
 			return val.NoneVal()
 		}
 		gt.Slots.MpAssSubscript = mpAss
@@ -2079,6 +2328,7 @@ func applyMappingMethods(gt *val.PyType, mp unsafe.Pointer) {
 }
 
 var (
+	typeNewCallbacks       sync.Map // *val.PyType -> uintptr per-owner tp_new callback
 	genericTpCallbacksOnce sync.Once
 	genericTpAllocCb       uintptr
 	genericTpFreeCb        uintptr
@@ -2091,6 +2341,40 @@ var (
 	genericTpIterNextCb    uintptr
 	genericTpDescrGetCb    uintptr
 )
+
+// tpNewCallbackFor returns a tp_new callback that enforces CPython's subtype
+// rule for builtin base types: calling Base.tp_new(cls, ...) must reject cls
+// that is not a subclass of Base. A shared generic callback cannot know which
+// base type's slot was invoked, so non-heap Go builtin types get a per-type
+// closure capturing the owner type.
+func tpNewCallbackFor(t *val.PyType) uintptr {
+	if t == nil || t.Native != nil || (t.Flags&val.FlagHeapType) != 0 {
+		return genericTpNewCb
+	}
+	if cb, ok := typeNewCallbacks.Load(t); ok {
+		return cb.(uintptr)
+	}
+	owner := t
+	cb := dynload.NewCallback(func(typ, args, kwargs unsafe.Pointer) unsafe.Pointer {
+		requested := val.ArenaTypeFromShadow(typ)
+		if requested == nil {
+			if v := val.ArenaFromStub(typ); v.IsType() {
+				requested = v.AsType()
+			}
+		}
+		if requested == nil || !val.IsSubclass(requested, owner) {
+			name := "?"
+			if requested != nil {
+				name = requested.Name
+			}
+			pyErrSetString(val.TypeErrorType, owner.Name+".__new__("+name+"): "+name+" is not a subtype of "+owner.Name)
+			return nil
+		}
+		return goTpNew(typ, args, kwargs)
+	})
+	actual, _ := typeNewCallbacks.LoadOrStore(t, cb)
+	return actual.(uintptr)
+}
 
 func ensureGenericTpCallbacks() {
 	genericTpCallbacksOnce.Do(func() {
@@ -2155,7 +2439,7 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			*(*unsafe.Pointer)(unsafe.Add(blk, 312)) = inhNew
 		}
 	}
-	setIfNil(312, genericTpNewCb)
+	setIfNil(312, tpNewCallbackFor(t))
 	if curInit := *(*uintptr)(unsafe.Add(blk, 296)); curInit == 0 || curInit == genericTpInitCb {
 		var inhInit unsafe.Pointer
 		if t.Native != nil && t.Native.CInit != nil {
@@ -2428,6 +2712,10 @@ type bufferPin struct {
 	cView    []byte
 	cViewPtr unsafe.Pointer
 	objStub  unsafe.Pointer
+	// Off-heap metadata block (format/shape/strides/suboffsets) exposed to C.
+	offheap     unsafe.Pointer
+	offheapSize int
+	id          uintptr
 	// keepAlive holds a Go value that owns the exported storage, for example
 	// the memoryview returned by a PEP 688 __buffer__ hook. It is dropped when
 	// the view is released.
@@ -2437,9 +2725,39 @@ type bufferPin struct {
 }
 
 var (
-	bufMu       sync.Mutex
-	liveBuffers = make(map[unsafe.Pointer]*bufferPin)
+	bufMu        sync.Mutex
+	liveBuffers  = make(map[uintptr]*bufferPin)
+	nextBufferID atomic.Uintptr
 )
+
+func allocBufferMetadata(format string, shape, strides, suboffsets []int64) (off unsafe.Pointer, size int, fmtPtr, shapePtr, stridesPtr, subPtr unsafe.Pointer) {
+	fmtBytes := append([]byte(format), 0)
+	fmtLen := (len(fmtBytes) + 7) &^ 7
+	shapeLen := len(shape) * 8
+	stridesLen := len(strides) * 8
+	subLen := len(suboffsets) * 8
+	size = fmtLen + shapeLen + stridesLen + subLen
+	if size == 0 {
+		size = 8
+	}
+	off = val.AllocOffHeap(size)
+	buf := unsafe.Slice((*byte)(off), size)
+	copy(buf, fmtBytes)
+	fmtPtr = off
+	if len(shape) > 0 {
+		shapePtr = unsafe.Add(off, fmtLen)
+		copy(unsafe.Slice((*int64)(shapePtr), len(shape)), shape)
+	}
+	if len(strides) > 0 {
+		stridesPtr = unsafe.Add(off, fmtLen+shapeLen)
+		copy(unsafe.Slice((*int64)(stridesPtr), len(strides)), strides)
+	}
+	if len(suboffsets) > 0 {
+		subPtr = unsafe.Add(off, fmtLen+shapeLen+stridesLen)
+		copy(unsafe.Slice((*int64)(subPtr), len(suboffsets)), suboffsets)
+	}
+	return
+}
 
 // PyObject_GetBuffer marshals Go PyBuffer to C Py_buffer (80 bytes, stable ABI).
 func PyObject_GetBuffer(obj unsafe.Pointer, view unsafe.Pointer, flags int32) int32 {
@@ -2604,6 +2922,10 @@ func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, vi
 	if pybuf.ReadOnly {
 		readonly = 1
 	}
+	off, offSize, fmtPtr, shapePtr, stridesPtr, suboffsetsPtr := allocBufferMetadata(fmtStr, pin.shape, pin.strides, pin.suboffsets)
+	pin.offheap = off
+	pin.offheapSize = offSize
+	pin.id = nextBufferID.Add(1)
 	// Write C Py_buffer @ view.
 	*(*unsafe.Pointer)(unsafe.Add(view, 0)) = pin.bufPtr
 	*(*unsafe.Pointer)(unsafe.Add(view, 8)) = pin.objStub
@@ -2611,23 +2933,13 @@ func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, vi
 	*(*int64)(unsafe.Add(view, 24)) = int64(itemSize)
 	*(*int32)(unsafe.Add(view, 32)) = int32(readonly)
 	*(*int32)(unsafe.Add(view, 36)) = int32(ndim)
-	*(*unsafe.Pointer)(unsafe.Add(view, 40)) = unsafe.Pointer(&pin.format[0])
-	var shapePtr, stridesPtr, suboffsetsPtr unsafe.Pointer
-	if len(pin.shape) > 0 {
-		shapePtr = unsafe.Pointer(&pin.shape[0])
-	}
-	if len(pin.strides) > 0 {
-		stridesPtr = unsafe.Pointer(&pin.strides[0])
-	}
-	if len(pin.suboffsets) > 0 {
-		suboffsetsPtr = unsafe.Pointer(&pin.suboffsets[0])
-	}
+	*(*unsafe.Pointer)(unsafe.Add(view, 40)) = fmtPtr
 	*(*unsafe.Pointer)(unsafe.Add(view, 48)) = shapePtr
 	*(*unsafe.Pointer)(unsafe.Add(view, 56)) = stridesPtr
 	*(*unsafe.Pointer)(unsafe.Add(view, 64)) = suboffsetsPtr
-	*(*unsafe.Pointer)(unsafe.Add(view, 72)) = unsafe.Pointer(pin)
+	*(*uintptr)(unsafe.Add(view, 72)) = pin.id
 	bufMu.Lock()
-	liveBuffers[unsafe.Pointer(pin)] = pin
+	liveBuffers[pin.id] = pin
 	bufMu.Unlock()
 	return 0
 }
@@ -2637,9 +2949,9 @@ func PyBuffer_Release(view unsafe.Pointer) {
 	if view == nil {
 		return
 	}
-	internal := *(*unsafe.Pointer)(unsafe.Add(view, 72))
+	internal := *(*uintptr)(unsafe.Add(view, 72))
 	objStub := *(*unsafe.Pointer)(unsafe.Add(view, 8))
-	if internal == nil {
+	if internal == 0 {
 		return
 	}
 	bufMu.Lock()
@@ -2649,7 +2961,13 @@ func PyBuffer_Release(view unsafe.Pointer) {
 	}
 	bufMu.Unlock()
 	if ok && pin != nil {
-		pin.pinner.Unpin()
+		if pin.pinner != nil {
+			pin.pinner.Unpin()
+		}
+		if pin.offheap != nil {
+			val.FreeOffHeap(pin.offheap, pin.offheapSize)
+			pin.offheap = nil
+		}
 		// Run the provider's release hook. It drops the reference that keeps
 		// a foreign buffer's owner alive and is safe to run more than once.
 		if pin.release != nil {
@@ -2747,29 +3065,19 @@ func PyBuffer_FillInfo(view, o, buf unsafe.Pointer, length int64, readonly int32
 	*(*int64)(unsafe.Add(view, 24)) = 1
 	*(*int32)(unsafe.Add(view, 32)) = readonly
 	*(*int32)(unsafe.Add(view, 36)) = 1
-	// format "B" stable buffer kept leaked (CPython leak is acceptable for test scale).
-	fmtBytes := []byte("B\x00")
-	*(*unsafe.Pointer)(unsafe.Add(view, 40)) = unsafe.Pointer(&fmtBytes[0])
 	shape := []int64{length}
 	strides := []int64{1}
-	*(*unsafe.Pointer)(unsafe.Add(view, 48)) = unsafe.Pointer(&shape[0])
-	*(*unsafe.Pointer)(unsafe.Add(view, 56)) = unsafe.Pointer(&strides[0])
+	off, offSize, fmtPtr, shapePtr, stridesPtr, _ := allocBufferMetadata("B", shape, strides, nil)
+	pin := &bufferPin{offheap: off, offheapSize: offSize, id: nextBufferID.Add(1)}
+	*(*unsafe.Pointer)(unsafe.Add(view, 40)) = fmtPtr
+	*(*unsafe.Pointer)(unsafe.Add(view, 48)) = shapePtr
+	*(*unsafe.Pointer)(unsafe.Add(view, 56)) = stridesPtr
 	*(*unsafe.Pointer)(unsafe.Add(view, 64)) = nil
-	// Keep arrays leaked via closure (global keepalive not needed for short test lifetime).
-	// Store in liveBuffers under view pointer to prevent GC of heap arrays? Go heap arrays referenced only by C pointers
-	// would be invisible to GC. Pin them by holding in a global.
-	keepBufferArrays(view, shape, strides)
-	*(*unsafe.Pointer)(unsafe.Add(view, 72)) = nil
+	*(*uintptr)(unsafe.Add(view, 72)) = pin.id
+	bufMu.Lock()
+	liveBuffers[pin.id] = pin
+	bufMu.Unlock()
 	return 0
-}
-
-var keepMu sync.Mutex
-var keepArrays = make(map[unsafe.Pointer][]any)
-
-func keepBufferArrays(view unsafe.Pointer, shape, strides []int64) {
-	keepMu.Lock()
-	defer keepMu.Unlock()
-	keepArrays[view] = []any{shape, strides}
 }
 
 func PyBuffer_IsContiguous(view unsafe.Pointer, order byte) int32 {

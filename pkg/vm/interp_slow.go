@@ -1572,7 +1572,7 @@ func (vm *VM) opFastAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 							if pic[k].Shape == instShape && pic[k].TypeVer == tv {
 								slotIdx := pic[k].SlotIndex
 								if uint(slotIdx) < uint(len(instObj.Slots)) {
-									instObj.Slots[slotIdx] = v
+									instObj.SetSlotOwned(int(slotIdx), v)
 									pic[0], pic[k] = pic[k], pic[0]
 									return ip + 2, sp - 1, ctlNext
 								}
@@ -1583,7 +1583,7 @@ func (vm *VM) opFastAttrSlow(st *loopState, inst uint32, ip, sp int) (int, int, 
 						descr, _, foundInClass := instType.LookupMRO(st.consts[uint16(inst)])
 						if !foundInClass || descr.Kind() == val.KindMemberDescr {
 							if uint(slotIdx) < uint(len(instObj.Slots)) {
-								instObj.Slots[slotIdx] = v
+								instObj.SetSlotOwned(slotIdx, v)
 								pic := &st.cache.ensureAttrPIC()[ip+1]
 								recordAttrPICMRU(pic, instShape, slotIdx, tv)
 								return ip + 2, sp - 1, ctlNext

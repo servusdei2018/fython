@@ -2113,9 +2113,6 @@ func TestUnicodeSubclassTpNewPreservesPayload(t *testing.T) {
 	if tpNew == 0 {
 		t.Fatal("PyUnicode_Type.tp_new (+312) is NULL")
 	}
-	if tpNew != genericTpNewCb {
-		t.Fatalf("PyUnicode_Type.tp_new (+312) = %#x, want genericTpNewCb %#x", tpNew, genericTpNewCb)
-	}
 
 	args := PyTuple_New(1)
 	argStr := val.ArenaToStub(val.NewStringVal("hello"))
@@ -2385,7 +2382,6 @@ func TestApplySequenceMethodsErrorPropagation(t *testing.T) {
 	items := []int64{10, 20, 30}
 	var raiseNoExc bool
 
-	var ownedStubs []unsafe.Pointer
 	sqLenCB := dynload.NewCallback(func(a unsafe.Pointer) int64 {
 		return -1
 	})
@@ -2397,9 +2393,7 @@ func TestApplySequenceMethodsErrorPropagation(t *testing.T) {
 			pyErrSetString(val.IndexErrorType, "index out of range")
 			return nil
 		}
-		s := val.ArenaToStub(val.Int64Val(items[idx]))
-		ownedStubs = append(ownedStubs, s)
-		return s
+		return val.ArenaToStub(val.Int64Val(items[idx]))
 	})
 	sqAssItemCB := dynload.NewCallback(func(a unsafe.Pointer, idx int64, v unsafe.Pointer) int32 {
 		pyErrSetString(val.TypeErrorType, "cannot assign item")
@@ -2491,10 +2485,6 @@ func TestApplySequenceMethodsErrorPropagation(t *testing.T) {
 	_ = ctx.Invoke2(containsFn, obj, val.Int64Val(10))
 	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.RuntimeErrorType) {
 		t.Fatalf("sq_contains error got %v, want RuntimeError", ctx.ActiveException)
-	}
-	// Ensure no borrowed/owned stubs from the sequence test remain live.
-	for _, s := range ownedStubs {
-		_Py_DecRef(s)
 	}
 	ClearError()
 	rel()

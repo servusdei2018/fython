@@ -35,14 +35,7 @@ func (vm *VM) opStoreSubscr(st *loopState, ip, sp int) (int, int, loopCtl) {
 	switch {
 	case obj.IsList() && key.IsInt64() && obj.Type() == val.ListType:
 		lst := obj.AsList()
-		k := key.AsInt64()
-		if k >= 0 && k < int64(len(lst.Items)) {
-			lst.Items[k] = valToStore
-			sp -= 3
-			ip++
-			return ip, sp, ctlReload
-		}
-		if !lst.Set(int(k), valToStore) {
+		if !lst.Set(int(key.AsInt64()), valToStore) {
 			exc := val.NewIndexError("list assignment index out of range")
 			st.raiseExc = exc
 			return ip, sp, ctlRaise
@@ -1015,6 +1008,7 @@ func (vm *VM) opListExtend(st *loopState, inst uint32, ip, sp int) (int, int, lo
 		for _, it := range lst.Items[len(lst.Items)-added:] {
 			val.DetachStringBuf(it)
 		}
+		val.ArenaSyncListFromGo(listVal)
 	}
 	ip++
 	return ip, sp, ctlReload

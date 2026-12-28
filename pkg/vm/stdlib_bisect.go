@@ -139,6 +139,7 @@ func seqInsert(ctx *val.ExecContext, a, x val.Value, idx int) {
 		} else {
 			lst.Items = append(lst.Items[:idx], append([]val.Value{x}, lst.Items[idx:]...)...)
 		}
+		val.ArenaSyncListFromGo(a)
 		return
 	}
 	if insertFn, _, ok := a.Type().LookupMRO(val.InternString("insert")); ok {

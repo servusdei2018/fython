@@ -341,6 +341,14 @@ func installTypeVarMethods() {
 }
 
 func typeVarTpCall(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	return typeVarTpCallImpl(ctx, callable, args, kwnames, false)
+}
+
+func builtinTypeVarCall(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	return typeVarTpCallImpl(ctx, callable, args, kwnames, true)
+}
+
+func typeVarTpCallImpl(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value, allowSingle bool) val.Value {
 	pos, kw, ok := splitKeywords(ctx, args, kwnames)
 	if !ok {
 		return val.NoneVal()
@@ -352,6 +360,10 @@ func typeVarTpCall(ctx *val.ExecContext, callable val.Value, args []val.Value, k
 	name := pos[0].AsString()
 	constraints := append([]val.Value(nil), pos[1:]...)
 	bound := valueOrNone(kwOr(kw, "bound", val.NoneVal()))
+	if len(constraints) == 1 && !allowSingle {
+		ctx.Raise(val.NewException(val.TypeErrorType, "A single constraint is not allowed"))
+		return val.NoneVal()
+	}
 	if len(constraints) > 0 && bound.HeaderPtr() != nil && !bound.IsNone() {
 		ctx.Raise(val.NewException(val.TypeErrorType, "TypeVar cannot have both constraints and a bound"))
 		return val.NoneVal()
@@ -645,7 +657,7 @@ func installTypeAliasMethods() {
 			return val.InternString(tat.Name)
 		case "__value__":
 			return valueOrNone(tat.Value)
-		case "__type_params__":
+		case "__type_params__", "__parameters__":
 			return val.NewTupleVal(tat.TypeParams...)
 		case "__module__":
 			return nameTyping
@@ -659,6 +671,28 @@ func installTypeAliasMethods() {
 			return val.NoneVal()
 		}
 		return val.InternString(asTypeAliasType(args[0]).Name)
+	}))
+	aliasSubscript := func(ctx *val.ExecContext, obj, key val.Value) val.Value {
+		tat := asTypeAliasType(obj)
+		if len(tat.TypeParams) == 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "This type alias is not generic"))
+			return val.NoneVal()
+		}
+		var args []val.Value
+		if key.IsTuple() {
+			args = key.AsTuple().Items
+		} else {
+			args = []val.Value{key}
+		}
+		return newGenericAlias(obj, args)
+	}
+	val.TypeAliasTypeType.Slots.MpSubscript = aliasSubscript
+	val.TypeAliasTypeType.Dict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("TypeAliasType.__getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__getitem__' requires 2 arguments"))
+			return val.NoneVal()
+		}
+		return aliasSubscript(ctx, args[0], args[1])
 	}))
 	val.TypeAliasTypeType.InvalidateVersion()
 }

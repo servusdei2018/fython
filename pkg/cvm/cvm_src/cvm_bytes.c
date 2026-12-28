@@ -538,8 +538,8 @@ static CvmValue cvm_codec_register_error(CvmVM *vm, const CvmValue *args,
         return CVM_UNBOUND;
     }
     char tmp[8];
-    const char *np = NULL;
-    uint32_t nl = 0;
+    const char *np;
+    uint32_t nl;
     if (!cvm_str_view(args[0], tmp, &np, &nl)) {
         cvm_set_exception(vm, "TypeError", "error handler name must be str");
         return CVM_UNBOUND;
@@ -3640,6 +3640,11 @@ static CvmValue construct_bytes_like(CvmVM *vm, const CvmValue *args, uint32_t a
         ((CvmMemoryView *)cvm_as_obj(arg))->released) {
         cvm_set_exception(vm, "ValueError", "operation forbidden on released memoryview object");
         return CVM_UNBOUND;
+    }
+    if (cvm_is_obj(arg) && cvm_as_obj(arg)->kind == CVM_OBJ_GO_PROXY) {
+        CvmValue bv = cvm_bytes_from_proxy(vm, arg, as_ba);
+        if (bv == CVM_UNBOUND) return CVM_UNBOUND;
+        if (bv != CVM_NOT_IMPL) return bv;
     }
     const uint8_t *bp = NULL;
     uint32_t blen = 0;

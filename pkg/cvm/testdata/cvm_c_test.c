@@ -1,4 +1,5 @@
 #include "../cvm_vm.h"
+#include "../cvm_ext.c"
 
 #include <assert.h>
 #include <stdio.h>

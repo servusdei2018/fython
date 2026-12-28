@@ -83,9 +83,15 @@ func PyTuple_SetItem(o unsafe.Pointer, idx int64, item unsafe.Pointer) int32 {
 		CurrentContext().Raise(val.NewIndexError("tuple assignment index out of range"))
 		return -1
 	}
-	items[idx] = val.ArenaFromStub(item)
+	old := items[idx]
+	newVal := val.ArenaFromStub(item)
+	items[idx] = newVal
+	val.ArenaOwnReplace(v, old, newVal)
 	// Steals reference: transfer item ownership into compact tuple ob_item[idx].
 	val.ArenaTupleSetItemStub(o, int(idx), item)
+	if val.ArenaTypeFromShadow(item) == nil {
+		_Py_DecRef(item)
+	}
 	return 0
 }
 
@@ -160,7 +166,6 @@ func PyList_Append(o unsafe.Pointer, item unsafe.Pointer) int32 {
 		return -1
 	}
 	v.AsList().Append(val.ArenaFromStub(item))
-	val.ArenaAppendListStubItem(o, item)
 	return 0
 }
 func PyList_GetItem(o unsafe.Pointer, idx int64) unsafe.Pointer {
@@ -191,10 +196,15 @@ func PyList_SetItem(o unsafe.Pointer, idx int64, item unsafe.Pointer) int32 {
 		return -1
 	}
 	if !v.AsList().Set(int(idx), val.ArenaFromStub(item)) {
+		if val.ArenaTypeFromShadow(item) == nil {
+			_Py_DecRef(item)
+		}
 		CurrentContext().Raise(val.NewIndexError("list assignment index out of range"))
 		return -1
 	}
-	val.ArenaSetListStubItem(o, int(idx), item)
+	if val.ArenaTypeFromShadow(item) == nil {
+		_Py_DecRef(item)
+	}
 	return 0
 }
 func PyList_Size(o unsafe.Pointer) int64 {
@@ -241,12 +251,7 @@ func PyDict_SetItemString(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Po
 	}
 	k := GoString(key)
 	valObj := val.ArenaFromStub(valPtr)
-	if valObj.Kind() == val.KindNative {
-		rc := *(*int64)(valPtr)
-		if rc > 0 && rc < val.ImmortalRefcnt {
-			*(*int64)(valPtr) = rc + 1
-		}
-	}
+	val.ArenaOwnActivate(v)
 	v.AsDict().Set(val.NewStringVal(k), valObj)
 	val.ArenaSyncDictLen(o)
 	return 0
@@ -277,12 +282,7 @@ func PyDict_SetItem(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Pointer)
 		return -1
 	}
 	valObj := val.ArenaFromStub(valPtr)
-	if valObj.Kind() == val.KindNative {
-		rc := *(*int64)(valPtr)
-		if rc > 0 && rc < val.ImmortalRefcnt {
-			*(*int64)(valPtr) = rc + 1
-		}
-	}
+	val.ArenaOwnActivate(v)
 	v.AsDict().Set(val.ArenaFromStub(key), valObj)
 	val.ArenaSyncDictLen(o)
 	return 0
@@ -330,13 +330,7 @@ func PyList_Reverse(o unsafe.Pointer) int32 {
 		return -1
 	}
 	l := v.AsList()
-	n := l.Len()
-	for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
-		a, _ := l.Get(i)
-		b, _ := l.Get(j)
-		l.Set(i, b)
-		l.Set(j, a)
-	}
+	l.ReverseItems()
 	val.ArenaReverseListStub(o)
 	return 0
 }
@@ -446,10 +440,14 @@ func PyDict_Pop(dictPtr, keyPtr, resultPtr unsafe.Pointer) int32 {
 	if !ok {
 		return 0
 	}
+	var resultStub unsafe.Pointer
+	if resultPtr != nil {
+		resultStub = val.ArenaToStub(got)
+	}
 	d.Delete(k)
 	val.ArenaSyncDictLen(dictPtr)
 	if resultPtr != nil {
-		*(*unsafe.Pointer)(resultPtr) = val.ArenaToStub(got)
+		*(*unsafe.Pointer)(resultPtr) = resultStub
 	}
 	return 1
 }
@@ -471,6 +469,7 @@ func PyDict_SetDefault(mpPtr, keyPtr, defPtr unsafe.Pointer) unsafe.Pointer {
 		return val.ArenaBorrowStub(got)
 	}
 	defVal := val.ArenaFromStub(defPtr)
+	val.ArenaOwnActivate(v)
 	d.Set(k, defVal)
 	val.ArenaSyncDictLen(mpPtr)
 	return val.ArenaBorrowStub(defVal)
@@ -506,6 +505,7 @@ func PyDict_SetDefaultRef(mpPtr, keyPtr, defPtr, resultPtr unsafe.Pointer) int32
 		return 1
 	}
 	defVal := val.ArenaFromStub(defPtr)
+	val.ArenaOwnActivate(v)
 	d.Set(k, defVal)
 	val.ArenaSyncDictLen(mpPtr)
 	if resultPtr != nil {
@@ -812,6 +812,7 @@ func PyObject_SetAttrString(o unsafe.Pointer, name unsafe.Pointer, valPtr unsafe
 	v := val.ArenaFromStub(o)
 	attrName := GoString(name)
 	newVal := val.ArenaFromStub(valPtr)
+	val.ArenaOwnActivate(v)
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()

@@ -347,6 +347,14 @@ CVM_COLD_HELPER CvmValue cvm_proxy_memoryview(CvmVM *vm, CvmGoProxy *p) {
     return out;
 }
 
+__attribute__((noinline, cold)) CvmValue cvm_proxy_tobytes(CvmVM *vm, CvmGoProxy *p) {
+    CvmValue out = CVM_UNBOUND;
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_TOBYTES, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);
+    if (rc == 1) return CVM_NOT_IMPL;
+    if (rc != 0) return CVM_UNBOUND;
+    return out;
+}
+
 CVM_COLD_HELPER bool cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p) {
     CvmValue out = CVM_TRUE;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_BOOL, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);

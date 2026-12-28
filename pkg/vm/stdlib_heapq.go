@@ -99,6 +99,7 @@ func (e *Engine) createHeapQModule() val.Value {
 		item := args[1]
 		lst.Items = append(lst.Items, item)
 		heapqSiftdown(ctx, lst.Items, 0, len(lst.Items)-1)
+		val.ArenaSyncListFromGo(args[0])
 		return val.NoneVal()
 	}))
 
@@ -117,8 +118,10 @@ func (e *Engine) createHeapQModule() val.Value {
 			returnitem := lst.Items[0]
 			lst.Items[0] = lastelt
 			heapqSiftup(ctx, lst.Items, 0)
+			val.ArenaSyncListFromGo(args[0])
 			return returnitem
 		}
+		val.ArenaSyncListFromGo(args[0])
 		return lastelt
 	}))
 
@@ -139,6 +142,7 @@ func (e *Engine) createHeapQModule() val.Value {
 		returnitem := lst.Items[0]
 		lst.Items[0] = item
 		heapqSiftup(ctx, lst.Items, 0)
+		val.ArenaSyncListFromGo(args[0])
 		return returnitem
 	}))
 
@@ -155,6 +159,7 @@ func (e *Engine) createHeapQModule() val.Value {
 		if len(lst.Items) > 0 && val.RichCompare(ctx, lst.Items[0], item, val.CmpLT).IsTruthy() {
 			item, lst.Items[0] = lst.Items[0], item
 			heapqSiftup(ctx, lst.Items, 0)
+			val.ArenaSyncListFromGo(args[0])
 		}
 		return item
 	}))
@@ -168,6 +173,7 @@ func (e *Engine) createHeapQModule() val.Value {
 		for i := (n >> 1) - 1; i >= 0; i-- {
 			heapqSiftup(ctx, lst.Items, i)
 		}
+		val.ArenaSyncListFromGo(args[0])
 		return val.NoneVal()
 	}))
 
@@ -180,6 +186,7 @@ func (e *Engine) createHeapQModule() val.Value {
 		for i := (n >> 1) - 1; i >= 0; i-- {
 			heapqSiftupMax(ctx, lst.Items, i)
 		}
+		val.ArenaSyncListFromGo(args[0])
 		return val.NoneVal()
 	}))
 
@@ -198,8 +205,10 @@ func (e *Engine) createHeapQModule() val.Value {
 			returnitem := lst.Items[0]
 			lst.Items[0] = lastelt
 			heapqSiftupMax(ctx, lst.Items, 0)
+			val.ArenaSyncListFromGo(args[0])
 			return returnitem
 		}
+		val.ArenaSyncListFromGo(args[0])
 		return lastelt
 	}))
 
@@ -220,6 +229,7 @@ func (e *Engine) createHeapQModule() val.Value {
 		returnitem := lst.Items[0]
 		lst.Items[0] = item
 		heapqSiftupMax(ctx, lst.Items, 0)
+		val.ArenaSyncListFromGo(args[0])
 		return returnitem
 	}))
 

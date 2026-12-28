@@ -1314,7 +1314,7 @@ func newRegexFlag(v int64) val.Value {
 	if len(s.Slots) == 0 {
 		s.Slots = []val.Value{payload}
 	} else {
-		s.Slots[0] = payload
+		s.SetSlotOwned(0, payload)
 	}
 	return inst
 }

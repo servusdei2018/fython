@@ -192,6 +192,11 @@ type PyModule struct {
 	File    string
 	Dict    *PyDict
 	Package string
+	// LiveGetAttr marks a module view whose backing module may gain
+	// attributes after the view was created. Missing attributes consult the
+	// module's __getattr__ before module-type descriptors so late additions
+	// such as __str__ are not shadowed by ModuleType slots.
+	LiveGetAttr bool
 }
 
 // PyBytes represents an immutable sequence of bytes on the heap.
@@ -762,7 +767,9 @@ func NewListVal(items ...Value) Value {
 		Header: ObjectHeader{Kind: KindList, Type: ListType},
 		Items:  items,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewListFromOwnedSlice constructs a KindList Value taking ownership of items directly.
@@ -771,7 +778,9 @@ func NewListFromOwnedSlice(items []Value) Value {
 		Header: ObjectHeader{Kind: KindList, Type: ListType},
 		Items:  items,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewListFromSlice constructs a KindList Value by copying items into a single exact-sized slice.
@@ -785,7 +794,9 @@ func NewListFromSlice(items []Value) Value {
 		Header: ObjectHeader{Kind: KindList, Type: ListType},
 		Items:  cp,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewListWithCap constructs an empty KindList Value with preallocated capacity.
@@ -933,6 +944,7 @@ func NewSplitDict(keys *SplitDictKeys, values []Value, flags uint8) *PyDict {
 		b.data.keys = keys
 		b.data.vals = b.vals[:count]
 		b.dict.split = &b.data
+		ownInitial(DictVal(&b.dict))
 		return &b.dict
 	case count <= 8:
 		b := &splitDictBundle8{
@@ -947,6 +959,7 @@ func NewSplitDict(keys *SplitDictKeys, values []Value, flags uint8) *PyDict {
 		b.data.keys = keys
 		b.data.vals = b.vals[:count]
 		b.dict.split = &b.data
+		ownInitial(DictVal(&b.dict))
 		return &b.dict
 	default:
 		b := &splitDictBundle16{
@@ -961,6 +974,7 @@ func NewSplitDict(keys *SplitDictKeys, values []Value, flags uint8) *PyDict {
 		b.data.keys = keys
 		b.data.vals = b.vals[:count]
 		b.dict.split = &b.data
+		ownInitial(DictVal(&b.dict))
 		return &b.dict
 	}
 }
@@ -986,6 +1000,7 @@ func NewSplitDictFromEntries(keys *SplitDictKeys, entries []DictEntry, flags uin
 		b.data.keys = keys
 		b.data.vals = b.vals[:count]
 		b.dict.split = &b.data
+		ownInitial(DictVal(&b.dict))
 		return &b.dict
 	case count <= 8:
 		b := &splitDictBundle8{
@@ -1002,6 +1017,7 @@ func NewSplitDictFromEntries(keys *SplitDictKeys, entries []DictEntry, flags uin
 		b.data.keys = keys
 		b.data.vals = b.vals[:count]
 		b.dict.split = &b.data
+		ownInitial(DictVal(&b.dict))
 		return &b.dict
 	default:
 		b := &splitDictBundle16{
@@ -1018,6 +1034,7 @@ func NewSplitDictFromEntries(keys *SplitDictKeys, entries []DictEntry, flags uin
 		b.data.keys = keys
 		b.data.vals = b.vals[:count]
 		b.dict.split = &b.data
+		ownInitial(DictVal(&b.dict))
 		return &b.dict
 	}
 }
@@ -1074,17 +1091,18 @@ func (d *PyDict) getWithSlotSplitLocked(key Value) (Value, int, bool) {
 }
 
 //go:noinline
-func (d *PyDict) setSplitLocked(key, value Value) bool {
+func (d *PyDict) setSplitLocked(key, value Value) (Value, bool) {
 	if idx := d.splitLookup(key); idx >= 0 {
+		old := d.split.vals[idx]
 		d.split.vals[idx] = value
 		d.bumpVersionTag()
 		if d.owner != nil {
 			d.owner.bumpVersion()
 		}
-		return true
+		return old, true
 	}
 	d.promoteSplitToCombined()
-	return false
+	return Value{}, false
 }
 
 func (d *PyDict) splitLookup(key Value) int {
@@ -1155,7 +1173,7 @@ func (d *PyDict) promoteSplitToCombined() {
 	d.filled = 0
 	d.split = nil
 	for i := range count {
-		d.PutNewHashed(sk.Keys[i], sp.vals[i], sk.Hashes[i])
+		d.putNewHashedInternal(sk.Keys[i], sp.vals[i], sk.Hashes[i])
 	}
 }
 
@@ -1765,7 +1783,9 @@ func NewSliceVal(start, stop, step Value) Value {
 		Stop:  stop,
 		Step:  step,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 var emptyTuple = PyTuple{
@@ -1920,7 +1940,9 @@ func NewCellVal(v Value) Value {
 		Header: ObjectHeader{Kind: KindCell, Type: CellType},
 		Value:  v,
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	out := Value{num: 0, ptr: &obj.Header}
+	ownInitial(out)
+	return out
 }
 
 // AsCell performs a zero-cost offset-0 downcast from Value to *PyCell.
@@ -1943,6 +1965,11 @@ func (l *PyList) Append(v Value) {
 	}
 	l.Items = append(l.Items, v)
 	l.mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		owner := Value{ptr: &l.Header}
+		ownRetain(owner, v)
+		GetDefaultArena().listAppendMirror(owner, v)
+	}
 }
 
 // EnsureCap grows l.Items in one shot so at least n additional slots are
@@ -1992,9 +2019,24 @@ func (l *PyList) Set(idx int, v Value) bool {
 		l.mu.Unlock()
 		return false
 	}
+	old := l.Items[idx]
 	l.Items[idx] = v
 	l.mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		owner := Value{ptr: &l.Header}
+		ownReplace(owner, old, v)
+		GetDefaultArena().listSetMirror(owner, idx, v)
+	}
 	return true
+}
+
+// ReverseItems reverses the list in place without changing element ownership.
+func (l *PyList) ReverseItems() {
+	l.mu.Lock()
+	for i, j := 0, len(l.Items)-1; i < j; i, j = i+1, j-1 {
+		l.Items[i], l.Items[j] = l.Items[j], l.Items[i]
+	}
+	l.mu.Unlock()
 }
 
 // Len returns the number of items in the PyList in a thread-safe manner.
@@ -2008,13 +2050,19 @@ func (l *PyList) Len() int {
 // Pop removes and returns the last item in a thread-safe manner.
 func (l *PyList) Pop() (Value, bool) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	n := len(l.Items)
 	if n == 0 {
+		l.mu.Unlock()
 		return NoneVal(), false
 	}
 	val := l.Items[n-1]
 	l.Items = l.Items[:n-1]
+	l.mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		owner := Value{ptr: &l.Header}
+		ownRelease(owner, val)
+		GetDefaultArena().listPopMirror(owner)
+	}
 	return val, true
 }
 
@@ -2050,8 +2098,12 @@ func (c *PyCell) Get() Value {
 // Set updates the cell's Value in a thread-safe manner.
 func (c *PyCell) Set(v Value) {
 	c.mu.Lock()
+	old := c.Value
 	c.Value = v
 	c.mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		ownReplace(Value{ptr: &c.Header}, old, v)
+	}
 }
 
 // Send sends v over the channel. Returns an error if the channel is closed.
@@ -2343,11 +2395,25 @@ func NewIterValWithNext(nextFn func() (Value, bool)) Value {
 
 //go:noinline
 func NewSeqIter(ctx *ExecContext, o Value) Value {
+	return newSeqIter(ctx, o, false)
+}
+
+// NewSeqIterForce constructs a sequence iterator using __getitem__/sq_item even
+// when the type also defines tp_iter. This matches CPython's PySeqIter_New,
+// which always builds a sequence iterator rather than calling tp_iter.
+//
+//go:noinline
+func NewSeqIterForce(ctx *ExecContext, o Value) Value {
+	return newSeqIter(ctx, o, true)
+}
+
+//go:noinline
+func newSeqIter(ctx *ExecContext, o Value, force bool) Value {
 	if o.HeaderPtr() == nil || o.Type() == nil {
 		return NoneVal()
 	}
 	tp := o.Type()
-	if tp.Slots.TpIter != nil {
+	if !force && tp.Slots.TpIter != nil {
 		return NoneVal()
 	}
 	if fn, _, ok := tp.LookupMRO(DunderGetItem); !ok || fn.IsNone() {
@@ -3594,6 +3660,15 @@ func NewException(cls *PyType, msg string) Value {
 	instObj.SetAttr(strCause, NoneVal())
 	instObj.SetAttr(strContext, NoneVal())
 	instObj.SetAttr(strSuppressContext, BoolVal(false))
+	if ImportErrorType != nil && IsSubclass(cls, ImportErrorType) {
+		msgVal := NoneVal()
+		if msg != "" {
+			msgVal = InternString(msg)
+		}
+		instObj.SetAttr(strMsg, msgVal)
+		instObj.SetAttr(strAttrName, NoneVal())
+		instObj.SetAttr(strPath, NoneVal())
+	}
 	return inst
 }
 
@@ -3648,7 +3723,9 @@ func NewKeyError(key Value) Value {
 	obj.Slots[0] = UnboundVal()
 	obj.Slots[1] = NoneVal()
 	obj.Slots[2] = key
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // NewIndexError constructs an IndexError instance.
@@ -3719,7 +3796,9 @@ func NewLazyAttributeErrorCtx(ctx *ExecContext, targetType *PyType, attrName Val
 		obj.Slots[2] = NoneVal()
 	}
 	obj.Slots[3] = attrName
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 // ReleaseLazyAttributeError returns an unexposed lazy AttributeError instance
@@ -3741,6 +3820,7 @@ func ReleaseLazyAttributeErrorCtx(ctx *ExecContext, exc Value) {
 	if cap(inst.Slots) != 4 {
 		return
 	}
+	ownClear(exc)
 	clear(inst.Slots[:4])
 	inst.Header.Flags = 0
 	inst.Slots = inst.Slots[:0]
@@ -3773,7 +3853,7 @@ func ExceptionArgs(inst *PyInstance) (Value, bool) {
 		}
 		msg := "'" + tpName + "' object has no attribute '" + attrStr + "'"
 		tup := NewTupleVal(NewStringVal(msg))
-		inst.Slots[0] = tup
+		inst.SetSlotOwned(0, tup)
 		return tup, true
 	}
 	if inst.Shape == keyErrShape {
@@ -3781,7 +3861,7 @@ func ExceptionArgs(inst *PyInstance) (Value, bool) {
 			return inst.Slots[0], true
 		}
 		tup := NewTupleVal(inst.Slots[2])
-		inst.Slots[0] = tup
+		inst.SetSlotOwned(0, tup)
 		return tup, true
 	}
 	if argsVal, ok := inst.GetAttr(strArgs); ok {
@@ -3822,6 +3902,73 @@ func NewRuntimeError(msg string) Value {
 	return NewException(RuntimeErrorType, msg)
 }
 
+// ImportErrorInfo carries structured import failure metadata through Go error
+// channels. Name and Path are Values so keyword callers are not restricted to
+// strings; HasMsg distinguishes an empty message from an omitted message.
+type ImportErrorInfo struct {
+	Msg            string
+	Name           Value
+	Path           Value
+	HasMsg         bool
+	HasName        bool
+	HasPath        bool
+	ModuleNotFound bool
+}
+
+func (e *ImportErrorInfo) Error() string {
+	prefix := "ImportError: "
+	if e.ModuleNotFound {
+		prefix = "ModuleNotFoundError: "
+	}
+	return prefix + e.Msg
+}
+
+// NewImportErrorWithInfo constructs an ImportError without deriving metadata
+// from its formatted message.
+func NewImportErrorWithInfo(info *ImportErrorInfo) Value {
+	if info == nil {
+		return NewImportError("")
+	}
+	cls := ImportErrorType
+	if info.ModuleNotFound {
+		cls = ModuleNotFoundErrorType
+	}
+	inst := NewException(cls, info.Msg)
+	obj := inst.AsInstance()
+	if info.HasMsg {
+		msgVal := InternString(info.Msg)
+		obj.SetAttr(strArgs, NewTupleVal(msgVal))
+		obj.SetAttr(strMsg, msgVal)
+	} else {
+		obj.SetAttr(strArgs, NewTupleVal())
+		obj.SetAttr(strMsg, NoneVal())
+	}
+	nameVal := NoneVal()
+	if info.HasName {
+		nameVal = info.Name
+	}
+	pathVal := NoneVal()
+	if info.HasPath {
+		pathVal = info.Path
+	}
+	obj.SetAttr(strAttrName, nameVal)
+	obj.SetAttr(strPath, pathVal)
+	return inst
+}
+
+// NewImportErrorFromError preserves structured import metadata when a loader
+// error crosses a Go API boundary.
+func NewImportErrorFromError(err error) Value {
+	var info *ImportErrorInfo
+	if err != nil && errors.As(err, &info) {
+		return NewImportErrorWithInfo(info)
+	}
+	if err == nil {
+		return NewImportError("")
+	}
+	return NewImportError(err.Error())
+}
+
 // NewImportError constructs an ImportError instance.
 func NewImportError(msg string) Value {
 	return NewException(ImportErrorType, msg)
@@ -3844,7 +3991,9 @@ func NewStopIteration(retVal Value) Value {
 		obj.Slots[0] = emptyTupleVal
 		obj.Slots[2] = NoneVal()
 	}
-	return Value{num: 0, ptr: &obj.Header}
+	v := Value{num: 0, ptr: &obj.Header}
+	ownInitial(v)
+	return v
 }
 
 func (d *PyDict) initTable(minEntries int) {
@@ -4114,6 +4263,9 @@ func (d *PyDict) InitSmallInlineTable() {
 // ResetForPool clears all entries and metadata on a pooled small PyDict while
 // retaining its 5-entry / 8-index backing slices for VM freelist reuse.
 func (d *PyDict) ResetForPool() {
+	if arenaOwnershipActive.Load() {
+		ownClear(DictVal(d))
+	}
 	if cap(d.Entries) > 0 {
 		clear(d.Entries[:cap(d.Entries)])
 		d.Entries = d.Entries[:0]
@@ -4145,6 +4297,9 @@ func (d *PyDict) InitMediumTable() {
 
 // ResetMediumForPool zeroes all entries/indices while retaining the 32-slot table.
 func (d *PyDict) ResetMediumForPool() {
+	if arenaOwnershipActive.Load() {
+		ownClear(DictVal(d))
+	}
 	if cap(d.Entries) > 0 {
 		clear(d.Entries[:cap(d.Entries)])
 		d.Entries = d.Entries[:0]
@@ -4183,6 +4338,9 @@ func (d *PyDict) InitDict16Table() {
 // Clearing the Value slots keeps pooled slabs invisible to the collector,
 // which matters for GODEBUG=gccheckmark=1.
 func (d *PyDict) ResetDict16ForPool() {
+	if arenaOwnershipActive.Load() {
+		ownClear(DictVal(d))
+	}
 	if cap(d.Entries) > 0 {
 		clear(d.Entries[:cap(d.Entries)])
 		d.Entries = d.Entries[:0]
@@ -4221,6 +4379,9 @@ func (d *PyDict) InitDict32Table() {
 // ResetDict32ForPool zeroes all entries and indices while retaining the 32-slot table.
 // Clearing all Value slots keeps pooled slabs invisible to GODEBUG=gccheckmark=1.
 func (d *PyDict) ResetDict32ForPool() {
+	if arenaOwnershipActive.Load() {
+		ownClear(DictVal(d))
+	}
 	if cap(d.Entries) > 0 {
 		clear(d.Entries[:cap(d.Entries)])
 		d.Entries = d.Entries[:0]
@@ -4280,10 +4441,20 @@ func (d *PyDict) Set(key, value Value) {
 		d.Live.SetAttr(InternValue(key), value)
 		return
 	}
-	if d.lockDict() {
-		defer d.mu.Unlock()
+	locked := d.lockDict()
+	old, replaced := d.setLocked(key, value)
+	if locked {
+		d.mu.Unlock()
 	}
-	d.setLocked(key, value)
+	if arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		if replaced {
+			ownReplace(owner, old, value)
+		} else {
+			ownRetain(owner, key)
+			ownRetain(owner, value)
+		}
+	}
 }
 
 // dictKeyEqual compares a dict entry key against a lookup key using O(1)
@@ -4369,15 +4540,15 @@ func (d *PyDict) bumpVersionTag() {
 	atomic.AddUint64(&d.VersionTag, 1)
 }
 
-func (d *PyDict) setLocked(key, value Value) {
+func (d *PyDict) setLocked(key, value Value) (Value, bool) {
 	if len(d.indices) == 0 {
 		if d.Live != nil {
 			d.Live.SetAttr(InternValue(key), value)
-			return
+			return Value{}, false
 		}
 		if d.split != nil {
-			if d.setSplitLocked(key, value) {
-				return
+			if old, ok := d.setSplitLocked(key, value); ok {
+				return old, true
 			}
 		} else {
 			d.initTable(4)
@@ -4387,12 +4558,13 @@ func (d *PyDict) setLocked(key, value Value) {
 		for i := range d.Entries {
 			e := &d.Entries[i]
 			if e.Active && (e.Key == key || dictKeyEqual(e.Key, key)) {
+				old := e.Value
 				e.Value = value
 				d.bumpVersionTag()
 				if d.owner != nil {
 					d.owner.bumpVersion()
 				}
-				return
+				return old, true
 			}
 		}
 	}
@@ -4418,12 +4590,13 @@ func (d *PyDict) setLocked(key, value Value) {
 			} else {
 				e := &d.Entries[int(raw)-dictIndexOffset]
 				if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
+					old := e.Value
 					e.Value = value
 					d.bumpVersionTag()
 					if d.owner != nil {
 						d.owner.bumpVersion()
 					}
-					return
+					return old, true
 				}
 			}
 			slot = (slot + 1) & mask
@@ -4444,12 +4617,13 @@ func (d *PyDict) setLocked(key, value Value) {
 			} else {
 				e := &d.Entries[int(raw)-dictIndexOffset]
 				if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
+					old := e.Value
 					e.Value = value
 					d.bumpVersionTag()
 					if d.owner != nil {
 						d.owner.bumpVersion()
 					}
-					return
+					return old, true
 				}
 			}
 			slot = (slot + 1) & mask
@@ -4483,6 +4657,7 @@ func (d *PyDict) setLocked(key, value Value) {
 	if d.owner != nil {
 		d.owner.bumpVersion()
 	}
+	return Value{}, false
 }
 
 // putUniqueHashed inserts a key-value pair known not to be present in a freshly
@@ -4517,6 +4692,11 @@ func (d *PyDict) putUniqueHashed(key, value Value, h uint32) {
 	}
 	d.filled++
 	d.used++
+	if arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		ownRetain(owner, key)
+		ownRetain(owner, value)
+	}
 }
 
 // PutNew inserts a key-value pair into a pre-sized dict (e.g. fresh parser output),
@@ -4528,10 +4708,23 @@ func (d *PyDict) PutNew(key, value Value) {
 // PutNewHashed inserts a key-value pair with a pre-computed hash into a pre-sized dict,
 // updating in-place if the key already exists (matching Python duplicate-key semantics).
 func (d *PyDict) PutNewHashed(key, value Value, h uint32) {
+	old, replaced := d.putNewHashedInternal(key, value, h)
+	if arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		if replaced {
+			ownReplace(owner, old, value)
+		} else {
+			ownRetain(owner, key)
+			ownRetain(owner, value)
+		}
+	}
+}
+
+func (d *PyDict) putNewHashedInternal(key, value Value, h uint32) (Value, bool) {
 	if len(d.indices) == 0 {
 		if d.Live != nil {
 			d.Live.SetAttr(InternValue(key), value)
-			return
+			return Value{}, false
 		}
 		if d.split != nil {
 			d.promoteSplitToCombined()
@@ -4554,12 +4747,13 @@ func (d *PyDict) PutNewHashed(key, value Value, h uint32) {
 			}
 			e := &d.Entries[int(raw)-dictIndexOffset]
 			if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
+				old := e.Value
 				e.Value = value
 				d.bumpVersionTag()
 				if d.owner != nil {
 					d.owner.bumpVersion()
 				}
-				return
+				return old, true
 			}
 			slot = (slot + 1) & mask
 		}
@@ -4579,12 +4773,13 @@ func (d *PyDict) PutNewHashed(key, value Value, h uint32) {
 			}
 			e := &d.Entries[int(raw)-dictIndexOffset]
 			if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
+				old := e.Value
 				e.Value = value
 				d.bumpVersionTag()
 				if d.owner != nil {
 					d.owner.bumpVersion()
 				}
-				return
+				return old, true
 			}
 			slot = (slot + 1) & mask
 		}
@@ -4603,6 +4798,7 @@ func (d *PyDict) PutNewHashed(key, value Value, h uint32) {
 	if d.owner != nil {
 		d.owner.bumpVersion()
 	}
+	return Value{}, false
 }
 
 // InitArenaDict initializes a PyDict allocated from a slab or arena.
@@ -4701,10 +4897,14 @@ func (d *PyDict) SetWithSlotHint(key, value Value, slotHint int) int {
 		slotHint >= 0 && slotHint < len(d.Entries) {
 		e := &d.Entries[slotHint]
 		if e.Active && e.Key == key {
+			old := e.Value
 			e.Value = value
 			atomic.AddUint64(&d.VersionTag, 1)
 			if d.owner != nil {
 				d.owner.bumpVersion()
+			}
+			if arenaOwnershipActive.Load() {
+				ownReplace(DictVal(d), old, value)
 			}
 			return slotHint
 		}
@@ -4844,14 +5044,18 @@ func (d *PyDict) Pop(key Value) (Value, bool) {
 		h = HashValue(key)
 		preHashed = true
 	}
-	if d.lockDict() {
-		defer d.mu.Unlock()
-	}
+	locked := d.lockDict()
 	if len(d.Entries) == 0 {
 		if d.split == nil {
+			if locked {
+				d.mu.Unlock()
+			}
 			return NoneVal(), false
 		}
 		if d.splitLookup(key) < 0 {
+			if locked {
+				d.mu.Unlock()
+			}
 			return NoneVal(), false
 		}
 		d.promoteSplitToCombined()
@@ -4861,15 +5065,18 @@ func (d *PyDict) Pop(key Value) (Value, bool) {
 	}
 	mask := d.mask
 	slot := h & mask
+	var removedKey, removedValue Value
+	found := false
 	for {
 		raw := d.readIndex(slot)
 		if raw == dictIndexEmpty {
-			return NoneVal(), false
+			break
 		}
 		if raw >= dictIndexOffset {
 			e := &d.Entries[int(raw)-dictIndexOffset]
 			if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
-				val := e.Value
+				removedKey = e.Key
+				removedValue = e.Value
 				e.Active = false
 				e.Key = NoneVal()
 				e.Value = NoneVal()
@@ -4879,11 +5086,24 @@ func (d *PyDict) Pop(key Value) (Value, bool) {
 				if d.owner != nil {
 					d.owner.bumpVersion()
 				}
-				return val, true
+				found = true
+				break
 			}
 		}
 		slot = (slot + 1) & mask
 	}
+	if locked {
+		d.mu.Unlock()
+	}
+	if !found {
+		return NoneVal(), false
+	}
+	if arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		ownRelease(owner, removedKey)
+		ownRelease(owner, removedValue)
+	}
+	return removedValue, true
 }
 
 // SetDefault returns the existing value for key if present; otherwise inserts key -> defVal
@@ -4903,13 +5123,15 @@ func (d *PyDict) SetDefault(key, defVal Value) Value {
 		h = HashValue(key)
 		preHashed = true
 	}
-	if d.lockDict() {
-		defer d.mu.Unlock()
-	}
+	locked := d.lockDict()
 	if len(d.indices) == 0 {
 		if d.split != nil {
 			if idx := d.splitLookup(key); idx >= 0 {
-				return d.split.vals[idx]
+				v := d.split.vals[idx]
+				if locked {
+					d.mu.Unlock()
+				}
+				return v
 			}
 			d.promoteSplitToCombined()
 		} else {
@@ -4938,7 +5160,11 @@ func (d *PyDict) SetDefault(key, defVal Value) Value {
 			} else {
 				e := &d.Entries[int(raw)-dictIndexOffset]
 				if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
-					return e.Value
+					v := e.Value
+					if locked {
+						d.mu.Unlock()
+					}
+					return v
 				}
 			}
 			slot = (slot + 1) & mask
@@ -4959,7 +5185,11 @@ func (d *PyDict) SetDefault(key, defVal Value) Value {
 			} else {
 				e := &d.Entries[int(raw)-dictIndexOffset]
 				if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
-					return e.Value
+					v := e.Value
+					if locked {
+						d.mu.Unlock()
+					}
+					return v
 				}
 			}
 			slot = (slot + 1) & mask
@@ -4990,6 +5220,14 @@ func (d *PyDict) SetDefault(key, defVal Value) Value {
 	if d.owner != nil {
 		d.owner.bumpVersion()
 	}
+	if locked {
+		d.mu.Unlock()
+	}
+	if arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		ownRetain(owner, key)
+		ownRetain(owner, defVal)
+	}
 	return defVal
 }
 
@@ -4998,22 +5236,29 @@ func (d *PyDict) Delete(key Value) bool {
 	if d.Live != nil {
 		return d.Live.DeleteAttr(InternValue(key))
 	}
-	if d.lockDict() {
-		defer d.mu.Unlock()
+	locked := d.lockDict()
+	removedKey, removedValue, removed := d.deleteLocked(key)
+	if locked {
+		d.mu.Unlock()
 	}
-	return d.deleteLocked(key)
+	if removed && arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		ownRelease(owner, removedKey)
+		ownRelease(owner, removedValue)
+	}
+	return removed
 }
 
-func (d *PyDict) deleteLocked(key Value) bool {
+func (d *PyDict) deleteLocked(key Value) (Value, Value, bool) {
 	if len(d.Entries) == 0 {
 		if d.Live != nil {
-			return d.Live.DeleteAttr(InternValue(key))
+			return Value{}, Value{}, d.Live.DeleteAttr(InternValue(key))
 		}
 		if d.split == nil {
-			return false
+			return Value{}, Value{}, false
 		}
 		if d.splitLookup(key) < 0 {
-			return false
+			return Value{}, Value{}, false
 		}
 		d.promoteSplitToCombined()
 	}
@@ -5025,11 +5270,13 @@ func (d *PyDict) deleteLocked(key Value) bool {
 	for {
 		raw := d.readIndex(slot)
 		if raw == dictIndexEmpty {
-			return false
+			return Value{}, Value{}, false
 		}
 		if raw >= dictIndexOffset {
 			e := &d.Entries[int(raw)-dictIndexOffset]
 			if e.Key == key || (e.Hash == h && e.Active && dictKeyEqual(e.Key, key)) {
+				removedKey := e.Key
+				removedValue := e.Value
 				e.Active = false
 				e.Key = NoneVal()
 				e.Value = NoneVal()
@@ -5039,7 +5286,7 @@ func (d *PyDict) deleteLocked(key Value) bool {
 				if d.owner != nil {
 					d.owner.bumpVersion()
 				}
-				return true
+				return removedKey, removedValue, true
 			}
 		}
 		slot = (slot + 1) & mask
@@ -5297,6 +5544,9 @@ func (s *PySet) putUniqueHashed(key Value, h uint32) {
 	}
 	s.count++
 	s.used++
+	if arenaOwnershipActive.Load() {
+		ownRetain(SetVal(s), key)
+	}
 }
 
 // int64EqualFloat64 reports exact mathematical equality between int64 and float64
@@ -5568,6 +5818,7 @@ func (d *PyDict) Copy() *PyDict {
 				newD.filled = d.filled
 				newD.mask = d.mask
 				newD.setSlotShift(d.slotShift())
+				ownInitial(DictVal(newD))
 				return newD
 			}
 			entries := make([]DictEntry, len(d.Entries), cap(d.Entries))
@@ -5583,6 +5834,7 @@ func (d *PyDict) Copy() *PyDict {
 				mask:    d.mask,
 			}
 			copied.setSlotShift(d.slotShift())
+			ownInitial(DictVal(copied))
 			return copied
 		}
 		var newD *PyDict
@@ -5725,6 +5977,7 @@ func (s *PySet) CopyWithType(tp *PyType) *PySet {
 		if locked {
 			s.mu.Unlock()
 		}
+		ownInitial(SetVal(out))
 		return out
 	}
 	out := newSetWithCap(tp, int(s.count))
@@ -5777,6 +6030,9 @@ func (s *PySet) addHashed(v Value, h uint32) {
 					if locked {
 						s.mu.Unlock()
 					}
+					if arenaOwnershipActive.Load() {
+						ownRetain(SetVal(s), v)
+					}
 					return
 				}
 				if (int(s.used)+1)*3 > len(entries)*2 {
@@ -5794,6 +6050,9 @@ func (s *PySet) addHashed(v Value, h uint32) {
 				s.ver++
 				if locked {
 					s.mu.Unlock()
+				}
+				if arenaOwnershipActive.Load() {
+					ownRetain(SetVal(s), v)
 				}
 				return
 			case setEntryTombstone:
@@ -6316,6 +6575,7 @@ probe:
 			}
 			if e.State == setEntryOccupied {
 				if e.Key == v {
+					removed := e.Key
 					e.Key = Value{}
 					e.Hash = 0
 					e.State = setEntryTombstone
@@ -6323,6 +6583,9 @@ probe:
 					s.ver++
 					if locked {
 						s.mu.Unlock()
+					}
+					if arenaOwnershipActive.Load() {
+						ownRelease(SetVal(s), removed)
 					}
 					return true
 				}
@@ -6342,6 +6605,7 @@ probe:
 							continue probe
 						}
 						if eq {
+							removed := e.Key
 							e.Key = Value{}
 							e.Hash = 0
 							e.State = setEntryTombstone
@@ -6350,9 +6614,13 @@ probe:
 							if locked {
 								s.mu.Unlock()
 							}
+							if arenaOwnershipActive.Load() {
+								ownRelease(SetVal(s), removed)
+							}
 							return true
 						}
 					} else if eq {
+						removed := e.Key
 						e.Key = Value{}
 						e.Hash = 0
 						e.State = setEntryTombstone
@@ -6360,6 +6628,9 @@ probe:
 						s.ver++
 						if locked {
 							s.mu.Unlock()
+						}
+						if arenaOwnershipActive.Load() {
+							ownRelease(SetVal(s), removed)
 						}
 						return true
 					}
@@ -6390,6 +6661,9 @@ func (s *PySet) clearImpl() {
 	if locked {
 		s.mu.Unlock()
 	}
+	if arenaOwnershipActive.Load() {
+		ownClear(SetVal(s))
+	}
 }
 
 // Pop removes and returns an arbitrary element from the set without allocating.
@@ -6416,6 +6690,9 @@ func (s *PySet) Pop() (Value, bool) {
 			s.ver++
 			if locked {
 				s.mu.Unlock()
+			}
+			if arenaOwnershipActive.Load() {
+				ownRelease(SetVal(s), k)
 			}
 			return k, true
 		}
@@ -7360,7 +7637,9 @@ func NewMappingProxyVal(mapping Value) Value {
 		},
 		Mapping: mapping,
 	}
-	return Value{ptr: &proxy.Header}
+	v := Value{ptr: &proxy.Header}
+	ownInitial(v)
+	return v
 }
 
 // AsMappingProxy performs a downcast from Value to *PyMappingProxy.
@@ -7596,9 +7875,7 @@ func (d *PyDict) Clear() {
 		}
 		return
 	}
-	if d.lockDict() {
-		defer d.mu.Unlock()
-	}
+	locked := d.lockDict()
 	if d.split != nil {
 		clear(d.split.vals)
 		d.split = nil
@@ -7611,6 +7888,12 @@ func (d *PyDict) Clear() {
 	d.bumpVersionTag()
 	if d.owner != nil {
 		d.owner.bumpVersion()
+	}
+	if locked {
+		d.mu.Unlock()
+	}
+	if arenaOwnershipActive.Load() {
+		ownClear(DictVal(d))
 	}
 }
 
@@ -7629,22 +7912,34 @@ func (d *PyDict) PopItem() (Value, Value, bool) {
 		d.Live.DeleteAttr(last.Key)
 		return last.Key, last.Value, true
 	}
-	if d.lockDict() {
-		defer d.mu.Unlock()
-	}
+	locked := d.lockDict()
 	if d.split != nil {
 		d.promoteSplitToCombined()
 	}
+	var k, v Value
+	found := false
 	for i := len(d.Entries) - 1; i >= 0; i-- {
 		e := &d.Entries[i]
 		if e.Active {
-			k := e.Key
-			v := e.Value
+			k = e.Key
+			v = e.Value
 			d.deleteLocked(k)
-			return k, v, true
+			found = true
+			break
 		}
 	}
-	return NoneVal(), NoneVal(), false
+	if locked {
+		d.mu.Unlock()
+	}
+	if !found {
+		return NoneVal(), NoneVal(), false
+	}
+	if arenaOwnershipActive.Load() {
+		owner := DictVal(d)
+		ownRelease(owner, k)
+		ownRelease(owner, v)
+	}
+	return k, v, true
 }
 
 // PyLazyImport represents a PEP 810 lazy import placeholder.

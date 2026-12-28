@@ -217,7 +217,7 @@ func BuildDispatchTable() []uintptr {
 		cb(PyObject_SetItem),
 		cb(PyObject_VectorcallMethod),
 		cb(PyTraceBack_Print),
-		cb(PyType_GetFlags),
+		cb(PySeqIter_New),
 		cb(PyType_GetModuleName),
 		cb(PyType_GetName),
 		cb(PyType_GetQualName),
@@ -598,21 +598,24 @@ func BindToShim(shimHandle dynload.Handle) error {
 	// return/compare Py_None, Py_True, Py_False, Py_NotImplemented, Py_Ellipsis.
 	{
 		arena := val.GetDefaultArena()
-		singletons := map[string]val.Value{
-			"_Py_NoneStruct":           val.NoneVal(),
-			"_Py_TrueStruct":           val.BoolVal(true),
-			"_Py_FalseStruct":          val.BoolVal(false),
-			"_Py_NotImplementedStruct": val.NotImplementedVal(),
-			"_Py_EllipsisStruct":       val.EllipsisVal(),
-			"_Py_EllipsisObject":       val.EllipsisVal(),
+		singletons := []struct {
+			name string
+			v    val.Value
+		}{
+			{"_Py_NoneStruct", val.NoneVal()},
+			{"_Py_TrueStruct", val.BoolVal(true)},
+			{"_Py_FalseStruct", val.BoolVal(false)},
+			{"_Py_NotImplementedStruct", val.NotImplementedVal()},
+			{"_Py_EllipsisStruct", val.EllipsisVal()},
+			{"_Py_EllipsisObject", val.EllipsisVal()},
 		}
-		for name, v := range singletons {
-			addr, err := dynload.Sym(shimHandle, name)
+		for _, entry := range singletons {
+			addr, err := dynload.Sym(shimHandle, entry.name)
 			if err != nil || addr == 0 {
 				continue
 			}
 			ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
-			val.AliasShadowStub(arena, v, ptr)
+			val.AliasShadowStub(arena, entry.v, ptr)
 		}
 	}
 	// Pre-create shadow types for all builtin types to populate typeMap.
@@ -629,6 +632,12 @@ func BindToShim(shimHandle dynload.Handle) error {
 	if addr, err := dynload.Sym(shimHandle, "PyObject_GenericGetAttr"); err == nil && addr != 0 {
 		genericGetAttrAddr = addr
 	}
+	if addr, err := dynload.Sym(shimHandle, "PyObject_GenericSetAttr"); err == nil && addr != 0 {
+		genericSetAttrAddr = addr
+	}
+	if addr, err := dynload.Sym(shimHandle, "PyVectorcall_Call"); err == nil && addr != 0 {
+		vectorcallCallAddr = addr
+	}
 	for _, t := range allBuiltinTypes() {
 		populateShadowTypeCallbacks(t)
 	}
@@ -636,7 +645,11 @@ func BindToShim(shimHandle dynload.Handle) error {
 	return nil
 }
 
-var genericGetAttrAddr uintptr
+var (
+	genericGetAttrAddr uintptr
+	genericSetAttrAddr uintptr
+	vectorcallCallAddr uintptr
+)
 
 func initShimTypeBlock(t *val.PyType, blk unsafe.Pointer) {
 	// Same layout as val shadow: refcnt @0, type @8, size @16, tp_name @24

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"math/bits"
 	"runtime"
@@ -288,6 +289,30 @@ func (vm *VM) runClassBodyWithLocals(co *CodeObject, globals *val.PyDict, namesp
 	}
 }
 
+func collectPEP695TypeParams(ns *val.PyDict) []val.Value {
+	if ns == nil {
+		return nil
+	}
+	var params []val.Value
+	for i := range ns.Entries {
+		e := &ns.Entries[i]
+		if !e.Active {
+			continue
+		}
+		if e.Key.IsAnyString() && e.Key.AsString() == "__firstlineno__" {
+			break
+		}
+		if e.Value.HeaderPtr() == nil {
+			continue
+		}
+		tp := e.Value.Type()
+		if tp == val.TypeVarType || tp == val.ParamSpecType || tp == val.TypeVarTupleType {
+			params = append(params, e.Value)
+		}
+	}
+	return params
+}
+
 func (vm *VM) buildClass(classBody, nameVal val.Value, origBases []val.Value, kwdsVal val.Value, globals *val.PyDict) val.Value {
 	// Step 1: Base Resolution via __mro_entries__ (PEP 560)
 	var resolvedBases []val.Value
@@ -468,6 +493,16 @@ func (vm *VM) buildClass(classBody, nameVal val.Value, origBases []val.Value, kw
 		namespace.AsDict().Set(val.DunderOrigBases, val.NewTupleVal(origBases...))
 	}
 
+	var pep695Params []val.Value
+	if namespace.IsDict() {
+		pep695Params = collectPEP695TypeParams(namespace.AsDict())
+		if len(pep695Params) > 0 {
+			tpTuple := val.NewTupleVal(pep695Params...)
+			namespace.AsDict().Set(nameTypeParams, tpTuple)
+			namespace.AsDict().Set(nameParameters, tpTuple)
+		}
+	}
+
 	// Step 5: Class Creation via Metaclass
 	createArgs := []val.Value{nameVal, val.NewTupleVal(resolvedBases...), namespace}
 	var createKWNames []val.Value
@@ -488,6 +523,11 @@ func (vm *VM) buildClass(classBody, nameVal val.Value, origBases []val.Value, kw
 			t.QualName = qualName
 		} else if t.QualName == "" {
 			t.QualName = t.Name
+		}
+		if len(pep695Params) > 0 {
+			tpTuple := val.NewTupleVal(pep695Params...)
+			t.Dict.Set(nameTypeParams, tpTuple)
+			t.Dict.Set(nameParameters, tpTuple)
 		}
 	}
 
@@ -2082,7 +2122,7 @@ func (vm *VM) initBuiltins() {
 	vm.builtins.Set(val.InternString("AssertionError"), val.TypeVal(val.AssertionErrorType))
 	vm.builtins.Set(val.InternString("BaseExceptionGroup"), val.TypeVal(val.BaseExceptionGroupType))
 	vm.builtins.Set(val.InternString("ExceptionGroup"), val.TypeVal(val.ExceptionGroupType))
-	vm.builtins.Set(val.InternString("TypeVar"), val.TypeVal(val.TypeVarType))
+	vm.builtins.Set(val.InternString("TypeVar"), val.NewBuiltinFuncVal("TypeVar", builtinTypeVarCall))
 	vm.builtins.Set(val.InternString("TypeVarTuple"), val.TypeVal(val.TypeVarTupleType))
 	vm.builtins.Set(val.InternString("ParamSpec"), val.TypeVal(val.ParamSpecType))
 	vm.builtins.Set(val.InternString("TypeAliasType"), val.TypeVal(val.TypeAliasTypeType))
@@ -4877,7 +4917,7 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 							if pic[0].Shape == instShape && pic[0].TypeVer == uint32(typeVer) {
 								slotIdx := pic[0].SlotIndex
 								if uint(slotIdx) < uint(len(instObj.Slots)) {
-									instObj.Slots[slotIdx] = v
+									instObj.SetSlotOwned(int(slotIdx), v)
 									sp -= 2
 									ip++
 									continue
@@ -4890,7 +4930,7 @@ func (vm *VM) runLoopWithGlobals(st *loopState) val.Value {
 								slotIdx := int(tc.SlotIdx)
 								if slotIdx == len(instObj.Slots) && slotIdx < cap(instObj.Slots) {
 									instObj.Slots = instObj.Slots[:slotIdx+1]
-									instObj.Slots[slotIdx] = v
+									instObj.SetSlotOwned(slotIdx, v)
 									instObj.Shape = tc.NewShape
 									sp -= 2
 									ip++
@@ -5905,6 +5945,11 @@ func panicToPyException(r any) val.Value {
 	if v, ok := r.(val.Value); ok {
 		return v
 	}
+	if err, ok := r.(error); ok {
+		if info, ok := errors.AsType[*val.ImportErrorInfo](err); ok {
+			return val.NewImportErrorWithInfo(info)
+		}
+	}
 	var msg string
 	switch x := r.(type) {
 	case string:
@@ -6192,13 +6237,14 @@ func (vm *VM) delSubscrSafe(obj, key val.Value) {
 			copy(lst.Items[idx:], lst.Items[idx+1:])
 			lst.Items[n-1] = val.NoneVal()
 			lst.Items = lst.Items[:n-1]
+			val.ArenaSyncListFromGo(obj)
 			return
 		}
 		if key.IsSlice() {
 			sl := key.AsSlice()
 			start, stop, step, sliceLen, err := val.NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(lst.Items))
 			if err != nil {
-				vm.execCtx.Raise(panicToPyException(err.Error()))
+				vm.execCtx.Raise(panicToPyException(err))
 				return
 			}
 			if sliceLen == 0 {
@@ -6211,6 +6257,7 @@ func (vm *VM) delSubscrSafe(obj, key val.Value) {
 					lst.Items[i] = val.NoneVal()
 				}
 				lst.Items = lst.Items[:newLen]
+				val.ArenaSyncListFromGo(obj)
 				return
 			}
 			delSet := make(map[int]bool, sliceLen)
@@ -6230,6 +6277,7 @@ func (vm *VM) delSubscrSafe(obj, key val.Value) {
 				lst.Items[i] = val.NoneVal()
 			}
 			lst.Items = lst.Items[:dst]
+			val.ArenaSyncListFromGo(obj)
 			return
 		}
 		vm.execCtx.Raise(val.NewTypeError("list indices must be integers or slices, not " + key.Type().Name))

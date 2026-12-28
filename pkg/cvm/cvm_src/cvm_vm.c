@@ -340,7 +340,7 @@ static inline bool cvm_is_binop_target(CvmValue v) {
            (k == CVM_OBJ_TYPE && ((const CvmType *)cvm_as_obj(v))->metaclass != NULL);
 }
 
-CVM_COLD_HELPER static CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmValue b,
+CVM_COLD_HELPER CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmValue b,
                                                    const char *dunder, const char *rdunder) {
     if (cvm_is_binop_target(a)) {
         CvmType *ta = cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE
@@ -501,7 +501,7 @@ CVM_COLD_HELPER CvmValue cvm_add_slow(CvmVM *vm, CvmValue a, CvmValue b) {
 }
 
 __attribute__((noinline))
-static CvmValue cvm_proxy_binop_try(CvmVM *vm, CvmValue a, CvmValue b, uint8_t op, const char *sym) {
+CvmValue cvm_proxy_binop_try(CvmVM *vm, CvmValue a, CvmValue b, uint8_t op, const char *sym) {
     bool ap = cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_GO_PROXY;
     bool bp = cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_GO_PROXY;
     if (!ap && !bp) return CVM_NOT_IMPL;
@@ -2620,7 +2620,7 @@ CVM_COLD_HELPER static bool cvm_store_name_slow(CvmVM *vm, CvmValue *sp, CvmValu
     return true;
 }
 
-CVM_COLD_HELPER static CvmValue cvm_build_tuple_helper(CvmVM *vm, CvmValue *base, uint16_t n) {
+__attribute__((noinline, cold)) static CvmValue cvm_build_tuple_helper(CvmVM *vm, CvmValue *base, uint16_t n) {
     CvmTuple *t = cvm_tuple_new_items(vm, base, n); /* steals stack ownership */
     return cvm_from_obj(t);
 }
@@ -3705,7 +3705,8 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
             char stmp[8]; const char *sp_s = NULL; uint32_t sl_s = 0;
             if (cvm_str_view(name, stmp, &sp_s, &sl_s)) {
                 if ((sl_s == 8 && (memcmp(sp_s, "__name__", 8) == 0 ||
-                                   memcmp(sp_s, "__dict__", 8) == 0)) ||
+                                   memcmp(sp_s, "__dict__", 8) == 0 ||
+                                   memcmp(sp_s, "__base__", 8) == 0)) ||
                     (sl_s == 9 && (memcmp(sp_s, "__bases__", 9) == 0 ||
                                    memcmp(sp_s, "__class__", 9) == 0)) ||
                     (sl_s == 7 && memcmp(sp_s, "__mro__", 7) == 0) ||
@@ -8024,8 +8025,8 @@ CVM_COLD_HELPER static bool cvm_getattr_try_tier_a(CvmVM *vm, CvmCodeObject *co,
     const CvmBuiltinFn *bf = (const CvmBuiltinFn *)cvm_as_obj(callee);
     if (bf->fn != vm->builtin_getattr_fn) {
         char tmp[8];
-        const char *p = NULL;
-        uint32_t len = 0;
+        const char *p;
+        uint32_t len;
         if (!cvm_str_view(bf->name, tmp, &p, &len) || len != 7 || memcmp(p, "getattr", 7) != 0) {
             return false;
         }
@@ -10424,6 +10425,19 @@ CVM_OP_CC CvmValue cvm_op_pop_except(CvmVM *vm, const uint32_t *ip, CvmValue *sp
     CVM_DISPATCH_NEXT();
 }
 
+
+typedef struct {
+    CvmValue item;
+    bool exhausted;
+} CvmIterStep;
+
+CVM_COLD_HELPER static CvmIterStep cvm_iter_step(CvmVM *vm, CvmValue it) {
+    CvmIterStep s;
+    s.exhausted = false;
+    s.item = cvm_iter_next(vm, it, &s.exhausted);
+    return s;
+}
+
 CVM_COLD_HELPER static CvmValue cvm_call_function_ex_helper(CvmVM *vm, CvmValue *sp,
                                                             CvmValue *locals,
                                                             CvmValue callable,
@@ -10459,9 +10473,9 @@ CVM_COLD_HELPER static CvmValue cvm_call_function_ex_helper(CvmVM *vm, CvmValue 
         }
         tmp_list = cvm_list_new(vm, 8);
         for (;;) {
-            bool ex = false;
-            CvmValue item = cvm_iter_next(vm, it, &ex);
-            if (ex) break;
+            CvmIterStep step = cvm_iter_step(vm, it);
+            if (step.exhausted) break;
+            CvmValue item = step.item;
             if (item == CVM_UNBOUND && vm->exc_pending) {
                 cvm_decref(vm, it);
                 cvm_decref(vm, cvm_from_obj(tmp_list));
@@ -11030,15 +11044,6 @@ CVM_OP_CC CvmValue cvm_op_match_class(CvmVM *vm, const uint32_t *ip, CvmValue *s
         *sp++ = CVM_FALSE;
     }
     CVM_DISPATCH_NEXT();
-}
-
-CVM_COLD_HELPER static CvmValue cvm_matmul_slow(CvmVM *vm, CvmValue a, CvmValue b) {
-    CvmValue r = cvm_instance_binop(vm, a, b, "__matmul__", "__rmatmul__");
-    cvm_decref(vm, a);
-    cvm_decref(vm, b);
-    if (r != CVM_NOT_IMPL) return r;
-    cvm_set_exception(vm, "TypeError", "unsupported operand type(s) for @");
-    return CVM_UNBOUND;
 }
 
 CVM_OP_CC CvmValue cvm_op_binary_matmul(CvmVM *vm, const uint32_t *ip, CvmValue *sp,

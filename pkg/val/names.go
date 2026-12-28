@@ -21,6 +21,7 @@ var (
 	strModule          = InternString("__module__")
 	strBuiltins        = InternString("builtins")
 	strBases           = InternString("__bases__")
+	strBase            = InternString("__base__")
 	strName            = InternString("__name__")
 	strMRO             = InternString("__mro__")
 	strFile            = InternString("__file__")

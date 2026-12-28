@@ -374,6 +374,7 @@ func NewCInstanceVal(cls *PyType) Value {
 	if cls == nil {
 		cls = ObjectType
 	}
+	arenaOwnershipActive.Store(true)
 	obj := &PyCInstance{
 		Header: ObjectHeader{Kind: KindNative, Type: cls},
 	}
@@ -466,7 +467,11 @@ func (inst *PyInstance) GetSlot(idx int) (Value, bool) {
 func (inst *PyInstance) SetSlot(idx int, val Value) bool {
 	if !MultiThreadedFlag.Load() {
 		if uint(idx) < uint(len(inst.Slots)) {
+			old := inst.Slots[idx]
 			inst.Slots[idx] = val
+			if arenaOwnershipActive.Load() {
+				ownReplace(Value{ptr: &inst.Header}, old, val)
+			}
 			return true
 		}
 		return false
@@ -477,9 +482,26 @@ func (inst *PyInstance) SetSlot(idx int, val Value) bool {
 		mu.Unlock()
 		return false
 	}
+	old := inst.Slots[idx]
 	inst.Slots[idx] = val
 	mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		ownReplace(Value{ptr: &inst.Header}, old, val)
+	}
 	return true
+}
+
+// SetSlotOwned is the VM fast-path slot write that keeps ownership bookkeeping in
+// sync when C stubs are active.
+func (inst *PyInstance) SetSlotOwned(idx int, val Value) bool {
+	if !arenaOwnershipActive.Load() {
+		if uint(idx) < uint(len(inst.Slots)) {
+			inst.Slots[idx] = val
+			return true
+		}
+		return false
+	}
+	return inst.SetSlot(idx, val)
 }
 
 // noteSlotCap monotonically bumps cls.likelySlotCap up to min(c, 64) so future
@@ -514,6 +536,9 @@ func (inst *PyInstance) ExtendBootstrapSlot(slotIdx int, v Value) bool {
 		if tp := inst.Header.Type; tp != nil && slotIdx+1 > int(tp.likelySlotCap.Load()) {
 			tp.noteSlotCap(slotIdx + 1)
 		}
+		if arenaOwnershipActive.Load() {
+			ownRetain(Value{ptr: &inst.Header}, v)
+		}
 		return true
 	}
 	return false
@@ -523,8 +548,11 @@ func (inst *PyInstance) ExtendBootstrapSlot(slotIdx int, v Value) bool {
 // advances inst.Shape to newShape.
 func (inst *PyInstance) ApplyShapeTransition(newShape *Shape, slotIdx int, v Value) {
 	if !MultiThreadedFlag.Load() {
+		var old Value
+		hadOld := slotIdx < len(inst.Slots)
 		switch {
-		case slotIdx < len(inst.Slots):
+		case hadOld:
+			old = inst.Slots[slotIdx]
 			inst.Slots[slotIdx] = v
 		case slotIdx == len(inst.Slots) && slotIdx < cap(inst.Slots):
 			inst.Slots = inst.Slots[:slotIdx+1]
@@ -536,12 +564,23 @@ func (inst *PyInstance) ApplyShapeTransition(newShape *Shape, slotIdx int, v Val
 			inst.Slots = inst.appendSlot(v)
 		}
 		inst.Shape = newShape
+		if arenaOwnershipActive.Load() {
+			owner := Value{ptr: &inst.Header}
+			if hadOld {
+				ownReplace(owner, old, v)
+			} else {
+				ownRetain(owner, v)
+			}
+		}
 		return
 	}
 	mu := inst.lock()
 	mu.Lock()
+	var old Value
+	hadOld := slotIdx < len(inst.Slots)
 	switch {
-	case slotIdx < len(inst.Slots):
+	case hadOld:
+		old = inst.Slots[slotIdx]
 		inst.Slots[slotIdx] = v
 	case slotIdx == len(inst.Slots) && slotIdx < cap(inst.Slots):
 		inst.Slots = inst.Slots[:slotIdx+1]
@@ -554,6 +593,14 @@ func (inst *PyInstance) ApplyShapeTransition(newShape *Shape, slotIdx int, v Val
 	}
 	inst.Shape = newShape
 	mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		owner := Value{ptr: &inst.Header}
+		if hadOld {
+			ownReplace(owner, old, v)
+		} else {
+			ownRetain(owner, v)
+		}
+	}
 }
 
 // GetAttr looks up an attribute by name on the instance using its Shape.
@@ -591,17 +638,26 @@ func (inst *PyInstance) DeleteAttr(name Value) bool {
 		if !ok || uint(idx) >= uint(len(inst.Slots)) || inst.Slots[idx].IsUnbound() {
 			return false
 		}
+		old := inst.Slots[idx]
 		inst.Slots[idx] = UnboundVal()
+		if arenaOwnershipActive.Load() {
+			ownRelease(Value{ptr: &inst.Header}, old)
+		}
 		return true
 	}
 	mu := inst.lock()
 	mu.Lock()
-	defer mu.Unlock()
 	idx, ok := inst.Shape.Lookup(name)
 	if !ok || idx >= len(inst.Slots) || inst.Slots[idx].IsUnbound() {
+		mu.Unlock()
 		return false
 	}
+	old := inst.Slots[idx]
 	inst.Slots[idx] = UnboundVal()
+	mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		ownRelease(Value{ptr: &inst.Header}, old)
+	}
 	return true
 }
 
@@ -609,22 +665,41 @@ func (inst *PyInstance) DeleteAttr(name Value) bool {
 // Returns the resolved slot index.
 func (inst *PyInstance) SetAttr(name, value Value) int {
 	if !MultiThreadedFlag.Load() {
-		return inst.setAttrUnlocked(name, value)
+		idx, old, hadOld := inst.setAttrUnlocked(name, value)
+		if arenaOwnershipActive.Load() {
+			owner := Value{ptr: &inst.Header}
+			if hadOld {
+				ownReplace(owner, old, value)
+			} else {
+				ownRetain(owner, value)
+			}
+		}
+		return idx
 	}
 	mu := inst.lock()
 	mu.Lock()
-	defer mu.Unlock()
-	return inst.setAttrUnlocked(name, value)
+	idx, old, hadOld := inst.setAttrUnlocked(name, value)
+	mu.Unlock()
+	if arenaOwnershipActive.Load() {
+		owner := Value{ptr: &inst.Header}
+		if hadOld {
+			ownReplace(owner, old, value)
+		} else {
+			ownRetain(owner, value)
+		}
+	}
+	return idx
 }
 
-func (inst *PyInstance) setAttrUnlocked(name, value Value) int {
+func (inst *PyInstance) setAttrUnlocked(name, value Value) (int, Value, bool) {
 	if idx, ok := inst.Shape.Lookup(name); ok {
 		if idx < len(inst.Slots) {
+			old := inst.Slots[idx]
 			inst.Slots[idx] = value
-		} else {
-			inst.Slots = inst.appendSlot(value)
+			return idx, old, true
 		}
-		return idx
+		inst.Slots = inst.appendSlot(value)
+		return idx, Value{}, false
 	}
 	if inst.Header.Type != nil && (inst.Header.Type.Flags&FlagForbidDynamicAttrs) != 0 {
 		if BaseExceptionType != nil && IsSubclass(inst.Header.Type, BaseExceptionType) {
@@ -639,12 +714,14 @@ allowDynamic:
 	newShape := inst.Shape.Transition(name)
 	slotIdx := newShape.SlotIndex
 	if slotIdx < len(inst.Slots) {
+		old := inst.Slots[slotIdx]
 		inst.Slots[slotIdx] = value
-	} else {
-		inst.Slots = inst.appendSlot(value)
+		inst.Shape = newShape
+		return slotIdx, old, true
 	}
+	inst.Slots = inst.appendSlot(value)
 	inst.Shape = newShape
-	return slotIdx
+	return slotIdx, Value{}, false
 }
 
 func (inst *PyInstance) appendSlot(value Value) []Value {

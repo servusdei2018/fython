@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+void cvm_set_import_exception(CvmVM *vm, const char *exc_type, const char *msg,
+                              CvmValue name, CvmValue path);
+
 static bool is_c_native_module(const CvmVM *vm, const char *name, uint32_t len) {
     return (len == 3 && memcmp(name, "sys", 3) == 0) ||
            (vm->go_import == NULL && len == 4 && memcmp(name, "time", 4) == 0) ||
@@ -517,10 +520,7 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
         return CVM_UNBOUND;
     }
     if (memchr(p, '/', l) != NULL) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "No module named '%.*s'",
-                 (int)(l < 200U ? l : 200U), p);
-        cvm_set_exception(vm, "ModuleNotFoundError", msg);
+        cvm_module_missing_name(vm, p, l);
         return CVM_UNBOUND;
     }
 
@@ -536,14 +536,7 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
         CvmValue cached = CVM_UNBOUND;
         if (cvm_dict_get(vm->modules, name, &cached)) {
             if (cached == CVM_NONE) {
-                char nbuf[160];
-                const char *pre = "import of ";
-                const char *post = " halted; None in sys.modules";
-                uint32_t nl = l < 96U ? l : 96U;
-                memcpy(nbuf, pre, 10);
-                memcpy(nbuf + 10, p, nl);
-                memcpy(nbuf + 10 + nl, post, strlen(post) + 1);
-                cvm_set_exception(vm, "ModuleNotFoundError", nbuf);
+                cvm_module_import_halted_error(vm, p, l);
                 return CVM_UNBOUND;
             }
             if (return_leaf) {
@@ -657,7 +650,7 @@ CvmValue cvm_import_name_ex(CvmVM *vm, CvmValue name, uint8_t level, bool return
         int rc = vm->go_import(vm->vm_id, name, level, return_leaf ? 1U : 0U, globals, &out);
         if (rc != 0) {
             if (!vm->exc_pending) {
-                cvm_set_exception(vm, "ModuleNotFoundError", "No module named");
+                cvm_module_missing_name(vm, p, l);
             }
             return CVM_UNBOUND;
         }
@@ -711,6 +704,38 @@ void cvm_module_attach_loader_reader(CvmVM *vm, CvmValue loader) {
  * access (importlib.resources, packaging lazy globs). Uses the already
  * loaded importlib.machinery classes; fails soft (returns false) when
  * machinery is unavailable or the module has no __file__. */
+__attribute__((noinline, cold))
+static void cvm_module_set_spec_locations(CvmVM *vm, CvmValue spec, CvmValue filev) {
+    char ftmp[8];
+    const char *fp = NULL;
+    uint32_t fl = 0;
+    CvmValue dirv = CVM_UNBOUND;
+    if (cvm_str_view(filev, ftmp, &fp, &fl)) {
+        const char *slash = NULL;
+        for (uint32_t i = 0; i < fl; i++) {
+            if (fp[i] == '/') slash = fp + i;
+        }
+        if (slash != NULL) {
+            dirv = cvm_string_new(vm, fp, (uint32_t)(slash - fp));
+            if (dirv != CVM_UNBOUND && slash == fp) {
+                cvm_decref(vm, dirv);
+                dirv = cvm_string_new(vm, "/", 1);
+            }
+        }
+        if (dirv == CVM_UNBOUND) dirv = cvm_string_new(vm, ".", 1);
+    }
+    if (dirv != CVM_UNBOUND) {
+        CvmList *locs = cvm_list_new(vm, 1);
+        cvm_list_append(vm, locs, dirv);
+        cvm_decref(vm, dirv);
+        CvmValue ka = cvm_string_new(vm, "submodule_search_locations", 26);
+        cvm_setattr(vm, spec, ka, cvm_from_obj(locs));
+        cvm_decref(vm, ka);
+        cvm_decref(vm, cvm_from_obj(locs));
+        if (vm->exc_pending) cvm_clear_exception(vm);
+    }
+}
+
 bool cvm_module_make_spec(CvmVM *vm, CvmModule *m) {
     CvmValue mach = CVM_UNBOUND;
     {
@@ -792,36 +817,7 @@ bool cvm_module_make_spec(CvmVM *vm, CvmModule *m) {
             cvm_decref(vm, khl);
             if (vm->exc_pending) cvm_clear_exception(vm);
         }
-        if (is_pkg) {
-            char ftmp[8];
-            const char *fp = NULL;
-            uint32_t fl = 0;
-            CvmValue dirv = CVM_UNBOUND;
-            if (cvm_str_view(filev, ftmp, &fp, &fl)) {
-                const char *slash = NULL;
-                for (uint32_t i = 0; i < fl; i++) {
-                    if (fp[i] == '/') slash = fp + i;
-                }
-                if (slash != NULL) {
-                    dirv = cvm_string_new(vm, fp, (uint32_t)(slash - fp));
-                    if (dirv != CVM_UNBOUND && slash == fp) {
-                        cvm_decref(vm, dirv);
-                        dirv = cvm_string_new(vm, "/", 1);
-                    }
-                }
-                if (dirv == CVM_UNBOUND) dirv = cvm_string_new(vm, ".", 1);
-            }
-            if (dirv != CVM_UNBOUND) {
-                CvmList *locs = cvm_list_new(vm, 1);
-                cvm_list_append(vm, locs, dirv);
-                cvm_decref(vm, dirv);
-                CvmValue ka = cvm_string_new(vm, "submodule_search_locations", 26);
-                cvm_setattr(vm, spec, ka, cvm_from_obj(locs));
-                cvm_decref(vm, ka);
-                cvm_decref(vm, cvm_from_obj(locs));
-                if (vm->exc_pending) cvm_clear_exception(vm);
-            }
-        }
+        if (is_pkg) cvm_module_set_spec_locations(vm, spec, filev);
         CvmValue ks = cvm_string_new(vm, "__spec__", 8);
         cvm_dict_set(vm, m->dict, ks, spec);
         cvm_decref(vm, ks);
@@ -857,16 +853,7 @@ CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *glob
     cvm_decref(vm, k_name);
     if (mod_name == CVM_UNBOUND) {
         cvm_clear_exception(vm);
-        char st[8];
-        const char *sp = NULL;
-        uint32_t sl = 0;
-        if (cvm_str_view(sym, st, &sp, &sl)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "cannot import name '%.*s'", (int)sl, sp);
-            cvm_set_exception(vm, "ImportError", msg);
-        } else {
-            cvm_set_exception(vm, "ImportError", "cannot import name");
-        }
+        cvm_module_import_from_error(vm, mod, mod_name, sym);
         return CVM_UNBOUND;
     }
 
@@ -897,18 +884,15 @@ CvmValue cvm_import_from_ex(CvmVM *vm, CvmValue mod, CvmValue sym, CvmDict *glob
             snprintf(expected, sizeof(expected), "No module named '%s'", buf);
             if (strcmp(vm->exc_msg, expected) == 0) {
                 cvm_clear_exception(vm);
-                char msg[384];
-                snprintf(msg, sizeof(msg), "cannot import name '%.*s' from '%.*s'",
-                         (int)l2, p2, (int)l1, p1);
-                cvm_set_exception(vm, "ImportError", msg);
+                cvm_module_import_from_error(vm, mod, mod_name, sym);
             }
         }
         free(buf);
         cvm_decref(vm, mod_name);
         return CVM_UNBOUND;
     }
+    cvm_module_import_from_error(vm, mod, mod_name, sym);
     cvm_decref(vm, mod_name);
-    cvm_set_exception(vm, "ImportError", "cannot import name");
     return CVM_UNBOUND;
 }
 
@@ -1281,7 +1265,12 @@ static CvmValue bi_importlib_import_module(CvmVM *vm, const CvmValue *args, uint
      * the stock Go loader: missing submodules of non-packages and module
      * execution errors must surface as their original Python exceptions. */
     if (vm->exc_pending) return CVM_UNBOUND;
-    cvm_set_exception(vm, "ModuleNotFoundError", "No module named");
+    {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "No module named '%.*s'",
+                 (int)(nlen < 200U ? nlen : 200U), np);
+        cvm_module_missing_value(vm, args[0], msg);
+    }
     return CVM_UNBOUND;
 }
 

@@ -1118,6 +1118,19 @@ CvmValue cvm_exc_getattr(CvmVM *vm, CvmException *exc, CvmValue name) {
             return dv;
         }
     }
+    if (exc->exc_type != NULL && vm->type_import_error != NULL &&
+        cvm_type_is_subclass(exc->exc_type, vm->type_import_error)) {
+        if (val_eq_cstr_exc(name, "msg")) {
+            if (exc->args != NULL && exc->args->len == 1) {
+                cvm_incref(exc->args->items[0]);
+                return exc->args->items[0];
+            }
+            return CVM_NONE;
+        }
+        if (val_eq_cstr_exc(name, "name") || val_eq_cstr_exc(name, "path")) {
+            return CVM_NONE;
+        }
+    }
     if (val_eq_cstr_exc(name, "__class__") && exc->exc_type != NULL) {
         cvm_incref(cvm_from_obj(exc->exc_type));
         return cvm_from_obj(exc->exc_type);

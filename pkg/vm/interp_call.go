@@ -2879,7 +2879,7 @@ func (vm *VM) opCallBoundNative(st *loopState, inst uint32, ip, sp int) (int, in
 							}
 							val.ClearEphemeral(valArg)
 							val.DetachStringBuf(valArg)
-							instObj.Slots[slotIdx] = valArg
+							instObj.SetSlotOwned(slotIdx, valArg)
 							stack[retSP] = val.NoneVal()
 							return ip + 1, retSP + 1, ctlNext
 						}
@@ -2891,7 +2891,7 @@ func (vm *VM) opCallBoundNative(st *loopState, inst uint32, ip, sp int) (int, in
 						val.ClearEphemeral(valArg)
 						val.DetachStringBuf(valArg)
 						if sic.nextShape == nil {
-							instObj.Slots[slotIdx] = valArg
+							instObj.SetSlotOwned(slotIdx, valArg)
 							stack[retSP] = val.NoneVal()
 							return ip + 1, retSP + 1, ctlNext
 						}
@@ -2918,7 +2918,7 @@ func (vm *VM) opCallBoundNative(st *loopState, inst uint32, ip, sp int) (int, in
 								}
 								val.ClearEphemeral(valArg)
 								val.DetachStringBuf(valArg)
-								instObj.Slots[md.SlotIndex] = valArg
+								instObj.SetSlotOwned(md.SlotIndex, valArg)
 								*sic = setAttrICEntry{
 									name:          nameVal,
 									typeVer:       selfVer,
@@ -2937,7 +2937,7 @@ func (vm *VM) opCallBoundNative(st *loopState, inst uint32, ip, sp int) (int, in
 						val.ClearEphemeral(valArg)
 						val.DetachStringBuf(valArg)
 						if slotIdx, ok := oldShape.Lookup(interned); ok && slotIdx < len(instObj.Slots) {
-							instObj.Slots[slotIdx] = valArg
+							instObj.SetSlotOwned(slotIdx, valArg)
 							*sic = setAttrICEntry{
 								name:    nameVal,
 								typeVer: selfVer,

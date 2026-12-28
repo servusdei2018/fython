@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+CvmValue cvm_import_error_new(CvmVM *vm, CvmType *cls, const CvmValue *args,
+                              uint32_t argc, CvmDict *kwargs);
+
 static CvmValue builtin_generic_class_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw);
 
 /* --- Small helpers --- */
@@ -4341,6 +4344,7 @@ static CvmValue cvm_getattr_impl(CvmVM *vm, CvmValue obj, CvmValue name, bool ra
                 if (descr_get(vm, meta_attr, obj, meta, &out)) return out;
             }
 
+
             /* Type MRO lookup */
             CvmValue found = cvm_type_lookup_mro_vm(vm, t, name);
             if (found != CVM_UNBOUND) {
@@ -5764,6 +5768,8 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
     }
 
     if ((t->tp_flags & CVM_TPFLAG_IS_EXC) != 0 && (t->tp_flags & CVM_TPFLAG_HEAPTYPE) == 0) {
+        CvmValue import_err = cvm_try_import_error_call(vm, t, args, argc, kwargs);
+        if (import_err != CVM_NOT_IMPL) return import_err;
         if (vm->type_os_error != NULL && cvm_type_is_subclass(t, vm->type_os_error)) {
             return cvm_oserror_call(vm, t, args, argc, kwargs);
         }
@@ -6288,6 +6294,10 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                 cls_val = CVM_UNBOUND;
             }
         }
+        if (cls_val != CVM_UNBOUND && cvm_is_obj(cls_val) &&
+            cvm_as_obj(cls_val)->kind == CVM_OBJ_TYPE) {
+            cvm_apply_pep695_type_params(vm, ns_dict, ((CvmType *)cvm_as_obj(cls_val))->dict);
+        }
         cvm_decref(vm, ns_val);
         cvm_decref(vm, cvm_from_obj(bases_tup));
         if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
@@ -6313,6 +6323,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
         return CVM_UNBOUND;
     }
     cls_val = cvm_from_obj(cls);
+    cvm_apply_pep695_type_params(vm, ns_dict, cls->dict);
     if (orig_bases_val != CVM_UNBOUND) {
         CvmValue kob = make_cstr(vm, "__orig_bases__");
         cvm_dict_set(vm, cls->dict, kob, orig_bases_val);
@@ -6339,7 +6350,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                     CvmValue sn_args[3] = { v, cls_val, k };
                     CvmValue r = cvm_call_value(vm, sn, sn_args, 3, NULL);
                     if (r == CVM_UNBOUND && vm->exc_pending) {
-                        if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
+                                        if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
                         cvm_decref(vm, cls_val);
                         return CVM_UNBOUND;
                     }
@@ -6347,7 +6358,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                 }
             } else if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_GO_PROXY) {
                 if (!cvm_call_set_name_proxy(vm, v, cls_val, k)) {
-                    if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
+                                if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
                     cvm_decref(vm, cls_val);
                     return CVM_UNBOUND;
                 }
@@ -6368,7 +6379,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
                 CvmValue is_args[1] = { cls_val };
                 CvmValue r = cvm_call_value(vm, fn, is_args, 1, init_sub_kw);
                 if (r == CVM_UNBOUND && vm->exc_pending) {
-                    if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
+                                if (orig_bases_val != CVM_UNBOUND) { cvm_decref(vm, orig_bases_val); orig_bases_val = CVM_UNBOUND; } if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
                     cvm_decref(vm, cls_val);
                     return CVM_UNBOUND;
                 }
@@ -6382,7 +6393,7 @@ CvmValue cvm_build_class(CvmVM *vm, CvmValue body_fn, CvmValue name,
      * run the Python typing initializer explicitly for those subclasses. */
     if (cvm_type_has_typing_generic_base(vm, cls)) {
         if (!cvm_run_typing_init_subclass(vm, cls_val, init_sub_kw)) {
-            if (orig_bases_val != CVM_UNBOUND) cvm_decref(vm, orig_bases_val);
+                if (orig_bases_val != CVM_UNBOUND) cvm_decref(vm, orig_bases_val);
             if (init_sub_kw != NULL) cvm_decref(vm, cvm_from_obj(init_sub_kw));
             cvm_decref(vm, cls_val);
             return CVM_UNBOUND;
@@ -10208,6 +10219,12 @@ static CvmValue object_m_str(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     return cvm_val_to_repr(vm, args[0]);
 }
 
+static CvmValue object_m_dir(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 1) { cvm_set_exception(vm, "TypeError", "__dir__() requires an object"); return CVM_UNBOUND; }
+    return cvm_builtin_dir(vm, args[0]);
+}
+
 static CvmValue object_m_get_class(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
     if (argc < 1) { cvm_set_exception(vm, "TypeError", "__class__ getter requires an object"); return CVM_UNBOUND; }
@@ -10215,12 +10232,6 @@ static CvmValue object_m_get_class(CvmVM *vm, const CvmValue *args, uint32_t arg
     if (t == NULL) return CVM_NONE;
     cvm_incref(cvm_from_obj(t));
     return cvm_from_obj(t);
-}
-
-static CvmValue object_m_dir(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)kw;
-    if (argc < 1) { cvm_set_exception(vm, "TypeError", "__dir__() requires an object"); return CVM_UNBOUND; }
-    return cvm_builtin_dir(vm, args[0]);
 }
 
 static CvmValue object_m_sizeof(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
@@ -11062,13 +11073,19 @@ void cvm_types_init(CvmVM *vm) {
     reg_obj_meth(vm, vm->type_base_exception, "with_traceback", cvm_exc_with_traceback);
     reg_obj_meth(vm, vm->type_base_exception, "add_note", cvm_exc_add_note);
     {
-        CvmType *vtypes[] = {
+        CvmType *vtypes_a[] = {
             vm->type_int, vm->type_bool, vm->type_float, vm->type_str,
-            vm->type_list, vm->type_tuple, vm->type_dict, vm->type_set,
-            vm->type_frozenset, vm->type_bytes, vm->type_bytearray,
+            vm->type_list, vm->type_tuple,
         };
-        for (size_t i = 0; i < sizeof(vtypes) / sizeof(vtypes[0]); i++) {
-            reg_obj_meth(vm, vtypes[i], "__repr__", builtin_val_repr);
+        for (size_t i = 0; i < sizeof(vtypes_a) / sizeof(vtypes_a[0]); i++) {
+            reg_obj_meth(vm, vtypes_a[i], "__repr__", builtin_val_repr);
+        }
+        CvmType *vtypes_b[] = {
+            vm->type_dict, vm->type_set, vm->type_frozenset,
+            vm->type_bytes, vm->type_bytearray,
+        };
+        for (size_t i = 0; i < sizeof(vtypes_b) / sizeof(vtypes_b[0]); i++) {
+            reg_obj_meth(vm, vtypes_b[i], "__repr__", builtin_val_repr);
         }
         reg_obj_meth(vm, vm->type_str, "__str__", builtin_val_str);
         reg_obj_meth(vm, vm->type_bytes, "__str__", builtin_val_str);
