@@ -142,6 +142,10 @@ static inline uint32_t cvm_dict_cap(CvmValue v) {
     return cvm_dict_nentries((const CvmDict *)cvm_as_obj(v));
 }
 
+static inline uint32_t cvm_dict_version_go(CvmValue v) {
+    return ((const CvmDict *)cvm_as_obj(v))->version;
+}
+
 static inline int cvm_dict_entry_at(CvmValue v, uint32_t idx, CvmValue *out_k, CvmValue *out_v) {
     return cvm_dict_entry_at_idx((const CvmDict *)cvm_as_obj(v), idx, out_k, out_v) ? 1 : 0;
 }

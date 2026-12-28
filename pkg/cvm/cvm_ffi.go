@@ -21,6 +21,11 @@ static inline int cvm_go_invoke_bridge(uint64_t vm_id, uint64_t handle_id,
 static inline CvmGoInvokeFn cvm_go_invoke_fn_ptr(void) {
     return cvm_go_invoke_bridge;
 }
+
+static inline uint32_t cvm_test_refcnt(CvmValue v) {
+    if (!cvm_is_obj(v)) return 0;
+    return cvm_as_obj(v)->refcnt;
+}
 */
 import "C"
 
@@ -43,6 +48,9 @@ import (
 
 // Available reports whether the C23 VM backend is compiled into this binary.
 const Available = true
+
+func cvmValKind(cv C.CvmValue) int      { return int(C.cvm_val_kind_go(cv)) }
+func cvmValRefcnt(cv C.CvmValue) uint32 { return uint32(C.cvm_test_refcnt(cv)) }
 
 // GoCallable is a Go function exposed to C bytecode via CVM_OBJ_GO_PROXY.
 type GoCallable func(v *VM, args []any) (any, error)
@@ -196,6 +204,7 @@ type VM struct {
 	cvmExcBackrefs       map[unsafe.Pointer]C.CvmValue
 	mirrorTypeCache      map[uintptr]*val.PyType
 	mirrorTypeByGo       map[*val.PyType]uintptr
+	typeRefs             []C.CvmValue
 	shadowGoType         map[uintptr]*val.PyType
 	mirrorBackrefs       map[unsafe.Pointer]C.CvmValue
 	cinstOrigGetAttr     map[*val.PyType]func(*val.ExecContext, val.Value, val.Value) val.Value
@@ -205,6 +214,9 @@ type VM struct {
 	extOwned             map[string]bool
 	hostImportRefs       []C.CvmValue
 	mirrorByCv           map[uintptr]val.Value
+	goValByCv            map[uintptr]val.Value
+	dictMirrorCache      map[uintptr]*cvmDictMirrorEntry
+	dictMirrorOrder      []uintptr
 	mirrorActive         atomic.Bool
 	extOwnedAny          atomic.Bool
 	ctxRefs              map[uintptr]cvmCtxRefEntry
@@ -396,6 +408,9 @@ func (v *VM) Close() {
 	for _, cv := range pending {
 		C.cvm_decref(v.cvm, cv)
 	}
+	// Shared-buffer release hooks invoked above enqueue their owner decrefs
+	// onto pendingDecref; drain them on the VM thread before teardown.
+	v.drainPendingDecrefs()
 
 	vmRegMu.Lock()
 	delete(vmReg, v.vmID)
@@ -406,12 +421,19 @@ func (v *VM) Close() {
 	}
 
 	v.handleMu.Lock()
+	var proxyRefs []C.CvmValue
 	for _, ent := range v.typeHandleCache {
-		C.cvm_decref(v.cvm, ent.cv)
+		proxyRefs = append(proxyRefs, ent.cv)
+	}
+	for _, ent := range v.valueProxyCache {
+		proxyRefs = append(proxyRefs, ent.cv)
 	}
 	v.typeHandleCache = nil
 	v.valueProxyCache = nil
 	v.handleMu.Unlock()
+	for _, cv := range proxyRefs {
+		C.cvm_decref(v.cvm, cv)
+	}
 
 	for _, s := range v.pendingGoToCvmSyncs {
 		C.cvm_decref(v.cvm, s.cvmVal)
@@ -423,6 +445,10 @@ func (v *VM) Close() {
 	}
 	v.mirrorBackrefs = nil
 	v.mirrorByCv = nil
+	v.goValByCv = nil
+	dictMirrors := v.dictMirrorCache
+	v.dictMirrorCache = nil
+	v.dictMirrorOrder = nil
 	v.cinstByCv = nil
 	v.cinstBaseByType = nil
 	for tp, orig := range v.cinstOrigGetAttr {
@@ -435,9 +461,20 @@ func (v *VM) Close() {
 	v.cvmExcBackrefs = nil
 	hostRefs := v.hostImportRefs
 	v.hostImportRefs = nil
+	typeRefs := v.typeRefs
+	v.typeRefs = nil
 	v.pendingMu.Unlock()
 	for _, src := range hostRefs {
 		C.cvm_decref(v.cvm, src)
+	}
+	for _, src := range typeRefs {
+		C.cvm_decref(v.cvm, src)
+	}
+	for _, ent := range dictMirrors {
+		if ent.stub != 0 {
+			capi.Py_DecRef(cvmAddrPtr(ent.stub))
+		}
+		C.cvm_decref(v.cvm, ent.cv)
 	}
 
 	// Drop Go references to cached strings so GC can reclaim them; the C
@@ -632,12 +669,17 @@ func (v *VM) releaseGoHandle(handleID uint64) {
 	slot.next = v.freeHead
 	v.freeHead = int32(idx)
 	v.liveGoCnt--
+	var staleProxy C.CvmValue
 	if wasVal && cacheKey != nil && v.valueProxyCache != nil {
 		if ent, ok := v.valueProxyCache[cacheKey]; ok && ent.hid == handleID {
+			staleProxy = ent.cv
 			delete(v.valueProxyCache, cacheKey)
 		}
 	}
 	v.handleMu.Unlock()
+	if staleProxy != 0 && v.cvm != nil {
+		C.cvm_decref(v.cvm, staleProxy)
+	}
 	if nativeStub != 0 {
 		capi.Py_DecRef(cvmAddrPtr(nativeStub))
 	}

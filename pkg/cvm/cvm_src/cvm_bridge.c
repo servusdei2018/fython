@@ -204,6 +204,16 @@ CVM_COLD_HELPER CvmValue cvm_proxy_getattr(CvmVM *vm, CvmGoProxy *p, CvmValue na
         if (k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_FUNC || k == CVM_OBJ_BOUND_METHOD ||
             k == CVM_OBJ_METHOD_DESCR) {
             cache_it = true;
+        } else if (k == CVM_OBJ_GO_PROXY) {
+            /* Go-side attribute lookup returns a fresh Go bound method on
+             * every access (e.g. a C-extension descriptor's __get__). Cache
+             * the resulting callable proxy just like a CVM-native bound
+             * method so repeated attribute lookups reuse it instead of
+             * allocating a new Go method and proxy each time. */
+            const CvmGoProxy *gp = (const CvmGoProxy *)cvm_as_obj(out);
+            if ((gp->proxy_flags & CVM_PROXY_FLAG_BOUND_METHOD) != 0) {
+                cache_it = true;
+            }
         }
     }
     if (!cache_it && (p->proxy_flags & CVM_PROXY_FLAG_TYPE) != 0) {

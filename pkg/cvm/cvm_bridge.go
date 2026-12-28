@@ -460,14 +460,21 @@ type typeProxyEntry struct {
 
 // WrapGoValue wraps an opaque Go val.Value in a CVM_OBJ_GO_PROXY with optional telemetry tags.
 func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
+	v.drainPendingDecrefs()
+	v.drainDeadGoHandles()
 	strongCacheable := (pv.IsType() || pv.IsModule()) && pv.HeaderPtr() != nil && !cvmNoIDCache
-	identityCacheable := !strongCacheable && pv.HeaderPtr() != nil && !cvmNoIDCache && pv.Kind() != val.KindNone
+	// Bound methods are created fresh on each attribute lookup; caching them
+	// by Go header pointer would retain every ephemeral method and its CVM
+	// proxy forever (e.g. propcache's under_cached_property.__get__).
+	identityCacheable := !strongCacheable && pv.HeaderPtr() != nil && !cvmNoIDCache &&
+		pv.Kind() != val.KindNone && pv.Kind() != val.KindBoundMethod
 	var cacheKey unsafe.Pointer
 	if strongCacheable || identityCacheable {
 		cacheKey = unsafe.Pointer(pv.HeaderPtr())
 	}
 	if strongCacheable {
 		v.handleMu.Lock()
+		var stale C.CvmValue
 		if v.typeHandleCache != nil {
 			if ent, ok := v.typeHandleCache[cacheKey]; ok {
 				idx := uint32(ent.hid)
@@ -485,14 +492,17 @@ func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
 					C.cvm_incref(cv)
 					return cv
 				}
+				stale = ent.cv
 				delete(v.typeHandleCache, cacheKey)
 			}
 		}
 		v.handleMu.Unlock()
+		if stale != 0 {
+			C.cvm_decref(v.cvm, stale)
+		}
 	} else if identityCacheable {
-		v.drainPendingDecrefs()
-		v.drainDeadGoHandles()
 		v.handleMu.Lock()
+		var stale C.CvmValue
 		if v.valueProxyCache != nil {
 			if ent, ok := v.valueProxyCache[cacheKey]; ok {
 				idx := uint32(ent.hid)
@@ -509,10 +519,14 @@ func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
 					C.cvm_incref(cv)
 					return cv
 				}
+				stale = ent.cv
 				delete(v.valueProxyCache, cacheKey)
 			}
 		}
 		v.handleMu.Unlock()
+		if stale != 0 {
+			C.cvm_decref(v.cvm, stale)
+		}
 	}
 	var allocKey unsafe.Pointer
 	if identityCacheable {
@@ -558,6 +572,11 @@ func (v *VM) WrapGoValue(pv val.Value, modName, symName string) C.CvmValue {
 		v.typeHandleCache[cacheKey] = typeProxyEntry{hid: hid, cv: cv}
 		v.handleMu.Unlock()
 	} else if identityCacheable {
+		// The cache owns a reference to the proxy object: callers release
+		// their own reference after storing it in the CVM, so without this
+		// the cached CvmGoProxy would be freed while the Go value is still
+		// alive and a later cache hit would resurrect a dangling pointer.
+		C.cvm_incref(cv)
 		v.handleMu.Lock()
 		if v.valueProxyCache == nil {
 			v.valueProxyCache = make(map[unsafe.Pointer]typeProxyEntry)
@@ -586,6 +605,9 @@ type mutContainerSync struct {
 	cvmVal  C.CvmValue
 	goVal   val.Value
 	origLen int
+	// dictCache marks a sync whose Go dict is retained in dictMirrorCache so
+	// the cache version/snapshot can be refreshed after write-back.
+	dictCache bool
 	// snap records the leaf identities of the Go mirror exactly as they were
 	// materialized from CVM: dict keys and values interleaved in order, or
 	// list items in order. val.Value is a comparable {num, ptr} pair, so the
@@ -704,6 +726,9 @@ func (v *VM) flushMutSyncs(syncs []mutContainerSync) {
 						C.cvm_dict_set_steal(v.cvm, cd, ck, cv)
 					}
 				}
+			}
+			if s.dictCache {
+				v.refreshDictMirror(s.cvmVal, s.goVal)
 			}
 		case C.CVM_OBJ_SET:
 			gs := s.goVal.AsSet()
@@ -1352,10 +1377,15 @@ func (v *VM) newSharedBufferRelease(owner C.CvmValue) func() {
 	var id uint64
 	release := func() {
 		once.Do(func() {
+			// This hook can run on a Go cleanup goroutine, which is not
+			// synchronized with the main thread's CVM access. Never call
+			// into the CVM directly here; defer the decref to the next
+			// safe point on the VM thread.
 			v.pendingMu.Lock()
 			delete(v.pendingSharedBuffers, id)
+			v.pendingDecref = append(v.pendingDecref, owner)
+			v.pendingDecrefN.Add(1)
 			v.pendingMu.Unlock()
-			C.cvm_decref(v.cvm, owner)
 		})
 	}
 	v.pendingMu.Lock()
@@ -1437,6 +1467,109 @@ func (v *VM) cvmExportDict(cv C.CvmValue) []C.CvmArgDesc {
 	return append([]C.CvmArgDesc(nil), src...)
 }
 
+type cvmDictMirrorEntry struct {
+	cv      C.CvmValue
+	version uint32
+	gd      val.Value
+	snap    []val.Value
+	stub    uintptr
+}
+
+const cvmDictMirrorCacheLimit = 64
+
+// lookupDictMirror returns a retained Go dict mirror when the CVM dict has not
+// been mutated since the mirror was last synchronized. The CVM dict version is
+// bumped on every CVM-side mutation, so a version match proves the mirror is
+// current.
+func (v *VM) lookupDictMirror(cv C.CvmValue) (val.Value, []val.Value, bool) {
+	ver := uint32(C.cvm_dict_version_go(cv))
+	v.pendingMu.Lock()
+	ent := v.dictMirrorCache[uintptr(cv)]
+	if ent != nil && ent.version == ver {
+		gd, snap := ent.gd, ent.snap
+		v.pendingMu.Unlock()
+		return gd, snap, true
+	}
+	v.pendingMu.Unlock()
+	return val.NoneVal(), nil, false
+}
+
+func (v *VM) storeDictMirror(cv C.CvmValue, gd val.Value, snap []val.Value) {
+	ver := uint32(C.cvm_dict_version_go(cv))
+	key := uintptr(cv)
+	v.pendingMu.Lock()
+	if ent := v.dictMirrorCache[key]; ent != nil && ent.gd.HeaderPtr() == gd.HeaderPtr() {
+		ent.version = ver
+		ent.snap = snap
+		v.pendingMu.Unlock()
+		return
+	}
+	v.pendingMu.Unlock()
+
+	// Keep the compact dict stub alive alongside the cached Go mirror so
+	// repeated attribute reads reuse the same C-visible object instead of
+	// reallocating and re-activating its ownership ledger every time.
+	stub := cvmPtrAddr(val.ArenaToStub(gd))
+
+	v.pendingMu.Lock()
+	if v.dictMirrorCache == nil {
+		v.dictMirrorCache = make(map[uintptr]*cvmDictMirrorEntry)
+	}
+	if ent := v.dictMirrorCache[key]; ent != nil {
+		oldStub := ent.stub
+		ent.version = ver
+		ent.gd = gd
+		ent.snap = snap
+		ent.stub = stub
+		v.pendingMu.Unlock()
+		if oldStub != 0 {
+			capi.Py_DecRef(cvmAddrPtr(oldStub))
+		}
+		return
+	}
+	var evicted C.CvmValue
+	var evictedStub uintptr
+	if len(v.dictMirrorOrder) >= cvmDictMirrorCacheLimit {
+		oldKey := v.dictMirrorOrder[0]
+		v.dictMirrorOrder = v.dictMirrorOrder[1:]
+		if old := v.dictMirrorCache[oldKey]; old != nil {
+			evicted = old.cv
+			evictedStub = old.stub
+			delete(v.dictMirrorCache, oldKey)
+		}
+	}
+	C.cvm_incref(cv)
+	v.dictMirrorCache[key] = &cvmDictMirrorEntry{cv: cv, version: ver, gd: gd, snap: snap, stub: stub}
+	v.dictMirrorOrder = append(v.dictMirrorOrder, key)
+	v.pendingMu.Unlock()
+	if evictedStub != 0 {
+		capi.Py_DecRef(cvmAddrPtr(evictedStub))
+	}
+	if evicted != 0 {
+		C.cvm_decref(v.cvm, evicted)
+	}
+}
+
+func (v *VM) refreshDictMirror(cv C.CvmValue, gd val.Value) {
+	ver := uint32(C.cvm_dict_version_go(cv))
+	d := gd.AsDict()
+	snap := make([]val.Value, 0, d.Len()*2)
+	for _, it := range d.Items() {
+		snap = append(snap, it.Key, it.Value)
+	}
+	var stub uintptr
+	v.pendingMu.Lock()
+	if ent := v.dictMirrorCache[uintptr(cv)]; ent != nil && ent.gd.HeaderPtr() == gd.HeaderPtr() {
+		ent.version = ver
+		ent.snap = snap
+		stub = ent.stub
+	}
+	v.pendingMu.Unlock()
+	if stub != 0 {
+		val.ArenaSyncDictLen(cvmAddrPtr(stub))
+	}
+}
+
 // Mutable containers are recorded in syncs so in-place mutations in Go propagate back to C.
 func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 	kind := int(C.cvm_val_kind_go(cv))
@@ -1508,7 +1641,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				return pv
 			}
 		}
-		return v.wrapCvmCallableForGo(cv)
+		return v.wrapCvmCallableCached(cv)
 	case C.CVM_OBJ_SLICE:
 		var cs, ce, ct C.CvmValue
 		C.cvm_slice_parts(cv, &cs, &ce, &ct)
@@ -1542,6 +1675,19 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		}
 		return gl
 	case C.CVM_OBJ_DICT:
+		if syncs != nil {
+			if gd, snap, ok := v.lookupDictMirror(cv); ok {
+				*syncs = append(*syncs, mutContainerSync{
+					kind:      C.CVM_OBJ_DICT,
+					cvmVal:    cv,
+					goVal:     gd,
+					origLen:   gd.AsDict().Len(),
+					snap:      snap,
+					dictCache: true,
+				})
+				return gd
+			}
+		}
 		descs := v.cvmExportDict(cv)
 		gd := val.NewDictVal(len(descs)/2 + 4)
 		d := gd.AsDict()
@@ -1558,12 +1704,14 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			}
 		}
 		if syncs != nil {
+			v.storeDictMirror(cv, gd, snap)
 			*syncs = append(*syncs, mutContainerSync{
-				kind:    C.CVM_OBJ_DICT,
-				cvmVal:  cv,
-				goVal:   gd,
-				origLen: d.Len(),
-				snap:    snap,
+				kind:      C.CVM_OBJ_DICT,
+				cvmVal:    cv,
+				goVal:     gd,
+				origLen:   d.Len(),
+				snap:      snap,
+				dictCache: true,
 			})
 		}
 		return gd
@@ -1605,6 +1753,9 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		C.cvm_decref(v.cvm, drained)
 		return val.NewListVal(items...)
 	case C.CVM_OBJ_INSTANCE:
+		if gv, ok := v.lookupGoValCache(cv); ok {
+			return gv
+		}
 		{
 			var re, im C.double
 			if C.cvm_val_complex_parts(v.cvm, cv, &re, &im) != 0 {
@@ -1619,7 +1770,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		switch int(C.cvm_native_backing_kind(cv)) {
 		case int(C.CVM_OBJ_DEQUE), int(C.CVM_OBJ_STRINGIO), int(C.CVM_OBJ_BYTESIO):
 			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-				return mr
+				return v.storeGoValCache(cv, mr)
 			}
 		}
 		switch int(C.cvm_native_backing_kind(cv)) {
@@ -1684,7 +1835,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			C.cvm_decref(v.cvm, kn)
 			if hasBufferHook {
 				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-					return mr
+					return v.storeGoValCache(cv, mr)
 				}
 			}
 		}
@@ -1714,12 +1865,17 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 						switch tp.Name {
 						case "RawIOBase", "BufferedIOBase", "TextIOBase", "IOBase":
 							if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-								return mr
+								return v.storeGoValCache(cv, mr)
 							}
 						}
 					}
 					if gv.IsCInstance() {
 						v.linkCInstanceSubclass(gv, cv)
+						// Only cache when the Go value owns a CVM ref to cv;
+						// otherwise a later address reuse would hit a stale entry.
+						if v.goValHoldsCvRef(gv, cv) {
+							return v.storeGoValCache(cv, gv)
+						}
 					}
 					return gv
 				}
@@ -1734,6 +1890,9 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 						v.pendingMu.Lock()
 						if existing, ok := v.cinstByCv[uintptr(cv)]; ok {
 							v.pendingMu.Unlock()
+							if v.goValHoldsCvRef(existing, cv) {
+								return v.storeGoValCache(cv, existing)
+							}
 							return existing
 						}
 						v.pendingMu.Unlock()
@@ -1756,6 +1915,9 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 						v.cinstByCv[uintptr(cv)] = gv
 						v.pendingMu.Unlock()
 						v.linkCInstanceSubclass(gv, cv)
+						if v.goValHoldsCvRef(gv, cv) {
+							return v.storeGoValCache(cv, gv)
+						}
 						return gv
 					}
 				}
@@ -1763,12 +1925,12 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		}
 		if bool(C.cvm_instance_is_iobase(v.cvm, cv)) {
 			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-				return mr
+				return v.storeGoValCache(cv, mr)
 			}
 		}
 		if C.cvm_instance_mirror_needed(cv) != 0 {
 			if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-				return mr
+				return v.storeGoValCache(cv, mr)
 			}
 		}
 		// Instances whose CVM class has a registered Go mirror type (created
@@ -1782,7 +1944,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			v.pendingMu.Unlock()
 			if hasMirror {
 				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-					return mr
+					return v.storeGoValCache(cv, mr)
 				}
 			}
 			// Classes owned by a loaded native extension's package cross as
@@ -1791,7 +1953,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			// mirrored CVM classes (e.g. hashes.HashAlgorithm) succeed.
 			if v.cvmTypeOwnedByExt(tp) {
 				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-					return mr
+					return v.storeGoValCache(cv, mr)
 				}
 			}
 		}
@@ -1802,7 +1964,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 				C.cvm_decref(v.cvm, kn)
 				if found {
 					if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-						return mr
+						return v.storeGoValCache(cv, mr)
 					}
 				}
 			}
@@ -1819,37 +1981,40 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			C.cvm_decref(v.cvm, kn)
 			if found {
 				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-					return mr
+					return v.storeGoValCache(cv, mr)
 				}
 			}
 		}
 		if v.extOwnedAny.Load() {
 			if mr, ok := v.mirroredInstanceForGoOpt(cv, syncs, false); ok {
-				return mr
+				return v.storeGoValCache(cv, mr)
 			}
 		}
-		return v.wrapCvmCallableForGo(cv)
+		return v.wrapCvmCallableCached(cv)
 	case C.CVM_OBJ_BOUND_METHOD:
 		// Bound methods already carry their receiver; the C call path binds it.
-		return v.wrapCvmCallableForGo(cv)
+		return v.wrapCvmCallableCached(cv)
 	case C.CVM_OBJ_CODE:
 		return v.cvmCodeObjectToGoVal(cv, syncs)
 	case C.CVM_OBJ_COROUTINE:
 		return v.wrapCvmCoroutine(cv)
 	case C.CVM_OBJ_TYPE:
+		if gv, ok := v.lookupGoValCache(cv); ok {
+			return gv
+		}
 		if gt := goTypeForCvmType(v.cvm, cv); gt != nil {
-			return val.TypeVal(gt)
+			return v.storeGoValCache(cv, val.TypeVal(gt))
 		}
 		if v.extOwnedAny.Load() {
 			if mt := v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(cv))); mt != nil {
-				return val.TypeVal(mt)
+				return v.storeGoValCache(cv, val.TypeVal(mt))
 			}
 		}
-		return v.wrapCvmCallableForGo(cv)
+		return v.wrapCvmCallableCached(cv)
 	case C.CVM_OBJ_FUNC, C.CVM_OBJ_BUILTIN_FN,
 		C.CVM_OBJ_METHOD_DESCR,
 		C.CVM_OBJ_PARTIAL, C.CVM_OBJ_LRU_CACHE:
-		return v.wrapCvmCallableForGo(cv)
+		return v.wrapCvmCallableCached(cv)
 	case C.CVM_OBJ_CLASSMETHOD:
 		return val.NewClassMethodVal(v.cvmValToGoVal(C.cvm_classmethod_callable(cv), syncs))
 	case C.CVM_OBJ_STATICMETHOD:
@@ -1997,9 +2162,18 @@ func (v *VM) cExtBaseForCvmType(tp *C.CvmType) *val.PyType {
 	if v.cinstBaseByType == nil {
 		v.cinstBaseByType = make(map[unsafe.Pointer]*val.PyType)
 	}
+	v.retainTypeLocked(unsafe.Pointer(tp))
 	v.cinstBaseByType[unsafe.Pointer(tp)] = found
 	v.pendingMu.Unlock()
 	return found
+}
+
+// retainTypeLocked keeps a CVM type alive for a Go-side cache that maps back
+// to its raw CvmType pointer. Caller must hold pendingMu.
+func (v *VM) retainTypeLocked(ct unsafe.Pointer) {
+	tv := C.cvm_from_obj(ct)
+	C.cvm_incref(tv)
+	v.typeRefs = append(v.typeRefs, tv)
 }
 
 func (v *VM) linkCInstanceSubclass(gv val.Value, cv C.CvmValue) {
@@ -2111,6 +2285,7 @@ func (v *VM) goTypeForCvmShadow(ct unsafe.Pointer) *val.PyType {
 	if v.shadowGoType == nil {
 		v.shadowGoType = make(map[uintptr]*val.PyType)
 	}
+	v.retainTypeLocked(ct)
 	v.shadowGoType[cvmPtrAddr(ct)] = found
 	v.pendingMu.Unlock()
 	return found
@@ -2502,6 +2677,13 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	}
 	v.mirrorTypeCache[cvmPtrAddr(ct)] = pt
 	v.mirrorTypeByGo[pt] = cvmPtrAddr(ct)
+	// The Go mirror type outlives the CVM type unless we hold a reference:
+	// mirrorTypeByGo maps back to the raw CvmType pointer, so a freed type
+	// would leave a dangling entry and allow address-reuse type confusion.
+	v.retainTypeLocked(ct)
+	// A newly registered mirror type can change how instances and types of
+	// this class cross to Go; drop cached conversions so they re-evaluate.
+	v.goValByCv = nil
 	v.pendingMu.Unlock()
 	if tp := (*C.CvmType)(ct); tp != nil && tp.dict != nil {
 		dv := C.cvm_dict_as_val(tp.dict)
@@ -2608,6 +2790,8 @@ func (v *VM) markExtOwned(name string) {
 	}
 	v.extOwned[top] = true
 	v.extOwnedAny.Store(true)
+	// Extension ownership changes the instance/type crossing policy.
+	v.goValByCv = nil
 	v.pendingMu.Unlock()
 }
 
@@ -3095,6 +3279,65 @@ func (v *VM) invokeCvmValueForGo(ctx *val.ExecContext, cv C.CvmValue, args []val
 	goRes := v.cvmValToGoVal(res, nil)
 	C.cvm_decref(v.cvm, res)
 	return goRes
+}
+
+// goValHoldsCvRef reports whether gv is linked back to cv through
+// mirrorBackrefs, which owns a CVM reference to cv. Only such conversions are
+// safe to key by raw CVM address in goValByCv.
+func (v *VM) goValHoldsCvRef(gv val.Value, cv C.CvmValue) bool {
+	ip := instPtrOf(gv)
+	if ip == nil {
+		return false
+	}
+	v.pendingMu.Lock()
+	src, ok := v.mirrorBackrefs[ip]
+	v.pendingMu.Unlock()
+	return ok && src == cv
+}
+
+// lookupGoValCache returns a previously converted Go value for a CVM object
+// whose conversion is stable across calls (mirrors, callable wrappers, scalar
+// base values, and Go types). The cache is cleared when mirror-type
+// registration or extension ownership changes.
+func (v *VM) lookupGoValCache(cv C.CvmValue) (val.Value, bool) {
+	v.pendingMu.Lock()
+	gv, ok := v.goValByCv[uintptr(cv)]
+	v.pendingMu.Unlock()
+	return gv, ok
+}
+
+func goValCacheableKind(kind int) bool {
+	switch kind {
+	case C.CVM_OBJ_TYPE, C.CVM_OBJ_FUNC, C.CVM_OBJ_BUILTIN_FN,
+		C.CVM_OBJ_METHOD_DESCR, C.CVM_OBJ_PARTIAL, C.CVM_OBJ_LRU_CACHE,
+		C.CVM_OBJ_INSTANCE:
+		return true
+	}
+	return false
+}
+
+func (v *VM) storeGoValCache(cv C.CvmValue, gv val.Value) val.Value {
+	if !goValCacheableKind(int(C.cvm_val_kind_go(cv))) {
+		return gv
+	}
+	v.pendingMu.Lock()
+	if v.goValByCv == nil {
+		v.goValByCv = make(map[uintptr]val.Value)
+	}
+	if existing, ok := v.goValByCv[uintptr(cv)]; ok {
+		v.pendingMu.Unlock()
+		return existing
+	}
+	v.goValByCv[uintptr(cv)] = gv
+	v.pendingMu.Unlock()
+	return gv
+}
+
+func (v *VM) wrapCvmCallableCached(cv C.CvmValue) val.Value {
+	if gv, ok := v.lookupGoValCache(cv); ok {
+		return gv
+	}
+	return v.storeGoValCache(cv, v.wrapCvmCallableForGo(cv))
 }
 
 // wrapCvmCallableForGo wraps a CVM callable in a Go val.BuiltinFunc holding an owned *Handle
@@ -3708,7 +3951,7 @@ func (v *VM) cvmArgDescToGoVal(d *C.CvmArgDesc, syncs *[]mutContainerSync) val.V
 		}
 		// Rare stale-handle fallback: recover the original proxy object.
 		cv := C.CvmValue(uint64(uintptr(unsafe.Pointer(d.ptr))))
-		return v.wrapCvmCallableForGo(cv)
+		return v.wrapCvmCallableCached(cv)
 	default: // CVM_ARG_FALLBACK
 		return v.cvmValToGoVal(C.CvmValue(d.raw), syncs)
 	}
@@ -3730,6 +3973,7 @@ func (v *VM) cvmProxyCallArgsFast(argsDesc *C.CvmArgDesc, argc int, out *[8]val.
 	}
 	descs := unsafe.Slice((*C.CvmArgDesc)(unsafe.Pointer(argsDesc)), argc)
 	var proxyIDs [8]uint64
+	var cached [8]val.Value
 	hasProxy := false
 	for i := range argc {
 		switch uint8(descs[i].kind) {
@@ -3738,6 +3982,14 @@ func (v *VM) cvmProxyCallArgsFast(argsDesc *C.CvmArgDesc, argc int, out *[8]val.
 		case uint8(C.CVM_ARG_GO_PROXY):
 			proxyIDs[i] = uint64(descs[i].raw)
 			hasProxy = true
+		case uint8(C.CVM_ARG_FALLBACK):
+			// Repeated calls with the same CVM instance/type (e.g. a cached
+			// descriptor receiver) reuse the stable Go mirror or wrapper.
+			gv, ok := v.lookupGoValCache(C.CvmValue(descs[i].raw))
+			if !ok {
+				return false
+			}
+			cached[i] = gv
 		default:
 			return false
 		}
@@ -3759,9 +4011,12 @@ func (v *VM) cvmProxyCallArgsFast(argsDesc *C.CvmArgDesc, argc int, out *[8]val.
 		v.handleMu.Unlock()
 	}
 	for i := range argc {
-		if uint8(descs[i].kind) == uint8(C.CVM_ARG_GO_PROXY) {
+		switch uint8(descs[i].kind) {
+		case uint8(C.CVM_ARG_GO_PROXY):
 			out[i] = proxyVals[i]
-		} else {
+		case uint8(C.CVM_ARG_FALLBACK):
+			out[i] = cached[i]
+		default:
 			out[i] = v.cvmArgDescToGoVal(&descs[i], nil)
 		}
 	}
