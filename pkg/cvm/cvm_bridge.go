@@ -765,6 +765,7 @@ func (v *VM) rememberCvmExc(goExc val.Value, cv C.CvmValue) {
 			C.cvm_incref(cv)
 			v.cvmExcBackrefs[key] = cv
 		}
+		v.cvmExcBackrefsActive.Store(true)
 	}
 	v.pendingMu.Unlock()
 }
@@ -949,6 +950,9 @@ func (v *VM) goValToCvmWithSyncs(pv val.Value, modName, symName string, syncs []
 		return C.cvm_int_from_i64(v.cvm, C.int64_t(pv.AsInt64()))
 	case val.KindFloat64:
 		return C.cvm_float_new(v.cvm, C.double(pv.AsFloat64()))
+	case val.KindComplex:
+		cx := pv.AsComplex()
+		return C.cvm_complex_new(v.cvm, C.double(cx.Real), C.double(cx.Imag))
 	case val.KindInlineStr, val.KindString:
 		return v.newCvmString(pv.AsString())
 	case val.KindBytes:
@@ -979,7 +983,7 @@ func (v *VM) goValToCvmWithSyncs(pv val.Value, modName, symName string, syncs []
 		}
 		return v.WrapGoValue(pv, modName, symName)
 	}
-	if pv.HeaderPtr() != nil {
+	if pv.HeaderPtr() != nil && v.cvmExcBackrefsActive.Load() {
 		v.pendingMu.Lock()
 		src, ok := v.cvmExcBackrefs[unsafe.Pointer(pv.HeaderPtr())]
 		v.pendingMu.Unlock()
@@ -2776,23 +2780,35 @@ func (v *VM) mirrorGoTypeForCvmType(cv C.CvmValue) *val.PyType {
 // markExtOwned records the top-level package that owns a loaded native
 // extension so its classes and instances cross to the Go host as mirror
 // objects, keeping class/exception identity unified across the boundary.
-func (v *VM) markExtOwned(name string) {
+// The returned rollback removes the ownership mark if the extension fails to
+// load, preventing failed imports from poisoning later imports of the package.
+func (v *VM) markExtOwned(name string) func() {
 	top := name
 	if idx := strings.IndexByte(name, '.'); idx >= 0 {
 		top = name[:idx]
 	}
 	if top == "" {
-		return
+		return func() {}
 	}
 	v.pendingMu.Lock()
 	if v.extOwned == nil {
 		v.extOwned = make(map[string]bool)
 	}
+	_, existed := v.extOwned[top]
 	v.extOwned[top] = true
 	v.extOwnedAny.Store(true)
 	// Extension ownership changes the instance/type crossing policy.
 	v.goValByCv = nil
 	v.pendingMu.Unlock()
+	if existed {
+		return func() {}
+	}
+	return func() {
+		v.pendingMu.Lock()
+		delete(v.extOwned, top)
+		v.extOwnedAny.Store(len(v.extOwned) > 0)
+		v.pendingMu.Unlock()
+	}
 }
 
 // cvmClassPtrForMirrorGoType returns the CVM class pointer for a Go mirror
@@ -3443,7 +3459,7 @@ func propagateGoCtxExcToCvm(cvm *C.CvmVM, ctx *val.ExecContext) {
 	vmRegMu.RLock()
 	ownerVM = vmReg[uint64(cvm.vm_id)]
 	vmRegMu.RUnlock()
-	if ownerVM != nil && exc.HeaderPtr() != nil {
+	if ownerVM != nil && exc.HeaderPtr() != nil && ownerVM.cvmExcBackrefsActive.Load() {
 		ownerVM.pendingMu.Lock()
 		src, ok := ownerVM.cvmExcBackrefs[unsafe.Pointer(exc.HeaderPtr())]
 		ownerVM.pendingMu.Unlock()

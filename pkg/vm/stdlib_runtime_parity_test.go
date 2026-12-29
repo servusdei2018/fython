@@ -2,7 +2,7 @@ package vm_test
 
 import "testing"
 
-func TestStep26ArrayRepr(t *testing.T) {
+func TestArrayRepr(t *testing.T) {
 	runSnippet(t, `
 from array import array
 assert repr(array("i", [1, 2])) == "array('i', [1, 2])", repr(array("i", [1, 2]))
@@ -12,7 +12,7 @@ assert repr(array("b", b"xy")) == "array('b', [120, 121])"
 `)
 }
 
-func TestStep26MarshalCodeRoundTrip(t *testing.T) {
+func TestMarshalCodeRoundTrip(t *testing.T) {
 	runSnippet(t, `
 import marshal
 src = "def f(a, b=2):\n    return a + b\n"
@@ -27,7 +27,7 @@ assert ns2["outer"]()(14) == 42
 `)
 }
 
-func TestStep26FdopenAndEncoding(t *testing.T) {
+func TestFdopenAndEncoding(t *testing.T) {
 	runSnippet(t, `
 import os, tempfile
 d = tempfile.mkdtemp()
@@ -87,7 +87,7 @@ finally:
 `)
 }
 
-func TestStep26WithTraceback(t *testing.T) {
+func TestWithTraceback(t *testing.T) {
 	runSnippet(t, `
 seen = []
 class CM:
@@ -114,7 +114,7 @@ with CM2():
 `)
 }
 
-func TestStep26ZipSequentialAndImport(t *testing.T) {
+func TestZipSequentialAndImport(t *testing.T) {
 	runSnippet(t, `
 import zipfile, zipimport, os, tempfile
 d = tempfile.mkdtemp()
@@ -130,7 +130,7 @@ with zipfile.ZipFile(os.path.join(d, "a2.zip")) as z:
 `)
 }
 
-func TestStep26EvalStrictness(t *testing.T) {
+func TestEvalStrictness(t *testing.T) {
 	runSnippet(t, `
 def probe(fn):
     try:

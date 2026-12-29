@@ -430,10 +430,10 @@ os.unlink(src_path)
 `)
 }
 
-// TestStep15CodecErrors covers decode/encode error-handler parity
+// TestCodecErrors covers decode/encode error-handler parity
 // (ignore/replace/backslashreplace/surrogateescape/xmlcharrefreplace),
 // unicode_escape round-trips, and lazy unknown-handler LookupError.
-func TestStep15CodecErrors(t *testing.T) {
+func TestCodecErrors(t *testing.T) {
 	runParityCase(t, `
 data = "héllo→".encode("utf-8")
 print(data.decode("ascii", "ignore"), data.decode("ascii", "replace"))
@@ -469,9 +469,9 @@ print(b"  ab  ".strip().decode(), b"xxabxx".strip(b"x").decode(), b"abc".removep
 `)
 }
 
-// TestStep15DefaultdictIdentity covers native defaultdict container
+// TestDefaultdictIdentity covers native defaultdict container
 // identity and Counter counting through the Python _count_elements path.
-func TestStep15DefaultdictIdentity(t *testing.T) {
+func TestDefaultdictIdentity(t *testing.T) {
 	runParityCase(t, `
 from collections import defaultdict, Counter
 d = defaultdict(list)
@@ -490,9 +490,9 @@ print(",".join(k + "=" + str(v) for k, v in sorted(Counter({"a": 2}).items())), 
 `)
 }
 
-// TestStep15SubclassConstruction covers list/str subclass construction
+// TestSubclassConstruction covers list/str subclass construction
 // with iterables and super().__getitem__/__add__/__mul__/__mod__ delegation.
-func TestStep15SubclassConstruction(t *testing.T) {
+func TestSubclassConstruction(t *testing.T) {
 	runParityCase(t, `
 class TL(list):
     def __getitem__(self, i):
@@ -534,9 +534,9 @@ print(~W())
 `)
 }
 
-// TestStep15DictHashEqDispatch covers Python-level __hash__/__eq__ for
+// TestDictHashEqDispatch covers Python-level __hash__/__eq__ for
 // plain-class dict keys (pathlib.Path) and set membership.
-func TestStep15DictHashEqDispatch(t *testing.T) {
+func TestDictHashEqDispatch(t *testing.T) {
 	runParityCase(t, `
 from pathlib import Path
 a = Path("/tmp/x/tests")
@@ -560,10 +560,10 @@ print(hash(K(5)) == hash(5))
 `)
 }
 
-// TestStep15SeqEqDispatch covers Python-level __eq__ dispatch inside
+// TestSeqEqDispatch covers Python-level __eq__ dispatch inside
 // container comparisons: tuple/list equality (including nested),
 // membership, index/count/remove, and dict value equality.
-func TestStep15SeqEqDispatch(t *testing.T) {
+func TestSeqEqDispatch(t *testing.T) {
 	runParityCase(t, `
 class K:
     def __init__(self, v):
@@ -586,10 +586,10 @@ print(("x",) == ("x",), ["x"] == ["x"], {"k": 1} == {"k": 1})
 `)
 }
 
-// TestStep15NestedEqDispatch covers nested safe-call dunder dispatch:
+// TestNestedEqDispatch covers nested safe-call dunder dispatch:
 // an __eq__ that itself compares containers of instances with custom
 // __eq__/__hash__ must work through dict/set lookups too.
-func TestStep15NestedEqDispatch(t *testing.T) {
+func TestNestedEqDispatch(t *testing.T) {
 	runParityCase(t, `
 class LB:
     __slots__ = ("version", "inclusive")
@@ -616,11 +616,11 @@ print(hash((a,)) == hash((b,)), {(a,): 1}.get((b,)))
 `)
 }
 
-// TestStep15SumReversedFullmatch covers generic sum() operand handling
+// TestSumReversedFullmatch covers generic sum() operand handling
 // (list/tuple concatenation, str/bytes rejection messages), reversed()
 // over list subclasses and __reversed__ types, and regex fullmatch
 // alternation retry across top-level alternatives.
-func TestStep15SumReversedFullmatch(t *testing.T) {
+func TestSumReversedFullmatch(t *testing.T) {
 	runParityCase(t, `
 print(sum(([1], [2]), []))
 print(list(sum([(1,), (2,)], ())))
@@ -650,10 +650,10 @@ except TypeError as e:
 `)
 }
 
-// TestStep15DatetimePickleAndBytesOps covers datetime/date/time/timedelta
+// TestDatetimePickleAndBytesOps covers datetime/date/time/timedelta
 // pickle and deepcopy round trips (packed-state reconstruction), bytes
 // split family operations, bytearray mutators, and bytes.fromhex.
-func TestStep15DatetimePickleAndBytesOps(t *testing.T) {
+func TestDatetimePickleAndBytesOps(t *testing.T) {
 	runParityCase(t, `
 import copy, pickle
 from datetime import datetime, date, time, timedelta, timezone
@@ -689,10 +689,10 @@ print(len(b))
 `)
 }
 
-// TestStep15ExceptionHelpers covers exception context hygiene (no leak
+// TestExceptionHelpers covers exception context hygiene (no leak
 // across handled exceptions), with_traceback, add_note/__notes__,
 // code.replace, and slice attributes.
-func TestStep15ExceptionHelpers(t *testing.T) {
+func TestExceptionHelpers(t *testing.T) {
 	runParityCase(t, `
 def f():
     try:
@@ -732,13 +732,13 @@ except ValueError as e2:
 `)
 }
 
-// TestStep15BExceptionOwnership covers exception-context ownership across
+// TestExceptionOwnership covers exception-context ownership across
 // frame exits without per-call snapshots: return-from-except, nested calls
 // inside except blocks, generator yield/yield-from inside except (detach
 // on suspend, reattach on resume at a possibly different depth), close of
 // a generator suspended in except, and repeated frame-slot reuse after
 // unwinding.
-func TestStep15BExceptionOwnership(t *testing.T) {
+func TestExceptionOwnership(t *testing.T) {
 	runParityCase(t, `
 def ret_in_except():
     try:
@@ -825,9 +825,9 @@ except IndexError as e:
 `)
 }
 
-// TestStep15Complex covers the native complex type: construction (incl.
+// TestComplex covers the native complex type: construction (incl.
 // string form), repr, arithmetic, real/imag, conjugate, abs, bool, eq.
-func TestStep15Complex(t *testing.T) {
+func TestComplex(t *testing.T) {
 	runParityCase(t, `
 z = complex(1, 2)
 print(str(z), repr(z), z.real == 1.0, z.imag == 2.0, str(z.conjugate()))
@@ -843,9 +843,9 @@ print(str((1 + 2j) * (3 + 4j)), str((1 + 2j) / (3 + 4j)))
 `)
 }
 
-// TestStep15SysEncodingAndNamespace covers cold pure-C sys encoding
+// TestSysEncodingAndNamespace covers cold pure-C sys encoding
 // helpers and the native SimpleNamespace type (incl. subclass kwargs).
-func TestStep15SysEncodingAndNamespace(t *testing.T) {
+func TestSysEncodingAndNamespace(t *testing.T) {
 	runParityCase(t, `
 import sys
 print(sys.getdefaultencoding(), sys.getfilesystemencoding(), sys._is_gil_enabled())
@@ -861,10 +861,10 @@ print(isinstance(ns, types.SimpleNamespace))
 `)
 }
 
-// TestStep16ProxyExceptions covers Go-host proxy exception types
+// TestProxyExceptions covers Go-host proxy exception types
 // (struct.error): except matching in both directions, raising the proxy
 // class and instances, and generator throw with a proxy exception.
-func TestStep16ProxyExceptions(t *testing.T) {
+func TestProxyExceptions(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import struct
 try:
@@ -895,9 +895,9 @@ print("issubclass", issubclass(struct.error, BaseException))
 `)
 }
 
-// TestStep16IsinstanceClassSpoof covers the slow-path __class__ fallback
+// TestIsinstanceClassSpoof covers the slow-path __class__ fallback
 // in isinstance for proxy-style objects.
-func TestStep16IsinstanceClassSpoof(t *testing.T) {
+func TestIsinstanceClassSpoof(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class Spoof:
     @property
@@ -909,9 +909,9 @@ print(isinstance(42, int), isinstance("x", str))
 `)
 }
 
-// TestStep16FrameLocals covers locals()/vars()/dir() materialization in
+// TestFrameLocals covers locals()/vars()/dir() materialization in
 // function, method, class-body, and module scopes.
-func TestStep16FrameLocals(t *testing.T) {
+func TestFrameLocals(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def f(self, x=1):
     y = 2
@@ -933,9 +933,9 @@ g()
 `)
 }
 
-// TestStep16DictMissingBound covers __missing__ dispatch through bound
+// TestDictMissingBound covers __missing__ dispatch through bound
 // dict.__getitem__ (subscript, direct call, map) and defaultdict.
-func TestStep16DictMissingBound(t *testing.T) {
+func TestDictMissingBound(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class D(dict):
     def __missing__(self, k):
@@ -950,9 +950,9 @@ print(dd.__getitem__("x"), dd["y"])
 `)
 }
 
-// TestStep16IntFloatConversion covers int(float) overflow semantics:
+// TestIntFloatConversion covers int(float) overflow semantics:
 // inf/nan errors and exact big-float conversion.
-func TestStep16IntFloatConversion(t *testing.T) {
+func TestIntFloatConversion(t *testing.T) {
 	runParityCaseNoLeak(t, `
 for expr in ("float('inf')", "float('-inf')", "float('nan')"):
     try:
@@ -966,9 +966,9 @@ print(int(3.99), int(-3.99))
 `)
 }
 
-// TestStep16FormatMap covers str.format_map against dicts and
+// TestFormatMap covers str.format_map against dicts and
 // defaultdicts (missing-key __missing__ participation).
-func TestStep16FormatMap(t *testing.T) {
+func TestFormatMap(t *testing.T) {
 	runParityCaseNoLeak(t, `
 print("{a} and {b[x]}".format_map({"a": 1, "b": {"x": 2}}))
 import types as _types
@@ -983,9 +983,9 @@ print("{{literal}}".format_map({}))
 `)
 }
 
-// TestStep16UnaryNotDunderBool covers `not` dispatching __bool__/__len__
+// TestUnaryNotDunderBool covers `not` dispatching __bool__/__len__
 // (including exceptions raised by __bool__).
-func TestStep16UnaryNotDunderBool(t *testing.T) {
+func TestUnaryNotDunderBool(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class F:
     def __bool__(self):
@@ -1005,11 +1005,11 @@ except ValueError:
 `)
 }
 
-// TestStep17GenReturnChannel covers the zero-StopIteration return
+// TestGenReturnChannel covers the zero-StopIteration return
 // channel: yield-from delegation values, direct send()/next()
 // StopIteration.value, throw-into-subgenerator returns, and coroutine
 // await results.
-func TestStep17GenReturnChannel(t *testing.T) {
+func TestGenReturnChannel(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def sub():
     yield 1
@@ -1063,11 +1063,11 @@ asyncio.run(main())
 `)
 }
 
-// TestStep17QuickenedBuiltins covers the CALL_LEN / CALL_ISINSTANCE
+// TestQuickenedBuiltinsCallOps covers the CALL_LEN / CALL_ISINSTANCE
 // quickened handlers and the type(x) fast limb: plain-container lens,
 // ASCII/non-ASCII strings, exact-type isinstance, ABCMeta dispatch
 // falling back cold, and shadowed builtin globals dequickening.
-func TestStep17QuickenedBuiltins(t *testing.T) {
+func TestQuickenedBuiltinsCallOps(t *testing.T) {
 	runParityCaseNoLeak(t, `
 print(len([1, 2, 3]), len((1, 2)), len({"a": 1}), len({1, 2}), len(b"abc"), len("héllo"), len("abcd"))
 print(len("héllo") == 5, len("") == 0)
@@ -1102,9 +1102,9 @@ print(len([1, 2]))
 `)
 }
 
-// TestStep16BoundMethodAttrs covers attribute forwarding from bound
+// TestBoundMethodAttrs covers attribute forwarding from bound
 // methods to the underlying function.
-func TestStep16BoundMethodAttrs(t *testing.T) {
+func TestBoundMethodAttrs(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class Svc:
     def method(self):
@@ -1123,9 +1123,9 @@ print(h.cb.jinja_pass_arg, h.cb())
 `)
 }
 
-// TestStep16WeakrefKeys covers weakref hash/equality delegation to the
+// TestWeakrefKeys covers weakref hash/equality delegation to the
 // referent (dict/tuple key stability across distinct weakref objects).
-func TestStep16WeakrefKeys(t *testing.T) {
+func TestWeakrefKeys(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import weakref
 class Obj:
@@ -1146,9 +1146,9 @@ print({(weakref.ref(e), "x"): 7}[(weakref.ref(e), "x")])
 `)
 }
 
-// TestStep16TextIOSeek covers TextIOWrapper seek/tell/truncate/seekable
+// TestTextIOSeek covers TextIOWrapper seek/tell/truncate/seekable
 // delegation to the binary buffer, including Python subclasses.
-func TestStep16TextIOSeek(t *testing.T) {
+func TestTextIOSeek(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import io, tempfile
 f = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
@@ -1174,9 +1174,9 @@ print(len(enc.readlines()))
 `)
 }
 
-// TestStep16ModuleSpec covers __spec__/__loader__ population on
+// TestModuleSpec covers __spec__/__loader__ population on
 // pure-Python modules loaded from disk.
-func TestStep16ModuleSpec(t *testing.T) {
+func TestModuleSpec(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import os, sys
 path = "/tmp/fython_cvm_spec_src.py"
@@ -1193,9 +1193,9 @@ os.unlink(path)
 `)
 }
 
-// TestStep16SysModulesNone covers the halted-import error when
+// TestSysModulesNone covers the halted-import error when
 // sys.modules[name] is None.
-func TestStep16SysModulesNone(t *testing.T) {
+func TestSysModulesNone(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import sys
 sys.modules["definitely_missing_mod_xyz"] = None
@@ -1208,9 +1208,9 @@ del sys.modules["definitely_missing_mod_xyz"]
 `)
 }
 
-// TestStep16UnicodeIdentifiers covers str.isidentifier and the sre \w
+// TestUnicodeIdentifiers covers str.isidentifier and the sre \w
 // category on astral and Mongolian/letterlike codepoints.
-func TestStep16UnicodeIdentifiers(t *testing.T) {
+func TestUnicodeIdentifiers(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import re
 cases = ["foo", "föö", "き", "_", "1a", "a-", "🐍a", "a🐍", "·", "a·", "ª", "℘", "℮", "᠅", "᠆", "‛", "a‛", "\u1885", "\u1886", "a\u1885"]
@@ -1220,10 +1220,10 @@ print(bool(re.match(r"\w", "🐍")), bool(re.match(r"\w", "·")), bool(re.match(
 `)
 }
 
-// TestStep16MiscColdPaths covers math.isclose intercept,
+// TestMiscColdPaths covers math.isclose intercept,
 // object.__getattribute__ raw semantics, struct_time slicing, and the
 // native code type exposed as types.CodeType.
-func TestStep16MiscColdPaths(t *testing.T) {
+func TestMiscColdPaths(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import math, time, types
 print(math.isclose(1.0, 1.0), math.isclose(1.0, 1.1), math.isclose(0.0, 0.0, abs_tol=0.1))
@@ -1245,10 +1245,10 @@ print(isinstance(42, types.CodeType), isinstance(f, types.FunctionType))
 `)
 }
 
-// TestStep21QuickenedBuiltins covers getattr/hasattr hit, miss, property,
+// TestQuickenedBuiltinsAttr covers getattr/hasattr hit, miss, property,
 // data-descriptor and custom-__getattr__ semantics, shadowing, and the
 // str/int cold limbs in cvm_op_call_cold.
-func TestStep21QuickenedBuiltins(t *testing.T) {
+func TestQuickenedBuiltinsAttr(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class P:
     def __init__(self):
@@ -1319,11 +1319,11 @@ print(type(str(SS("x"))) is str, int(II(5)), type(int(II(5))) is int)
 `)
 }
 
-// TestStep22GeneratorFinalize covers suspended-generator finalization on
+// TestGeneratorFinalize covers suspended-generator finalization on
 // refcount drop: loop break, nested yield-from, exception unwinding past
 // the loop (outer exception must survive a raising finally), and
 // contextmanager early exit.
-func TestStep22GeneratorFinalize(t *testing.T) {
+func TestGeneratorFinalize(t *testing.T) {
 	runParityCaseNoLeak(t, `
 out = []
 def gen():
@@ -1400,10 +1400,10 @@ print(out3)
 `)
 }
 
-// TestStep22LargeTuple covers tuple lengths past the old 16-bit ceiling:
+// TestLargeTuple covers tuple lengths past the old 16-bit ceiling:
 // construction from range, indexing at the boundary, negative index,
 // equality, and slicing.
-func TestStep22LargeTuple(t *testing.T) {
+func TestLargeTuple(t *testing.T) {
 	runParityCaseNoLeak(t, `
 t = tuple(range(70000))
 print(len(t), t[0], t[65535], t[65536], t[-1])
@@ -1417,10 +1417,10 @@ print(len(big), big[-1])
 `)
 }
 
-// TestStep21SreFastPaths covers the ASCII charset bitmap, memchr literal
+// TestSreFastPaths covers the ASCII charset bitmap, memchr literal
 // prefix scan, and cp<128 unicode-category bit tests against CPython,
 // including non-ASCII fallback and bytes subjects.
-func TestStep21SreFastPaths(t *testing.T) {
+func TestSreFastPaths(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import re
 print(re.search(r"result = \(x \* \d+\)", "xx result = (x * 42) yy").group(0))
@@ -1442,14 +1442,14 @@ print(re.match(r"\w+", "café").group(0))
 `)
 }
 
-// TestStep23DirectFycLoader covers warm .fyc v14 cache hits through the
+// TestDirectFycLoader covers warm .fyc v14 cache hits through the
 // direct C decoder: a cache file compiled from different source than the
 // .py on disk (but with a matching header) must win, proving the import
 // consumed the cache; corrupt, stale, and empty cache files must fall
 // back to compiling the .py source. The module exercises nested code
 // objects, closures, tuples, frozensets, bytes, floats, and exception
 // tables so the direct decode is checked against real compiler output.
-func TestStep23DirectFycLoader(t *testing.T) {
+func TestDirectFycLoader(t *testing.T) {
 	pySrc := "RESULT = 'from-py'\n"
 	altSrc := `
 def _calc(x=6):
@@ -1588,10 +1588,10 @@ _long = "a-long-constant-string-value-beyond-inline-capacity"
 	}
 }
 
-// TestStep24DequeNative covers the native C collections.deque: ring
+// TestDequeNative covers the native C collections.deque: ring
 // buffer semantics, maxlen, subclassing, pickle/copy identity, and the
 // collections/_collections identity intercept.
-func TestStep24DequeNative(t *testing.T) {
+func TestDequeNative(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import collections, _collections, copy, pickle
 from collections import deque
@@ -1633,9 +1633,9 @@ print(deque([1, 2]).__reduce__()[1] == (), deque([1], maxlen=2).__reduce__()[1] 
 `)
 }
 
-// TestStep24StringIOBytesIO covers native io.StringIO/io.BytesIO
+// TestStringIOBytesIO covers native io.StringIO/io.BytesIO
 // semantics incl. subclassing and getbuffer exports.
-func TestStep24StringIOBytesIO(t *testing.T) {
+func TestStringIOBytesIO(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import io
 s = io.StringIO("ab\ncd")
@@ -1672,10 +1672,10 @@ except ValueError as e:
 `)
 }
 
-// TestStep24CaptureIOBuffer covers the TextIOWrapper subclass buffer
+// TestCaptureIOBuffer covers the TextIOWrapper subclass buffer
 // attribute surviving repeated method-frame access (ATTR_MISS PIC must
 // not cache misses for proxy-backed instances).
-func TestStep24CaptureIOBuffer(t *testing.T) {
+func TestCaptureIOBuffer(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import io
 class Cap(io.TextIOWrapper):
@@ -1694,8 +1694,8 @@ print(t.buffer is buf, buf.getvalue().decode())
 `)
 }
 
-// TestStep24NextStopValue covers direct next() StopIteration.value.
-func TestStep24NextStopValue(t *testing.T) {
+// TestNextStopValue covers direct next() StopIteration.value.
+func TestNextStopValue(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def gen():
     yield 1
@@ -1723,9 +1723,9 @@ print(next(gen(), "fallback") if False else next(iter([]), "fallback"))
 `)
 }
 
-// TestStep24NaNIdentityTuple covers identity-before-equality for
+// TestNaNIdentityTuple covers identity-before-equality for
 // container elements while bare NaN equality stays False.
-func TestStep24NaNIdentityTuple(t *testing.T) {
+func TestNaNIdentityTuple(t *testing.T) {
 	runParityCaseNoLeak(t, `
 n = float("nan")
 print(n == n)
@@ -1736,11 +1736,11 @@ print(n in (n,), (n, 1) < (n, 2))
 `)
 }
 
-// TestStep24MockSideEffect covers MagicMock call dispatch: the
+// TestMockSideEffect covers MagicMock call dispatch: the
 // side_effect property setter must run through object.__setattr__
 // descriptor dispatch, and callable() probing via __call__ attribute
 // presence must classify plain functions as callable.
-func TestStep24MockSideEffect(t *testing.T) {
+func TestMockSideEffect(t *testing.T) {
 	runParityCaseNoLeak(t, `
 from unittest.mock import MagicMock, patch
 m = MagicMock(side_effect=lambda a: a * 2)
@@ -1757,11 +1757,11 @@ print(callable(m), callable(lambda: 1))
 `)
 }
 
-// TestStep25BorrowedClosure covers the exact-arg borrowed-closure fast
+// TestBorrowedClosure covers the exact-arg borrowed-closure fast
 // call (cells_owned=3): closure cell mutation across recursion, late
 // binding after frame exit, and a temporary callee whose only strong
 // reference is the caller's stack slot (rc==1 pin hazard).
-func TestStep25BorrowedClosure(t *testing.T) {
+func TestBorrowedClosure(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def make():
     box = [0]
@@ -1799,10 +1799,10 @@ print(g(4), [x.__name__ for x in legs])
 `)
 }
 
-// TestStep25DictSetCycles covers dict/set cycle collection observable
+// TestDictSetCycles covers dict/set cycle collection observable
 // from Python: cycles through mutable containers are still collected,
 // leaf containers compare/hash normally.
-func TestStep25DictSetCycles(t *testing.T) {
+func TestDictSetCycles(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import gc
 d1 = {}
@@ -1829,9 +1829,9 @@ print("collected2:", gc.collect() >= 0)
 `)
 }
 
-// TestStep25NumericAttrs covers int/float real/imag/numerator/denominator
+// TestNumericAttrs covers int/float real/imag/numerator/denominator
 // properties and conjugate/is_integer/as_integer_ratio methods.
-func TestStep25NumericAttrs(t *testing.T) {
+func TestNumericAttrs(t *testing.T) {
 	runParityCaseNoLeak(t, `
 print(repr((5).real), repr((5).imag), repr((5).numerator), repr((5).denominator))
 print(repr((-5).numerator), repr((5).conjugate()), (5).is_integer(), str((5).as_integer_ratio()))
@@ -1850,9 +1850,9 @@ for bad in (float("nan"), float("inf")):
 `)
 }
 
-// TestStep25CyclicRepr covers container repr cycle handling and broken
+// TestCyclicRepr covers container repr cycle handling and broken
 // __repr__ exception propagation.
-func TestStep25CyclicRepr(t *testing.T) {
+func TestCyclicRepr(t *testing.T) {
 	runParityCaseNoLeak(t, `
 l = []
 l.append(l)
@@ -1875,9 +1875,9 @@ for fn in (lambda: repr(Broken()), lambda: str(Broken()), lambda: f"{Broken()!r}
 `)
 }
 
-// TestStep25FuncReprAndDir covers function repr qualname/address shape,
+// TestFuncReprAndDir covers function repr qualname/address shape,
 // dir() completeness for functions/strings, and builtin type __doc__.
-func TestStep25FuncReprAndDir(t *testing.T) {
+func TestFuncReprAndDir(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def foo(a, b=2):
     """docs."""
@@ -1896,9 +1896,9 @@ print(str.__doc__[:12])
 `)
 }
 
-// TestStep25Frames covers sys._getframe chains, inspect.isframe/stack,
+// TestFrames covers sys._getframe chains, inspect.isframe/stack,
 // and strftime-free frame locals materialization.
-func TestStep25Frames(t *testing.T) {
+func TestFrames(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import sys, inspect
 def level1():
@@ -1921,9 +1921,9 @@ print(str(inspect.signature(WithInit)))
 `)
 }
 
-// TestStep25TypeAndModuleRepr covers type repr module/qualname prefixes,
+// TestTypeAndModuleRepr covers type repr module/qualname prefixes,
 // nested/locals classes, ModuleType construction, and module repr/dir.
-func TestStep25TypeAndModuleRepr(t *testing.T) {
+func TestTypeAndModuleRepr(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class Outer:
     class Inner:
@@ -1947,9 +1947,9 @@ print(callable(int.__repr__), int.__repr__ is int.__dict__["__repr__"])
 `)
 }
 
-// TestStep25TupleSubclassEqHash covers container equality/hash for
+// TestTupleSubclassEqHash covers container equality/hash for
 // tuple-subclass (NamedTuple) instances via list/dict/set paths.
-func TestStep25TupleSubclassEqHash(t *testing.T) {
+func TestTupleSubclassEqHash(t *testing.T) {
 	runParityCaseNoLeak(t, `
 from collections import namedtuple
 from typing import NamedTuple
@@ -1967,9 +1967,9 @@ print(P(1, 2) == P(1, 2), [P(1, 2)] == [P(1, 2)], hash(P(1, 2)) == hash((1, 2)))
 `)
 }
 
-// TestStep25AttrgetterFilterfalse covers cross-host attrgetter calls from
+// TestAttrgetterFilterfalse covers cross-host attrgetter calls from
 // Go-host itertools.filterfalse (base_val unwrap guard in bridge).
-func TestStep25AttrgetterFilterfalse(t *testing.T) {
+func TestAttrgetterFilterfalse(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import itertools
 from operator import attrgetter, itemgetter
@@ -1984,9 +1984,9 @@ print(attrgetter("control")(S(False)))
 `)
 }
 
-// TestStep25PickleBuiltins covers pickle-by-name for builtin functions
+// TestPickleBuiltins covers pickle-by-name for builtin functions
 // (builtins.callable, operator.eq) via __module__/__reduce_ex__.
-func TestStep25PickleBuiltins(t *testing.T) {
+func TestPickleBuiltins(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import pickle, operator
 print(callable.__module__, callable.__qualname__)
@@ -1999,9 +1999,9 @@ print(pickle.loads(pickle.dumps(myfunc)) is myfunc)
 `)
 }
 
-// TestStep25SentinelIter covers two-argument iter() sentinel semantics
+// TestSentinelIter covers two-argument iter() sentinel semantics
 // including StopIteration-from-callable exhaustion.
-func TestStep25SentinelIter(t *testing.T) {
+func TestSentinelIter(t *testing.T) {
 	runParityCaseNoLeak(t, `
 lines = [10, 20, 30]
 print(list(iter(iter(lines).__next__, 20)))
@@ -2018,9 +2018,9 @@ except TypeError as e:
 `)
 }
 
-// TestStep25StrMethodsAndFloatRepr covers the added str methods and
+// TestStrMethodsAndFloatRepr covers the added str methods and
 // shortest-round-trip float repr.
-func TestStep25StrMethodsAndFloatRepr(t *testing.T) {
+func TestStrMethodsAndFloatRepr(t *testing.T) {
 	runParityCaseNoLeak(t, `
 print("hello world".title(), "HELLO WORLD".title(), "abc1def".title())
 print("Hello World".istitle(), "hello".istitle(), "HELLO".istitle(), "".istitle(), "123".istitle())
@@ -2031,8 +2031,8 @@ print("%s %r" % (74.4, 74.4))
 `)
 }
 
-// TestStep25Strftime covers date/time/datetime strftime directives.
-func TestStep25Strftime(t *testing.T) {
+// TestStrftime covers date/time/datetime strftime directives.
+func TestStrftime(t *testing.T) {
 	runParityCaseNoLeak(t, `
 from datetime import date, time, datetime, timezone, timedelta
 print(date(2020, 1, 2).strftime("%H:%M:%S"))
@@ -2050,8 +2050,8 @@ print(time(0, 0, 0).strftime("%I %p %H"), time(12, 0, 0).strftime("%I %p"))
 `)
 }
 
-// TestStep25SysExit covers sys.exit raising SystemExit with .code.
-func TestStep25SysExit(t *testing.T) {
+// TestSysExit covers sys.exit raising SystemExit with .code.
+func TestSysExit(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import sys
 for a in [(), (3,), (1, 2), ("x",)]:
@@ -2070,9 +2070,9 @@ except SystemExit as e:
 `)
 }
 
-// TestStep25ProxyIsinstanceCycle covers isinstance against a Go-host
+// TestProxyIsinstanceCycle covers isinstance against a Go-host
 // proxy type with a cyclic container argument (no unbounded conversion).
-func TestStep25ProxyIsinstanceCycle(t *testing.T) {
+func TestProxyIsinstanceCycle(t *testing.T) {
 	runParityCaseNoLeak(t, `
 from array import array
 l = []
@@ -2085,10 +2085,10 @@ print(isinstance(l, list))
 `)
 }
 
-// TestStep26NameMangling covers CPython private-name mangling on the CVM:
+// TestNameMangling covers CPython private-name mangling on the CVM:
 // Namespace-style __getattribute__ recursion, nested/underscore classes,
 // keyword-argument non-mangling, and comprehension/walrus bindings.
-func TestStep26NameMangling(t *testing.T) {
+func TestNameMangling(t *testing.T) {
 	runParityCaseNoLeak(t, `
 class Namespace:
     def __init__(self, **kw):
@@ -2159,9 +2159,9 @@ print(u.m(), sorted(vars(u)))
 `)
 }
 
-// TestStep26EvalAndEscapes covers strict eval EOF, leading-indent errors,
+// TestEvalAndEscapes covers strict eval EOF, leading-indent errors,
 // truncated source escapes, and truncated unicode_escape decoding.
-func TestStep26EvalAndEscapes(t *testing.T) {
+func TestEvalAndEscapes(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def probe(label, fn):
     try:
@@ -2187,8 +2187,8 @@ probe("ast-leadspace", lambda: ast.parse(" 1+1", mode="eval"))
 `)
 }
 
-// TestStep26WithTraceback verifies __exit__ receives the real traceback.
-func TestStep26WithTraceback(t *testing.T) {
+// TestWithTraceback verifies __exit__ receives the real traceback.
+func TestWithTraceback(t *testing.T) {
 	runParityCaseNoLeak(t, `
 seen = []
 class CM:
@@ -2216,9 +2216,9 @@ with CM2():
 `)
 }
 
-// TestStep26FdopenAndEncoding covers os.fdopen, text encoding/error
+// TestFdopenAndEncoding covers os.fdopen, text encoding/error
 // enforcement, TemporaryFile encoding, and closefd semantics.
-func TestStep26FdopenAndEncoding(t *testing.T) {
+func TestFdopenAndEncoding(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import os, io, tempfile
 d = tempfile.mkdtemp()
@@ -2286,9 +2286,9 @@ probe("io-positional", io_pos)
 `)
 }
 
-// TestStep26MarshalCodeAndArray covers marshal code-object round-trips
+// TestMarshalCodeAndArray covers marshal code-object round-trips
 // through the bridge and array repr quoting.
-func TestStep26MarshalCodeAndArray(t *testing.T) {
+func TestMarshalCodeAndArray(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import marshal
 from array import array
@@ -2310,9 +2310,9 @@ print(ns2["outer"]()(14))
 `)
 }
 
-// TestStep26ZipSequentialAndImport covers sequential zip archives in one
+// TestZipSequentialAndImport covers sequential zip archives in one
 // process and zipimport load_module readback.
-func TestStep26ZipSequentialAndImport(t *testing.T) {
+func TestZipSequentialAndImport(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import zipfile, zipimport, os, tempfile
 d = tempfile.mkdtemp()
@@ -2344,11 +2344,11 @@ with zipfile.ZipFile(p2) as z:
 `)
 }
 
-// TestStep28JsonFastPaths covers the flat JSON encoder (exact-type fast
+// TestJsonFastPaths covers the flat JSON encoder (exact-type fast
 // path with generic fallback for subclasses, non-string keys, custom
 // default, sort_keys and indent) and the in-place number decoder
 // (small-int and short-decimal fast paths, strtod fallback).
-func TestStep28JsonFastPaths(t *testing.T) {
+func TestJsonFastPaths(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import json
 print(json.dumps({"a": 1, "b": [1, 2.5, True, None, "x"]}))
@@ -2408,10 +2408,10 @@ print(json.dumps(json.loads('[1.5, 2]', parse_float=lambda x: ("F", x))))
 `)
 }
 
-// TestStep29JitQueens exercises the native-compiled closure recursion shape:
+// TestJitQueens exercises the native-compiled closure recursion shape:
 // nested solve() over captured lists with a range loop, called often enough
 // to cross the compilation threshold.
-func TestStep29JitQueens(t *testing.T) {
+func TestJitQueens(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def solve_nqueens(n):
     count = 0
@@ -2444,10 +2444,10 @@ print(total)
 `)
 }
 
-// TestStep29JitDeoptFloat forces a guard-miss deopt mid-recursion: the base
+// TestJitDeoptFloat forces a guard-miss deopt mid-recursion: the base
 // case returns a float, so the first native ADD guard fails and execution
 // resumes in the interpreter.
-func TestStep29JitDeoptFloat(t *testing.T) {
+func TestJitDeoptFloat(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def make():
     state = [0]
@@ -2466,9 +2466,9 @@ print(int(total * 2))
 `)
 }
 
-// TestStep29JitOverflow forces SMI overflow deopts: doubling growth crosses
+// TestJitOverflow forces SMI overflow deopts: doubling growth crosses
 // the small-int range partway down, then continues as bigint.
-func TestStep29JitOverflow(t *testing.T) {
+func TestJitOverflow(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def make():
     def rec(n, acc):
@@ -2485,9 +2485,9 @@ print(total)
 `)
 }
 
-// TestStep29JitRecursionLimit checks RecursionError unwinding shape (type
+// TestJitRecursionLimit checks RecursionError unwinding shape (type
 // name only; depth ceilings differ between implementations).
-func TestStep29JitRecursionLimit(t *testing.T) {
+func TestJitRecursionLimit(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def make():
     def rec(n):
@@ -2511,9 +2511,9 @@ print(rec(10))
 `)
 }
 
-// TestStep29JitCellRebind rebinds the recursive callee cell mid-recursion;
+// TestJitCellRebind rebinds the recursive callee cell mid-recursion;
 // the next nested call must raise TypeError exactly as interpreted.
-func TestStep29JitCellRebind(t *testing.T) {
+func TestJitCellRebind(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def make():
     def rec(n):
@@ -2533,9 +2533,9 @@ except TypeError as e:
 `)
 }
 
-// TestStep29JitCellVisibility checks closure cell mutation visibility across
+// TestJitCellVisibility checks closure cell mutation visibility across
 // recursive native frames.
-func TestStep29JitCellVisibility(t *testing.T) {
+func TestJitCellVisibility(t *testing.T) {
 	runParityCaseNoLeak(t, `
 def make():
     total = [0]
@@ -2556,9 +2556,9 @@ print(acc)
 `)
 }
 
-// TestStep29JitNoJitParity reruns the deopt-heavy shapes with compilation
+// TestJitNoJitParity reruns the deopt-heavy shapes with compilation
 // disabled; results must match CPython (and hence the enabled runs) exactly.
-func TestStep29JitNoJitParity(t *testing.T) {
+func TestJitNoJitParity(t *testing.T) {
 	t.Setenv("FYTHON_CVM_NO_JIT", "1")
 	runParityCaseNoLeak(t, `
 def make():
@@ -2578,11 +2578,11 @@ print(int(total * 2))
 `)
 }
 
-// TestStep30ZipPackageSpec covers zip-origin module identity: find_spec
+// TestZipPackageSpec covers zip-origin module identity: find_spec
 // must return a zipimport.zipimporter loader with proper
 // submodule_search_locations, resources.files() must traverse the
 // archive, and _get_files must expose the archive TOC.
-func TestStep30ZipPackageSpec(t *testing.T) {
+func TestZipPackageSpec(t *testing.T) {
 	dir := t.TempDir()
 	zipPath := filepath.Join(dir, "pkg.zip")
 	f, err := os.Create(zipPath)
@@ -2628,11 +2628,11 @@ print("resource children:", names)
 	runParityCaseNoLeak(t, src)
 }
 
-// TestStep30WeakrefLifecycle covers native weakref death semantics:
+// TestWeakrefLifecycle covers native weakref death semantics:
 // referents die after del + gc.collect() (including cycles), callbacks
 // fire exactly once, proxies release sys.modules entries, and dict-key
 // hash/eq delegation holds.
-func TestStep30WeakrefLifecycle(t *testing.T) {
+func TestWeakrefLifecycle(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import gc, sys, types, weakref
 fired = []
@@ -2669,10 +2669,10 @@ print("eq/hash:", w1 == w2, hash(w1) == hash(w2) == hash(e), {(w1, "k"): 9}[(w2,
 `)
 }
 
-// TestStep30TextIOWrapperReader covers a RawIOBase subclass wrapping a
+// TestTextIOWrapperReader covers a RawIOBase subclass wrapping a
 // binary file handle, read through io.TextIOWrapper (rich _Reader shape),
 // including name forwarding and close propagation.
-func TestStep30TextIOWrapperReader(t *testing.T) {
+func TestTextIOWrapperReader(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import io, os, tempfile
 class MyReader(io.RawIOBase):
@@ -2710,9 +2710,9 @@ finally:
 `)
 }
 
-// TestStep30DivmodSlots covers divmod dispatch to __divmod__/__rdivmod__
+// TestDivmodSlots covers divmod dispatch to __divmod__/__rdivmod__
 // and float operands.
-func TestStep30DivmodSlots(t *testing.T) {
+func TestDivmodSlots(t *testing.T) {
 	runParityCaseNoLeak(t, `
 from fractions import Fraction
 q, r = divmod(Fraction(7, 2), 1)
@@ -2740,9 +2740,9 @@ except ZeroDivisionError:
 `)
 }
 
-// TestStep30ZipLongestCustomIterable covers itertools.zip_longest over a
+// TestZipLongestCustomIterable covers itertools.zip_longest over a
 // Python-level iterable instance crossing to the Go implementation.
-func TestStep30ZipLongestCustomIterable(t *testing.T) {
+func TestZipLongestCustomIterable(t *testing.T) {
 	runParityCaseNoLeak(t, `
 from itertools import zip_longest
 class Lines:
@@ -4911,10 +4911,10 @@ print(repr(s), len(s), s[10] == "\x00")
 `)
 }
 
-// TestStep48P0MonitoringBisectZeroLeakParity covers P0a (inert
-// sys.monitoring state/callbacks) and P0b (bisect key function handling)
-// with CPython parity and post-Close zero live objects/handles.
-func TestStep48P0MonitoringBisectZeroLeakParity(t *testing.T) {
+// TestMonitoringBisectInertZeroLeakParity covers inert sys.monitoring
+// state/callbacks and bisect key function handling with CPython parity and
+// post-Close zero live objects/handles.
+func TestMonitoringBisectInertZeroLeakParity(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import sys, bisect
 m = sys.monitoring
@@ -4987,10 +4987,10 @@ print(seen == [])
 	}
 }
 
-// TestStep48Ranks1To4ZeroLeakParity covers exception __reduce__, identity
+// TestExceptionReduceAndDiagnosticsZeroLeakParity covers exception __reduce__, identity
 // hash stability, raw object.__getattribute__, and keyword-only/unexpected
 // keyword diagnostics.
-func TestStep48Ranks1To4ZeroLeakParity(t *testing.T) {
+func TestExceptionReduceAndDiagnosticsZeroLeakParity(t *testing.T) {
 	runParityCaseNoLeak(t, `
 e = ValueError("x")
 e.foo = 1
@@ -5053,9 +5053,9 @@ print("ok")
 `)
 }
 
-// TestStep48Ranks5To8ZeroLeakParity covers heap weakref descriptors,
+// TestWeakrefDocstringAndMatchErrorsZeroLeakParity covers heap weakref descriptors,
 // compile-time docstring cleaning, mappingproxy repr, and match-class errors.
-func TestStep48Ranks5To8ZeroLeakParity(t *testing.T) {
+func TestWeakrefDocstringAndMatchErrorsZeroLeakParity(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import weakref, gc, types
 class LW:
@@ -5104,10 +5104,10 @@ print("ok")
 `)
 }
 
-// TestStep48Ranks9To13ZeroLeakParity covers Unicode NFKC identifiers/unions,
+// TestUnicodeMemberDescriptorAndThreadZeroLeakParity covers Unicode NFKC identifiers/unions,
 // member_descriptor protocol methods, call-site line metadata, and thread
 // subclass run dispatch.
-func TestStep48Ranks9To13ZeroLeakParity(t *testing.T) {
+func TestUnicodeMemberDescriptorAndThreadZeroLeakParity(t *testing.T) {
 	runParityCaseNoLeak(t, `
 import sys, unicodedata, typing, threading
 assert unicodedata.normalize("NFKC", "ㅁ") == "ᄆ"

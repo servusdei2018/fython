@@ -3758,9 +3758,12 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                     return v;
                 }
                 if (e->kind == CVM_IC_PROPERTY) {
-                    CvmProperty *p = (CvmProperty *)cvm_as_obj(e->cached_val);
+                    CvmFunc *fn = e->cached_getter;
+                    CvmValue fget = (fn != NULL)
+                                        ? cvm_from_obj(fn)
+                                        : ((CvmProperty *)cvm_as_obj(e->cached_val))->fget;
                     CvmValue args[1] = { obj };
-                    CvmValue res = cvm_call_value(vm, p->fget, args, 1, NULL);
+                    CvmValue res = cvm_call_value(vm, fget, args, 1, NULL);
                     if (decref_obj) cvm_decref(vm, obj);
                     vm->sp_cursor = prev_sp;
                     vm->active_locals = prev_loc;
@@ -3827,6 +3830,10 @@ CVM_COLD_HELPER static CvmValue cvm_load_attr_slow(CvmVM *vm, CvmValue *sp, CvmV
                     e->type_ver = tp->type_version;
                     e->shape_id = inst->hdr.aux;
                     e->cached_val = cls_attr; /* borrowed, guarded by type_ver */
+                    e->cached_getter = (cvm_is_obj(p->fget) &&
+                                        cvm_as_obj(p->fget)->kind == CVM_OBJ_FUNC)
+                                           ? (CvmFunc *)cvm_as_obj(p->fget)
+                                           : NULL;
                 }
             } else {
                 CvmValue slot_val = CVM_UNBOUND;
@@ -4197,7 +4204,7 @@ CVM_COLD_HELPER static CvmValue cvm_call_method_pic_slow(CvmVM *vm, CvmValue *sp
                     CvmMethodPICEntry *pics = ensure_method_pic(co);
                     if (pics != NULL && pc < co->code_len) {
                         pics[pc].type_ver = tp->type_version;
-                        pics[pc].extra_ver = 0U;
+                        pics[pc].extra_ver = (uint64_t)(uintptr_t)((CvmFunc *)cvm_as_obj(cls_attr))->code;
                         pics[pc].target_fn = cls_attr; /* borrowed, guarded by type_ver */
                         if (inst->dict == NULL) {
                             pics[pc].dict_ver = 0U;
@@ -5027,9 +5034,14 @@ CVM_OP_CC static CvmValue cvm_op_load_attr_cold(CvmVM *vm, const uint32_t *ip, C
                         CVM_DISPATCH_NEXT();
                     }
                 } else if (e->kind == CVM_IC_PROPERTY) {
-                    CvmProperty *prop = (CvmProperty *)cvm_as_obj(e->cached_val);
-                    if (cvm_is_obj(prop->fget) && cvm_as_obj(prop->fget)->kind == CVM_OBJ_FUNC) {
-                        CvmFunc *fn = (CvmFunc *)cvm_as_obj(prop->fget);
+                    CvmFunc *fn = e->cached_getter;
+                    if (fn == NULL) {
+                        CvmProperty *prop = (CvmProperty *)cvm_as_obj(e->cached_val);
+                        if (cvm_is_obj(prop->fget) && cvm_as_obj(prop->fget)->kind == CVM_OBJ_FUNC) {
+                            fn = (CvmFunc *)cvm_as_obj(prop->fget);
+                        }
+                    }
+                    if (fn != NULL) {
                         const CvmCodeObject *target = fn->code;
                         CvmValue *new_base = sp - 1; /* transfers owned sp[-1] into callee locals[0] */
                         CvmValue *new_sp = new_base + target->num_locals;
@@ -5200,9 +5212,14 @@ CVM_OP_CC static CvmValue cvm_op_load_fast_attr_cold(CvmVM *vm, const uint32_t *
                         CVM_DISPATCH_NEXT();
                     }
                 } else if (e->kind == CVM_IC_PROPERTY) {
-                    CvmProperty *prop = (CvmProperty *)cvm_as_obj(e->cached_val);
-                    if (cvm_is_obj(prop->fget) && cvm_as_obj(prop->fget)->kind == CVM_OBJ_FUNC) {
-                        CvmFunc *fn = (CvmFunc *)cvm_as_obj(prop->fget);
+                    CvmFunc *fn = e->cached_getter;
+                    if (fn == NULL) {
+                        CvmProperty *prop = (CvmProperty *)cvm_as_obj(e->cached_val);
+                        if (cvm_is_obj(prop->fget) && cvm_as_obj(prop->fget)->kind == CVM_OBJ_FUNC) {
+                            fn = (CvmFunc *)cvm_as_obj(prop->fget);
+                        }
+                    }
+                    if (fn != NULL) {
                         const CvmCodeObject *target = fn->code;
                         CvmValue *new_base = sp;
                         CvmValue *new_sp = new_base + target->num_locals;
@@ -5352,10 +5369,8 @@ CVM_OP_CC CvmValue cvm_op_load_fast_attr_prop(CvmVM *vm, const uint32_t *ip, Cvm
             const CvmAttrPICEntry *e = &pics[pc];
             if (CVM_LIKELY(e->kind == CVM_IC_PROPERTY &&
                            inst_obj->type->type_version == e->type_ver)) {
-                const CvmProperty *prop = (const CvmProperty *)cvm_as_obj(e->cached_val);
-                if (CVM_LIKELY(cvm_is_obj(prop->fget) &&
-                               cvm_as_obj(prop->fget)->kind == CVM_OBJ_FUNC)) {
-                    CvmFunc *fn = (CvmFunc *)cvm_as_obj(prop->fget);
+                CvmFunc *fn = e->cached_getter;
+                if (CVM_LIKELY(fn != NULL)) {
                     const CvmCodeObject *target = fn->code;
                     CvmValue *new_base = sp;
                     CvmValue *new_sp = new_base + target->num_locals;
@@ -5638,7 +5653,10 @@ CVM_OP_CC static CvmValue cvm_op_call_method_pic_cold(CvmVM *vm, const uint32_t 
                                    inst_obj->type->type_version == e->type_ver);
             if (guard_ok) {
                 CvmFunc *fn = (CvmFunc *)cvm_as_obj(e->target_fn);
-                const CvmCodeObject *target = fn->code;
+                const CvmCodeObject *target = (const CvmCodeObject *)(uintptr_t)e->extra_ver;
+                if (CVM_UNLIKELY(target == NULL)) {
+                    target = fn->code;
+                }
                 uint16_t total_args = (uint16_t)(argc + 1U);
                 uint32_t ndef = (fn->defaults != NULL) ? fn->defaults->len : 0U;
                 if (target->fast_call_ok &&
@@ -5856,7 +5874,10 @@ CVM_OP_CC CvmValue cvm_op_call_method_pic(CvmVM *vm, const uint32_t *ip, CvmValu
                            inst_obj->hdr.aux == e->shape_id &&
                            inst_obj->type->type_version == e->type_ver)) {
                 CvmFunc *fn = (CvmFunc *)cvm_as_obj(e->target_fn);
-                const CvmCodeObject *target = fn->code;
+                const CvmCodeObject *target = (const CvmCodeObject *)(uintptr_t)e->extra_ver;
+                if (CVM_UNLIKELY(target == NULL)) {
+                    target = fn->code;
+                }
                 uint16_t total_args = (uint16_t)(argc + 1U);
                 if (CVM_LIKELY(target->fast_call_ok &&
                                total_args == target->num_params &&

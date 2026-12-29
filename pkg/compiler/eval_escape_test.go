@@ -7,7 +7,7 @@ import (
 
 // Eval-mode input must be consumed completely: trailing unmatched tokens are
 // a SyntaxError, matching CPython compile(..., "eval").
-func TestStep26EvalTrailingTokensRejected(t *testing.T) {
+func TestEvalTrailingTokensRejected(t *testing.T) {
 	for _, src := range []string{"False )", "mit)", "1+1 2", "1+1;", "x y"} {
 		if _, err := CompileSourceMode([]byte(src), "", ModeEval); err == nil {
 			t.Errorf("compile(%q, eval) succeeded, want SyntaxError", src)
@@ -20,7 +20,7 @@ func TestStep26EvalTrailingTokensRejected(t *testing.T) {
 	}
 }
 
-func TestStep26EvalAcceptedForms(t *testing.T) {
+func TestEvalAcceptedForms(t *testing.T) {
 	for _, src := range []string{"1 + 1", "1 + 1\n", "1 + 1\n\n", "\n1 + 1", "(1 + 1)", "  # note\n1 + 1", "'a' 'b'"} {
 		if _, err := CompileSourceMode([]byte(src), "", ModeEval); err != nil {
 			t.Errorf("compile(%q, eval) = %v, want success", src, err)
@@ -28,7 +28,7 @@ func TestStep26EvalAcceptedForms(t *testing.T) {
 	}
 }
 
-func TestStep26EvalLeadingIndentIsIndentationError(t *testing.T) {
+func TestEvalLeadingIndentIsIndentationError(t *testing.T) {
 	_, err := CompileSourceMode([]byte(" 1 + 1"), "", ModeEval)
 	if err == nil || !strings.HasPrefix(err.Error(), "IndentationError:") {
 		t.Errorf("leading indent error = %v, want IndentationError", err)
@@ -41,7 +41,7 @@ func TestStep26EvalLeadingIndentIsIndentationError(t *testing.T) {
 
 // Truncated or illegal hex escapes in string/bytes literals are compile-time
 // SyntaxErrors in CPython, not literal backslash sequences.
-func TestStep26TruncatedEscapesRejected(t *testing.T) {
+func TestTruncatedEscapesRejected(t *testing.T) {
 	for _, src := range []string{
 		`"\x"`, `"\x1"`, `"\xg1"`, `"\u12"`, `"\u12zz"`, `"\U00110000"`, `"\U0011000"`,
 		`b"\x"`, `b"\x1"`, `x = "\x"`, `f"\x"`,
@@ -62,7 +62,7 @@ func TestStep26TruncatedEscapesRejected(t *testing.T) {
 
 // The exception path of a with statement must hand __exit__ the real
 // traceback object (exc.__traceback__), as CPython does.
-func TestStep26WithExitReceivesTraceback(t *testing.T) {
+func TestWithExitReceivesTraceback(t *testing.T) {
 	src := `
 seen = []
 class CM:
@@ -88,7 +88,7 @@ except ValueError:
 	}
 }
 
-func TestStep26ValidEscapesStillCompile(t *testing.T) {
+func TestValidEscapesStillCompile(t *testing.T) {
 	for _, src := range []string{
 		`"\x41"`, `"\u00e9"`, `"\U0001F600"`, `"\ud800"`, `"\ud83d\ude00"`,
 		`b"\x41"`, `b"\u12"`, `b"\U00110000"`, `"\n\t\\"`, `r"\x"`,

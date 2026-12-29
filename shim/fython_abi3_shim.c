@@ -74,6 +74,126 @@ extern struct _fython_typeobject PyCFunction_Type;
 extern struct _fython_typeobject PyFunction_Type;
 extern struct _fython_typeobject PyMethod_Type;
 
+// Numeric type blocks are referenced by fython_abi3_bind below.
+struct { char dummy[512]; } PyLong_Type;
+struct { char dummy[512]; } PyFloat_Type;
+struct { char dummy[512]; } PyComplex_Type;
+struct { char dummy[512]; } PyBool_Type;
+
+// CPython 3.15 PyNumberMethods layout (64-bit). Cython 3.x reads
+// Py_TYPE(obj)->tp_as_number->nb_* directly for optimized numeric ops.
+typedef PyObject *(*fython_binaryfunc)(PyObject *, PyObject *);
+typedef PyObject *(*fython_ternaryfunc)(PyObject *, PyObject *, PyObject *);
+typedef PyObject *(*fython_unaryfunc)(PyObject *);
+typedef int (*fython_inquiry)(PyObject *);
+typedef struct {
+    fython_binaryfunc nb_add;
+    fython_binaryfunc nb_subtract;
+    fython_binaryfunc nb_multiply;
+    fython_binaryfunc nb_remainder;
+    fython_binaryfunc nb_divmod;
+    fython_ternaryfunc nb_power;
+    fython_unaryfunc nb_negative;
+    fython_unaryfunc nb_positive;
+    fython_unaryfunc nb_absolute;
+    fython_inquiry nb_bool;
+    fython_unaryfunc nb_invert;
+    fython_binaryfunc nb_lshift;
+    fython_binaryfunc nb_rshift;
+    fython_binaryfunc nb_and;
+    fython_binaryfunc nb_xor;
+    fython_binaryfunc nb_or;
+    fython_unaryfunc nb_int;
+    void *nb_reserved;
+    fython_unaryfunc nb_float;
+    fython_binaryfunc nb_inplace_add;
+    fython_binaryfunc nb_inplace_subtract;
+    fython_binaryfunc nb_inplace_multiply;
+    fython_binaryfunc nb_inplace_remainder;
+    fython_ternaryfunc nb_inplace_power;
+    fython_binaryfunc nb_inplace_lshift;
+    fython_binaryfunc nb_inplace_rshift;
+    fython_binaryfunc nb_inplace_and;
+    fython_binaryfunc nb_inplace_xor;
+    fython_binaryfunc nb_inplace_or;
+    fython_binaryfunc nb_floor_divide;
+    fython_binaryfunc nb_true_divide;
+    fython_binaryfunc nb_inplace_floor_divide;
+    fython_binaryfunc nb_inplace_true_divide;
+    fython_unaryfunc nb_index;
+    fython_binaryfunc nb_matrix_multiply;
+    fython_binaryfunc nb_inplace_matrix_multiply;
+} FythonNumberMethods;
+
+PyObject *PyNumber_Add(PyObject *, PyObject *);
+PyObject *PyNumber_Subtract(PyObject *, PyObject *);
+PyObject *PyNumber_Multiply(PyObject *, PyObject *);
+PyObject *PyNumber_Remainder(PyObject *, PyObject *);
+PyObject *PyNumber_Divmod(PyObject *, PyObject *);
+PyObject *PyNumber_Power(PyObject *, PyObject *, PyObject *);
+PyObject *PyNumber_Negative(PyObject *);
+PyObject *PyNumber_Positive(PyObject *);
+PyObject *PyNumber_Absolute(PyObject *);
+int PyObject_IsTrue(PyObject *);
+PyObject *PyNumber_Invert(PyObject *);
+PyObject *PyNumber_Lshift(PyObject *, PyObject *);
+PyObject *PyNumber_Rshift(PyObject *, PyObject *);
+PyObject *PyNumber_And(PyObject *, PyObject *);
+PyObject *PyNumber_Xor(PyObject *, PyObject *);
+PyObject *PyNumber_Or(PyObject *, PyObject *);
+PyObject *PyNumber_Long(PyObject *);
+PyObject *PyNumber_Float(PyObject *);
+PyObject *PyNumber_InPlaceAdd(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceSubtract(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceMultiply(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceRshift(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceOr(PyObject *, PyObject *);
+PyObject *PyNumber_FloorDivide(PyObject *, PyObject *);
+PyObject *PyNumber_TrueDivide(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceFloorDivide(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceTrueDivide(PyObject *, PyObject *);
+PyObject *PyNumber_Index(PyObject *);
+PyObject *PyNumber_MatrixMultiply(PyObject *, PyObject *);
+
+static FythonNumberMethods _fython_number_methods = {
+    PyNumber_Add,
+    PyNumber_Subtract,
+    PyNumber_Multiply,
+    PyNumber_Remainder,
+    PyNumber_Divmod,
+    PyNumber_Power,
+    PyNumber_Negative,
+    PyNumber_Positive,
+    PyNumber_Absolute,
+    PyObject_IsTrue,
+    PyNumber_Invert,
+    PyNumber_Lshift,
+    PyNumber_Rshift,
+    PyNumber_And,
+    PyNumber_Xor,
+    PyNumber_Or,
+    PyNumber_Long,
+    NULL,
+    PyNumber_Float,
+    PyNumber_InPlaceAdd,
+    PyNumber_InPlaceSubtract,
+    PyNumber_InPlaceMultiply,
+    NULL,
+    NULL,
+    NULL,
+    PyNumber_InPlaceRshift,
+    NULL,
+    NULL,
+    PyNumber_InPlaceOr,
+    PyNumber_FloorDivide,
+    PyNumber_TrueDivide,
+    PyNumber_InPlaceFloorDivide,
+    PyNumber_InPlaceTrueDivide,
+    PyNumber_Index,
+    PyNumber_MatrixMultiply,
+    NULL,
+};
+
 int fython_abi3_bind(void **table, int n) {
     if (!table || n <= 0) return -1;
     if (n > FYTHON_SLOT_COUNT) n = FYTHON_SLOT_COUNT;
@@ -85,6 +205,11 @@ int fython_abi3_bind(void **table, int n) {
     *(void **)(PyUnicode_Type.dummy + 112) = &_fython_seq_as_mapping;
     *(void **)(PyBytes_Type.dummy + 112) = &_fython_seq_as_mapping;
     *(void **)(PyByteArray_Type.dummy + 112) = &_fython_seq_as_mapping;
+    // Cython 3.x checks tp_as_number->nb_* directly for optimized numeric ops.
+    *(void **)(PyLong_Type.dummy + 96) = &_fython_number_methods;
+    *(void **)(PyFloat_Type.dummy + 96) = &_fython_number_methods;
+    *(void **)(PyComplex_Type.dummy + 96) = &_fython_number_methods;
+    *(void **)(PyBool_Type.dummy + 96) = &_fython_number_methods;
     // Cython 3.x checks Py_TYPE(obj)->tp_call (offset 128 on 64-bit) for callability.
     *(void **)(PyFunction_Type.dummy + 128) = (void *)PyObject_Call;
     *(void **)(PyCFunction_Type.dummy + 128) = (void *)PyObject_Call;
@@ -100,11 +225,7 @@ int fython_abi3_bind(void **table, int n) {
 // Provide several commonly referenced ones; add more as needed.
 struct { char dummy[512]; } PyModule_Type;
 struct _fython_typeobject PyType_Type;
-struct { char dummy[512]; } PyLong_Type;
-struct { char dummy[512]; } PyFloat_Type;
 struct _fython_typeobject PyCFunction_Type;
-struct { char dummy[512]; } PyComplex_Type;
-struct { char dummy[512]; } PyBool_Type;
 struct { char dummy[512]; } PyBaseObject_Type;
 struct { char dummy[512]; } PyMemoryView_Type;
 struct { char dummy[512]; } PySlice_Type;
@@ -1266,6 +1387,19 @@ Py_ssize_t PyObject_Size(PyObject *o) {
     return ((Py_ssize_t (*)(PyObject *))dispatch[140])(o);
 }
 int PySequence_Check(PyObject *o) {
+    if (!o) return 0;
+    PyTypeObject *tp = Py_TYPE(o);
+    if (tp) {
+        void *seq = *(void **)((char *)tp + 104);
+        if (seq) {
+            void *sq_item = *(void **)((char *)seq + 24);
+            return sq_item != NULL;
+        }
+        void *map = *(void **)((char *)tp + 112);
+        if (map == &_fython_seq_as_mapping) return 1;
+        if (map != NULL) return 0;
+        if (*(void **)((char *)tp + 96) != NULL) return 0;
+    }
     if (!dispatch[141]) return 0;
     return ((int (*)(PyObject *))dispatch[141])(o);
 }
@@ -1289,9 +1423,61 @@ Py_ssize_t PySlice_AdjustIndices(Py_ssize_t length, Py_ssize_t *start, Py_ssize_
     if (!dispatch[146]) return 0;
     return ((Py_ssize_t (*)(Py_ssize_t, Py_ssize_t *, Py_ssize_t *, Py_ssize_t))dispatch[146])(length, start, stop, step);
 }
+static int _fython_slice_index(PyObject *v, Py_ssize_t *out) {
+    PyObject *idx = PyNumber_Index(v);
+    if (!idx) return -1;
+    Py_ssize_t val = PyLong_AsSsize_t(idx);
+    _Py_DecRef(idx);
+    if (val == -1 && PyErr_Occurred()) return -1;
+    *out = val;
+    return 0;
+}
 int PySlice_Unpack(PyObject *slice, Py_ssize_t *start, Py_ssize_t *stop, Py_ssize_t *step) {
-    if (!dispatch[147]) return -1;
-    return ((int (*)(PyObject *, Py_ssize_t *, Py_ssize_t *, Py_ssize_t *))dispatch[147])(slice, start, stop, step);
+    if (!slice || !start || !stop || !step) {
+        PyErr_SetString(PyExc_TypeError, "PySlice_Unpack called with NULL");
+        return -1;
+    }
+    const Py_ssize_t ssize_max = (Py_ssize_t)(((size_t)-1) >> 1);
+    const Py_ssize_t ssize_min = -ssize_max - 1;
+    PyObject *step_obj = PyObject_GetAttrString(slice, "step");
+    if (!step_obj) return -1;
+    Py_ssize_t step_val = 1;
+    if (step_obj != (PyObject *)&_Py_NoneStruct) {
+        if (_fython_slice_index(step_obj, &step_val) < 0) {
+            _Py_DecRef(step_obj);
+            return -1;
+        }
+        if (step_val == 0) {
+            _Py_DecRef(step_obj);
+            PyErr_SetString(PyExc_ValueError, "slice step cannot be zero");
+            return -1;
+        }
+    }
+    _Py_DecRef(step_obj);
+    PyObject *start_obj = PyObject_GetAttrString(slice, "start");
+    if (!start_obj) return -1;
+    Py_ssize_t start_val;
+    if (start_obj == (PyObject *)&_Py_NoneStruct) {
+        start_val = step_val < 0 ? ssize_max : 0;
+    } else if (_fython_slice_index(start_obj, &start_val) < 0) {
+        _Py_DecRef(start_obj);
+        return -1;
+    }
+    _Py_DecRef(start_obj);
+    PyObject *stop_obj = PyObject_GetAttrString(slice, "stop");
+    if (!stop_obj) return -1;
+    Py_ssize_t stop_val;
+    if (stop_obj == (PyObject *)&_Py_NoneStruct) {
+        stop_val = step_val < 0 ? ssize_min : ssize_max;
+    } else if (_fython_slice_index(stop_obj, &stop_val) < 0) {
+        _Py_DecRef(stop_obj);
+        return -1;
+    }
+    _Py_DecRef(stop_obj);
+    *start = start_val;
+    *stop = stop_val;
+    *step = step_val;
+    return 0;
 }
 int PyCallable_Check(PyObject *o) {
     if (!dispatch[148]) return 0;
@@ -2843,6 +3029,7 @@ PyObject *PyBytes_Join(PyObject *sep, PyObject *iterable) {
 typedef struct {
     PyObject *cap;
     const char *name;
+    int has_name;
     void *ctx;
     void (*dtor)(PyObject *);
 } FythonCapsuleMeta;
@@ -2861,8 +3048,12 @@ static FythonCapsuleMeta *fython_capsule_find(PyObject *cap) {
 
 static void fython_capsule_record(PyObject *cap, const char *name, void (*dtor)(PyObject *)) {
     FythonCapsuleMeta *m = fython_capsule_find(cap);
+    char *copy = name ? strdup(name) : NULL;
+    int has_name = (name != NULL && copy != NULL);
     if (m) {
-        m->name = name;
+        if (m->name) free((void *)m->name);
+        m->name = copy;
+        m->has_name = has_name;
         m->dtor = dtor;
         m->ctx = NULL;
         return;
@@ -2870,23 +3061,47 @@ static void fython_capsule_record(PyObject *cap, const char *name, void (*dtor)(
     if (g_capsule_meta_len == g_capsule_meta_cap) {
         size_t ncap = g_capsule_meta_cap ? g_capsule_meta_cap * 2 : 64;
         FythonCapsuleMeta *nb = (FythonCapsuleMeta *)realloc(g_capsule_meta, ncap * sizeof(*nb));
-        if (!nb) return;
+        if (!nb) { free(copy); return; }
         g_capsule_meta = nb;
         g_capsule_meta_cap = ncap;
     }
     g_capsule_meta[g_capsule_meta_len].cap = cap;
-    g_capsule_meta[g_capsule_meta_len].name = name;
+    g_capsule_meta[g_capsule_meta_len].name = copy;
+    g_capsule_meta[g_capsule_meta_len].has_name = has_name;
     g_capsule_meta[g_capsule_meta_len].ctx = NULL;
     g_capsule_meta[g_capsule_meta_len].dtor = dtor;
     g_capsule_meta_len++;
 }
 
+static int fython_capsule_is_capsule(PyObject *capsule) {
+    if (!capsule) return 0;
+    PyObject *p = PyObject_GetAttrString(capsule, "__capsule_ptr__");
+    if (!p) { PyErr_Clear(); return 0; }
+    Py_DecRef(p);
+    return 1;
+}
+
+static int fython_capsule_attr_has_name(PyObject *capsule) {
+    PyObject *has_obj = PyObject_GetAttrString(capsule, "__capsule_has_name__");
+    if (!has_obj) { PyErr_Clear(); return -1; }
+    int has = PyObject_IsTrue(has_obj);
+    Py_DecRef(has_obj);
+    if (has < 0) { PyErr_Clear(); return -1; }
+    return has;
+}
+
 const char *PyCapsule_GetName(PyObject *capsule) {
     if (!capsule) return NULL;
     FythonCapsuleMeta *m = fython_capsule_find(capsule);
-    if (m && m->name) return m->name;
+    if (m) return m->has_name ? m->name : NULL;
     PyObject *t = NULL, *v = NULL, *tb = NULL;
     PyErr_Fetch(&t, &v, &tb);
+    int has = fython_capsule_attr_has_name(capsule);
+    if (has <= 0) {
+        PyErr_Clear();
+        PyErr_Restore(t, v, tb);
+        return NULL;
+    }
     PyObject *name_obj = PyObject_GetAttrString(capsule, "__capsule_name__");
     if (!name_obj) {
         PyErr_Clear();
@@ -2894,34 +3109,69 @@ const char *PyCapsule_GetName(PyObject *capsule) {
         return NULL;
     }
     const char *s = PyUnicode_AsUTF8(name_obj);
-    char *copy = s ? strdup(s) : NULL;
-    if (copy) fython_capsule_record(capsule, copy, m ? m->dtor : NULL);
+    if (s) fython_capsule_record(capsule, s, NULL);
     Py_DecRef(name_obj);
+    PyErr_Clear();
     PyErr_Restore(t, v, tb);
-    return copy;
+    FythonCapsuleMeta *m2 = fython_capsule_find(capsule);
+    return (m2 && m2->has_name) ? m2->name : NULL;
 }
 void *PyCapsule_GetContext(PyObject *capsule) {
     FythonCapsuleMeta *m = fython_capsule_find(capsule);
-    return m ? m->ctx : NULL;
+    if (m) return m->ctx;
+    if (!capsule) return NULL;
+    PyObject *t = NULL, *v = NULL, *tb = NULL;
+    PyErr_Fetch(&t, &v, &tb);
+    PyObject *ctx_obj = PyObject_GetAttrString(capsule, "__capsule_ctx__");
+    void *ctx = NULL;
+    if (ctx_obj) {
+        ctx = PyLong_AsVoidPtr(ctx_obj);
+        Py_DecRef(ctx_obj);
+    }
+    PyErr_Clear();
+    PyErr_Restore(t, v, tb);
+    return ctx;
 }
 int PyCapsule_IsValid(PyObject *capsule, const char *name) {
-    return PyCapsule_GetPointer(capsule, name) != NULL;
+    if (!capsule || !dispatch[51]) return 0;
+    PyObject *t = NULL, *v = NULL, *tb = NULL;
+    PyErr_Fetch(&t, &v, &tb);
+    void *ptr = PyCapsule_GetPointer(capsule, name);
+    int ok = (ptr != NULL) || !PyErr_Occurred();
+    PyErr_Clear();
+    PyErr_Restore(t, v, tb);
+    return ok;
 }
 int PyCapsule_SetDestructor(PyObject *capsule, void (*dtor)(PyObject *)) {
     FythonCapsuleMeta *m = fython_capsule_find(capsule);
-    if (m) {
-        m->dtor = dtor;
-        return 0;
+    if (!m && !fython_capsule_is_capsule(capsule)) return -1;
+    if (m) m->dtor = dtor;
+    PyObject *d = PyLong_FromVoidPtr((void *)dtor);
+    if (d) {
+        PyObject_SetAttrString(capsule, "__capsule_dtor__", d);
+        Py_DecRef(d);
     }
-    return -1;
+    return 0;
 }
 int PyCapsule_SetName(PyObject *capsule, const char *name) {
     FythonCapsuleMeta *m = fython_capsule_find(capsule);
+    if (!m && !fython_capsule_is_capsule(capsule)) return -1;
     if (m) {
-        m->name = name;
-        return 0;
+        if (m->name) free((void *)m->name);
+        m->name = name ? strdup(name) : NULL;
+        m->has_name = (name != NULL && m->name != NULL);
     }
-    return -1;
+    PyObject *name_obj = PyUnicode_FromString(name ? name : "");
+    if (name_obj) {
+        PyObject_SetAttrString(capsule, "__capsule_name__", name_obj);
+        Py_DecRef(name_obj);
+    }
+    PyObject *has_obj = PyBool_FromLong(name != NULL ? 1 : 0);
+    if (has_obj) {
+        PyObject_SetAttrString(capsule, "__capsule_has_name__", has_obj);
+        Py_DecRef(has_obj);
+    }
+    return 0;
 }
 
 PyObject *PyClassMethod_New(PyObject *callable) {
@@ -3021,6 +3271,10 @@ PyObject *PyNumber_InPlaceMultiply(PyObject *o1, PyObject *o2) {
     return ((PyObject *(*)(PyObject *, PyObject *))dispatch[271])(o1, o2);
 }
 PyObject *PyNumber_InPlaceSubtract(PyObject *o1, PyObject *o2) { return fython_call_op("isub", o1, o2); }
+PyObject *PyNumber_InPlaceRshift(PyObject *o1, PyObject *o2) { return fython_call_op("irshift", o1, o2); }
+PyObject *PyNumber_InPlaceTrueDivide(PyObject *o1, PyObject *o2) { return fython_call_op("itruediv", o1, o2); }
+PyObject *PyNumber_MatrixMultiply(PyObject *o1, PyObject *o2) { return fython_call_op("matmul", o1, o2); }
+PyObject *PyNumber_InPlaceFloorDivide(PyObject *o1, PyObject *o2) { return fython_call_op("ifloordiv", o1, o2); }
 PyObject *PyNumber_Absolute(PyObject *o) { return fython_call_op("abs", o, NULL); }
 PyObject *PyNumber_Negative(PyObject *o) { return fython_call_op("neg", o, NULL); }
 PyObject *PyNumber_Positive(PyObject *o) { return fython_call_op("pos", o, NULL); }
@@ -3585,11 +3839,16 @@ int PyCapsule_SetContext(PyObject *capsule, void *context) {
         return -1;
     }
     FythonCapsuleMeta *meta = fython_capsule_find(capsule);
-    if (!meta) {
+    if (!meta && !fython_capsule_is_capsule(capsule)) {
         PyErr_SetString(PyExc_TypeError, "invalid capsule");
         return -1;
     }
-    meta->ctx = context;
+    if (meta) meta->ctx = context;
+    PyObject *ctx_obj = PyLong_FromVoidPtr(context);
+    if (ctx_obj) {
+        PyObject_SetAttrString(capsule, "__capsule_ctx__", ctx_obj);
+        Py_DecRef(ctx_obj);
+    }
     return 0;
 }
 

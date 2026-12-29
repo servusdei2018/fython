@@ -4,12 +4,12 @@ package cvm_test
 
 import "testing"
 
-// Step 5B differential tests: GC long-lived growth gate & atomic-tuple
-// untracking (Module A), native _thread.RLock and itertools.islice
-// (Module C), and str/dict fast paths. Expected outputs are obtained live
-// from CPython 3.15.2 via runCPython.
+// Differential tests for the GC long-lived growth gate and atomic-tuple
+// untracking, native _thread.RLock and itertools.islice, and str/dict fast
+// paths. Expected outputs are obtained live from CPython 3.15.2 via
+// runCPython.
 
-func TestStep5BNativeRLockParity(t *testing.T) {
+func TestNativeRLockParity(t *testing.T) {
 	src := `
 import _thread, threading
 l = _thread.RLock()
@@ -39,7 +39,7 @@ print(type(_thread.RLock()).__name__)
 	}
 }
 
-func TestStep5BNativeISliceParity(t *testing.T) {
+func TestNativeISliceParity(t *testing.T) {
 	src := `
 import itertools
 print(list(itertools.islice(range(10), 3)))
@@ -75,7 +75,7 @@ except TypeError as e:
 	}
 }
 
-func TestStep5BStrDictFastPathsParity(t *testing.T) {
+func TestStrDictFastPathsParity(t *testing.T) {
 	src := `
 s = "abcdefghij"
 print(s[0], s[2:5], s[::-1], s[1:9:2], s[-1])
@@ -101,7 +101,7 @@ print("x".startswith("x"), "xyz".endswith(("y", "z")), "abcabc".find("ca"))
 	}
 }
 
-func TestStep5BGCTupleParity(t *testing.T) {
+func TestGCTupleParity(t *testing.T) {
 	// The C ASan suite (cvm_c_test.c) asserts that finalized atomic tuples are
 	// untracked and that tuple/list cycles still collect to live_objects == 0.
 	// This differential test covers the observable Python-level behaviour.

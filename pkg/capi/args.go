@@ -466,14 +466,23 @@ func Py_BuildValue(format unsafe.Pointer, argsArr unsafe.Pointer, count int64) u
 		return nil
 	}
 	formatStr := GoString(format)
-	result, ok := buildValue(formatStr, argsArr, count)
+	result, stolen, ok := buildValue(formatStr, argsArr, count)
 	if !ok {
+		for _, s := range stolen {
+			_Py_DecRef(s)
+		}
 		return nil
 	}
-	return val.ArenaToStub(result)
+	stub := val.ArenaToStub(result)
+	// 'N' steals the caller's reference. The returned stub now owns it, so
+	// release the stolen input references after materializing the result.
+	for _, s := range stolen {
+		_Py_DecRef(s)
+	}
+	return stub
 }
 
-func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, bool) {
+func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, []unsafe.Pointer, bool) {
 	// argsArr is array of buildArg (32 bytes each: tag int32, padding, bits uint64, ptr, double overlap?) Define layout in shim.
 	// Layout: struct BuildArg { int tag; int _pad; uint64 bits; const void* ptr; double d; } but expand to 32B: tag(4)+pad(4)+bits(8)+ptr(8)+d(8)
 	// Shim fills accordingly. Go reads tag/bits/ptr.
@@ -498,6 +507,7 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 	}
 	// Parse format char by char, consuming args.
 	var stack []val.Value
+	var stolen []unsafe.Pointer
 	argIdx := int64(0)
 	s := format
 	i := 0
@@ -506,13 +516,13 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 		if c == '%' && i+1 < len(s) && s[i+1] == '%' {
 			// not valid for BuildValue; treat as error
 			pyErrSetTypeError("invalid format")
-			return val.NoneVal(), false
+			return val.NoneVal(), stolen, false
 		}
-		if strings.ContainsRune("ilLkKnN", rune(c)) {
+		if strings.ContainsRune("ilLkKn", rune(c)) {
 			_, bits, _, _ := get(argIdx)
 			argIdx++
 			v := int64(bits)
-			if c == 'k' || c == 'K' || c == 'n' || c == 'N' {
+			if c == 'k' || c == 'K' || c == 'n' {
 				// unsigned — treat as int64 if fits else bigint
 				if bits <= uint64(maxInt64) {
 					stack = append(stack, val.Int64Val(int64(bits)))
@@ -558,7 +568,7 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 					stack = append(stack, val.NoneVal())
 				} else {
 					pyErrSetTypeError("NULL string")
-					return val.NoneVal(), false
+					return val.NoneVal(), stolen, false
 				}
 			} else {
 				str := GoString(ptr)
@@ -580,11 +590,14 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			continue
 		}
 		if c == 'N' {
-			// Steals reference — same as O for our purposes (new ref semantics same as O since we borrow the Value, refcount handled by caller? For BuildValue N steals, caller won't DECREF. Our Value is borrowed from stub; no refcount change needed because handle table holds Value via stub; tuple holding it keeps it alive. So treat as O.
+			// 'N' is a PyObject* whose reference is stolen by Py_BuildValue.
+			// Record the input stub so Py_BuildValue can release the stolen
+			// reference after materializing the result.
 			_, _, ptr, _ := get(argIdx)
 			argIdx++
 			if ptr != nil {
 				stack = append(stack, val.ArenaFromStub(ptr))
+				stolen = append(stolen, ptr)
 			} else {
 				stack = append(stack, val.NoneVal())
 			}
@@ -618,7 +631,7 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			}
 			if depth != 0 {
 				pyErrSetTypeError("unmatched '(' in format")
-				return val.NoneVal(), false
+				return val.NoneVal(), stolen, false
 			}
 			innerFmt := s[i:j]
 			// Need to account for args already consumed? Inner format consumes next args; count them.
@@ -631,10 +644,12 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			// Build inner tuple by calling a closure that uses get with offset
 			// Simplify: create sub-builder that reads from argsArr at offset argIdx
 			subArgs := unsafe.Add(argsArr, int(argIdx)*32)
-			innerVal, ok := buildValueAt(innerFmt, subArgs, innerCount)
+			innerVal, innerStolen, ok := buildValueAt(innerFmt, subArgs, innerCount)
 			if !ok {
-				return val.NoneVal(), false
+				stolen = append(stolen, innerStolen...)
+				return val.NoneVal(), stolen, false
 			}
+			stolen = append(stolen, innerStolen...)
 			argIdx += innerCount
 			_ = start
 			stack = append(stack, innerVal)
@@ -651,19 +666,19 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 		}
 		// Unknown unit -> error
 		pyErrSetTypeError("unsupported format character")
-		return val.NoneVal(), false
+		return val.NoneVal(), stolen, false
 	}
 	// BuildValue returns single object: if stack has 1 element, return it; if 0, return None; if >1, return tuple? Actually CPython returns tuple when format contains multiple units without enclosing parens? E.g., Py_BuildValue("ll", a,b) returns tuple? No, CPython docs: "If format contains no conversion, returns None. If single conversion, returns that object. Otherwise returns tuple." Implement.
 	if len(stack) == 0 {
-		return val.NoneVal(), true
+		return val.NoneVal(), stolen, true
 	}
 	if len(stack) == 1 {
-		return stack[0], true
+		return stack[0], stolen, true
 	}
-	return val.NewTupleVal(stack...), true
+	return val.NewTupleVal(stack...), stolen, true
 }
 
-func buildValueAt(format string, argsArr unsafe.Pointer, count int64) (val.Value, bool) {
+func buildValueAt(format string, argsArr unsafe.Pointer, count int64) (val.Value, []unsafe.Pointer, bool) {
 	// Wrapper that reads from offset pointer (argsArr already offset)
 	return buildValue(format, argsArr, count)
 }

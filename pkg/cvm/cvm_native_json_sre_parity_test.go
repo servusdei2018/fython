@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-// Step 4B differential tests: native C _json (Module B), native C _sre
-// (Module C), global_ic invalidation and throttled GC (Module A).
-// Expected outputs are obtained live from CPython 3.15.2 via runCPython.
+// Differential tests for native C _json and _sre, global inline-cache
+// invalidation, and throttled GC. Expected outputs are obtained live from
+// CPython 3.15.2 via runCPython.
 
-func TestStep4BJSONNativeParity(t *testing.T) {
+func TestJSONNativeParity(t *testing.T) {
 	src := `
 import json
 data = json.loads('{"a": [1, 2.5, true, null, "x"], "b": {"c": []}}')
@@ -49,7 +49,7 @@ print(f"{_json.scanstring('\"a\\\\n\"', 1)}")
 	}
 }
 
-func TestStep4BSRENativesParity(t *testing.T) {
+func TestSRENativesParity(t *testing.T) {
 	src := `
 import re
 p = re.compile(r'(?P<user>\w+)@(?P<host>[\w.]+)')
@@ -82,7 +82,7 @@ print(f"{re.compile(r'x').scanner('axb').search().span()}")
 	}
 }
 
-func TestStep4BGlobalICInvalidation(t *testing.T) {
+func TestGlobalICInvalidation(t *testing.T) {
 	src := `
 x = 1
 print(x)
@@ -112,7 +112,7 @@ print(len('abc'))
 	}
 }
 
-func TestStep4BThrottledGC(t *testing.T) {
+func TestThrottledGC(t *testing.T) {
 	src := `
 import gc
 a = []

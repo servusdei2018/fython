@@ -1115,9 +1115,6 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 	if p == nil {
 		return NoneVal()
 	}
-	if t, ok := a.typeReverse[uintptr(p)]; ok {
-		return TypeVal(t)
-	}
 	if info, ok := a.customStubs[uintptr(p)]; ok {
 		if info.handle >= uint64(len(a.handleTable)) {
 			return NoneVal()
@@ -1183,6 +1180,9 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 			}
 		}
 		return v
+	}
+	if t, ok := a.typeReverse[uintptr(p)]; ok {
+		return TypeVal(t)
 	}
 	idx := *stubHandle(p)
 	if idx >= uint64(len(a.handleTable)) {
@@ -1744,20 +1744,6 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 	}
 
 	a.mu.Lock()
-	a.ensureImmortalsLocked()
-	if v.IsType() {
-		t := v.AsType()
-		blkAddr, existed := a.typeMap[t]
-		blk := addrPtr(blkAddr)
-		if !existed {
-			blk = a.shadowTypeLocked(t)
-		}
-		a.mu.Unlock()
-		if !existed && ShadowTypeInitHook != nil {
-			ShadowTypeInitHook(t)
-		}
-		return blk
-	}
 	if stub, ok := a.reverseStub(v); ok {
 		rc := *stubRefcnt(stub)
 		if rc < ImmortalRefcnt {
@@ -1993,10 +1979,6 @@ func (a *ShadowArena) BorrowStub(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
 	}
-	a.mu.Lock()
-	_, existed := a.reverse[v]
-	a.mu.Unlock()
-	_ = existed
 	stub := a.toBorrowRaw(v)
 	if stub != nil {
 		if v.Kind() == KindList || v.Kind() == KindTuple {

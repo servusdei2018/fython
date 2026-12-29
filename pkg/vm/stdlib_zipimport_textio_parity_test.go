@@ -2,10 +2,10 @@ package vm_test
 
 import "testing"
 
-// TestStep30ZipImporterFiles covers zipimporter._get_files (the CPython
+// TestZipImporterFiles covers zipimporter._get_files (the CPython
 // 3.13+ TOC accessor jinja2 PackageLoader.list_templates relies on) and
 // find_spec loader identity for zip-origin packages.
-func TestStep30ZipImporterFiles(t *testing.T) {
+func TestZipImporterFiles(t *testing.T) {
 	runSnippet(t, `
 import os, sys, tempfile, zipfile, zipimport, importlib.util, importlib.resources
 d = tempfile.mkdtemp()
@@ -30,9 +30,9 @@ assert isinstance(zi.find_spec("t_pack").loader, zipimport.zipimporter)
 `)
 }
 
-// TestStep30TextIOWrapperNameMode covers name/mode forwarding to the
+// TestTextIOWrapperNameMode covers name/mode forwarding to the
 // underlying buffer and the best-effort setter tokenize.open relies on.
-func TestStep30TextIOWrapperNameMode(t *testing.T) {
+func TestTextIOWrapperNameMode(t *testing.T) {
 	runSnippet(t, `
 import io, os, tempfile
 fd, path = tempfile.mkstemp()

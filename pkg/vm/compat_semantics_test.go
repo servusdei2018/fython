@@ -2,9 +2,9 @@ package vm_test
 
 import "testing"
 
-// TestStep48P0MonitoringBisectInert covers P0a (inert sys.monitoring state)
-// and P0b (bisect key handling) in the pure-Go runtime.
-func TestStep48P0MonitoringBisectInert(t *testing.T) {
+// TestMonitoringBisectInertPureGo covers inert sys.monitoring state and
+// bisect key handling in the pure-Go runtime.
+func TestMonitoringBisectInertPureGo(t *testing.T) {
 	runSnippet(t, `
 import sys, bisect
 m = sys.monitoring
@@ -45,9 +45,9 @@ assert ins == [(1, "a"), (2, "b"), (4, "d"), (4, "e")]
 `)
 }
 
-// TestStep48Ranks1To4PureGo covers exception reduce, identity hashes, raw
-// object.__getattribute__, and keyword diagnostics.
-func TestStep48Ranks1To4PureGo(t *testing.T) {
+// TestExceptionReduceAndDiagnosticsPureGo covers exception reduce, identity
+// hashes, raw object.__getattribute__, and keyword diagnostics.
+func TestExceptionReduceAndDiagnosticsPureGo(t *testing.T) {
 	runSnippet(t, `
 e = ValueError("x")
 e.foo = 1
@@ -109,9 +109,9 @@ else:
 `)
 }
 
-// TestStep48Ranks5To8PureGo covers heap weakref descriptors, compile-time
-// docstring cleaning, mappingproxy repr, and match-class errors.
-func TestStep48Ranks5To8PureGo(t *testing.T) {
+// TestWeakrefDocstringAndMatchErrorsPureGo covers heap weakref descriptors,
+// compile-time docstring cleaning, mappingproxy repr, and match-class errors.
+func TestWeakrefDocstringAndMatchErrorsPureGo(t *testing.T) {
 	runSnippet(t, `
 import weakref, gc, types
 class LW:
@@ -159,9 +159,10 @@ else:
 `)
 }
 
-// TestStep48Ranks9To13PureGo covers Unicode NFKC identifiers/unions,
-// member_descriptor methods, call-site line metadata, and thread run override.
-func TestStep48Ranks9To13PureGo(t *testing.T) {
+// TestUnicodeMemberDescriptorAndThreadPureGo covers Unicode NFKC
+// identifiers/unions, member_descriptor methods, call-site line metadata, and
+// thread run override.
+func TestUnicodeMemberDescriptorAndThreadPureGo(t *testing.T) {
 	runSnippet(t, `
 import sys, unicodedata, typing, threading
 assert unicodedata.normalize("NFKC", "ㅁ") == "ᄆ"

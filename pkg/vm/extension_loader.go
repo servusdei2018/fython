@@ -63,6 +63,7 @@ func ensureShim() (dynload.Handle, error) {
 				shimHandle = h
 				shimLoaded = true
 				_ = capi.BindToShim(h)
+				ensureExtensionTypeSlots()
 				return
 			}
 		}
@@ -159,6 +160,15 @@ func isExtensionFile(path string) bool {
 //  4. Populate module dict with methods already added via PyModule_Create2/AddObject (done inside handlers).
 //  5. Return module Value
 
+// ensureExtensionTypeSlots installs general C-slot bridges on types reachable
+// from the builtin hierarchy. Extensions may create new types during module
+// init, so this is called both before and after each extension load.
+func ensureExtensionTypeSlots() {
+	capi.EnsureIteratorTypeCallbacks()
+	capi.EnsureBoundMethodLayout()
+	capi.EnsureCBufferSlots()
+}
+
 func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string) error {
 	var vm *VM
 	if ctx != nil {
@@ -169,6 +179,7 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 	if vm != nil && vm.sandboxBlocksNative() {
 		return errors.New("PermissionError: native extensions and ctypes are disabled by sandbox policy")
 	}
+	ensureExtensionTypeSlots()
 	// Materialize in-zip extensions to a dlopen-able path before shim handling.
 	if resolved, ok, err := resolveExtensionPath(filePath); err != nil {
 		return fmt.Errorf("ImportError: %v", err)
@@ -249,6 +260,7 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 		}
 		createdVal := val.ArenaFromStub(modStub)
 		if createdVal.IsModule() {
+			copyModuleMetadata(createdVal, modVal)
 			src := createdVal.AsModule()
 			for _, it := range src.Dict.Items() {
 				mod.Dict.Set(it.Key, it.Value)
@@ -257,6 +269,9 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 				mod.File = filePath
 			}
 		}
+		// Register the created module before running Py_mod_exec so re-entrant
+		// imports during exec observe attributes set so far (circular imports).
+		prevMod, hadPrevMod := registerCreatedModule(vm, fullName, createdVal)
 		if vm != nil {
 			vm.chargeNative()
 		}
@@ -265,6 +280,7 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 			vm.checkLimitsContext()
 		}
 		if execRet != 0 || (ctx != nil && ctx.HasException()) {
+			restoreModuleOnFailure(vm, fullName, prevMod, hadPrevMod)
 			if ctx != nil && ctx.HasException() {
 				return errors.New("exception during import")
 			}
@@ -279,6 +295,7 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 				mod.File = filePath
 			}
 		}
+		ensureExtensionTypeSlots()
 		return nil
 	}
 
@@ -336,6 +353,7 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 		if mod.File == "" {
 			mod.File = filePath
 		}
+		ensureExtensionTypeSlots()
 		return nil
 	}
 	// Else treat as PyModuleDef* (multi-phase)
@@ -352,27 +370,19 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 	// Merge created module dict into modVal? Or replace?
 	// multi-phase createdVal may be a fresh module; copy into modVal and run exec slots.
 	if createdVal.IsModule() {
+		// Ensure PEP 489 exec sees the loader-provided module metadata
+		// (__name__, __package__, __file__, __spec__, __loader__).
+		copyModuleMetadata(createdVal, modVal)
 		src := createdVal.AsModule()
 		for _, it := range src.Dict.Items() {
 			mod.Dict.Set(it.Key, it.Value)
 		}
-		// Ensure PEP 489 exec sees the loader-provided module metadata
-		// (__name__, __package__, __file__, __spec__, __loader__).
-		if mod.Name != "" {
-			src.Name = mod.Name
+		if mod.File == "" {
+			mod.File = filePath
 		}
-		if mod.Package != "" {
-			src.Package = mod.Package
-		}
-		if mod.File != "" {
-			src.File = mod.File
-		}
-		for _, key := range []string{"__name__", "__package__", "__file__", "__spec__", "__loader__"} {
-			ik := val.InternString(key)
-			if mv, ok := mod.Dict.Get(ik); ok {
-				src.Dict.Set(ik, mv)
-			}
-		}
+		// Register the created module before running Py_mod_exec so re-entrant
+		// imports during exec observe attributes set so far (circular imports).
+		prevMod, hadPrevMod := registerCreatedModule(vm, fullName, createdVal)
 		if slots != nil {
 			// Py_mod_exec signature is int (*)(PyObject *module) — one arg.
 			execFn := findExecSlot(slots)
@@ -387,6 +397,7 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 					vm.checkLimitsContext()
 				}
 				if ret != 0 || (ctx != nil && ctx.HasException()) {
+					restoreModuleOnFailure(vm, fullName, prevMod, hadPrevMod)
 					if ctx != nil && ctx.HasException() {
 						return errors.New("exception during import")
 					}
@@ -401,9 +412,61 @@ func execExtensionModule(ctx *val.ExecContext, modVal val.Value, filePath string
 			}
 		}
 		_ = size
+		ensureExtensionTypeSlots()
 		return nil
 	}
 	return errors.New("ImportError: PyInit returned non-module/invalid def")
+}
+
+// copyModuleMetadata copies loader-provided module metadata onto a module
+// created by an extension (PEP 793 or legacy multi-phase init).
+func copyModuleMetadata(dst, src val.Value) {
+	if !dst.IsModule() || !src.IsModule() {
+		return
+	}
+	dm := dst.AsModule()
+	sm := src.AsModule()
+	if sm.Name != "" {
+		dm.Name = sm.Name
+	}
+	if sm.Package != "" {
+		dm.Package = sm.Package
+	}
+	if sm.File != "" {
+		dm.File = sm.File
+	}
+	for _, key := range []string{"__name__", "__package__", "__file__", "__spec__", "__loader__", "__path__"} {
+		ik := val.InternString(key)
+		if mv, ok := sm.Dict.Get(ik); ok {
+			dm.Dict.Set(ik, mv)
+		}
+	}
+}
+
+// registerCreatedModule installs the extension-created module in sys.modules
+// before Py_mod_exec runs so re-entrant imports see the same module object and
+// its partially populated attributes. It returns the previous entry so callers
+// can restore it if module execution fails.
+func registerCreatedModule(vm *VM, fullName string, createdVal val.Value) (val.Value, bool) {
+	if vm == nil || vm.modules == nil || !createdVal.IsModule() {
+		return val.NoneVal(), false
+	}
+	interned := val.InternString(fullName)
+	prev, hadPrev := vm.modules.Get(interned)
+	vm.modules.Set(interned, createdVal)
+	return prev, hadPrev
+}
+
+func restoreModuleOnFailure(vm *VM, fullName string, prev val.Value, hadPrev bool) {
+	if vm == nil || vm.modules == nil {
+		return
+	}
+	interned := val.InternString(fullName)
+	if hadPrev {
+		vm.modules.Set(interned, prev)
+	} else {
+		vm.modules.Delete(interned)
+	}
 }
 
 func formatExceptionError(exc val.Value) error {
@@ -413,7 +476,7 @@ func formatExceptionError(exc val.Value) error {
 	}
 	var msg string
 	if exc.IsInstance() {
-		if argsVal, ok := exc.AsInstance().GetAttr(val.InternString("args")); ok && argsVal.IsTuple() {
+		if argsVal, ok := val.ExceptionArgs(exc.AsInstance()); ok && argsVal.IsTuple() {
 			items := argsVal.AsTuple().Items
 			if len(items) == 1 && items[0].IsAnyString() {
 				msg = items[0].AsString()

@@ -250,14 +250,21 @@ func getCapsuleType() *val.PyType {
 func PyCapsule_New(ptr unsafe.Pointer, name unsafe.Pointer, dtor unsafe.Pointer) unsafe.Pointer {
 	capsVal := val.NewInstanceOfType(getCapsuleType())
 	capsStub := val.ArenaToStub(capsVal)
+	hasName := name != nil
 	capsuleName := ""
-	if name != nil {
+	if hasName {
 		capsuleName = GoString(name)
 	}
-	SetCapsule(capsStub, ptr, dtor)
-	// Also store name as attr for debugging
-	capsVal.AsInstance().SetAttr(val.InternString("__capsule_name__"), val.NewStringVal(capsuleName))
-	if capsuleName != "" {
+	inst := capsVal.AsInstance()
+	// Store capsule metadata on the object itself so it survives copied stubs
+	// (CVM bridge round-trips, stub recreation after C DECREF, etc.).
+	inst.SetAttr(val.InternString("__capsule_name__"), val.NewStringVal(capsuleName))
+	inst.SetAttr(val.InternString("__capsule_has_name__"), val.BoolVal(hasName))
+	inst.SetAttr(val.InternString("__capsule_ptr__"), val.Int64Val(int64(uintptr(ptr))))
+	inst.SetAttr(val.InternString("__capsule_dtor__"), val.Int64Val(int64(uintptr(dtor))))
+	inst.SetAttr(val.InternString("__capsule_ctx__"), val.Int64Val(0))
+	SetCapsuleWithName(capsStub, ptr, dtor, capsuleName, hasName)
+	if hasName && capsuleName != "" {
 		// Register the capsule under its C name so PyCapsule_Import can resolve
 		// it without a module-attribute round-trip (which copies values across
 		// the CVM bridge and can lose mutations). Removed again on dealloc.
@@ -270,13 +277,21 @@ func PyCapsule_GetPointer(caps unsafe.Pointer, name unsafe.Pointer) unsafe.Point
 		pyErrSetTypeError("PyCapsule_GetPointer called with NULL")
 		return nil
 	}
-	ptr, _, ok := GetCapsule(caps)
+	info, ok := GetCapsuleInfo(caps)
 	if !ok {
-		// Capsule may be stored under different stub (from Import)? Check by Value identity?
 		pyErrSetTypeError("PyCapsule_GetPointer called with invalid capsule")
 		return nil
 	}
-	return ptr
+	if name == nil {
+		if info.hasName {
+			pyErrSetValueError("PyCapsule_GetPointer called with incorrect name")
+			return nil
+		}
+	} else if !info.hasName || info.name != GoString(name) {
+		pyErrSetValueError("PyCapsule_GetPointer called with incorrect name")
+		return nil
+	}
+	return cAddrPtr(info.ptr)
 }
 
 // PyCapsule_Import implements CPython's
@@ -298,9 +313,9 @@ func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
 		}
 	}
 	// Direct registry hit: a C extension registered the dotted name explicitly.
-	if stub, ok := capsuleByName[nameStr]; ok {
-		if ptr, _, ok := GetCapsule(cAddrPtr(stub)); ok {
-			return ptr
+	if v, ok := capsuleByName[nameStr]; ok {
+		if info, ok := capsuleInfoFromValue(v); ok {
+			return cAddrPtr(info.ptr)
 		}
 	}
 	// CPython semantics: split into module + attribute, import the module, fetch
@@ -319,8 +334,10 @@ func PyCapsule_Import(name unsafe.Pointer, noInst int32) unsafe.Pointer {
 			_Py_DecRef(modStub)
 			if attrStub != nil {
 				if ptr, _, ok := GetCapsule(attrStub); ok {
+					_Py_DecRef(attrStub)
 					return ptr
 				}
+				_Py_DecRef(attrStub)
 				pyErrSetTypeError("PyCapsule_Import: \"" + nameStr + "\" is not a capsule")
 				return nil
 			}
@@ -604,11 +621,12 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 }
 
 // capsule name registry for Import
-var capsuleByName = make(map[string]uintptr)
+var capsuleByName = make(map[string]val.Value)
 
 func RegisterCapsuleByName(name string, stub unsafe.Pointer) {
+	v := val.ArenaFromStub(stub)
 	capsuleMu.Lock()
-	capsuleByName[name] = cPtrAddr(stub)
+	capsuleByName[name] = v
 	capsuleMu.Unlock()
 }
 
@@ -616,15 +634,19 @@ func RegisterCapsuleByName(name string, stub unsafe.Pointer) {
 // alternate stub for the same object stays registered.
 func UnregisterCapsule(stub unsafe.Pointer) {
 	var obj uintptr
+	var v val.Value
 	if stub != nil {
-		if v := val.ArenaFromStub(stub); v.HeaderPtr() != nil {
+		v = val.ArenaFromStub(stub)
+		if v.HeaderPtr() != nil {
 			obj = uintptr(unsafe.Pointer(v.HeaderPtr()))
 		}
 	}
 	capsuleMu.Lock()
-	for name, s := range capsuleByName {
-		if s == cPtrAddr(stub) {
-			delete(capsuleByName, name)
+	if v.HeaderPtr() != nil {
+		for name, cv := range capsuleByName {
+			if cv.HeaderPtr() == v.HeaderPtr() {
+				delete(capsuleByName, name)
+			}
 		}
 	}
 	delete(capsules, cPtrAddr(stub))

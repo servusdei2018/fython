@@ -96,6 +96,9 @@ const (
 	slot_tp_extra_basicsize         = 97
 	slot_tp_itemsize                = 98
 	slot_tp_flags                   = 99
+	slot_mod_multiple_interpreters  = 86
+	slot_mod_gil                    = 87
+	slot_mod_state_size             = 102
 )
 
 // PEP 820 / CPython 3.15 PySlot flags (slots.h).
@@ -107,13 +110,27 @@ const (
 
 // typeSlotEntry describes one PEP 820 slot.
 //
-// pfunc holds a real pointer. A slot flagged PySlot_INTPTR carries an integer
-// instead, and that integer is kept in ival: storing a small integer in a
-// pointer field would make the garbage collector reject the frame.
+// pfunc holds a real pointer. Integer slots carry an integer instead, and that
+// integer is kept in ival: storing a small integer in a pointer field would
+// make the garbage collector reject the frame.
 type typeSlotEntry = struct {
 	id    int32
 	pfunc unsafe.Pointer
 	ival  uintptr
+}
+
+// slotIsInteger reports whether a PEP 820 slot id carries an integer in its
+// data word rather than a pointer. CPython's _PySlot_get_dtype classifies
+// these as SIZE/UINT64. The sl_flags PySlot_INTPTR bit marks data slots
+// generally (including pointer slots such as tp_name and tp_slots), so it
+// cannot be used to distinguish integers from pointers.
+func slotIsInteger(id int32) bool {
+	switch id {
+	case slot_tp_basicsize, slot_tp_itemsize, slot_tp_extra_basicsize, slot_tp_flags,
+		slot_mod_multiple_interpreters, slot_mod_gil, slot_mod_state_size:
+		return true
+	}
+	return false
 }
 
 // readPySlots reads a PEP 820 PySlot array ({uint16 sl_id, uint16 sl_flags,
@@ -136,20 +153,18 @@ func appendPySlots(p unsafe.Pointer, depth int, out *[]typeSlotEntry) {
 			return
 		}
 		flags := *(*uint16)(unsafe.Add(addr, 2))
-		if flags&pySlotFlagIntptr != 0 {
-			// PySlot_INTPTR means the slot value lives in the data field
-			// rather than in the function field. For the size slots that
-			// value is an integer, and an integer must never be turned into
-			// a pointer: the collector would then reject the frame.
-			switch int32(id) {
-			case slot_tp_basicsize, slot_tp_itemsize, slot_tp_extra_basicsize, slot_tp_flags:
-				ival := *(*uintptr)(unsafe.Add(addr, 8))
-				*out = append(*out, typeSlotEntry{id: int32(id), ival: ival})
-				continue
-			}
+		id32 := int32(id)
+		// Read the raw slot word as an integer first. Only convert it to a
+		// pointer for slots that carry a pointer; integer slots must never
+		// pass through an unsafe.Pointer local or field, or the collector
+		// would reject the frame.
+		raw := *(*uintptr)(unsafe.Add(addr, 8))
+		if slotIsInteger(id32) {
+			*out = append(*out, typeSlotEntry{id: id32, ival: raw})
+			continue
 		}
-		pfunc := *(*unsafe.Pointer)(unsafe.Add(addr, 8))
-		switch int32(id) {
+		pfunc := cAddrPtr(raw)
+		switch id32 {
 		case slot_slot_subslots, slot_tp_slots:
 			// Py_slot_subslots allows NULL sl_ptr (no-op); recurse otherwise.
 			if pfunc != nil {
@@ -157,7 +172,7 @@ func appendPySlots(p unsafe.Pointer, depth int, out *[]typeSlotEntry) {
 			}
 		default:
 			_ = flags & (pySlotFlagOptional | pySlotFlagStatic)
-			*out = append(*out, typeSlotEntry{id: int32(id), pfunc: pfunc})
+			*out = append(*out, typeSlotEntry{id: id32, pfunc: pfunc})
 		}
 	}
 }
@@ -186,17 +201,16 @@ func readSlotArray(p unsafe.Pointer) []typeSlotEntry {
 		if id == 0 {
 			break
 		}
-		switch id {
-		case slot_tp_basicsize, slot_tp_itemsize, slot_tp_extra_basicsize, slot_tp_flags:
-			// These slots carry an integer, not a pointer. Reading the
-			// field as an integer keeps the collector from rejecting the
-			// frame.
-			ival := *(*uintptr)(unsafe.Add(addr, 8))
-			out = append(out, typeSlotEntry{id: id, ival: ival})
+		// Read the raw slot word as an integer first. Only convert it to a
+		// pointer for slots that carry a pointer; integer slots must never
+		// pass through an unsafe.Pointer local or field, or the collector
+		// would reject the frame.
+		raw := *(*uintptr)(unsafe.Add(addr, 8))
+		if slotIsInteger(id) {
+			out = append(out, typeSlotEntry{id: id, ival: raw})
 			continue
 		}
-		pfunc := *(*unsafe.Pointer)(unsafe.Add(addr, 8))
-		out = append(out, typeSlotEntry{id: id, pfunc: pfunc})
+		out = append(out, typeSlotEntry{id: id, pfunc: cAddrPtr(raw)})
 	}
 	return out
 }

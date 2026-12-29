@@ -334,11 +334,13 @@ typedef enum : uint8_t {
     CVM_IC_BUILTIN_ATTR    = 10,
 } CvmICKind;
 
+typedef struct CvmFunc CvmFunc;
+
 /*
- * GUARDRAIL 3: cached_val, next_shape, and target_fn are BORROWED pointers
- * strictly guarded behind the 64-bit monotonic type_version check
- * (inst->type->type_version == pic->type_ver) or module mod_id + dict_ver.
- * Never decref them in cvm_code_dealloc.
+ * GUARDRAIL 3: cached_val, next_shape, cached_getter, and target_fn are
+ * BORROWED pointers strictly guarded behind the 64-bit monotonic type_version
+ * check (inst->type->type_version == pic->type_ver) or module mod_id +
+ * dict_ver. Never decref them in cvm_code_dealloc.
  */
 typedef struct CvmAttrPICEntry {
     uint64_t  type_ver;
@@ -352,7 +354,10 @@ typedef struct CvmAttrPICEntry {
     uint8_t   kind;
     uint8_t   pad[3];
     CvmValue  cached_val;
-    CvmShape *next_shape;
+    union {
+        CvmShape *next_shape;
+        CvmFunc  *cached_getter;
+    };
 } CvmAttrPICEntry;
 
 typedef enum : uint8_t {
@@ -368,7 +373,7 @@ typedef enum : uint8_t {
 
 typedef struct CvmMethodPICEntry {
     uint64_t type_ver;
-    uint64_t extra_ver; /* this_class->type_version for CVM_METHOD_IC_SUPER */
+    uint64_t extra_ver; /* this_class->type_version for SUPER; CvmCodeObject* for FUNC/DICT_FUNC */
     uint32_t dict_ver;
     uint16_t shape_id;
     uint8_t  kind;

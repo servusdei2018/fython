@@ -5,7 +5,7 @@ import "testing"
 // Private-name mangling: __spam inside a class body (including nested
 // functions/comprehensions) binds as _ClassName__spam, must not end in __,
 // and the innermost enclosing class supplies the prefix.
-func TestStep26NameManglingNamespacePattern(t *testing.T) {
+func TestNameManglingNamespacePattern(t *testing.T) {
 	src := `
 class Namespace:
     def __init__(self, **kw):
@@ -39,7 +39,7 @@ res = (ns.a, ns.b)
 	}
 }
 
-func TestStep26NameManglingForms(t *testing.T) {
+func TestNameManglingForms(t *testing.T) {
 	src := `
 class C:
     __cv = 10
@@ -92,7 +92,7 @@ varnames = C.__m if False else C.__dict__["_C__m"].__code__.co_varnames
 	}
 }
 
-func TestStep26NameManglingClassNameForms(t *testing.T) {
+func TestNameManglingClassNameForms(t *testing.T) {
 	src := `
 class Outer:
     class __Inner:
@@ -144,7 +144,7 @@ anon_keys = sorted(vars(anon))
 	}
 }
 
-func TestStep26NameManglingComprehensionAndExcept(t *testing.T) {
+func TestNameManglingComprehensionAndExcept(t *testing.T) {
 	src := `
 class C:
     def comp(self):

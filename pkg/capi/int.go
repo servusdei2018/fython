@@ -299,7 +299,90 @@ func PyFloat_AsDoublePtr(o unsafe.Pointer, out unsafe.Pointer) {
 		*((*float64)(out)) = f
 		return
 	}
-	pyErrSetTypeError("float expected")
+	// CPython's PyFloat_Check accepts float subclasses.
+	if v.IsInstance() {
+		inst := v.AsInstance()
+		if inst.Header.Type != nil && val.IsSubclass(inst.Header.Type, val.FloatType) &&
+			len(inst.Slots) > 0 && inst.Slots[0].IsFloat64() {
+			*((*float64)(out)) = inst.Slots[0].AsFloat64()
+			return
+		}
+	}
+	// CPython falls back to nb_float (__float__), then nb_index (__index__).
+	// This is required for numeric extension scalars (e.g. numpy.float64,
+	// numpy.int64) that are not built-in float/int instances.
+	ctx := CurrentContext()
+	t := v.Type()
+	if t != nil {
+		if fn, _, ok := t.LookupMRO(val.InternString("__float__")); ok {
+			if ctx == nil {
+				pyErrSetTypeError("PyFloat_AsDouble called without execution context")
+				return
+			}
+			var res val.Value
+			var rec any
+			func() {
+				defer func() { rec = recover() }()
+				res = ctx.Invoke1(fn, v)
+			}()
+			if rec != nil {
+				if ev, ok := rec.(val.Value); ok {
+					SetError(ev)
+				} else {
+					pyErrSetTypeError("__float__ failed")
+				}
+				return
+			}
+			if ctx.HasException() {
+				return
+			}
+			if res.IsFloat64() {
+				*((*float64)(out)) = res.AsFloat64()
+				return
+			}
+			if res.IsInstance() {
+				ri := res.AsInstance()
+				if ri.Header.Type != nil && val.IsSubclass(ri.Header.Type, val.FloatType) &&
+					len(ri.Slots) > 0 && ri.Slots[0].IsFloat64() {
+					*((*float64)(out)) = ri.Slots[0].AsFloat64()
+					return
+				}
+			}
+			typeName := "object"
+			if res.Type() != nil {
+				typeName = res.Type().Name
+			}
+			pyErrSetTypeError("__float__ returned non-float (type " + typeName + ")")
+			return
+		}
+		if _, _, ok := t.LookupMRO(val.InternString("__index__")); ok {
+			idx := PyNumber_Index(o)
+			if idx == nil {
+				return
+			}
+			iv := val.ArenaFromStub(idx)
+			switch {
+			case iv.IsInt64() || iv.IsBool():
+				*((*float64)(out)) = float64(iv.AsInt64())
+			case iv.Kind() == val.KindBigInt:
+				f, _ := iv.AsBigInt().Val.Float64()
+				*((*float64)(out)) = f
+			default:
+				typeName := "object"
+				if iv.Type() != nil {
+					typeName = iv.Type().Name
+				}
+				pyErrSetTypeError("__index__ returned non-int (type " + typeName + ")")
+			}
+			_Py_DecRef(idx)
+			return
+		}
+	}
+	typeName := "object"
+	if t != nil {
+		typeName = t.Name
+	}
+	pyErrSetTypeError("must be real number, not " + typeName)
 }
 
 // Backwards-compat wrapper kept for direct Go callers (not used as callback).

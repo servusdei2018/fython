@@ -1545,10 +1545,11 @@ func (v *VM) wrapCvmModuleForGo(name string, cvModule C.CvmValue) val.Value {
 
 func (v *VM) materializeNativeExtensionDirect(name, filePath string) (C.CvmValue, error) {
 	v.ensureSysGoExtras()
-	v.markExtOwned(name)
+	rollbackExtOwned := v.markExtOwned(name)
 	goVM, _ := v.ensureGoHost()
 	goModVal, submods, err := goVM.ImportNativeExtensionDirect(name, filePath)
 	if err != nil {
+		rollbackExtOwned()
 		return C.cvm_val_unbound(), err
 	}
 	modV := v.wrapGoModuleValue(name, goModVal)
@@ -3174,7 +3175,7 @@ class finalize:
 	// NOTE: _collections.defaultdict is intercepted at attribute access
 	// in cvm_getattr (cvm_type.c) to return the native type without
 	// storing it in the module dict (storing it leaked the module graph
-	// at VM teardown; see Step 15 notes).
+	// at VM teardown).
 	if name == "_collections" {
 		// The Go-host _count_elements receives CVM Counter instances as
 		// generic callable wraps and fails item assignment on them; use
@@ -3535,7 +3536,7 @@ func validateDiskLibReDir(pkgDir string) (string, string, bool) {
 }
 
 func (v *VM) goHostHasModule(name string) bool {
-	if v.goVM == nil || !isUnderNativeExtModule(name) {
+	if v.goVM == nil {
 		return false
 	}
 	sysMod, err := v.goVM.ImportModule("sys", 0, true, nil)
@@ -3555,10 +3556,19 @@ var (
 	nativeExtModules = map[string]bool{}
 )
 
-func recordNativeExtModule(name string) {
+func recordNativeExtModule(name string) func() {
 	nativeExtMu.Lock()
+	existed := nativeExtModules[name]
 	nativeExtModules[name] = true
 	nativeExtMu.Unlock()
+	if existed {
+		return func() {}
+	}
+	return func() {
+		nativeExtMu.Lock()
+		delete(nativeExtModules, name)
+		nativeExtMu.Unlock()
+	}
 }
 
 func isUnderNativeExtModule(name string) bool {
@@ -4152,8 +4162,10 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 					return -1
 				}
 				loaded = modV
-			} else if isUnderNativeExtModule(currName) && v.goHostHasModule(currName) {
-				// 2a-sub. Nested submodule created by a native extension via PyModule_FromSlotsAndSpec.
+			} else if (isUnderNativeExtModule(currName) || findNativeExtensionOnPaths(searchPaths, leaf)) && v.goHostHasModule(currName) {
+				// Native extension (or a submodule of one) already loaded
+				// by the Go host, for example when another extension's init
+				// imported it. Reuse it instead of re-initializing the module.
 				modV, err := v.materializeGoExtensionModule(currName)
 				if err != nil {
 					setCvmGoError(v, err)
@@ -4161,17 +4173,18 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				}
 				loaded = modV
 			} else if extPath, ok := findNativeExtensionPathOnPaths(searchPaths, leaf); ok {
-				// 2a. Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded directly
+				// Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded directly
 				// via Go shim bridge without re-executing parent packages on goVM.
-				recordNativeExtModule(currName)
+				rollbackNativeExt := recordNativeExtModule(currName)
 				modV, err := v.materializeNativeExtensionDirect(currName, extPath)
 				if err != nil {
+					rollbackNativeExt()
 					setCvmGoError(v, err)
 					return -1
 				}
 				loaded = modV
 			} else if zOrigin, zSrc, zPkgDir, zIsPkg, zFound := findInZipPaths(searchPaths, leaf); zFound {
-				// 2b. Zip archive entry on the search path (zipimport hook).
+				// Zip archive entry on the search path (zipimport hook).
 				opt := 0
 				if v.hasRuntimeCfg {
 					opt = v.runtimeCfg.Optimize

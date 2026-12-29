@@ -202,6 +202,7 @@ type VM struct {
 	cvmCallbacks         map[*val.PyBuiltinFunc]*Handle
 	cvmCallbacksActive   atomic.Bool
 	cvmExcBackrefs       map[unsafe.Pointer]C.CvmValue
+	cvmExcBackrefsActive atomic.Bool
 	mirrorTypeCache      map[uintptr]*val.PyType
 	mirrorTypeByGo       map[*val.PyType]uintptr
 	typeRefs             []C.CvmValue
@@ -459,6 +460,7 @@ func (v *VM) Close() {
 		C.cvm_decref(v.cvm, src)
 	}
 	v.cvmExcBackrefs = nil
+	v.cvmExcBackrefsActive.Store(false)
 	hostRefs := v.hostImportRefs
 	v.hostImportRefs = nil
 	typeRefs := v.typeRefs
