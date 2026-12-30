@@ -5803,6 +5803,18 @@ func NewSetVal(items ...Value) Value {
 	return Value{ptr: &s.Header}
 }
 
+// IsEmptyFrozenSetSingleton reports whether s is the canonical shared empty frozenset instance.
+func (s *PySet) IsEmptyFrozenSetSingleton() bool {
+	return s != nil && s == emptyFrozenSetSingleton
+}
+
+// NewUniqueEmptyFrozenSet allocates a fresh empty frozenset instance distinct from
+// emptyFrozenSetSingleton, for callers (such as PyFrozenSet_New(NULL)) that populate
+// the newly created frozenset via PySet_Add before exposing it.
+func NewUniqueEmptyFrozenSet() Value {
+	return Value{ptr: &newEmptySetFor(FrozenSetType).Header}
+}
+
 // NewFrozenSetVal constructs a new immutable frozenset Value, returning the
 // canonical empty singleton when items is empty.
 func NewFrozenSetVal(items ...Value) Value {

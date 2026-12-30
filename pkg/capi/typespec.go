@@ -4,6 +4,7 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2759,8 +2760,68 @@ func goTpNew(typ unsafe.Pointer, args, kwargs unsafe.Pointer) unsafe.Pointer {
 		}
 		return val.ArenaAllocUnicodeSubclassStub(t, s)
 	}
+	if t == val.FloatType || val.IsSubclass(t, val.FloatType) {
+		if kwargs != nil {
+			kv := val.ArenaFromStub(kwargs)
+			if kv.IsDict() && kv.AsDict().Len() > 0 {
+				pyErrSetTypeError("float() takes no keyword arguments")
+				return nil
+			}
+		}
+		f := 0.0
+		if args != nil {
+			av := val.ArenaFromStub(args)
+			if !av.IsTuple() {
+				pyErrSetTypeError("float() argument list must be a tuple")
+				return nil
+			}
+			items := av.AsTuple().Items
+			if len(items) > 1 {
+				pyErrSetTypeError("float expected at most 1 argument")
+				return nil
+			}
+			if len(items) == 1 {
+				arg0 := items[0]
+				switch {
+				case arg0.IsFloat64():
+					f = arg0.AsFloat64()
+				case arg0.IsInt64() || arg0.IsBool():
+					f = float64(arg0.AsInt64())
+				case arg0.IsAnyString():
+					parsed, err := parseFloatString(arg0.AsString())
+					if err != nil {
+						pyErrSetValueError("could not convert string to float: " + arg0.AsString())
+						return nil
+					}
+					f = parsed
+				default:
+					argStub := val.ArenaToStub(arg0)
+					if argStub == nil {
+						return nil
+					}
+					PyFloat_AsDoublePtr(argStub, unsafe.Pointer(&f))
+					_Py_DecRef(argStub)
+					if HasError() {
+						return nil
+					}
+				}
+			}
+		}
+		if t == val.FloatType {
+			return val.ArenaToStub(val.Float64Val(f))
+		}
+		return val.ArenaAllocFloatSubclassStub(t, f)
+	}
 	v := val.NewInstanceOfType(t)
 	return val.AllocCInstanceStub(v)
+}
+
+func parseFloatString(s string) (float64, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, errors.New("empty string")
+	}
+	return strconv.ParseFloat(trimmed, 64)
 }
 
 func goTpInit(self, args, kwargs unsafe.Pointer) int32 {

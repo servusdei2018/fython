@@ -1727,6 +1727,21 @@ func paramSlotIndex(params []string, name string) int {
 // deletes, or requires a real PyCell for name (including any descendant
 // that cannot itself be promoted to pure direct capture).
 func descendantNeedsCell(s *Scope, name string) bool {
+	childCapturers := make(map[string]int)
+	var countCapturers func(cur *Scope)
+	countCapturers = func(cur *Scope) {
+		for _, ch := range cur.Children {
+			if ch.Kind == ScopeComprehension {
+				countCapturers(ch)
+				continue
+			}
+			for _, fv := range ch.FreeVars {
+				childCapturers[fv]++
+			}
+		}
+	}
+	countCapturers(s)
+
 	capturers := 0
 	for _, ch := range s.Children {
 		if ch.Kind == ScopeComprehension {
@@ -1753,6 +1768,9 @@ func descendantNeedsCell(s *Scope, name string) bool {
 		for _, otherFV := range ch.FreeVars {
 			if otherFV == name {
 				continue
+			}
+			if childCapturers[otherFV] > 1 {
+				return true
 			}
 			if otherFV == "__class__" || otherFV == annClassDictName || otherFV == annCondAnnotations {
 				return true

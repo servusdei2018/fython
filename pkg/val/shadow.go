@@ -2,6 +2,7 @@ package val
 
 import (
 	"maps"
+	"math"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -2925,6 +2926,37 @@ func ArenaAllocUnicodeSubclassStub(t *PyType, s string) unsafe.Pointer {
 	}
 	hidx := a.allocHandleLocked(v)
 	a.customStubs[uintptr(stub)] = customStubInfo{size: total, handle: hidx, kind: customKindUnicode}
+	a.setReverse(v, stub)
+	return stub
+}
+
+// ArenaAllocFloatSubclassStub allocates a CPython 3.15 PyFloatObject stub
+// sized to effectiveBasicsize(t) (at least 24 bytes) for a C-extension subclass
+// of float, writing math.Float64bits(f) at offset +16 (ob_fval) and storing
+// Float64Val(f) in Slots[0] of the Go instance. The returned stub carries
+// ob_type = shadow(t) and a new reference (refcnt = 1).
+func ArenaAllocFloatSubclassStub(t *PyType, f float64) unsafe.Pointer {
+	a := GetDefaultArena()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	obj := &PyInstance{
+		Header: ObjectHeader{Kind: KindInstance, Type: t},
+		Slots:  []Value{Float64Val(f)},
+	}
+	v := Value{num: 0, ptr: &obj.Header}
+	basicsize := max(effectiveBasicsize(t), 24)
+	total := basicsize + CustomPayloadPrefixSize
+	if total%8 != 0 {
+		total += 8 - (total % 8)
+	}
+	base := a.allocCustomBytesLocked(total)
+	clear(unsafe.Slice((*byte)(base), total))
+	stub := unsafe.Add(base, CustomPayloadPrefixSize)
+	*stubRefcnt(stub) = 1
+	storeOffHeapPtr(unsafe.Add(stub, StubOffType), a.shadowTypeLocked(t))
+	*(*uint64)(unsafe.Add(stub, 16)) = math.Float64bits(f)
+	hidx := a.allocHandleLocked(v)
+	a.customStubs[uintptr(stub)] = customStubInfo{size: total, handle: hidx, kind: customKindFloat}
 	a.setReverse(v, stub)
 	return stub
 }

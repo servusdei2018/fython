@@ -160,11 +160,7 @@ func collectIterable(ctx *val.ExecContext, v val.Value) ([]val.Value, bool) {
 func PyFrozenSet_New(iterable unsafe.Pointer) unsafe.Pointer {
 	ctx := CurrentContext()
 	if iterable == nil {
-		fs, ok := val.NewFrozenSetValChecked(ctx, val.FrozenSetType)
-		if !ok {
-			return nil
-		}
-		return val.ArenaToStub(fs)
+		return val.ArenaToStub(val.NewUniqueEmptyFrozenSet())
 	}
 	items, ok := collectIterable(ctx, val.ArenaFromStub(iterable))
 	if !ok {
@@ -1166,6 +1162,10 @@ func PySet_Add(setPtr, keyPtr unsafe.Pointer) int32 {
 	s := val.ArenaFromStub(setPtr)
 	if !s.IsSet() {
 		pyErrSetTypeError("PySet_Add argument must be set")
+		return -1
+	}
+	if s.AsSet().IsEmptyFrozenSetSingleton() {
+		pyErrSetTypeError("PySet_Add cannot mutate shared empty frozenset")
 		return -1
 	}
 	k := val.ArenaFromStub(keyPtr)

@@ -1437,10 +1437,11 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 		}
 	}
 	cv, ok := v.lookupCachedModule(name)
+	if !ok && preferCvm && v.goHostHasModule(name) {
+		return val.NoneVal(), false
+	}
 	if !ok && strings.ContainsRune(name, '.') {
-		parent := name[:strings.LastIndexByte(name, '.')]
-		if pv, hasParent := v.lookupCachedModule(parent); hasParent {
-			C.cvm_decref(v.cvm, pv)
+		if v.hasCachedAncestorModule(name) {
 			cn := v.newCvmString(name)
 			impFn := C.cvm_importlib_import_module_fn(v.cvm)
 			top := C.cvm_call_value(v.cvm, impFn, &cn, 1, nil)
@@ -1450,7 +1451,9 @@ func (v *VM) hostImportModuleForGo(name string) (val.Value, bool) {
 				cv = top
 				ok = true
 			} else if C.cvm_vm_has_exc(v.cvm) != 0 {
-				C.cvm_clear_exception(v.cvm)
+				if C.GoString(&v.cvm.exc_type[0]) == "ModuleNotFoundError" {
+					C.cvm_clear_exception(v.cvm)
+				}
 			}
 		}
 	}
@@ -3534,6 +3537,32 @@ func validateDiskLibReDir(pkgDir string) (string, string, bool) {
 		return "", "", false
 	}
 	return filepath.Join(pkgDir, "__init__.py"), pkgDir, true
+}
+
+func (v *VM) hasCachedAncestorModule(name string) bool {
+	for idx := strings.LastIndexByte(name, '.'); idx > 0; idx = strings.LastIndexByte(name[:idx], '.') {
+		if pv, ok := v.lookupCachedModule(name[:idx]); ok {
+			isNone := pv == C.cvm_val_none()
+			C.cvm_decref(v.cvm, pv)
+			if !isNone {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (v *VM) pendingExcType() (string, bool) {
+	if v.cvm == nil || C.cvm_vm_has_exc(v.cvm) == 0 {
+		return "", false
+	}
+	return C.GoString(&v.cvm.exc_type[0]), true
+}
+
+func (v *VM) clearPendingExc() {
+	if v.cvm != nil {
+		C.cvm_clear_exception(v.cvm)
+	}
 }
 
 func (v *VM) goHostHasModule(name string) bool {

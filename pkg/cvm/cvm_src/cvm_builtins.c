@@ -1254,14 +1254,35 @@ static CvmValue bi_abs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
         return cvm_float_new(vm, d < 0.0 ? -d : d);
     }
     if (cvm_is_obj(args[0])) {
-        CvmType *t = cvm_val_type(vm, args[0]);
-        if (t != NULL) {
-            CvmValue kabs = cvm_string_new(vm, "__abs__", 7);
-            CvmValue fn = cvm_type_lookup_mro(t, kabs);
-            cvm_decref(vm, kabs);
-            if (fn != CVM_UNBOUND) {
-                return cvm_call_value(vm, fn, args, 1, NULL);
+        uint8_t kind = cvm_as_obj(args[0])->kind;
+        CvmValue kabs = cvm_string_new(vm, "__abs__", 7);
+        if (kind != CVM_OBJ_GO_PROXY) {
+            CvmType *t = cvm_val_type(vm, args[0]);
+            if (t != NULL) {
+                CvmValue fn = cvm_type_lookup_mro(t, kabs);
+                if (fn != CVM_UNBOUND) {
+                    cvm_decref(vm, kabs);
+                    return cvm_call_value(vm, fn, args, 1, NULL);
+                }
             }
+        }
+        CvmValue prox = (kind == CVM_OBJ_GO_PROXY) ? args[0] : cvm_proxy_base_of(args[0]);
+        if (prox != CVM_UNBOUND) {
+            CvmValue fn = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(prox), kabs);
+            cvm_decref(vm, kabs);
+            if (fn == CVM_UNBOUND) {
+                if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") == 0) {
+                    cvm_clear_exception(vm);
+                } else if (vm->exc_pending) {
+                    return CVM_UNBOUND;
+                }
+            } else {
+                CvmValue res = cvm_call_value(vm, fn, NULL, 0, NULL);
+                cvm_decref(vm, fn);
+                return res;
+            }
+        } else {
+            cvm_decref(vm, kabs);
         }
     }
     cvm_set_exception(vm, "TypeError", "bad operand type for abs()");

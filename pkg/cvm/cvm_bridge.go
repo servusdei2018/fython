@@ -1976,16 +1976,19 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		if lst, ok := v.tryDrainIterableInstance(cv, syncs); ok {
 			return lst
 		}
-		// Python-iterable instances mirror so Go iteration consumers
-		// (itertools.zip_longest and kin) can dispatch __iter__ back
-		// into CVM instead of receiving an opaque callable wrapper.
+		// Python-iterable and subscriptable instances mirror so Go consumers
+		// (itertools.zip_longest, PyObject_GetItem, and kin) can dispatch
+		// __iter__ / __getitem__ back into CVM instead of receiving an opaque
+		// callable wrapper.
 		if tp := C.cvm_instance_type_of(cv); tp != nil {
-			kn := v.newCvmString("__iter__")
-			found := C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound()
-			C.cvm_decref(v.cvm, kn)
-			if found {
-				if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
-					return v.storeGoValCache(cv, mr)
+			for _, dn := range []string{"__iter__", "__getitem__"} {
+				kn := v.newCvmString(dn)
+				found := C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound()
+				C.cvm_decref(v.cvm, kn)
+				if found {
+					if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+						return v.storeGoValCache(cv, mr)
+					}
 				}
 			}
 		}
@@ -2539,6 +2542,46 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 			return val.NoneVal()
 		}
 		return vmSelf.wrapCvmIterator(itCv)
+	}
+	pt.Slots.MpSubscript = func(ctx *val.ExecContext, obj, key val.Value) val.Value {
+		vmSelf.pendingMu.Lock()
+		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+		closed := vmSelf.closed || vmSelf.cvm == nil
+		vmSelf.pendingMu.Unlock()
+		if !hasSrc || closed {
+			for _, base := range pt.MRO[1:] {
+				vmSelf.pendingMu.Lock()
+				_, isMirror := vmSelf.mirrorTypeByGo[base]
+				vmSelf.pendingMu.Unlock()
+				if isMirror {
+					continue
+				}
+				if base.Slots.MpSubscript != nil {
+					return base.Slots.MpSubscript(ctx, obj, key)
+				}
+				if base.Slots.SqItem != nil {
+					return base.Slots.SqItem(ctx, obj, key)
+				}
+				if fn, _, ok := base.LookupMRO(val.DunderGetItem); ok {
+					return ctx.Invoke2(fn, obj, key)
+				}
+			}
+			val.RaiseTypeError(ctx, "'"+pt.Name+"' object is not subscriptable")
+			return val.NoneVal()
+		}
+		kn := vmSelf.newCvmString("__getitem__")
+		fn := C.cvm_getattr(vmSelf.cvm, src, kn)
+		C.cvm_decref(vmSelf.cvm, kn)
+		if fn == C.cvm_val_unbound() {
+			if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
+				C.cvm_clear_exception(vmSelf.cvm)
+			}
+			val.RaiseTypeError(ctx, "'"+pt.Name+"' object is not subscriptable")
+			return val.NoneVal()
+		}
+		res := vmSelf.invokeCvmValueForGo(ctx, fn, []val.Value{key}, nil)
+		C.cvm_decref(vmSelf.cvm, fn)
+		return res
 	}
 	pt.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, nameVal, value val.Value) val.Value {
 		inst := obj.AsInstanceChecked()
