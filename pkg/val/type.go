@@ -557,6 +557,11 @@ type PyType struct {
 	// type-header offsets are untouched. Validated against Version() and
 	// likelySlotCap (see resolveInstCtor).
 	ctor atomic.Pointer[instCtorMeta]
+	// InstanceAlloc, when non-nil, allocates an instance of this type using the
+	// native Go payload layout registered by a base type. Subclasses inherit the
+	// base allocator so payload fields stay valid across Python subclassing while
+	// still using shape-backed slots for __dict__ and __slots__.
+	InstanceAlloc func(cls *PyType) Value
 }
 
 // NativeTypeInfo holds raw C function pointers for a C-defined type.
@@ -960,6 +965,12 @@ func NewTypeWithMeta(name string, bases []*PyType, dict *PyDict, meta *PyType) (
 		return nil, err
 	}
 	t.MRO = mro
+	for _, b := range mro[1:] {
+		if b != nil && b.InstanceAlloc != nil {
+			t.InstanceAlloc = b.InstanceAlloc
+			break
+		}
+	}
 	t.RefreshInstanceFlags()
 
 	subclassesMu.Lock()
@@ -1220,7 +1231,14 @@ func (t *PyType) RefreshInstanceFlags() {
 	if t == nil {
 		return
 	}
-	hasCExt := t.Basicsize > 16
+	// Go payload-bearing native types (InstanceAlloc != nil) are shape-backed
+	// KindInstance objects, not C-extension instances. A C API may still assign
+	// a shadow tp_basicsize for bridging; that must not turn them (or their
+	// subclasses) into FlagHasCExtBase/PyCInstance types.
+	isCExtBase := func(b *PyType) bool {
+		return b.Basicsize > 16 && b.InstanceAlloc == nil
+	}
+	hasCExt := isCExtBase(t)
 	isMod := false
 	isStrSub := false
 	isIntSub := false
@@ -1230,7 +1248,7 @@ func (t *PyType) RefreshInstanceFlags() {
 		if b == nil {
 			continue
 		}
-		if b.Basicsize > 16 || (b.Flags&FlagHasCExtBase) != 0 {
+		if isCExtBase(b) || (b.Flags&FlagHasCExtBase) != 0 {
 			hasCExt = true
 		}
 		if ModuleType != nil && b == ModuleType {
@@ -2663,6 +2681,17 @@ func objectSetAttrCore(ctx *ExecContext, obj, name, value Value, allowCustom boo
 		if interned == strDict && (tp.Flags&FlagForbidDynamicAttrs) == 0 {
 			ReplaceInstanceDict(ctx, obj.AsInstance(), value)
 			return NoneVal()
+		}
+		if _, existing := obj.AsInstance().Shape.Lookup(interned); !existing && (tp.Flags&FlagForbidDynamicAttrs) != 0 {
+			allowExcAttr := false
+			if BaseExceptionType != nil && IsSubclass(tp, BaseExceptionType) {
+				allowExcAttr = interned.StringEquals("__traceback__") || interned.StringEquals("__cause__") ||
+					interned.StringEquals("__context__") || interned.StringEquals("__suppress_context__")
+			}
+			if !allowExcAttr {
+				ctx.Raise(NewException(AttributeErrorType, "'"+tp.Name+"' object has no attribute '"+interned.AsString()+"'"))
+				return NoneVal()
+			}
 		}
 		obj.AsInstance().SetAttr(interned, value)
 		return NoneVal()

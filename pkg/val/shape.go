@@ -401,10 +401,39 @@ func NewInstanceWithShape(cls *PyType, shape *Shape) *PyInstance {
 	return allocInstanceBundle(cls, shape, n, n)
 }
 
+// InitInstanceWithType initializes an embedded PyInstance for a freshly
+// allocated native-payload struct belonging to cls. The root Shape and initial
+// slot storage come from cls's cached construction record so subclasses keep
+// working __dict__/__slots__ storage on top of the base payload layout.
+func InitInstanceWithType(cls *PyType, inst *PyInstance) {
+	if cls == nil {
+		cls = ObjectType
+	}
+	m := cls.ctor.Load()
+	if !instCtorFresh(cls, m) {
+		m = buildInstCtorMeta(cls)
+		cls.ctor.Store(m)
+	}
+	var slots []Value
+	if n := int(m.rootN); n > 0 {
+		slots = make([]Value, n, max(n, int(m.slotCap)))
+	} else if m.slotCap > 0 {
+		slots = make([]Value, 0, int(m.slotCap))
+	}
+	*inst = PyInstance{
+		Header: ObjectHeader{Kind: KindInstance, Type: cls},
+		Shape:  m.shape,
+		Slots:  slots,
+	}
+}
+
 // NewInstanceOfType constructs a new heap-allocated KindInstance Value belonging to cls.
 func NewInstanceOfType(cls *PyType) Value {
 	if cls == nil {
 		cls = ObjectType
+	}
+	if cls.InstanceAlloc != nil {
+		return cls.InstanceAlloc(cls)
 	}
 	if (cls.Flags & (FlagHasCExtBase | FlagIsModuleSub)) != 0 {
 		// C extension types (tp_basicsize > 16) use PyCInstance even for Python subclasses,

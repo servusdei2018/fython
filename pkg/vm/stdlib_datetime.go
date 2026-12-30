@@ -790,33 +790,42 @@ func newTimeDeltaVal(days, seconds, microseconds int64) val.Value {
 	return newTimeDeltaRaw(d, s, us)
 }
 
-// newTimeDeltaRaw builds a timedelta without normalization (inputs must
-// already satisfy 0 <= seconds < 86400 and 0 <= microseconds < 1000000).
-func newTimeDeltaRaw(days, seconds, microseconds int64) val.Value {
+func newTimeDeltaForType(cls *val.PyType, days, seconds, microseconds int64) val.Value {
+	d, s, us := normTimeDelta(days, seconds, microseconds)
+	return allocTimeDelta(cls, d, s, us)
+}
+
+// allocTimeDelta builds a timedelta with the native Go payload layout for cls.
+// Subclasses share this layout via PyType.InstanceAlloc / __new__.
+func allocTimeDelta(cls *val.PyType, days, seconds, microseconds int64) val.Value {
 	td := &pyTimeDelta{
-		inst: val.PyInstance{
-			Header: val.ObjectHeader{Kind: val.KindInstance, Type: timedeltaType},
-			Shape:  timedeltaType.RootShape,
-		},
 		days:         days,
 		seconds:      seconds,
 		microseconds: microseconds,
 	}
+	val.InitInstanceWithType(cls, &td.inst)
 	return val.ObjectVal(&td.inst.Header)
 }
 
-func newTimezoneVal(offsetSeconds, usec int64, name string, named bool) val.Value {
+// newTimeDeltaRaw builds a timedelta without normalization (inputs must
+// already satisfy 0 <= seconds < 86400 and 0 <= microseconds < 1000000).
+func newTimeDeltaRaw(days, seconds, microseconds int64) val.Value {
+	return allocTimeDelta(timedeltaType, days, seconds, microseconds)
+}
+
+func allocTimezone(cls *val.PyType, offsetSeconds, usec int64, name string, named bool) val.Value {
 	tz := &pyTimezone{
-		inst: val.PyInstance{
-			Header: val.ObjectHeader{Kind: val.KindInstance, Type: timezoneType},
-			Shape:  timezoneType.RootShape,
-		},
 		offset: offsetSeconds,
 		usec:   usec,
 		name:   name,
 		named:  named,
 	}
+	val.InitInstanceWithType(cls, &tz.inst)
 	return val.ObjectVal(&tz.inst.Header)
+}
+
+func newTimezoneVal(offsetSeconds, usec int64, name string, named bool) val.Value {
+	return allocTimezone(timezoneType, offsetSeconds, usec, name, named)
 }
 
 // newTimezoneFromOffset builds a timezone, returning the UTC singleton for
@@ -828,28 +837,25 @@ func newTimezoneFromOffset(offsetSeconds, usec int64, name string, named bool) v
 	return newTimezoneVal(offsetSeconds, usec, name, named)
 }
 
-func newDateVal(year, month, day int) val.Value {
+func allocDate(cls *val.PyType, year, month, day int) val.Value {
 	d := &pyDate{
-		inst: val.PyInstance{
-			Header: val.ObjectHeader{Kind: val.KindInstance, Type: dateType},
-			Shape:  dateType.RootShape,
-		},
 		year:  year,
 		month: month,
 		day:   day,
 	}
+	val.InitInstanceWithType(cls, &d.inst)
 	return val.ObjectVal(&d.inst.Header)
 }
 
-func newTimeVal(hour, min, sec, us int, tz val.Value, fold int) val.Value {
+func newDateVal(year, month, day int) val.Value {
+	return allocDate(dateType, year, month, day)
+}
+
+func allocTime(cls *val.PyType, hour, min, sec, us int, tz val.Value, fold int) val.Value {
 	if tz.IsNone() {
 		tz = val.NoneVal()
 	}
 	t := &pyTime{
-		inst: val.PyInstance{
-			Header: val.ObjectHeader{Kind: val.KindInstance, Type: timeType},
-			Shape:  timeType.RootShape,
-		},
 		hour:        hour,
 		minute:      min,
 		second:      sec,
@@ -857,18 +863,19 @@ func newTimeVal(hour, min, sec, us int, tz val.Value, fold int) val.Value {
 		tzinfo:      tz,
 		fold:        fold,
 	}
+	val.InitInstanceWithType(cls, &t.inst)
 	return val.ObjectVal(&t.inst.Header)
 }
 
-func newDateTimeVal(year, month, day, hour, min, sec, us int, tz val.Value, fold int) val.Value {
+func newTimeVal(hour, min, sec, us int, tz val.Value, fold int) val.Value {
+	return allocTime(timeType, hour, min, sec, us, tz, fold)
+}
+
+func allocDateTime(cls *val.PyType, year, month, day, hour, min, sec, us int, tz val.Value, fold int) val.Value {
 	if tz.IsNone() {
 		tz = val.NoneVal()
 	}
 	dt := &pyDateTime{
-		inst: val.PyInstance{
-			Header: val.ObjectHeader{Kind: val.KindInstance, Type: datetimeType},
-			Shape:  datetimeType.RootShape,
-		},
 		year:        year,
 		month:       month,
 		day:         day,
@@ -879,7 +886,33 @@ func newDateTimeVal(year, month, day, hour, min, sec, us int, tz val.Value, fold
 		tzinfo:      tz,
 		fold:        fold,
 	}
+	val.InitInstanceWithType(cls, &dt.inst)
 	return val.ObjectVal(&dt.inst.Header)
+}
+
+func newDateTimeVal(year, month, day, hour, min, sec, us int, tz val.Value, fold int) val.Value {
+	return allocDateTime(datetimeType, year, month, day, hour, min, sec, us, tz, fold)
+}
+
+// dtReprTypeName returns the CPython tp_name-style repr prefix: the builtin's
+// module-qualified name for exact instances, or the subclass short name.
+func dtReprTypeName(tp, base *val.PyType, baseName string) string {
+	if tp == nil || tp == base {
+		return baseName
+	}
+	return tp.Name
+}
+
+// dtGetterProp registers a read-only attribute descriptor backed by the native
+// payload, so subclasses inherit payload fields through normal MRO lookup.
+func dtGetterProp(name string, get func(v val.Value) val.Value) val.Value {
+	return val.NewPropertyVal(val.NewBuiltinFuncVal(name, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '"+name+"' requires an object"))
+			return val.NoneVal()
+		}
+		return get(args[0])
+	}), val.NoneVal(), val.NoneVal())
 }
 
 func initDatetimeTypes() {
@@ -897,24 +930,10 @@ func initDatetimeTypes() {
 func packShadowDateTime(v val.Value) (uint8, [10]byte, byte, val.Value) {
 	var data [10]byte
 	tp := v.Type()
-	switch tp {
-	case dateType:
-		d := (*pyDate)(val.AsPointer(v))
-		data[0] = byte(d.year >> 8)
-		data[1] = byte(d.year & 0xFF)
-		data[2] = byte(d.month)
-		data[3] = byte(d.day)
-		return 1, data, 0, val.NoneVal()
-	case timeType:
-		t := (*pyTime)(val.AsPointer(v))
-		data[0] = byte(t.hour)
-		data[1] = byte(t.minute)
-		data[2] = byte(t.second)
-		data[3] = byte(t.microsecond >> 16)
-		data[4] = byte((t.microsecond >> 8) & 0xFF)
-		data[5] = byte(t.microsecond & 0xFF)
-		return 2, data, byte(t.fold), t.tzinfo
-	case datetimeType:
+	if tp == nil || !v.IsInstance() {
+		return 0, data, 0, val.NoneVal()
+	}
+	if tp == datetimeType || val.IsSubclass(tp, datetimeType) {
 		dt := (*pyDateTime)(val.AsPointer(v))
 		data[0] = byte(dt.year >> 8)
 		data[1] = byte(dt.year & 0xFF)
@@ -927,13 +946,32 @@ func packShadowDateTime(v val.Value) (uint8, [10]byte, byte, val.Value) {
 		data[8] = byte((dt.microsecond >> 8) & 0xFF)
 		data[9] = byte(dt.microsecond & 0xFF)
 		return 3, data, byte(dt.fold), dt.tzinfo
-	default:
-		return 0, data, 0, val.NoneVal()
 	}
+	if tp == timeType || val.IsSubclass(tp, timeType) {
+		t := (*pyTime)(val.AsPointer(v))
+		data[0] = byte(t.hour)
+		data[1] = byte(t.minute)
+		data[2] = byte(t.second)
+		data[3] = byte(t.microsecond >> 16)
+		data[4] = byte((t.microsecond >> 8) & 0xFF)
+		data[5] = byte(t.microsecond & 0xFF)
+		return 2, data, byte(t.fold), t.tzinfo
+	}
+	if tp == dateType || val.IsSubclass(tp, dateType) {
+		d := (*pyDate)(val.AsPointer(v))
+		data[0] = byte(d.year >> 8)
+		data[1] = byte(d.year & 0xFF)
+		data[2] = byte(d.month)
+		data[3] = byte(d.day)
+		return 1, data, 0, val.NoneVal()
+	}
+	return 0, data, 0, val.NoneVal()
 }
 
 func initTzinfoType() {
 	tzinfoType = val.MustNewType("tzinfo", []*val.PyType{val.ObjectType}, nil)
+	tzinfoType.Basicsize = 16
+	tzinfoType.Flags |= val.FlagForbidDynamicAttrs
 	tzinfoType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
 
 	// Base implementations return None (naive) per CPython semantics.
@@ -1044,7 +1082,7 @@ func tzDeltaMicros(ctx *val.ExecContext, tz val.Value, method string, arg val.Va
 	if r.IsNone() {
 		return 0, true, true
 	}
-	if r.Type() != timedeltaType {
+	if !val.IsSubclass(r.Type(), timedeltaType) {
 		ctx.Raise(val.NewException(val.TypeErrorType, "tzinfo."+method+"() must return None or timedelta, not '"+typeNameOf(r)+"'"))
 		return 0, false, false
 	}
@@ -1079,72 +1117,102 @@ func callTzDst(ctx *val.ExecContext, tz, dtVal val.Value) (int64, bool, bool) {
 	return tzDeltaMicros(ctx, tz, "dst", dtVal)
 }
 
+func parseTimezoneArgs(ctx *val.ExecContext, args, kwnames []val.Value) (offsetSec, offsetUsec int64, name string, nameGiven, ok bool) {
+	pa := posArgs(args, kwnames)
+	if len(pa) < 1 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "timezone() missing required argument 'offset' (pos 1)"))
+		return 0, 0, "", false, false
+	}
+	if len(pa) > 2 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "timezone() takes at most 2 arguments ("+itoa(len(pa))+" given)"))
+		return 0, 0, "", false, false
+	}
+	offsetArg := pa[0]
+	if !val.IsSubclass(offsetArg.Type(), timedeltaType) {
+		ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'offset' must be datetime.timedelta, not "+typeNameOf(offsetArg)))
+		return 0, 0, "", false, false
+	}
+	td := (*pyTimeDelta)(val.AsPointer(offsetArg))
+	us := (td.days*86400 + td.seconds) * 1000000
+	us += td.microseconds
+	if !checkTimezoneOffsetUs(ctx, us, val.PyRepr(ctx, offsetArg)) {
+		return 0, 0, "", false, false
+	}
+	offsetSec = td.days*86400 + td.seconds
+	offsetUsec = td.microseconds
+	if len(pa) > 1 {
+		nv := pa[1]
+		nameGiven = true
+		if !nv.IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'name' must be str, not "+typeNameOf(nv)))
+			return 0, 0, "", false, false
+		}
+		name = nv.AsString()
+	}
+	if v, ok := kwArg(args, kwnames, "offset"); ok {
+		if !val.IsSubclass(v.Type(), timedeltaType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'offset' must be datetime.timedelta, not "+typeNameOf(v)))
+			return 0, 0, "", false, false
+		}
+		td2 := (*pyTimeDelta)(val.AsPointer(v))
+		us2 := (td2.days*86400 + td2.seconds) * 1000000
+		us2 += td2.microseconds
+		if !checkTimezoneOffsetUs(ctx, us2, val.PyRepr(ctx, v)) {
+			return 0, 0, "", false, false
+		}
+		offsetSec = td2.days*86400 + td2.seconds
+		offsetUsec = td2.microseconds
+	}
+	if v, ok := kwArg(args, kwnames, "name"); ok {
+		nameGiven = true
+		if !v.IsAnyString() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'name' must be str, not "+typeNameOf(v)))
+			return 0, 0, "", false, false
+		}
+		name = v.AsString()
+	}
+	return offsetSec, offsetUsec, name, nameGiven, true
+}
+
 func initTimezoneType() {
 	timezoneType = val.MustNewType("timezone", []*val.PyType{tzinfoType}, nil)
+	timezoneType.Basicsize = 32
+	timezoneType.Flags |= val.FlagForbidDynamicAttrs
 	timezoneType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
+	timezoneType.InstanceAlloc = func(cls *val.PyType) val.Value {
+		return allocTimezone(cls, 0, 0, "", false)
+	}
+
+	timezoneType.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("timezone.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "timezone.__new__(X): X is not a type object"))
+			return val.NoneVal()
+		}
+		cls := args[0].AsType()
+		if cls != timezoneType && !val.IsSubclass(cls, timezoneType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, cls.Name+" is not a subtype of timezone"))
+			return val.NoneVal()
+		}
+		offSec, offUsec, name, nameGiven, ok := parseTimezoneArgs(ctx, args[1:], kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
+		if cls == timezoneType && !nameGiven && offSec == 0 && offUsec == 0 {
+			return utcTimezoneVal
+		}
+		return allocTimezone(cls, offSec, offUsec, name, nameGiven)
+	}))
 
 	timezoneType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if callable.IsType() {
-			pa := posArgs(args, kwnames)
-			if len(pa) < 1 {
-				ctx.Raise(val.NewException(val.TypeErrorType, "timezone() missing required argument 'offset' (pos 1)"))
+			offSec, offUsec, name, nameGiven, ok := parseTimezoneArgs(ctx, args, kwnames)
+			if !ok {
 				return val.NoneVal()
 			}
-			if len(pa) > 2 {
-				ctx.Raise(val.NewException(val.TypeErrorType, "timezone() takes at most 2 arguments ("+itoa(len(pa))+" given)"))
-				return val.NoneVal()
-			}
-			offsetArg := pa[0]
-			if offsetArg.Type() != timedeltaType {
-				ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'offset' must be datetime.timedelta, not "+typeNameOf(offsetArg)))
-				return val.NoneVal()
-			}
-			td := (*pyTimeDelta)(val.AsPointer(offsetArg))
-			us := (td.days*86400 + td.seconds) * 1000000
-			us += td.microseconds
-			if !checkTimezoneOffsetUs(ctx, us, val.PyRepr(ctx, offsetArg)) {
-				return val.NoneVal()
-			}
-			offsetSec := td.days*86400 + td.seconds
-			offsetUsec := td.microseconds
-			name := ""
-			nameGiven := false
-			if len(pa) > 1 {
-				nv := pa[1]
-				nameGiven = true
-				if !nv.IsAnyString() {
-					ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'name' must be str, not "+typeNameOf(nv)))
-					return val.NoneVal()
-				}
-				name = nv.AsString()
-			}
-			if v, ok := kwArg(args, kwnames, "offset"); ok {
-				if v.Type() != timedeltaType {
-					ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'offset' must be datetime.timedelta, not "+typeNameOf(v)))
-					return val.NoneVal()
-				}
-				td2 := (*pyTimeDelta)(val.AsPointer(v))
-				us2 := (td2.days*86400 + td2.seconds) * 1000000
-				us2 += td2.microseconds
-				if !checkTimezoneOffsetUs(ctx, us2, val.PyRepr(ctx, v)) {
-					return val.NoneVal()
-				}
-				offsetSec = td2.days*86400 + td2.seconds
-				offsetUsec = td2.microseconds
-			}
-			if v, ok := kwArg(args, kwnames, "name"); ok {
-				nameGiven = true
-				if !v.IsAnyString() {
-					ctx.Raise(val.NewException(val.TypeErrorType, "timezone() argument 'name' must be str, not "+typeNameOf(v)))
-					return val.NoneVal()
-				}
-				name = v.AsString()
-			}
-			_ = nameGiven
-			if !nameGiven && offsetSec == 0 && offsetUsec == 0 {
+			if !nameGiven && offSec == 0 && offUsec == 0 {
 				return utcTimezoneVal
 			}
-			return newTimezoneVal(offsetSec, offsetUsec, name, nameGiven)
+			return allocTimezone(callable.AsType(), offSec, offUsec, name, nameGiven)
 		}
 		ctx.Raise(val.NewException(val.TypeErrorType, "timezone objects are not callable"))
 		return val.NoneVal()
@@ -1222,61 +1290,83 @@ func initTimezoneType() {
 	timezoneType.InvalidateVersion()
 }
 
+func parseTimeDeltaArgs(args, kwnames []val.Value) (d, s, us int64) {
+	var ms, min, h, w int64
+	pa := posArgs(args, kwnames)
+	if len(pa) > 0 && pa[0].IsInt64() {
+		d = pa[0].AsInt64()
+	}
+	if len(pa) > 1 && pa[1].IsInt64() {
+		s = pa[1].AsInt64()
+	}
+	if len(pa) > 2 && pa[2].IsInt64() {
+		us = pa[2].AsInt64()
+	}
+	if len(pa) > 3 && pa[3].IsInt64() {
+		ms = pa[3].AsInt64()
+	}
+	if len(pa) > 4 && pa[4].IsInt64() {
+		min = pa[4].AsInt64()
+	}
+	if len(pa) > 5 && pa[5].IsInt64() {
+		h = pa[5].AsInt64()
+	}
+	if len(pa) > 6 && pa[6].IsInt64() {
+		w = pa[6].AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "days"); ok && v.IsInt64() {
+		d = v.AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "seconds"); ok && v.IsInt64() {
+		s = v.AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "microseconds"); ok && v.IsInt64() {
+		us = v.AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "milliseconds"); ok && v.IsInt64() {
+		ms = v.AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "minutes"); ok && v.IsInt64() {
+		min = v.AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "hours"); ok && v.IsInt64() {
+		h = v.AsInt64()
+	}
+	if v, ok := kwArg(args, kwnames, "weeks"); ok && v.IsInt64() {
+		w = v.AsInt64()
+	}
+	d += w * 7
+	s += h*3600 + min*60
+	us += ms * 1000
+	return d, s, us
+}
+
 func initTimeDeltaType() {
 	timedeltaType = val.MustNewType("timedelta", []*val.PyType{val.ObjectType}, nil)
 	timedeltaType.Basicsize = 40
+	timedeltaType.Flags |= val.FlagForbidDynamicAttrs
 	timedeltaType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
+	timedeltaType.InstanceAlloc = func(cls *val.PyType) val.Value {
+		return allocTimeDelta(cls, 0, 0, 0)
+	}
+	timedeltaType.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("timedelta.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "timedelta.__new__(X): X is not a type object"))
+			return val.NoneVal()
+		}
+		cls := args[0].AsType()
+		if cls != timedeltaType && !val.IsSubclass(cls, timedeltaType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, cls.Name+" is not a subtype of timedelta"))
+			return val.NoneVal()
+		}
+		d, s, us := parseTimeDeltaArgs(args[1:], kwnames)
+		return newTimeDeltaForType(cls, d, s, us)
+	}))
 
 	timedeltaType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if callable.IsType() {
-			var d, s, us, ms, min, h, w int64
-			pa := posArgs(args, kwnames)
-			if len(pa) > 0 && pa[0].IsInt64() {
-				d = pa[0].AsInt64()
-			}
-			if len(pa) > 1 && pa[1].IsInt64() {
-				s = pa[1].AsInt64()
-			}
-			if len(pa) > 2 && pa[2].IsInt64() {
-				us = pa[2].AsInt64()
-			}
-			if len(pa) > 3 && pa[3].IsInt64() {
-				ms = pa[3].AsInt64()
-			}
-			if len(pa) > 4 && pa[4].IsInt64() {
-				min = pa[4].AsInt64()
-			}
-			if len(pa) > 5 && pa[5].IsInt64() {
-				h = pa[5].AsInt64()
-			}
-			if len(pa) > 6 && pa[6].IsInt64() {
-				w = pa[6].AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "days"); ok && v.IsInt64() {
-				d = v.AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "seconds"); ok && v.IsInt64() {
-				s = v.AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "microseconds"); ok && v.IsInt64() {
-				us = v.AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "milliseconds"); ok && v.IsInt64() {
-				ms = v.AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "minutes"); ok && v.IsInt64() {
-				min = v.AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "hours"); ok && v.IsInt64() {
-				h = v.AsInt64()
-			}
-			if v, ok := kwArg(args, kwnames, "weeks"); ok && v.IsInt64() {
-				w = v.AsInt64()
-			}
-			d += w * 7
-			s += h*3600 + min*60
-			us += ms * 1000
-			return newTimeDeltaVal(d, s, us)
+			d, s, us := parseTimeDeltaArgs(args, kwnames)
+			return newTimeDeltaForType(callable.AsType(), d, s, us)
 		}
 		ctx.Raise(val.NewException(val.TypeErrorType, "timedelta objects are not callable"))
 		return val.NoneVal()
@@ -1294,6 +1384,15 @@ func initTimeDeltaType() {
 		}
 		return val.ObjectGetAttr(ctx, obj, name)
 	}
+	timedeltaType.Dict.Set(val.InternString("days"), dtGetterProp("days", func(v val.Value) val.Value {
+		return val.Int64Val((*pyTimeDelta)(val.AsPointer(v)).days)
+	}))
+	timedeltaType.Dict.Set(val.InternString("seconds"), dtGetterProp("seconds", func(v val.Value) val.Value {
+		return val.Int64Val((*pyTimeDelta)(val.AsPointer(v)).seconds)
+	}))
+	timedeltaType.Dict.Set(val.InternString("microseconds"), dtGetterProp("microseconds", func(v val.Value) val.Value {
+		return val.Int64Val((*pyTimeDelta)(val.AsPointer(v)).microseconds)
+	}))
 
 	timedeltaType.Dict.Set(val.InternString("total_seconds"), val.NewBuiltinFuncVal("total_seconds", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		td := (*pyTimeDelta)(val.AsPointer(args[0]))
@@ -1302,7 +1401,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Slots.NbAdd = func(ctx *val.ExecContext, a, b val.Value) val.Value {
-		if a.Type() == timedeltaType && b.Type() == timedeltaType {
+		if val.IsSubclass(a.Type(), timedeltaType) && val.IsSubclass(b.Type(), timedeltaType) {
 			t1 := (*pyTimeDelta)(val.AsPointer(a))
 			t2 := (*pyTimeDelta)(val.AsPointer(b))
 			return newTimeDeltaVal(t1.days+t2.days, t1.seconds+t2.seconds, t1.microseconds+t2.microseconds)
@@ -1311,7 +1410,7 @@ func initTimeDeltaType() {
 	}
 
 	timedeltaType.Slots.NbSub = func(ctx *val.ExecContext, a, b val.Value) val.Value {
-		if a.Type() == timedeltaType && b.Type() == timedeltaType {
+		if val.IsSubclass(a.Type(), timedeltaType) && val.IsSubclass(b.Type(), timedeltaType) {
 			t1 := (*pyTimeDelta)(val.AsPointer(a))
 			t2 := (*pyTimeDelta)(val.AsPointer(b))
 			return newTimeDeltaVal(t1.days-t2.days, t1.seconds-t2.seconds, t1.microseconds-t2.microseconds)
@@ -1325,6 +1424,7 @@ func initTimeDeltaType() {
 
 	timedeltaType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		td := (*pyTimeDelta)(val.AsPointer(args[0]))
+		name := dtReprTypeName(args[0].Type(), timedeltaType, "datetime.timedelta")
 		parts := []string{}
 		if td.days != 0 {
 			parts = append(parts, fmt.Sprintf("days=%d", td.days))
@@ -1336,9 +1436,9 @@ func initTimeDeltaType() {
 			parts = append(parts, fmt.Sprintf("microseconds=%d", td.microseconds))
 		}
 		if len(parts) == 0 {
-			return val.NewStringVal("datetime.timedelta(0)")
+			return val.NewStringVal(name + "(0)")
 		}
-		return val.NewStringVal("datetime.timedelta(" + strings.Join(parts, ", ") + ")")
+		return val.NewStringVal(name + "(" + strings.Join(parts, ", ") + ")")
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1362,8 +1462,8 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__eq__"), val.NewBuiltinFuncVal("__eq__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[1].Type() != timedeltaType {
-			return val.BoolVal(false)
+		if !val.IsSubclass(args[1].Type(), timedeltaType) {
+			return val.NotImplementedVal()
 		}
 		t1 := (*pyTimeDelta)(val.AsPointer(args[0]))
 		t2 := (*pyTimeDelta)(val.AsPointer(args[1]))
@@ -1371,7 +1471,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__lt__"), val.NewBuiltinFuncVal("__lt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[1].Type() != timedeltaType {
+		if !val.IsSubclass(args[1].Type(), timedeltaType) {
 			ctx.Raise(val.NewException(val.TypeErrorType, "'<' not supported between instances of 'timedelta' and '"+args[1].Type().Name+"'"))
 			return val.NoneVal()
 		}
@@ -1383,7 +1483,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__le__"), val.NewBuiltinFuncVal("__le__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[1].Type() != timedeltaType {
+		if !val.IsSubclass(args[1].Type(), timedeltaType) {
 			ctx.Raise(val.NewException(val.TypeErrorType, "'<=' not supported between instances of 'timedelta' and '"+args[1].Type().Name+"'"))
 			return val.NoneVal()
 		}
@@ -1395,7 +1495,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__gt__"), val.NewBuiltinFuncVal("__gt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[1].Type() != timedeltaType {
+		if !val.IsSubclass(args[1].Type(), timedeltaType) {
 			ctx.Raise(val.NewException(val.TypeErrorType, "'>' not supported between instances of 'timedelta' and '"+args[1].Type().Name+"'"))
 			return val.NoneVal()
 		}
@@ -1407,7 +1507,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__ge__"), val.NewBuiltinFuncVal("__ge__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[1].Type() != timedeltaType {
+		if !val.IsSubclass(args[1].Type(), timedeltaType) {
 			ctx.Raise(val.NewException(val.TypeErrorType, "'>=' not supported between instances of 'timedelta' and '"+args[1].Type().Name+"'"))
 			return val.NoneVal()
 		}
@@ -1428,6 +1528,14 @@ func initTimeDeltaType() {
 	timedeltaType.Dict.Set(val.InternString("min"), newTimeDeltaRaw(-999999999, 0, 0))
 	timedeltaType.Dict.Set(val.InternString("max"), newTimeDeltaRaw(999999999, 24*3600-1, 999999))
 	timedeltaType.Dict.Set(val.InternString("resolution"), newTimeDeltaRaw(0, 0, 1))
+
+	timedeltaType.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		td := (*pyTimeDelta)(val.AsPointer(args[0]))
+		return val.NewTupleVal(
+			val.TypeVal(args[0].Type()),
+			val.NewTupleVal(val.Int64Val(td.days), val.Int64Val(td.seconds), val.Int64Val(td.microseconds)),
+		)
+	}))
 
 	// __bool__: zero timedelta is falsy.
 	timedeltaType.Dict.Set(val.InternString("__bool__"), val.NewBuiltinFuncVal("__bool__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1466,10 +1574,10 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__truediv__"), val.NewBuiltinFuncVal("__truediv__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
-		if args[1].Type() == timedeltaType {
+		if val.IsSubclass(args[1].Type(), timedeltaType) {
 			t1 := (*pyTimeDelta)(val.AsPointer(args[0]))
 			t2 := (*pyTimeDelta)(val.AsPointer(args[1]))
 			a := float64(t1.days)*86400.0 + float64(t1.seconds) + float64(t1.microseconds)/1e6
@@ -1587,7 +1695,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__neg__"), val.NewBuiltinFuncVal("__neg__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
 		td := (*pyTimeDelta)(val.AsPointer(args[0]))
@@ -1595,7 +1703,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__pos__"), val.NewBuiltinFuncVal("__pos__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
 		td := (*pyTimeDelta)(val.AsPointer(args[0]))
@@ -1603,7 +1711,7 @@ func initTimeDeltaType() {
 	}))
 
 	timedeltaType.Dict.Set(val.InternString("__abs__"), val.NewBuiltinFuncVal("__abs__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[0].Type() != timedeltaType {
+		if !val.IsSubclass(args[0].Type(), timedeltaType) {
 			return val.NotImplementedVal()
 		}
 		td := (*pyTimeDelta)(val.AsPointer(args[0]))
@@ -1622,50 +1730,88 @@ func initTimeDeltaType() {
 	}
 }
 
+func parseDateArgs(ctx *val.ExecContext, args, kwnames []val.Value) (y, m, d int, ok bool) {
+	pa := posArgs(args, kwnames)
+	if len(pa) == 1 && len(kwnames) == 0 && pa[0].IsBytes() && len(pa[0].AsBytes().Data) == 4 {
+		b := pa[0].AsBytes().Data
+		y = int(b[0])<<8 | int(b[1])
+		m, d = int(b[2]), int(b[3])
+		if !checkDateArgs(ctx, y, m, d) {
+			return 0, 0, 0, false
+		}
+		return y, m, d, true
+	}
+	get := func(idx int, name string, def int64) (int, bool) {
+		if idx < len(pa) {
+			n, ok := dtIntArg(ctx, pa[idx], name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
+		}
+		if v, ok := kwArg(args, kwnames, name); ok {
+			n, ok := dtIntArg(ctx, v, name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
+		}
+		return int(def), true
+	}
+	y, ok = get(0, "year", 0)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	m, ok = get(1, "month", 0)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	d, ok = get(2, "day", 0)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	if len(pa)+len(kwnames) < 3 {
+		ctx.Raise(val.NewException(val.TypeErrorType, "date() takes 3 arguments (year, month, day)"))
+		return 0, 0, 0, false
+	}
+	if !checkDateArgs(ctx, y, m, d) {
+		return 0, 0, 0, false
+	}
+	return y, m, d, true
+}
+
 func initDateType() {
 	dateType = val.MustNewType("date", []*val.PyType{val.ObjectType}, nil)
+	dateType.Basicsize = 32
+	dateType.Flags |= val.FlagForbidDynamicAttrs
 	dateType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
+	dateType.InstanceAlloc = func(cls *val.PyType) val.Value {
+		return allocDate(cls, 0, 0, 0)
+	}
+	dateType.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("date.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "date.__new__(X): X is not a type object"))
+			return val.NoneVal()
+		}
+		cls := args[0].AsType()
+		if cls != dateType && !val.IsSubclass(cls, dateType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, cls.Name+" is not a subtype of date"))
+			return val.NoneVal()
+		}
+		y, m, d, ok := parseDateArgs(ctx, args[1:], kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
+		return allocDate(cls, y, m, d)
+	}))
 
 	dateType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if callable.IsType() {
-			pa := posArgs(args, kwnames)
-			get := func(idx int, name string, def int64) (int, bool) {
-				if idx < len(pa) {
-					n, ok := dtIntArg(ctx, pa[idx], name)
-					if !ok {
-						return 0, false
-					}
-					return int(n), true
-				}
-				if v, ok := kwArg(args, kwnames, name); ok {
-					n, ok := dtIntArg(ctx, v, name)
-					if !ok {
-						return 0, false
-					}
-					return int(n), true
-				}
-				return int(def), true
-			}
-			y, ok := get(0, "year", 0)
+			y, m, d, ok := parseDateArgs(ctx, args, kwnames)
 			if !ok {
 				return val.NoneVal()
 			}
-			m, ok := get(1, "month", 0)
-			if !ok {
-				return val.NoneVal()
-			}
-			d, ok := get(2, "day", 0)
-			if !ok {
-				return val.NoneVal()
-			}
-			if len(pa)+len(kwnames) < 3 {
-				ctx.Raise(val.NewException(val.TypeErrorType, "date() takes 3 arguments (year, month, day)"))
-				return val.NoneVal()
-			}
-			if !checkDateArgs(ctx, y, m, d) {
-				return val.NoneVal()
-			}
-			return newDateVal(y, m, d)
+			return allocDate(callable.AsType(), y, m, d)
 		}
 		ctx.Raise(val.NewException(val.TypeErrorType, "date objects are not callable"))
 		return val.NoneVal()
@@ -1683,6 +1829,15 @@ func initDateType() {
 		}
 		return val.ObjectGetAttr(ctx, obj, name)
 	}
+	dateType.Dict.Set(val.InternString("year"), dtGetterProp("year", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDate)(val.AsPointer(v)).year))
+	}))
+	dateType.Dict.Set(val.InternString("month"), dtGetterProp("month", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDate)(val.AsPointer(v)).month))
+	}))
+	dateType.Dict.Set(val.InternString("day"), dtGetterProp("day", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDate)(val.AsPointer(v)).day))
+	}))
 
 	dateType.Dict.Set(val.InternString("today"), val.NewBuiltinFuncVal("today", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		now := time.Now()
@@ -1783,7 +1938,7 @@ func initDateType() {
 		if !checkDateArgs(ctx, y, m, day) {
 			return val.NoneVal()
 		}
-		return newDateVal(y, m, day)
+		return allocDate(args[0].Type(), y, m, day)
 	}))
 
 	dateType.Dict.Set(val.InternString("isocalendar"), val.NewBuiltinFuncVal("isocalendar", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1856,23 +2011,24 @@ func initDateType() {
 	}))
 
 	dateType.Slots.NbAdd = func(ctx *val.ExecContext, a, b val.Value) val.Value {
-		if a.Type() == dateType && b.Type() == timedeltaType {
+		if val.IsSubclass(a.Type(), dateType) && !isDateTimeValue(a) && val.IsSubclass(b.Type(), timedeltaType) {
 			d := (*pyDate)(val.AsPointer(a))
 			td := (*pyTimeDelta)(val.AsPointer(b))
 			t := time.Date(d.year, time.Month(d.month), d.day, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(td.days))
-			return newDateVal(t.Year(), int(t.Month()), t.Day())
+			return allocDate(a.Type(), t.Year(), int(t.Month()), t.Day())
 		}
 		return val.NotImplementedVal()
 	}
 
 	dateType.Slots.NbSub = func(ctx *val.ExecContext, a, b val.Value) val.Value {
-		if a.Type() == dateType && b.Type() == timedeltaType {
+		if val.IsSubclass(a.Type(), dateType) && !isDateTimeValue(a) && val.IsSubclass(b.Type(), timedeltaType) {
 			d := (*pyDate)(val.AsPointer(a))
 			td := (*pyTimeDelta)(val.AsPointer(b))
 			t := time.Date(d.year, time.Month(d.month), d.day, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(-td.days))
-			return newDateVal(t.Year(), int(t.Month()), t.Day())
+			return allocDate(a.Type(), t.Year(), int(t.Month()), t.Day())
 		}
-		if a.Type() == dateType && b.Type() == dateType {
+		if val.IsSubclass(a.Type(), dateType) && !isDateTimeValue(a) &&
+			val.IsSubclass(b.Type(), dateType) && !isDateTimeValue(b) {
 			d1 := (*pyDate)(val.AsPointer(a))
 			d2 := (*pyDate)(val.AsPointer(b))
 			t1 := time.Date(d1.year, time.Month(d1.month), d1.day, 0, 0, 0, 0, time.UTC)
@@ -1885,7 +2041,14 @@ func initDateType() {
 
 	dateType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		d := (*pyDate)(val.AsPointer(args[0]))
-		return val.NewStringVal(fmt.Sprintf("datetime.date(%d, %d, %d)", d.year, d.month, d.day))
+		name := dtReprTypeName(args[0].Type(), dateType, "datetime.date")
+		return val.NewStringVal(fmt.Sprintf("%s(%d, %d, %d)", name, d.year, d.month, d.day))
+	}))
+
+	dateType.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		d := (*pyDate)(val.AsPointer(args[0]))
+		b := val.NewBytesVal([]byte{byte(d.year >> 8), byte(d.year & 0xFF), byte(d.month), byte(d.day)})
+		return val.NewTupleVal(val.TypeVal(args[0].Type()), val.NewTupleVal(b))
 	}))
 
 	dateType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1897,7 +2060,7 @@ func initDateType() {
 		if isDateTimeValue(args[1]) {
 			return val.NotImplementedVal()
 		}
-		if args[1].Type() != dateType {
+		if !val.IsSubclass(args[1].Type(), dateType) {
 			return val.NotImplementedVal()
 		}
 		d1 := (*pyDate)(val.AsPointer(args[0]))
@@ -1909,7 +2072,7 @@ func initDateType() {
 		if isDateTimeValue(args[1]) {
 			return val.NotImplementedVal()
 		}
-		if args[1].Type() != dateType {
+		if !val.IsSubclass(args[1].Type(), dateType) {
 			return val.NotImplementedVal()
 		}
 		d1 := (*pyDate)(val.AsPointer(args[0]))
@@ -1917,20 +2080,58 @@ func initDateType() {
 		return val.BoolVal(d1.year != d2.year || d1.month != d2.month || d1.day != d2.day)
 	}))
 
-	dateType.Dict.Set(val.InternString("__lt__"), val.NewBuiltinFuncVal("__lt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if args[1].Type() != dateType {
-			ctx.Raise(val.NewException(val.TypeErrorType, "'<' not supported between instances of 'date' and '"+args[1].Type().Name+"'"))
+	dateCmp := func(ctx *val.ExecContext, args []val.Value, op string, test func(d1, d2 *pyDate) bool) val.Value {
+		if isDateTimeValue(args[1]) || !val.IsSubclass(args[1].Type(), dateType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, "'"+op+"' not supported between instances of 'date' and '"+args[1].Type().Name+"'"))
 			return val.NoneVal()
 		}
 		d1 := (*pyDate)(val.AsPointer(args[0]))
 		d2 := (*pyDate)(val.AsPointer(args[1]))
-		if d1.year != d2.year {
-			return val.BoolVal(d1.year < d2.year)
-		}
-		if d1.month != d2.month {
-			return val.BoolVal(d1.month < d2.month)
-		}
-		return val.BoolVal(d1.day < d2.day)
+		return val.BoolVal(test(d1, d2))
+	}
+	dateType.Dict.Set(val.InternString("__lt__"), val.NewBuiltinFuncVal("__lt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return dateCmp(ctx, args, "<", func(d1, d2 *pyDate) bool {
+			if d1.year != d2.year {
+				return d1.year < d2.year
+			}
+			if d1.month != d2.month {
+				return d1.month < d2.month
+			}
+			return d1.day < d2.day
+		})
+	}))
+	dateType.Dict.Set(val.InternString("__le__"), val.NewBuiltinFuncVal("__le__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return dateCmp(ctx, args, "<=", func(d1, d2 *pyDate) bool {
+			if d1.year != d2.year {
+				return d1.year < d2.year
+			}
+			if d1.month != d2.month {
+				return d1.month < d2.month
+			}
+			return d1.day <= d2.day
+		})
+	}))
+	dateType.Dict.Set(val.InternString("__gt__"), val.NewBuiltinFuncVal("__gt__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return dateCmp(ctx, args, ">", func(d1, d2 *pyDate) bool {
+			if d1.year != d2.year {
+				return d1.year > d2.year
+			}
+			if d1.month != d2.month {
+				return d1.month > d2.month
+			}
+			return d1.day > d2.day
+		})
+	}))
+	dateType.Dict.Set(val.InternString("__ge__"), val.NewBuiltinFuncVal("__ge__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return dateCmp(ctx, args, ">=", func(d1, d2 *pyDate) bool {
+			if d1.year != d2.year {
+				return d1.year > d2.year
+			}
+			if d1.month != d2.month {
+				return d1.month > d2.month
+			}
+			return d1.day >= d2.day
+		})
 	}))
 
 	dateType.Dict.Set(val.InternString("__hash__"), val.NewBuiltinFuncVal("__hash__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1938,88 +2139,118 @@ func initDateType() {
 		return val.Int64Val(int64(d.year*10000 + d.month*100 + d.day))
 	}))
 
+	dateType.Dict.Set(val.InternString("__radd__"), val.NewBuiltinFuncVal("__radd__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return dateType.Slots.NbAdd(ctx, args[0], args[1])
+	}))
+
 	dateType.InvalidateVersion()
+}
+
+func parseTimeArgs(ctx *val.ExecContext, args, kwnames []val.Value) (h, m, s, us int, tz val.Value, fold int, ok bool) {
+	tz = val.NoneVal()
+	pa := posArgs(args, kwnames)
+	if len(pa) > 0 && pa[0].IsBytes() && len(pa[0].AsBytes().Data) == 6 {
+		b := pa[0].AsBytes().Data
+		h, m, s = int(b[0]), int(b[1]), int(b[2])
+		us = int(b[3])<<16 | int(b[4])<<8 | int(b[5])
+		if len(pa) > 1 {
+			tz = pa[1]
+		}
+		if len(pa) > 2 {
+			n, ok := dtIntArg(ctx, pa[2], "fold")
+			if !ok {
+				return 0, 0, 0, 0, tz, 0, false
+			}
+			fold = int(n)
+		}
+		if !checkTimeArgs(ctx, h, m, s, us, fold) || !checkTzinfo(ctx, tz) {
+			return 0, 0, 0, 0, tz, 0, false
+		}
+		return h, m, s, us, tz, fold, true
+	}
+	get := func(idx int, name string) (int, bool) {
+		if idx < len(pa) {
+			n, ok := dtIntArg(ctx, pa[idx], name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
+		}
+		if v, ok := kwArg(args, kwnames, name); ok {
+			n, ok := dtIntArg(ctx, v, name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
+		}
+		return 0, true
+	}
+	if h, ok = get(0, "hour"); !ok {
+		return 0, 0, 0, 0, tz, 0, false
+	}
+	if m, ok = get(1, "minute"); !ok {
+		return 0, 0, 0, 0, tz, 0, false
+	}
+	if s, ok = get(2, "second"); !ok {
+		return 0, 0, 0, 0, tz, 0, false
+	}
+	if us, ok = get(3, "microsecond"); !ok {
+		return 0, 0, 0, 0, tz, 0, false
+	}
+	if len(pa) > 4 {
+		tz = pa[4]
+	}
+	if v, ok := kwArg(args, kwnames, "tzinfo"); ok {
+		tz = v
+	}
+	if v, ok := kwArg(args, kwnames, "fold"); ok {
+		n, ok := dtIntArg(ctx, v, "fold")
+		if !ok {
+			return 0, 0, 0, 0, tz, 0, false
+		}
+		fold = int(n)
+	}
+	if !checkTimeArgs(ctx, h, m, s, us, fold) {
+		return 0, 0, 0, 0, tz, 0, false
+	}
+	if !checkTzinfo(ctx, tz) {
+		return 0, 0, 0, 0, tz, 0, false
+	}
+	return h, m, s, us, tz, fold, true
 }
 
 func initTimeType() {
 	timeType = val.MustNewType("time", []*val.PyType{val.ObjectType}, nil)
 	timeType.Basicsize = 40
+	timeType.Flags |= val.FlagForbidDynamicAttrs
 	timeType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
+	timeType.InstanceAlloc = func(cls *val.PyType) val.Value {
+		return allocTime(cls, 0, 0, 0, 0, val.NoneVal(), 0)
+	}
+	timeType.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("time.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "time.__new__(X): X is not a type object"))
+			return val.NoneVal()
+		}
+		cls := args[0].AsType()
+		if cls != timeType && !val.IsSubclass(cls, timeType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, cls.Name+" is not a subtype of time"))
+			return val.NoneVal()
+		}
+		h, m, s, us, tz, fold, ok := parseTimeArgs(ctx, args[1:], kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
+		return allocTime(cls, h, m, s, us, tz, fold)
+	}))
 
 	timeType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if callable.IsType() {
-			var h, m, s, us, fold int
-			tz := val.NoneVal()
-			pa := posArgs(args, kwnames)
-			if len(pa) > 0 && pa[0].IsBytes() && len(pa[0].AsBytes().Data) == 6 {
-				b := pa[0].AsBytes().Data
-				h, m, s = int(b[0]), int(b[1]), int(b[2])
-				us = int(b[3])<<16 | int(b[4])<<8 | int(b[5])
-				if len(pa) > 1 {
-					tz = pa[1]
-				}
-				if len(pa) > 2 {
-					n, ok := dtIntArg(ctx, pa[2], "fold")
-					if !ok {
-						return val.NoneVal()
-					}
-					fold = int(n)
-				}
-				if !checkTimeArgs(ctx, h, m, s, us, fold) || !checkTzinfo(ctx, tz) {
-					return val.NoneVal()
-				}
-				return newTimeVal(h, m, s, us, tz, fold)
-			}
-			get := func(idx int, name string) (int, bool) {
-				if idx < len(pa) {
-					n, ok := dtIntArg(ctx, pa[idx], name)
-					if !ok {
-						return 0, false
-					}
-					return int(n), true
-				}
-				if v, ok := kwArg(args, kwnames, name); ok {
-					n, ok := dtIntArg(ctx, v, name)
-					if !ok {
-						return 0, false
-					}
-					return int(n), true
-				}
-				return 0, true
-			}
-			var ok bool
-			if h, ok = get(0, "hour"); !ok {
+			h, m, s, us, tz, fold, ok := parseTimeArgs(ctx, args, kwnames)
+			if !ok {
 				return val.NoneVal()
 			}
-			if m, ok = get(1, "minute"); !ok {
-				return val.NoneVal()
-			}
-			if s, ok = get(2, "second"); !ok {
-				return val.NoneVal()
-			}
-			if us, ok = get(3, "microsecond"); !ok {
-				return val.NoneVal()
-			}
-			if len(pa) > 4 {
-				tz = pa[4]
-			}
-			if v, ok := kwArg(args, kwnames, "tzinfo"); ok {
-				tz = v
-			}
-			if v, ok := kwArg(args, kwnames, "fold"); ok {
-				n, ok := dtIntArg(ctx, v, "fold")
-				if !ok {
-					return val.NoneVal()
-				}
-				fold = int(n)
-			}
-			if !checkTimeArgs(ctx, h, m, s, us, fold) {
-				return val.NoneVal()
-			}
-			if !checkTzinfo(ctx, tz) {
-				return val.NoneVal()
-			}
-			return newTimeVal(h, m, s, us, tz, fold)
+			return allocTime(callable.AsType(), h, m, s, us, tz, fold)
 		}
 		ctx.Raise(val.NewException(val.TypeErrorType, "time objects are not callable"))
 		return val.NoneVal()
@@ -2043,6 +2274,24 @@ func initTimeType() {
 		}
 		return val.ObjectGetAttr(ctx, obj, name)
 	}
+	timeType.Dict.Set(val.InternString("hour"), dtGetterProp("hour", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyTime)(val.AsPointer(v)).hour))
+	}))
+	timeType.Dict.Set(val.InternString("minute"), dtGetterProp("minute", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyTime)(val.AsPointer(v)).minute))
+	}))
+	timeType.Dict.Set(val.InternString("second"), dtGetterProp("second", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyTime)(val.AsPointer(v)).second))
+	}))
+	timeType.Dict.Set(val.InternString("microsecond"), dtGetterProp("microsecond", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyTime)(val.AsPointer(v)).microsecond))
+	}))
+	timeType.Dict.Set(val.InternString("tzinfo"), dtGetterProp("tzinfo", func(v val.Value) val.Value {
+		return (*pyTime)(val.AsPointer(v)).tzinfo
+	}))
+	timeType.Dict.Set(val.InternString("fold"), dtGetterProp("fold", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyTime)(val.AsPointer(v)).fold))
+	}))
 
 	timeType.Dict.Set(val.InternString("isoformat"), val.NewBuiltinFuncVal("isoformat", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		tm := (*pyTime)(val.AsPointer(args[0]))
@@ -2088,7 +2337,8 @@ func initTimeType() {
 		if tm.fold != 0 {
 			parts = append(parts, fmt.Sprintf("fold=%d", tm.fold))
 		}
-		return val.NewStringVal("datetime.time(" + strings.Join(parts, ", ") + ")")
+		name := dtReprTypeName(args[0].Type(), timeType, "datetime.time")
+		return val.NewStringVal(name + "(" + strings.Join(parts, ", ") + ")")
 	}))
 
 	timeType.Dict.Set(val.InternString("__eq__"), val.NewBuiltinFuncVal("__eq__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2213,17 +2463,18 @@ func initTimeType() {
 		if !checkTzinfo(ctx, tz) {
 			return val.NoneVal()
 		}
-		return newTimeVal(h, m, s, us, tz, fold)
+		return allocTime(args[0].Type(), h, m, s, us, tz, fold)
 	}))
 
 	timeType.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		tm := (*pyTime)(val.AsPointer(args[0]))
 		b := val.NewBytesVal([]byte{byte(tm.hour), byte(tm.minute), byte(tm.second),
 			byte(tm.microsecond >> 16), byte(tm.microsecond >> 8), byte(tm.microsecond)})
+		tp := args[0].Type()
 		if tm.tzinfo.IsNone() {
-			return val.NewTupleVal(val.TypeVal(timeType), val.NewTupleVal(b))
+			return val.NewTupleVal(val.TypeVal(tp), val.NewTupleVal(b))
 		}
-		return val.NewTupleVal(val.TypeVal(timeType), val.NewTupleVal(b, tm.tzinfo))
+		return val.NewTupleVal(val.TypeVal(tp), val.NewTupleVal(b, tm.tzinfo))
 	}))
 
 	timeType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -2244,78 +2495,131 @@ func initTimeType() {
 	timeType.InvalidateVersion()
 }
 
+func parseDateTimeArgs(ctx *val.ExecContext, args, kwnames []val.Value) (y, mo, d, h, mi, s, us int, tz val.Value, fold int, ok bool) {
+	tz = val.NoneVal()
+	pa := posArgs(args, kwnames)
+	if len(pa) > 0 && pa[0].IsBytes() && len(pa[0].AsBytes().Data) == 10 {
+		b := pa[0].AsBytes().Data
+		y = int(b[0])<<8 | int(b[1])
+		mo, d = int(b[2]), int(b[3])
+		h, mi, s = int(b[4]), int(b[5]), int(b[6])
+		us = int(b[7])<<16 | int(b[8])<<8 | int(b[9])
+		if len(pa) > 1 {
+			tz = pa[1]
+		}
+		if len(pa) > 2 {
+			n, ok := dtIntArg(ctx, pa[2], "fold")
+			if !ok {
+				return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+			}
+			fold = int(n)
+		}
+		if !checkDateArgs(ctx, y, mo, d) {
+			return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+		}
+		if !checkTimeArgs(ctx, h, mi, s, us, fold) {
+			return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+		}
+		if !checkTzinfo(ctx, tz) {
+			return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+		}
+		return y, mo, d, h, mi, s, us, tz, fold, true
+	}
+	get := func(idx int, name string) (int, bool) {
+		if idx < len(pa) {
+			n, ok := dtIntArg(ctx, pa[idx], name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
+		}
+		if v, ok := kwArg(args, kwnames, name); ok {
+			n, ok := dtIntArg(ctx, v, name)
+			if !ok {
+				return 0, false
+			}
+			return int(n), true
+		}
+		return 0, true
+	}
+	if y, ok = get(0, "year"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if mo, ok = get(1, "month"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if d, ok = get(2, "day"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if h, ok = get(3, "hour"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if mi, ok = get(4, "minute"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if s, ok = get(5, "second"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if us, ok = get(6, "microsecond"); !ok {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if len(pa) > 7 {
+		tz = pa[7]
+	}
+	if v, ok := kwArg(args, kwnames, "tzinfo"); ok {
+		tz = v
+	}
+	if v, ok := kwArg(args, kwnames, "fold"); ok {
+		n, ok := dtIntArg(ctx, v, "fold")
+		if !ok {
+			return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+		}
+		fold = int(n)
+	}
+	if !checkDateArgs(ctx, y, mo, d) {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if !checkTimeArgs(ctx, h, mi, s, us, fold) {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	if !checkTzinfo(ctx, tz) {
+		return 0, 0, 0, 0, 0, 0, 0, tz, 0, false
+	}
+	return y, mo, d, h, mi, s, us, tz, fold, true
+}
+
 func initDateTimeType() {
 	datetimeType = val.MustNewType("datetime", []*val.PyType{dateType}, nil)
 	datetimeType.Basicsize = 48
+	datetimeType.Flags |= val.FlagForbidDynamicAttrs
 	datetimeType.Dict.Set(val.InternString("__module__"), val.InternString("datetime"))
+	datetimeType.InstanceAlloc = func(cls *val.PyType) val.Value {
+		return allocDateTime(cls, 0, 0, 0, 0, 0, 0, 0, val.NoneVal(), 0)
+	}
+	datetimeType.Dict.Set(val.DunderNew, val.NewBuiltinFuncVal("datetime.__new__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 || !args[0].IsType() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "datetime.__new__(X): X is not a type object"))
+			return val.NoneVal()
+		}
+		cls := args[0].AsType()
+		if cls != datetimeType && !val.IsSubclass(cls, datetimeType) {
+			ctx.Raise(val.NewException(val.TypeErrorType, cls.Name+" is not a subtype of datetime"))
+			return val.NoneVal()
+		}
+		y, mo, d, h, mi, s, us, tz, fold, ok := parseDateTimeArgs(ctx, args[1:], kwnames)
+		if !ok {
+			return val.NoneVal()
+		}
+		return allocDateTime(cls, y, mo, d, h, mi, s, us, tz, fold)
+	}))
 
 	datetimeType.Slots.TpCall = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if callable.IsType() {
-			var y, mo, d, h, mi, s, us, fold int
-			tz := val.NoneVal()
-			pa := posArgs(args, kwnames)
-			get := func(idx int, name string) (int, bool) {
-				if idx < len(pa) {
-					n, ok := dtIntArg(ctx, pa[idx], name)
-					if !ok {
-						return 0, false
-					}
-					return int(n), true
-				}
-				if v, ok := kwArg(args, kwnames, name); ok {
-					n, ok := dtIntArg(ctx, v, name)
-					if !ok {
-						return 0, false
-					}
-					return int(n), true
-				}
-				return 0, true
-			}
-			var ok bool
-			if y, ok = get(0, "year"); !ok {
+			y, mo, d, h, mi, s, us, tz, fold, ok := parseDateTimeArgs(ctx, args, kwnames)
+			if !ok {
 				return val.NoneVal()
 			}
-			if mo, ok = get(1, "month"); !ok {
-				return val.NoneVal()
-			}
-			if d, ok = get(2, "day"); !ok {
-				return val.NoneVal()
-			}
-			if h, ok = get(3, "hour"); !ok {
-				return val.NoneVal()
-			}
-			if mi, ok = get(4, "minute"); !ok {
-				return val.NoneVal()
-			}
-			if s, ok = get(5, "second"); !ok {
-				return val.NoneVal()
-			}
-			if us, ok = get(6, "microsecond"); !ok {
-				return val.NoneVal()
-			}
-			if len(pa) > 7 {
-				tz = pa[7]
-			}
-			if v, ok := kwArg(args, kwnames, "tzinfo"); ok {
-				tz = v
-			}
-			if v, ok := kwArg(args, kwnames, "fold"); ok {
-				n, ok := dtIntArg(ctx, v, "fold")
-				if !ok {
-					return val.NoneVal()
-				}
-				fold = int(n)
-			}
-			if !checkDateArgs(ctx, y, mo, d) {
-				return val.NoneVal()
-			}
-			if !checkTimeArgs(ctx, h, mi, s, us, fold) {
-				return val.NoneVal()
-			}
-			if !checkTzinfo(ctx, tz) {
-				return val.NoneVal()
-			}
-			return newDateTimeVal(y, mo, d, h, mi, s, us, tz, fold)
+			return allocDateTime(callable.AsType(), y, mo, d, h, mi, s, us, tz, fold)
 		}
 		ctx.Raise(val.NewException(val.TypeErrorType, "datetime objects are not callable"))
 		return val.NoneVal()
@@ -2345,6 +2649,33 @@ func initDateTimeType() {
 		}
 		return val.ObjectGetAttr(ctx, obj, name)
 	}
+	datetimeType.Dict.Set(val.InternString("year"), dtGetterProp("year", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).year))
+	}))
+	datetimeType.Dict.Set(val.InternString("month"), dtGetterProp("month", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).month))
+	}))
+	datetimeType.Dict.Set(val.InternString("day"), dtGetterProp("day", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).day))
+	}))
+	datetimeType.Dict.Set(val.InternString("hour"), dtGetterProp("hour", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).hour))
+	}))
+	datetimeType.Dict.Set(val.InternString("minute"), dtGetterProp("minute", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).minute))
+	}))
+	datetimeType.Dict.Set(val.InternString("second"), dtGetterProp("second", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).second))
+	}))
+	datetimeType.Dict.Set(val.InternString("microsecond"), dtGetterProp("microsecond", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).microsecond))
+	}))
+	datetimeType.Dict.Set(val.InternString("tzinfo"), dtGetterProp("tzinfo", func(v val.Value) val.Value {
+		return (*pyDateTime)(val.AsPointer(v)).tzinfo
+	}))
+	datetimeType.Dict.Set(val.InternString("fold"), dtGetterProp("fold", func(v val.Value) val.Value {
+		return val.Int64Val(int64((*pyDateTime)(val.AsPointer(v)).fold))
+	}))
 
 	datetimeType.Dict.Set(val.InternString("now"), val.NewBuiltinFuncVal("now", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		tz := val.NoneVal()
@@ -2512,14 +2843,14 @@ func initDateTimeType() {
 		}
 		var y, m, day, h, min, sec, us, fold int
 		var tz val.Value
-		if dVal.Type() == dateType || dVal.Type() == datetimeType {
+		if val.IsSubclass(dVal.Type(), dateType) {
 			d := (*pyDate)(val.AsPointer(dVal))
 			y, m, day = d.year, d.month, d.day
 		} else {
 			ctx.Raise(val.NewException(val.TypeErrorType, "combine() argument 'date' must be datetime.date, not "+typeNameOf(dVal)))
 			return val.NoneVal()
 		}
-		if tVal.Type() == timeType {
+		if val.IsSubclass(tVal.Type(), timeType) {
 			tm := (*pyTime)(val.AsPointer(tVal))
 			h, min, sec, us = tm.hour, tm.minute, tm.second, tm.microsecond
 			tz = tm.tzinfo
@@ -2898,29 +3229,29 @@ func initDateTimeType() {
 		if !checkTzinfo(ctx, tz) {
 			return val.NoneVal()
 		}
-		return newDateTimeVal(y, m, d, h, min, s, us, tz, fold)
+		return allocDateTime(args[0].Type(), y, m, d, h, min, s, us, tz, fold)
 	}))
 
 	datetimeType.Slots.NbAdd = func(ctx *val.ExecContext, a, b val.Value) val.Value {
-		if a.Type() == datetimeType && b.Type() == timedeltaType {
+		if val.IsSubclass(a.Type(), datetimeType) && val.IsSubclass(b.Type(), timedeltaType) {
 			dt := (*pyDateTime)(val.AsPointer(a))
 			td := (*pyTimeDelta)(val.AsPointer(b))
 			t := time.Date(dt.year, time.Month(dt.month), dt.day, dt.hour, dt.minute, dt.second, dt.microsecond*1000, time.UTC)
 			dur := time.Duration(td.days)*24*time.Hour + time.Duration(td.seconds)*time.Second + time.Duration(td.microseconds)*time.Microsecond
 			t = t.Add(dur)
-			return newDateTimeVal(t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond()/1000, dt.tzinfo, dt.fold)
+			return allocDateTime(a.Type(), t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond()/1000, dt.tzinfo, dt.fold)
 		}
 		return val.NotImplementedVal()
 	}
 
 	datetimeType.Slots.NbSub = func(ctx *val.ExecContext, a, b val.Value) val.Value {
-		if a.Type() == datetimeType && b.Type() == timedeltaType {
+		if val.IsSubclass(a.Type(), datetimeType) && val.IsSubclass(b.Type(), timedeltaType) {
 			dt := (*pyDateTime)(val.AsPointer(a))
 			td := (*pyTimeDelta)(val.AsPointer(b))
 			t := time.Date(dt.year, time.Month(dt.month), dt.day, dt.hour, dt.minute, dt.second, dt.microsecond*1000, time.UTC)
 			dur := time.Duration(td.days)*24*time.Hour + time.Duration(td.seconds)*time.Second + time.Duration(td.microseconds)*time.Microsecond
 			t = t.Add(-dur)
-			return newDateTimeVal(t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond()/1000, dt.tzinfo, dt.fold)
+			return allocDateTime(a.Type(), t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond()/1000, dt.tzinfo, dt.fold)
 		}
 		if isDateTimeValue(a) && isDateTimeValue(b) {
 			ay, amo, ad, ah, ami, as_, aus, _, atz, ok := dtLikeFields(ctx, a)
@@ -2974,7 +3305,22 @@ func initDateTimeType() {
 		if dt.fold != 0 {
 			parts = append(parts, fmt.Sprintf("fold=%d", dt.fold))
 		}
-		return val.NewStringVal("datetime.datetime(" + strings.Join(parts, ", ") + ")")
+		name := dtReprTypeName(args[0].Type(), datetimeType, "datetime.datetime")
+		return val.NewStringVal(name + "(" + strings.Join(parts, ", ") + ")")
+	}))
+
+	datetimeType.Dict.Set(val.InternString("__reduce__"), val.NewBuiltinFuncVal("__reduce__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		dt := (*pyDateTime)(val.AsPointer(args[0]))
+		b := val.NewBytesVal([]byte{
+			byte(dt.year >> 8), byte(dt.year & 0xFF), byte(dt.month), byte(dt.day),
+			byte(dt.hour), byte(dt.minute), byte(dt.second),
+			byte(dt.microsecond >> 16), byte((dt.microsecond >> 8) & 0xFF), byte(dt.microsecond & 0xFF),
+		})
+		tp := args[0].Type()
+		if dt.tzinfo.IsNone() {
+			return val.NewTupleVal(val.TypeVal(tp), val.NewTupleVal(b))
+		}
+		return val.NewTupleVal(val.TypeVal(tp), val.NewTupleVal(b, dt.tzinfo))
 	}))
 
 	datetimeType.Dict.Set(val.InternString("__str__"), val.NewBuiltinFuncVal("__str__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -3067,6 +3413,10 @@ func initDateTimeType() {
 			return val.NoneVal()
 		}
 		return val.Int64Val(h)
+	}))
+
+	datetimeType.Dict.Set(val.InternString("__radd__"), val.NewBuiltinFuncVal("__radd__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return datetimeType.Slots.NbAdd(ctx, args[0], args[1])
 	}))
 
 	initDateTimeExtraMethods()

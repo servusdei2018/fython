@@ -168,7 +168,7 @@ type ShadowArena struct {
 	floatTypeBlk uintptr
 	// Go-side ownership ledger: owner header address -> retained child refs.
 	ledger         map[uintptr]*ownerLedger
-	visibleOwners  sync.Map // owner header address -> struct{}
+	visibleOwners  sync.Map // owner header address -> weak.Pointer[ObjectHeader]
 	pendingDealloc []uintptr
 }
 

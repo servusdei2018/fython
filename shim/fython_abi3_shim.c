@@ -22,6 +22,7 @@
 #include <string.h>
 #include <math.h>
 #include <pthread.h>
+#include <wchar.h>
 #include "fython_abi3_shim.h"
 
 // Opaque stubs for PyObject / PyTypeObject (stable layout: refcnt+type).
@@ -507,7 +508,7 @@ int PyObject_SetAttrString(PyObject *o, const char *name, PyObject *v) {
     return ((int (*)(PyObject *, const char *, PyObject *))dispatch[38])(o, name, v);
 }
 
-// --- Arg parsing (variadic: shim collects varargs into array of MAX=16 void*) ---
+// --- Arg parsing (variadic: shim collects varargs into array of MAX=32 void*) ---
 // Forward to Go handlers with same signature as registry (args, fmt, outArr).
 void PyErr_SetString(PyObject *exctype, const char *msg);
 static int fython_arg_output_count(const char *fmt);
@@ -518,7 +519,7 @@ int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
         PyErr_SetString(PyExc_SystemError, "unsupported or excessive argument format");
         return 0;
     }
-    void *outArr[16] = {0};
+    void *outArr[32] = {0};
     va_list ap; va_start(ap, fmt);
     for (int i = 0; i < count; i++) outArr[i] = va_arg(ap, void *);
     va_end(ap);
@@ -531,7 +532,7 @@ int PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kwargs, const char *fm
         PyErr_SetString(PyExc_SystemError, "unsupported or excessive argument format");
         return 0;
     }
-    void *outArr[16] = {0};
+    void *outArr[32] = {0};
     va_list ap; va_start(ap, kwlist);
     for (int i = 0; i < count; i++) outArr[i] = va_arg(ap, void *);
     va_end(ap);
@@ -545,10 +546,10 @@ int PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kwargs, const char *fm
 // bogus out-pointer.
 int PyArg_UnpackTuple(PyObject *args, const char *name, Py_ssize_t min, Py_ssize_t max, ...) {
     if (!dispatch[41]) return 0;
-    void *outArr[16] = {0};
+    void *outArr[32] = {0};
     Py_ssize_t n = max;
     if (n < 0) n = 0;
-    if (n > 16) n = 16;
+    if (n > 32) n = 32;
     va_list ap; va_start(ap, max);
     for (Py_ssize_t i = 0; i < n; i++) outArr[i] = va_arg(ap, void *);
     va_end(ap);
@@ -729,28 +730,45 @@ PyObject *Py_BuildValue(const char *fmt, ...)
     va_list ap; va_start(ap, fmt);
     for (const char *p = fmt; *p && count < 32; p++) {
         switch (*p) {
-            case 'i': case 'l': {
+            // CPython's variadic argument classes: int/unsigned int are 4 bytes
+            // on LP64 (and on arm64, where consuming 8 bytes desynchronizes all
+            // following variadic slots); long/unsigned long/ssize_t/long long/
+            // unsigned long long are 8 bytes.
+            case 'b': case 'B': case 'h': case 'i': case 'c': {
+                int v = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'H': case 'I': {
+                unsigned int v = va_arg(ap, unsigned int);
+                args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'l': {
                 long v = va_arg(ap, long);
                 args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
             }
-            case 'I': case 'L': case 'k': case 'n': case 'N': {
-                // N steals, treat as OBJ; but for int units k/L/I/n/N: distinguished by Go format parsing, shim just stores bits
-                // 'N' overlaps: in BuildValue, 'N' means PyObject* stolen. Go dispatch distinguishes by format, not tag for N vs O? To keep simple, treat all as bits/ptr based on format char in Go.
-                // For 'N' as object, it's pointer:
-                // Disambiguate: 'N' could be Py_ssize_t int or stolen object. CPython docs: 'N' = steal PyObject*. So pointer.
-                // Similarly 'n' is Py_ssize_t int, 'k' unsigned long long.
-                if (*p == 'N') { // stolen object
-                    void *v = va_arg(ap, void*);
-                    args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
-                    break;
-                }
-                // For unsigned, read as unsigned long long
+            case 'k': {
+                unsigned long v = va_arg(ap, unsigned long);
+                args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'L': {
+                long long v = va_arg(ap, long long);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'K': {
                 unsigned long long v = va_arg(ap, unsigned long long);
                 args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
             }
-            case 'c': {
-                int v = va_arg(ap, int);
+            case 'n': {
+                Py_ssize_t v = va_arg(ap, Py_ssize_t);
                 args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'N': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+            }
+            case 'p': {
+                int v = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(v != 0); args[count].ptr = NULL; args[count].d = 0; count++; break;
             }
             case 'f': case 'd': {
                 double v = va_arg(ap, double);
@@ -762,7 +780,13 @@ PyObject *Py_BuildValue(const char *fmt, ...)
             }
             case 's': case 'z': case 'y': case 'Y': {
                 char *v = va_arg(ap, char*);
-                args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+                args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                if (p[1] == '#' && count < 32) {
+                    Py_ssize_t len = va_arg(ap, Py_ssize_t);
+                    args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)len; args[count].ptr = NULL; args[count].d = 0; count++;
+                    p++;
+                }
+                break;
             }
             case 'u': {
                 void *v = va_arg(ap, void*);
@@ -852,12 +876,12 @@ static int fython_arg_output_count(const char *fmt) {
         }
         if (c == '#') {
             count++;
-            if (count > 16) return -1;
+            if (count > 32) return -1;
             continue;
         }
-        if (!strchr("bBhHiIlLkKqQnNfdOsYzUtESc", c)) continue;
+        if (!strchr("bBhHiIlLkKqQnNfdpOsYyzUtESc", c)) continue;
         count++;
-        if (count > 16) return -1;
+        if (count > 32) return -1;
     }
     return count;
 }
@@ -871,7 +895,7 @@ int PyArg_VaParseTupleAndKeywords(PyObject *args, PyObject *kwargs,
         PyErr_SetString(PyExc_SystemError, "unsupported or excessive argument format");
         return 0;
     }
-    void *outArr[16] = {0};
+    void *outArr[32] = {0};
     va_list copy;
     va_copy(copy, ap);
     for (int i = 0; i < count; i++) outArr[i] = va_arg(copy, void *);
@@ -1270,18 +1294,41 @@ static uint64_t fython_pack_build_args(const char *fmt, va_list ap, struct Build
     if (!fmt) return 0;
     for (const char *p = fmt; *p && count < max_args; p++) {
         switch (*p) {
-            case 'i': case 'l': {
+            case 'b': case 'B': case 'h': case 'i': case 'c': {
+                int v = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'H': case 'I': {
+                unsigned int v = va_arg(ap, unsigned int);
+                args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'l': {
                 long v = va_arg(ap, long);
                 args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
             }
-            case 'I': case 'L': case 'k': case 'n': case 'N': {
-                if (*p == 'N') {
-                    void *v = va_arg(ap, void *);
-                    args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
-                    break;
-                }
+            case 'k': {
+                unsigned long v = va_arg(ap, unsigned long);
+                args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'L': {
+                long long v = va_arg(ap, long long);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'K': {
                 unsigned long long v = va_arg(ap, unsigned long long);
                 args[count].tag = BA_UINT; args[count].bits = (uint64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'n': {
+                Py_ssize_t v = va_arg(ap, Py_ssize_t);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)v; args[count].ptr = NULL; args[count].d = 0; count++; break;
+            }
+            case 'N': {
+                void *v = va_arg(ap, void *);
+                args[count].tag = BA_OBJ; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+            }
+            case 'p': {
+                int v = va_arg(ap, int);
+                args[count].tag = BA_INT; args[count].bits = (uint64_t)(v != 0); args[count].ptr = NULL; args[count].d = 0; count++; break;
             }
             case 'f': case 'd': {
                 double v = va_arg(ap, double);
@@ -1293,7 +1340,13 @@ static uint64_t fython_pack_build_args(const char *fmt, va_list ap, struct Build
             }
             case 's': case 'z': case 'y': case 'Y': {
                 char *v = va_arg(ap, char *);
-                args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++; break;
+                args[count].tag = BA_STR; args[count].bits = 0; args[count].ptr = v; args[count].d = 0; count++;
+                if (p[1] == '#' && count < max_args) {
+                    Py_ssize_t len = va_arg(ap, Py_ssize_t);
+                    args[count].tag = BA_INT; args[count].bits = (uint64_t)(int64_t)len; args[count].ptr = NULL; args[count].d = 0; count++;
+                    p++;
+                }
+                break;
             }
             case 'u': {
                 void *v = va_arg(ap, void *);
@@ -6404,4 +6457,77 @@ PyObject *PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *dict)
 int PyUnstable_Object_IsUniqueReferencedTemporary(PyObject *op) {
     if (!dispatch[276]) return 0;
     return ((int (*)(PyObject *))dispatch[276])(op);
+}
+
+// --- Zero-slot Unicode helpers (CPython 3.15.3 semantics) ---
+// PyUnicode_FromWideChar: macOS wchar_t is 4-byte UTF-32, matching
+// PyUnicode_FromKindAndData's 4-byte kind. A NULL buffer with size 0 yields the
+// empty string; a NULL buffer with nonzero size is a SystemError.
+PyObject *PyUnicode_FromWideChar(const wchar_t *w, Py_ssize_t size) {
+    if (w == NULL) {
+        if (size == 0) return PyUnicode_FromStringAndSize("", 0);
+        PyErr_SetString(PyExc_SystemError,
+                        "PyUnicode_FromWideChar() called with NULL pointer");
+        return NULL;
+    }
+    if (size == 0) return PyUnicode_FromStringAndSize("", 0);
+    if (size < 0) size = (Py_ssize_t)wcslen(w);
+    if (size == 0) return PyUnicode_FromStringAndSize("", 0);
+    return PyUnicode_FromKindAndData(4, (const void *)w, size);
+}
+
+// PyUnicode_FSConverter: ParseTuple O& converter. Bytes are returned as-is
+// with a new reference; other objects go through os.fspath and are encoded to
+// the filesystem encoding (bytes). Embedded NUL bytes are rejected. On success
+// an owned PyObject* is stored in *(PyObject **)addr.
+int PyUnicode_FSConverter(PyObject *arg, void *addr) {
+    if (arg == NULL) {
+        PyErr_SetString(PyExc_TypeError, "FSConverter: cannot be converted");
+        return 0;
+    }
+    PyObject *output = NULL;
+    int is_bytes = PyObject_IsInstance(arg, (PyObject *)&PyBytes_Type);
+    if (is_bytes < 0) return 0;
+    if (is_bytes) {
+        Py_IncRef(arg);
+        output = arg;
+    } else {
+        PyObject *path = PyOS_FSPath(arg);
+        if (path == NULL) return 0;
+        int path_is_bytes = PyObject_IsInstance(path, (PyObject *)&PyBytes_Type);
+        if (path_is_bytes < 0) {
+            Py_DecRef(path);
+            return 0;
+        }
+        if (path_is_bytes) {
+            output = path;
+        } else {
+            output = PyUnicode_EncodeFSDefault(path);
+            Py_DecRef(path);
+            if (output == NULL) return 0;
+        }
+    }
+    int out_is_bytes = PyObject_IsInstance(output, (PyObject *)&PyBytes_Type);
+    if (out_is_bytes < 0) {
+        Py_DecRef(output);
+        return 0;
+    }
+    if (!out_is_bytes) {
+        PyErr_SetString(PyExc_TypeError, "FSConverter: cannot be converted");
+        Py_DecRef(output);
+        return 0;
+    }
+    char *data = NULL;
+    Py_ssize_t len = 0;
+    if (PyBytes_AsStringAndSize(output, &data, &len) < 0) {
+        Py_DecRef(output);
+        return 0;
+    }
+    if (len > 0 && memchr(data, '\0', (size_t)len) != NULL) {
+        PyErr_SetString(PyExc_ValueError, "embedded null byte");
+        Py_DecRef(output);
+        return 0;
+    }
+    *(PyObject **)addr = output;
+    return 1;
 }

@@ -251,6 +251,27 @@ static void dt_reg_prop(CvmVM *vm, CvmType *tp, const char *name, CvmNativeFn ge
 
 /* ---------------- timedelta ---------------- */
 
+/* CPython repr uses tp_name: the module-qualified builtin name for exact
+ * instances, or the subclass short name for subclass instances. */
+static const char *dt_repr_type_name(CvmValue self, const CvmType *base_tp,
+                                     const char *base_name, char *buf, size_t bufsz) {
+    if (cvm_is_obj(self) && cvm_as_obj(self)->kind == CVM_OBJ_INSTANCE) {
+        const CvmType *tp = ((const CvmInstance *)cvm_as_obj(self))->type;
+        if (tp != NULL && tp != base_tp) {
+            char tmp[8];
+            const char *p = NULL;
+            uint32_t l = 0;
+            if (cvm_str_view(tp->name, tmp, &p, &l)) {
+                if (l >= bufsz) l = (uint32_t)(bufsz - 1);
+                memcpy(buf, p, l);
+                buf[l] = '\0';
+                return buf;
+            }
+        }
+    }
+    return base_name;
+}
+
 static CvmValue dt_timedelta_make(CvmVM *vm, CvmType *tp, int64_t days, int64_t secs, int64_t usecs) {
     /* Normalize microseconds -> seconds -> days */
     int64_t extra_s = dt_floor_div(usecs, 1000000);
@@ -445,16 +466,15 @@ static CvmValue dt_td_neg(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
     return dt_timedelta_make(vm, vm->type_timedelta, -d, -s, -u);
 }
 static CvmValue dt_td_pos(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
-    (void)vm; (void)kw; (void)argc;
-    cvm_incref(args[0]);
-    return args[0];
+    (void)kw; (void)argc;
+    int64_t d, s, u; dt_td_unpack(args[0], &d, &s, &u);
+    return dt_timedelta_make(vm, vm->type_timedelta, d, s, u);
 }
 static CvmValue dt_td_abs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw; (void)argc;
     int64_t d, s, u; dt_td_unpack(args[0], &d, &s, &u);
     if (d < 0) return dt_timedelta_make(vm, vm->type_timedelta, -d, -s, -u);
-    cvm_incref(args[0]);
-    return args[0];
+    return dt_timedelta_make(vm, vm->type_timedelta, d, s, u);
 }
 static CvmValue dt_td_mul(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
@@ -516,6 +536,31 @@ static CvmValue dt_td_floordiv(CvmVM *vm, const CvmValue *args, uint32_t argc, C
     }
     return CVM_NOT_IMPL;
 }
+static CvmValue dt_td_mod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2 || !dt_is_inst_of(args[1], vm->type_timedelta)) return CVM_NOT_IMPL;
+    int64_t u1 = dt_td_total_us(args[0]);
+    int64_t u2 = dt_td_total_us(args[1]);
+    if (u2 == 0) {
+        cvm_set_exception(vm, "ZeroDivisionError", "integer division or modulo by zero");
+        return CVM_UNBOUND;
+    }
+    return dt_timedelta_make(vm, vm->type_timedelta, 0, 0, dt_floor_mod(u1, u2));
+}
+static CvmValue dt_td_divmod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    (void)kw;
+    if (argc < 2 || !dt_is_inst_of(args[1], vm->type_timedelta)) return CVM_NOT_IMPL;
+    int64_t u1 = dt_td_total_us(args[0]);
+    int64_t u2 = dt_td_total_us(args[1]);
+    if (u2 == 0) {
+        cvm_set_exception(vm, "ZeroDivisionError", "integer division or modulo by zero");
+        return CVM_UNBOUND;
+    }
+    CvmTuple *t = cvm_tuple_new(vm, 2);
+    t->items[0] = cvm_int_from_i64(vm, dt_floor_div(u1, u2));
+    t->items[1] = dt_timedelta_make(vm, vm->type_timedelta, 0, 0, dt_floor_mod(u1, u2));
+    return cvm_from_obj(t);
+}
 static CvmValue dt_td_bool(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)vm; (void)kw; (void)argc;
     int64_t d, s, u; dt_td_unpack(args[0], &d, &s, &u);
@@ -529,8 +574,10 @@ static CvmValue dt_td_hash(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
 static CvmValue dt_td_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw; (void)argc;
     int64_t d, s, u; dt_td_unpack(args[0], &d, &s, &u);
-    char buf[128];
-    int pos = snprintf(buf, sizeof(buf), "datetime.timedelta(");
+    char nbuf[160];
+    const char *tname = dt_repr_type_name(args[0], vm->type_timedelta, "datetime.timedelta", nbuf, sizeof(nbuf));
+    char buf[256];
+    int pos = snprintf(buf, sizeof(buf), "%s(", tname);
     bool any = false;
     if (d != 0) { pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "days=%lld", (long long)d); any = true; }
     if (s != 0) { pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%sseconds=%lld", any ? ", " : "", (long long)s); any = true; }
@@ -1316,8 +1363,10 @@ static CvmValue dt_date_isoformat(CvmVM *vm, const CvmValue *args, uint32_t argc
 static CvmValue dt_date_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw; (void)argc;
     int y, m, d; dt_date_unpack(args[0], &y, &m, &d);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "datetime.date(%d, %d, %d)", y, m, d);
+    char nbuf[160];
+    const char *tname = dt_repr_type_name(args[0], vm->type_date, "datetime.date", nbuf, sizeof(nbuf));
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s(%d, %d, %d)", tname, y, m, d);
     return cvm_string_new_ascii(vm, buf, (uint32_t)strlen(buf));
 }
 __attribute__((noinline))
@@ -1480,7 +1529,8 @@ static CvmValue dt_date_add(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
         return CVM_UNBOUND;
     }
     dt_ord_to_ymd(ord, &y, &m, &d);
-    return dt_date_make(vm, vm->type_date, y, m, d);
+    CvmType *tp = ((CvmInstance *)cvm_as_obj(args[0]))->type;
+    return dt_date_make(vm, tp, y, m, d);
 }
 static CvmValue dt_date_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)kw;
@@ -1494,7 +1544,8 @@ static CvmValue dt_date_sub(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
             return CVM_UNBOUND;
         }
         dt_ord_to_ymd(ord, &y, &m, &d);
-        return dt_date_make(vm, vm->type_date, y, m, d);
+        CvmType *tp = ((CvmInstance *)cvm_as_obj(args[0]))->type;
+        return dt_date_make(vm, tp, y, m, d);
     }
     if (dt_is_inst_of(args[1], vm->type_date) && !dt_is_inst_of(args[1], vm->type_datetime)) {
         int y2, m2, d2; dt_date_unpack(args[1], &y2, &m2, &d2);
@@ -1717,8 +1768,10 @@ static CvmValue dt_time_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, Cvm
     (void)kw; (void)argc;
     int h, mi, s, us, f; CvmValue tz;
     dt_time_unpack(args[0], &h, &mi, &s, &us, &tz, &f);
-    char buf[160];
-    int pos = snprintf(buf, sizeof(buf), "datetime.time(%d, %d", h, mi);
+    char nbuf[160];
+    const char *tname = dt_repr_type_name(args[0], vm->type_time, "datetime.time", nbuf, sizeof(nbuf));
+    char buf[256];
+    int pos = snprintf(buf, sizeof(buf), "%s(%d, %d", tname, h, mi);
     if (s != 0 || us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", s);
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", us);
     if (tz != CVM_NONE) {
@@ -2454,8 +2507,10 @@ static CvmValue dt_dt_repr(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDi
     (void)kw; (void)argc;
     int y, m, d, h, mi, s, us, f; CvmValue tz;
     dt_dt_unpack(args[0], &y, &m, &d, &h, &mi, &s, &us, &tz, &f);
-    char buf[192];
-    int pos = snprintf(buf, sizeof(buf), "datetime.datetime(%d, %d, %d, %d, %d", y, m, d, h, mi);
+    char nbuf[160];
+    const char *tname = dt_repr_type_name(args[0], vm->type_datetime, "datetime.datetime", nbuf, sizeof(nbuf));
+    char buf[320];
+    int pos = snprintf(buf, sizeof(buf), "%s(%d, %d, %d, %d, %d", tname, y, m, d, h, mi);
     if (s != 0 || us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", s);
     if (us != 0) pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, ", %d", us);
     if (tz != CVM_NONE) {
@@ -2949,8 +3004,10 @@ static CvmValue dt_dt_add_td(CvmVM *vm, CvmValue dt_v, CvmValue td_v, int sign) 
     }
     (void)f;
     dt_ord_to_ymd(ord, &y, &m, &d);
-    /* CPython datetime arithmetic yields fold=0 (ignores the source fold). */
-    return dt_datetime_make(vm, vm->type_datetime, y, m, d,
+    /* CPython datetime arithmetic yields fold=0 (ignores the source fold) and
+     * preserves the concrete subclass type of the left operand. */
+    CvmType *tp = ((CvmInstance *)cvm_as_obj(dt_v))->type;
+    return dt_datetime_make(vm, tp, y, m, d,
                             rem_s / 3600, (rem_s % 3600) / 60, rem_s % 60, new_us, tz, 0);
 }
 
@@ -3178,6 +3235,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, tzinfo, "utcoffset", dt_tzinfo_notimpl);
     dt_reg_method(vm, tzinfo, "tzname", dt_tzinfo_notimpl);
     dt_reg_method(vm, tzinfo, "dst", dt_tzinfo_notimpl);
+    tzinfo->tp_flags |= CVM_TPFLAG_HAS_SLOTS; /* builtin tzinfo has no instance __dict__ */
     vm->type_tzinfo = tzinfo;
 
     /* timedelta */
@@ -3205,10 +3263,13 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, td, "__rmul__", dt_td_mul);
     dt_reg_method(vm, td, "__truediv__", dt_td_truediv);
     dt_reg_method(vm, td, "__floordiv__", dt_td_floordiv);
+    dt_reg_method(vm, td, "__mod__", dt_td_mod);
+    dt_reg_method(vm, td, "__divmod__", dt_td_divmod);
     dt_reg_method(vm, td, "__bool__", dt_td_bool);
     dt_reg_method(vm, td, "__hash__", dt_td_hash);
     dt_reg_method(vm, td, "__repr__", dt_td_repr);
     dt_reg_method(vm, td, "__str__", dt_td_str);
+    td->tp_flags |= CVM_TPFLAG_HAS_SLOTS; /* builtin timedelta has no instance __dict__ */
     vm->type_timedelta = td;
 
     CvmValue td_min = dt_timedelta_make(vm, td, DT_MIN_DELTA_DAYS, 0, 0);
@@ -3232,6 +3293,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, tz, "__hash__", dt_tz_hash);
     dt_reg_method(vm, tz, "__repr__", dt_tz_repr);
     dt_reg_method(vm, tz, "__str__", dt_tz_str);
+    tz->tp_flags |= CVM_TPFLAG_HAS_SLOTS; /* builtin timezone has no instance __dict__ */
     vm->type_timezone = tz;
 
     CvmValue td0 = dt_timedelta_make(vm, td, 0, 0, 0);
@@ -3279,6 +3341,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, date_tp, "__hash__", dt_date_hash);
     dt_reg_method(vm, date_tp, "__repr__", dt_date_repr);
     dt_reg_method(vm, date_tp, "__str__", dt_date_isoformat);
+    date_tp->tp_flags |= CVM_TPFLAG_HAS_SLOTS; /* builtin date has no instance __dict__ */
     vm->type_date = date_tp;
 
     CvmValue dmin = dt_date_make(vm, date_tp, 1, 1, 1);
@@ -3316,6 +3379,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, time_tp, "__hash__", dt_time_hash);
     dt_reg_method(vm, time_tp, "__repr__", dt_time_repr);
     dt_reg_method(vm, time_tp, "__str__", dt_time_isoformat);
+    time_tp->tp_flags |= CVM_TPFLAG_HAS_SLOTS; /* builtin time has no instance __dict__ */
     vm->type_time = time_tp;
 
     CvmValue tmin = dt_time_make(vm, time_tp, 0, 0, 0, 0, CVM_NONE, 0);
@@ -3371,6 +3435,7 @@ static void dt_ensure_types(CvmVM *vm) {
     dt_reg_method(vm, dt_tp, "__hash__", dt_dt_hash);
     dt_reg_method(vm, dt_tp, "__repr__", dt_dt_repr);
     dt_reg_method(vm, dt_tp, "__str__", dt_dt_str);
+    dt_tp->tp_flags |= CVM_TPFLAG_HAS_SLOTS; /* builtin datetime has no instance __dict__ */
     vm->type_datetime = dt_tp;
 
     CvmValue dtmin = dt_datetime_make(vm, dt_tp, 1, 1, 1, 0, 0, 0, 0, CVM_NONE, 0);

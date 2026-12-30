@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"unsafe"
+	"weak"
 )
 
 // arenaOwnershipActive is a fast-path gate for Go-side ownership bookkeeping.
@@ -16,14 +17,20 @@ type childRef struct {
 }
 
 type ownerLedger struct {
+	// owner is a weak identity reference to the Go object that owns this
+	// ledger. A raw header address can be reused by the Go allocator after
+	// the original owner is collected, so lookups must verify object
+	// identity rather than trusting the address alone.
+	owner      weak.Pointer[ObjectHeader]
 	children   map[Value]childRef
 	cleanup    runtime.Cleanup
 	hasCleanup bool
 }
 
 type ownerCleanupArg struct {
-	a     *ShadowArena
-	owner uintptr
+	a      *ShadowArena
+	owner  uintptr
+	ledger *ownerLedger
 }
 
 func isImmortalValue(v Value) bool {
@@ -91,20 +98,75 @@ func (a *ShadowArena) ownerVisible(owner Value) bool {
 	if owner.ptr == nil {
 		return false
 	}
-	_, ok := a.visibleOwners.Load(uintptr(unsafe.Pointer(owner.HeaderPtr())))
-	return ok
+	hdr := owner.HeaderPtr()
+	ownerPtr := uintptr(unsafe.Pointer(hdr))
+	v, ok := a.visibleOwners.Load(ownerPtr)
+	if !ok {
+		return false
+	}
+	wp, ok := v.(weak.Pointer[ObjectHeader])
+	if !ok {
+		return false
+	}
+	if wp.Value() != hdr {
+		// The address was reused by a new owner after the old one was
+		// collected. Drop the stale visibility entry so the new owner
+		// hydrates normally.
+		a.visibleOwners.CompareAndDelete(ownerPtr, wp)
+		return false
+	}
+	return true
+}
+
+// ownerLedgerLocked returns the ledger for owner, verifying that the ledger's
+// weak identity reference still points at owner. Stale entries left behind by
+// a collected owner whose header address was reused are ignored; their own
+// cleanup callback will release the old children.
+func (a *ShadowArena) ownerLedgerLocked(owner Value) *ownerLedger {
+	if owner.ptr == nil {
+		return nil
+	}
+	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
+	l := a.ledger[ownerPtr]
+	if l == nil {
+		return nil
+	}
+	if l.owner.Value() != owner.HeaderPtr() {
+		return nil
+	}
+	return l
+}
+
+func (a *ShadowArena) clearOwnerVisible(owner Value) {
+	if owner.ptr == nil {
+		return
+	}
+	hdr := owner.HeaderPtr()
+	ownerPtr := uintptr(unsafe.Pointer(hdr))
+	if v, ok := a.visibleOwners.Load(ownerPtr); ok {
+		if wp, ok := v.(weak.Pointer[ObjectHeader]); ok && wp.Value() == hdr {
+			a.visibleOwners.CompareAndDelete(ownerPtr, wp)
+		}
+	}
 }
 
 func (a *ShadowArena) ensureLedgerLocked(owner Value) *ownerLedger {
-	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
-	if l := a.ledger[ownerPtr]; l != nil {
+	hdr := owner.HeaderPtr()
+	ownerPtr := uintptr(unsafe.Pointer(hdr))
+	if l := a.ownerLedgerLocked(owner); l != nil {
 		return l
 	}
-	l := &ownerLedger{children: make(map[Value]childRef)}
+	l := &ownerLedger{
+		owner:    weak.Make(hdr),
+		children: make(map[Value]childRef),
+	}
+	// Replace any stale ledger at this address. The old ledger's cleanup
+	// callback holds its own ledger pointer and will release its children
+	// without touching this new owner.
 	a.ledger[ownerPtr] = l
-	l.cleanup = runtime.AddCleanup(owner.HeaderPtr(), func(arg ownerCleanupArg) {
-		arg.a.ownerCleanup(arg.owner)
-	}, ownerCleanupArg{a: a, owner: ownerPtr})
+	l.cleanup = runtime.AddCleanup(hdr, func(arg ownerCleanupArg) {
+		arg.a.ownerCleanup(arg)
+	}, ownerCleanupArg{a: a, owner: ownerPtr, ledger: l})
 	l.hasCleanup = true
 	return l
 }
@@ -147,7 +209,7 @@ func (a *ShadowArena) drainPendingDealloc() {
 // released.
 func (a *ShadowArena) reconcileOwnerLocked(owner Value, desired map[Value]int) {
 	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
-	l := a.ledger[ownerPtr]
+	l := a.ownerLedgerLocked(owner)
 	if l == nil {
 		if len(desired) == 0 {
 			return
@@ -216,7 +278,7 @@ func (a *ShadowArena) ownTransfer(owner, child Value) {
 	}
 	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
 	a.mu.Lock()
-	l := a.ledger[ownerPtr]
+	l := a.ownerLedgerLocked(owner)
 	if l != nil {
 		if cr, ok := l.children[child]; ok && cr.count > 0 {
 			cr.count--
@@ -233,15 +295,20 @@ func (a *ShadowArena) ownTransfer(owner, child Value) {
 	a.mu.Unlock()
 }
 
-func (a *ShadowArena) ownerCleanup(ownerPtr uintptr) {
-	a.mu.Lock()
-	l := a.ledger[ownerPtr]
+func (a *ShadowArena) ownerCleanup(arg ownerCleanupArg) {
+	ownerPtr := arg.owner
+	l := arg.ledger
 	if l == nil {
-		a.mu.Unlock()
 		return
 	}
-	delete(a.ledger, ownerPtr)
-	a.visibleOwners.Delete(ownerPtr)
+	a.mu.Lock()
+	if a.ledger[ownerPtr] == l {
+		delete(a.ledger, ownerPtr)
+	}
+	// Only clear visibility if it still belongs to this owner's object.
+	// A new owner may have reused the header address and installed its own
+	// visibility entry; CompareAndDelete leaves that entry intact.
+	a.visibleOwners.CompareAndDelete(ownerPtr, l.owner)
 	type rel struct {
 		child Value
 		stub  uintptr
@@ -253,6 +320,7 @@ func (a *ShadowArena) ownerCleanup(ownerPtr uintptr) {
 			rels = append(rels, rel{child, cr.stub, cr.count})
 		}
 	}
+	l.children = nil
 	a.mu.Unlock()
 	for _, r := range rels {
 		a.releaseStubRefs(r.child, addrPtr(r.stub), r.count)
@@ -299,7 +367,7 @@ func (a *ShadowArena) ownSetCount(owner, child Value, desired int) {
 			a.mu.Unlock()
 			return
 		}
-		l := a.ledger[ownerPtr]
+		l := a.ownerLedgerLocked(owner)
 		cur := 0
 		var stub unsafe.Pointer
 		if l != nil {
@@ -404,7 +472,7 @@ func (a *ShadowArena) ownAdjust(owner, child Value, delta int) {
 			a.mu.Unlock()
 			return
 		}
-		l := a.ledger[ownerPtr]
+		l := a.ownerLedgerLocked(owner)
 		var cr childRef
 		if l != nil {
 			cr = l.children[child]
@@ -574,7 +642,7 @@ func (a *ShadowArena) OwnPop(owner, child Value) unsafe.Pointer {
 	}
 	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
 	a.mu.Lock()
-	l := a.ledger[ownerPtr]
+	l := a.ownerLedgerLocked(owner)
 	if l != nil {
 		if cr, ok := l.children[child]; ok && cr.count > 0 {
 			cr.count--
@@ -608,7 +676,7 @@ func (a *ShadowArena) OwnClear(owner Value) {
 	}
 	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
 	a.mu.Lock()
-	l := a.ledger[ownerPtr]
+	l := a.ownerLedgerLocked(owner)
 	if l == nil {
 		a.mu.Unlock()
 		return
@@ -624,6 +692,7 @@ func (a *ShadowArena) OwnClear(owner Value) {
 			rels = append(rels, rel{child, cr.stub, cr.count})
 		}
 	}
+	l.children = nil
 	a.dropLedgerLocked(ownerPtr, l)
 	a.mu.Unlock()
 	for _, r := range rels {
@@ -639,9 +708,9 @@ func (a *ShadowArena) OwnDeactivate(owner Value) {
 		return
 	}
 	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
-	a.visibleOwners.Delete(ownerPtr)
+	a.clearOwnerVisible(owner)
 	a.mu.Lock()
-	l := a.ledger[ownerPtr]
+	l := a.ownerLedgerLocked(owner)
 	if l == nil {
 		a.mu.Unlock()
 		return
@@ -818,10 +887,9 @@ func (a *ShadowArena) stubForChildLocked(v Value) unsafe.Pointer {
 }
 
 func (a *ShadowArena) reconcileOwner(owner Value, counts map[Value]int) {
-	ownerPtr := uintptr(unsafe.Pointer(owner.HeaderPtr()))
 	a.mu.Lock()
 	var existing []Value
-	if l := a.ledger[ownerPtr]; l != nil {
+	if l := a.ownerLedgerLocked(owner); l != nil {
 		existing = make([]Value, 0, len(l.children))
 		for child := range l.children {
 			existing = append(existing, child)
@@ -895,7 +963,7 @@ func (a *ShadowArena) activateOwner(root Value) {
 		if a.ownerVisible(owner) {
 			continue
 		}
-		a.visibleOwners.Store(uintptr(unsafe.Pointer(owner.HeaderPtr())), struct{}{})
+		a.visibleOwners.Store(uintptr(unsafe.Pointer(owner.HeaderPtr())), weak.Make(owner.HeaderPtr()))
 		children := snapshotOwnerChildren(owner)
 		counts := make(map[Value]int, len(children))
 		for _, c := range children {

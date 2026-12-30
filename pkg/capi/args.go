@@ -10,92 +10,164 @@ import (
 )
 
 // PyArg_ParseTuple and related — called via shim with pre-collected varargs array.
-// Shim protocol: handler(argsStub, fmtPtr, outArrPtr) where outArr is array of MAX=16 void*.
+// Shim protocol: handler(argsStub, fmtPtr, outArrPtr) where outArr is array of MAX=32 void*.
 // Handler parses format to know how many to consume; extra slots are garbage and ignored.
 // Returns 1 on success, 0 on failure (with exception set).
 
-const maxVarArgs = 16
+const maxVarArgs = 32
 
-const formatUnitChars = "bBhHiIlLkKqQnNfdOsYzUtESc"
+const formatUnitChars = "bBhHiIlLkKqQnNfdpOsYyzUtESc"
 
 type formatUnit struct {
 	conv      byte
 	checkType bool // true for O! (expects an extra PyTypeObject* slot before PyObject**)
 	converter bool // true for O& (expects converter fn + address slots)
+	hasHash   bool // true for s#/y#/z# (extra Py_ssize_t* length output)
+	hasStar   bool // true for s*/y*/z* (Py_buffer* output)
+	group     *formatSpec
 }
 
-func parseFormatUnits(format string) (units []formatUnit, reqCount int, hasOptional bool) {
+type formatSpec struct {
+	units       []formatUnit
+	reqCount    int
+	hasOptional bool
+}
+
+func parseFormatSpec(format string, pos *int, stopAtParen bool) formatSpec {
+	spec := formatSpec{}
 	seenOpt := false
-	for i := 0; i < len(format); i++ {
-		c := format[i]
+	for *pos < len(format) {
+		c := format[*pos]
 		if c == ':' || c == ';' {
+			*pos = len(format)
 			break
 		}
+		if c == ')' {
+			(*pos)++
+			if stopAtParen {
+				break
+			}
+			continue
+		}
 		if c == '|' {
-			hasOptional = true
+			spec.hasOptional = true
 			seenOpt = true
+			(*pos)++
 			continue
 		}
 		if c == ' ' || c == '$' {
+			(*pos)++
 			continue
 		}
-		if c == 'O' && i+1 < len(format) && format[i+1] == '&' {
-			units = append(units, formatUnit{conv: 'O', converter: true})
+		if c == '(' {
+			(*pos)++
+			sub := parseFormatSpec(format, pos, true)
+			spec.units = append(spec.units, formatUnit{group: &sub})
 			if !seenOpt {
-				reqCount++
+				spec.reqCount++
 			}
-			i++
 			continue
 		}
-		if c == 'O' && i+1 < len(format) && format[i+1] == '!' {
-			units = append(units, formatUnit{conv: 'O', checkType: true})
+		if c == 'O' && *pos+1 < len(format) && format[*pos+1] == '&' {
+			spec.units = append(spec.units, formatUnit{conv: 'O', converter: true})
 			if !seenOpt {
-				reqCount++
+				spec.reqCount++
 			}
-			i++
+			*pos += 2
+			continue
+		}
+		if c == 'O' && *pos+1 < len(format) && format[*pos+1] == '!' {
+			spec.units = append(spec.units, formatUnit{conv: 'O', checkType: true})
+			if !seenOpt {
+				spec.reqCount++
+			}
+			*pos += 2
 			continue
 		}
 		if strings.ContainsRune(formatUnitChars, rune(c)) {
-			units = append(units, formatUnit{conv: c})
-			if !seenOpt {
-				reqCount++
+			u := formatUnit{conv: c}
+			if *pos+1 < len(format) {
+				switch format[*pos+1] {
+				case '#':
+					u.hasHash = true
+					(*pos)++
+				case '*':
+					u.hasStar = true
+					(*pos)++
+				}
 			}
+			spec.units = append(spec.units, u)
+			if !seenOpt {
+				spec.reqCount++
+			}
+			(*pos)++
+			continue
 		}
+		(*pos)++
 	}
-	return units, reqCount, hasOptional
+	return spec
+}
+
+func parseFormatUnits(format string) (units []formatUnit, reqCount int, hasOptional bool) {
+	pos := 0
+	spec := parseFormatSpec(format, &pos, false)
+	return spec.units, spec.reqCount, spec.hasOptional
 }
 
 func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) bool {
+	pos := 0
+	spec := parseFormatSpec(format, &pos, false)
+	outIdx := 0
+	return unpackSpec(argsVal, spec, outPtrs, &outIdx)
+}
+
+func unpackSpec(argsVal val.Value, spec formatSpec, outPtrs []unsafe.Pointer, outIdx *int) bool {
 	items := []val.Value{}
 	if argsVal.IsTuple() {
 		items = argsVal.AsTuple().Items
+	} else if argsVal.IsList() {
+		items = argsVal.AsList().Items
 	}
-	units, reqCount, hasOptional := parseFormatUnits(format)
-	if !hasOptional && len(items) != len(units) {
-		pyErrSetTypeError("function takes exactly " + itoa(len(units)) + " argument(s) (" + itoa(len(items)) + " given)")
+	if !spec.hasOptional && len(items) != len(spec.units) {
+		pyErrSetTypeError("function takes exactly " + itoa(len(spec.units)) + " argument(s) (" + itoa(len(items)) + " given)")
 		return false
 	}
-	if hasOptional && len(items) > len(units) {
+	if spec.hasOptional && len(items) > len(spec.units) {
 		pyErrSetTypeError("too many arguments")
 		return false
 	}
-	if hasOptional && len(items) < reqCount {
+	if spec.hasOptional && len(items) < spec.reqCount {
 		pyErrSetTypeError("not enough arguments")
 		return false
 	}
-	outIdx := 0
-	for i, u := range units {
+	for i, u := range spec.units {
 		if i >= len(items) {
 			break
 		}
+		if u.group != nil {
+			var groupVal val.Value
+			switch {
+			case items[i].IsTuple():
+				groupVal = items[i]
+			case items[i].IsList():
+				groupVal = val.NewTupleVal(items[i].AsList().Items...)
+			default:
+				pyErrSetTypeError("argument must be tuple")
+				return false
+			}
+			if !unpackSpec(groupVal, *u.group, outPtrs, outIdx) {
+				return false
+			}
+			continue
+		}
 		if u.converter {
-			if outIdx+1 >= len(outPtrs) {
+			if *outIdx+1 >= len(outPtrs) {
 				pyErrSetTypeError("missing output pointer for O&")
 				return false
 			}
-			convPtr := outPtrs[outIdx]
-			addr := outPtrs[outIdx+1]
-			outIdx += 2
+			convPtr := outPtrs[*outIdx]
+			addr := outPtrs[*outIdx+1]
+			*outIdx += 2
 			if convPtr == nil || addr == nil {
 				pyErrSetTypeError("NULL output pointer for O&")
 				return false
@@ -109,13 +181,13 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 			continue
 		}
 		if u.checkType {
-			if outIdx+1 >= len(outPtrs) {
+			if *outIdx+1 >= len(outPtrs) {
 				pyErrSetTypeError("missing output pointer for O!")
 				return false
 			}
-			typePtr := outPtrs[outIdx]
-			objOut := outPtrs[outIdx+1]
-			outIdx += 2
+			typePtr := outPtrs[*outIdx]
+			objOut := outPtrs[*outIdx+1]
+			*outIdx += 2
 			if typePtr == nil || objOut == nil {
 				pyErrSetTypeError("NULL output pointer for O!")
 				return false
@@ -133,14 +205,36 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 			storeCPtr(objOut, val.ArenaBorrowStub(items[i]))
 			continue
 		}
-		if outIdx >= len(outPtrs) {
+		if *outIdx >= len(outPtrs) {
 			break
 		}
-		out := outPtrs[outIdx]
-		outIdx++
+		out := outPtrs[*outIdx]
+		(*outIdx)++
 		if out == nil {
 			pyErrSetTypeError("NULL output pointer")
 			return false
+		}
+		if u.hasStar {
+			if !convertBuffer(items[i], u.conv, out) {
+				return false
+			}
+			continue
+		}
+		if u.hasHash {
+			if *outIdx >= len(outPtrs) {
+				pyErrSetTypeError("missing length output pointer")
+				return false
+			}
+			lenOut := outPtrs[*outIdx]
+			(*outIdx)++
+			if lenOut == nil {
+				pyErrSetTypeError("NULL length output pointer")
+				return false
+			}
+			if !convertHash(items[i], u.conv, out, lenOut) {
+				return false
+			}
+			continue
 		}
 		if !convertOne(items[i], u.conv, out) {
 			return false
@@ -149,64 +243,209 @@ func unpackTuple(argsVal val.Value, format string, outPtrs []unsafe.Pointer) boo
 	return true
 }
 
+func asInt64(v val.Value) (int64, bool) {
+	if v.IsInt64() || v.IsBool() {
+		return v.AsInt64(), true
+	}
+	if v.Kind() == val.KindBigInt && v.AsBigInt().Val.IsInt64() {
+		return v.AsBigInt().Val.Int64(), true
+	}
+	// Accept int subclasses (e.g. IntEnum) that carry their integer payload
+	// in _value_, matching CPython's PyLong_AsLong behavior.
+	if v.IsInstance() {
+		if t := v.Type(); t != nil && val.IsSubclass(t, val.IntType) {
+			if inst := v.AsInstance(); inst != nil {
+				if vv, ok := inst.GetAttr(val.InternString("_value_")); ok {
+					if vv.IsInt64() || vv.IsBool() {
+						return vv.AsInt64(), true
+					}
+					if vv.Kind() == val.KindBigInt && vv.AsBigInt().Val.IsInt64() {
+						return vv.AsBigInt().Val.Int64(), true
+					}
+				}
+			}
+		}
+	}
+	// Accept objects implementing __index__ (including IntEnum / IntFlag).
+	inStub := val.ArenaToStub(v)
+	idx := PyNumber_Index(inStub)
+	_Py_DecRef(inStub)
+	if idx == nil {
+		return 0, false
+	}
+	defer _Py_DecRef(idx)
+	iv := val.ArenaFromStub(idx)
+	if iv.IsInt64() || iv.IsBool() {
+		return iv.AsInt64(), true
+	}
+	if iv.Kind() == val.KindBigInt && iv.AsBigInt().Val.IsInt64() {
+		return iv.AsBigInt().Val.Int64(), true
+	}
+	return 0, false
+}
+
+func convertHash(v val.Value, conv byte, out, lenOut unsafe.Pointer) bool {
+	if conv == 'z' && v.IsNone() {
+		storeCPtr(out, nil)
+		*(*int64)(lenOut) = 0
+		return true
+	}
+	switch conv {
+	case 'y':
+		if !v.IsBytes() {
+			pyErrSetTypeError("a bytes-like object is required")
+			return false
+		}
+		stub := val.ArenaBorrowStub(v)
+		storeCPtr(out, val.ArenaStubUTF8(stub))
+		*(*int64)(lenOut) = int64(len(v.AsBytes().Data))
+		return true
+	case 's', 'z':
+		if v.IsAnyString() {
+			stub := val.ArenaBorrowStub(v)
+			storeCPtr(out, val.ArenaStubUTF8(stub))
+			*(*int64)(lenOut) = int64(len(v.AsString()))
+			return true
+		}
+		if v.IsBytes() {
+			stub := val.ArenaBorrowStub(v)
+			storeCPtr(out, val.ArenaStubUTF8(stub))
+			*(*int64)(lenOut) = int64(len(v.AsBytes().Data))
+			return true
+		}
+		pyErrSetTypeError("expected string or bytes")
+		return false
+	default:
+		pyErrSetTypeError("unsupported format unit")
+		return false
+	}
+}
+
+// convertBuffer fills a caller-provided Py_buffer* (80 bytes on 64-bit) for
+// s*/y*/z*. The view owns an arena reference until the caller invokes
+// PyBuffer_Release, matching CPython's buffer protocol ownership.
+func convertBuffer(v val.Value, conv byte, out unsafe.Pointer) bool {
+	if conv == 'z' && v.IsNone() {
+		for i := 0; i < 80; i += 8 {
+			*(*uint64)(unsafe.Add(out, i)) = 0
+		}
+		return true
+	}
+	var objStub unsafe.Pointer
+	switch conv {
+	case 'y':
+		if !v.IsBytes() && !v.IsByteArray() && !v.IsMemoryView() {
+			pyErrSetTypeError("a bytes-like object is required")
+			return false
+		}
+		objStub = val.ArenaToStub(v)
+	case 's', 'z':
+		switch {
+		case v.IsAnyString():
+			// s*/z* encode str to UTF-8 into a temporary bytes object owned
+			// by the Py_buffer until PyBuffer_Release.
+			bv := val.NewBytesVal([]byte(v.AsString()))
+			objStub = val.ArenaToStub(bv)
+		case v.IsBytes() || v.IsByteArray() || v.IsMemoryView():
+			objStub = val.ArenaToStub(v)
+		default:
+			pyErrSetTypeError("expected string or bytes-like object")
+			return false
+		}
+	default:
+		pyErrSetTypeError("unsupported buffer format unit")
+		return false
+	}
+	// PyObject_GetBuffer acquires its own owned reference to the buffer owner
+	// (released by PyBuffer_Release); drop the temporary reference we took to
+	// hand the object across the C boundary so the net count is zero.
+	rc := PyObject_GetBuffer(objStub, out, 0)
+	_Py_DecRef(objStub)
+	return rc == 0
+}
+
 func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
 	switch conv {
 	case 'L': // long long
-		if v.IsInt64() || v.IsBool() {
-			*(*int64)(out) = v.AsInt64()
+		if n, ok := asInt64(v); ok {
+			*(*int64)(out) = n
 			return true
 		}
-		if v.Kind() == val.KindBigInt && v.AsBigInt().Val.IsInt64() {
-			*(*int64)(out) = v.AsBigInt().Val.Int64()
-			return true
+		if !HasError() {
+			pyErrSetTypeError("expected int")
 		}
-		pyErrSetTypeError("expected int")
 		return false
 	case 'l', 'n', 'N': // long / Py_ssize_t
-		if v.IsInt64() || v.IsBool() {
-			*(*int64)(out) = v.AsInt64()
+		if n, ok := asInt64(v); ok {
+			*(*int64)(out) = n
 			return true
 		}
-		if v.Kind() == val.KindBigInt && v.AsBigInt().Val.IsInt64() {
-			*(*int64)(out) = v.AsBigInt().Val.Int64()
-			return true
+		if !HasError() {
+			pyErrSetTypeError("expected int")
 		}
-		pyErrSetTypeError("expected int")
 		return false
-	case 'i', 'b': // int (32) / bool? b is int? For ParseTuple "b" is int? Accept int64 out as int32? Store low.
-		if v.IsInt64() || v.IsBool() {
-			*((*int32)(out)) = int32(v.AsInt64())
+	case 'i': // int (32)
+		if n, ok := asInt64(v); ok {
+			*(*int32)(out) = int32(n)
 			return true
 		}
-		pyErrSetTypeError("expected int")
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
 		return false
-	case 'B': // unsigned char? Use uint8?
-		if v.IsInt64() || v.IsBool() {
-			*((*uint8)(out)) = uint8(v.AsInt64() & 0xFF)
+	case 'b': // unsigned char
+		if n, ok := asInt64(v); ok {
+			*(*uint8)(out) = uint8(n)
 			return true
 		}
-		pyErrSetTypeError("expected int")
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
+		return false
+	case 'p': // bool predicate -> int
+		stub := val.ArenaToStub(v)
+		rc := PyObject_IsTrue(stub)
+		_Py_DecRef(stub)
+		if rc < 0 {
+			return false
+		}
+		*(*int32)(out) = rc
+		return true
+	case 'B': // unsigned char
+		if n, ok := asInt64(v); ok {
+			*(*uint8)(out) = uint8(n & 0xFF)
+			return true
+		}
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
 		return false
 	case 'h': // short
-		if v.IsInt64() || v.IsBool() {
-			*((*int16)(out)) = int16(v.AsInt64())
+		if n, ok := asInt64(v); ok {
+			*(*int16)(out) = int16(n)
 			return true
 		}
-		pyErrSetTypeError("expected int")
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
 		return false
 	case 'H':
-		if v.IsInt64() || v.IsBool() {
-			*((*uint16)(out)) = uint16(v.AsInt64())
+		if n, ok := asInt64(v); ok {
+			*(*uint16)(out) = uint16(n)
 			return true
 		}
-		pyErrSetTypeError("expected int")
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
 		return false
 	case 'I': // unsigned int
-		if v.IsInt64() || v.IsBool() {
-			*((*uint32)(out)) = uint32(v.AsInt64() & 0xFFFFFFFF)
+		if n, ok := asInt64(v); ok {
+			*(*uint32)(out) = uint32(n & 0xFFFFFFFF)
 			return true
 		}
-		pyErrSetTypeError("expected int")
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
 		return false
 	case 'K': // unsigned long long
 		if v.IsInt64() || v.IsBool() {
@@ -217,7 +456,13 @@ func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
 			*(*uint64)(out) = v.AsBigInt().Val.Uint64()
 			return true
 		}
-		pyErrSetTypeError("expected int")
+		if n, ok := asInt64(v); ok {
+			*(*uint64)(out) = uint64(n)
+			return true
+		}
+		if !HasError() {
+			pyErrSetTypeError("expected int")
+		}
 		return false
 	case 'k': // unsigned long
 		return convertOne(v, 'K', out)
@@ -249,31 +494,44 @@ func convertOne(v val.Value, conv byte, out unsafe.Pointer) bool {
 	case 'O': // PyObject*
 		storeCPtr(out, val.ArenaBorrowStub(v))
 		return true
-	case 's', 'y', 'S': // string -> const char* (s) or bytes? For 's': converts to UTF-8 C string pointer (from arena), for 'y': bytes
-		// out is char**
+	case 's', 'z': // string -> const char*
+		if conv == 'z' && v.IsNone() {
+			storeCPtr(out, nil)
+			return true
+		}
 		if !v.IsAnyString() && !v.IsBytes() {
 			pyErrSetTypeError("expected string")
 			return false
 		}
-		// Provide stable pointer: need to store Go bytes somewhere. Use arena cache for strings, or for bytes allocate copy.
-		// For 's', if string contains NUL, error in CPython. We ignore.
 		stub := val.ArenaBorrowStub(v)
-		ptr := val.ArenaStubUTF8(stub)
-		storeCPtr(out, ptr)
+		storeCPtr(out, val.ArenaStubUTF8(stub))
 		return true
-	case 'z': // like s but NULL for None
-		if v.IsNone() {
-			storeCPtr(out, nil)
-			return true
+	case 'y': // read-only bytes -> const char*
+		if !v.IsBytes() {
+			pyErrSetTypeError("a bytes-like object is required")
+			return false
 		}
-		return convertOne(v, 's', out)
-	case 'U': // unicode -> PyObject* (string object)
+		stub := val.ArenaBorrowStub(v)
+		storeCPtr(out, val.ArenaStubUTF8(stub))
+		return true
+	case 'S': // bytes object -> borrowed PyObject*
+		if !v.IsBytes() {
+			pyErrSetTypeError("argument must be bytes")
+			return false
+		}
 		storeCPtr(out, val.ArenaBorrowStub(v))
 		return true
-	case 'E': // error? Actually 'E' is like O but with exception handling? Treat as O.
+	case 'U': // unicode object -> borrowed PyObject*
+		if !v.IsAnyString() {
+			pyErrSetTypeError("argument must be str")
+			return false
+		}
 		storeCPtr(out, val.ArenaBorrowStub(v))
 		return true
-	case 't': // text buffer?
+	case 'E': // like O with exception handling; treat as O
+		storeCPtr(out, val.ArenaBorrowStub(v))
+		return true
+	case 't': // text buffer
 		return convertOne(v, 's', out)
 	case 'c': // char (int)
 		if v.IsInt64() || v.IsBool() {
@@ -316,14 +574,22 @@ func readPtrArrayUntilNil(base unsafe.Pointer, max int) []unsafe.Pointer {
 }
 
 // formatOutputCount returns the number of output-pointer varargs consumed by
-// the parsed format units (O& and O! consume two slots each).
+// the parsed format units (O& and O! consume two slots each; s#/y#/z# consume
+// an extra length-pointer slot).
 func formatOutputCount(units []formatUnit) int {
 	n := 0
 	for _, u := range units {
+		if u.group != nil {
+			n += formatOutputCount(u.group.units)
+			continue
+		}
 		if u.converter || u.checkType {
 			n += 2
 		} else {
 			n++
+			if u.hasHash {
+				n++
+			}
 		}
 	}
 	return n
@@ -353,9 +619,6 @@ func PyArg_ParseTupleAndKeywords(args unsafe.Pointer, kwargs unsafe.Pointer, for
 		pyErrSetTypeError("PyArg_ParseTupleAndKeywords called with NULL")
 		return 0
 	}
-	// MVP: ignore kwargs/kwlist for keyword parsing; treat all as positional.
-	// If kwargs non-nil, attempt simple keyword merge: map kwlist entries by name.
-	// kwlist is array of const char* terminated by NULL.
 	argsVal := val.ArenaFromStub(args)
 	if !argsVal.IsTuple() {
 		pyErrSetTypeError("function argument must be a tuple")
@@ -364,53 +627,63 @@ func PyArg_ParseTupleAndKeywords(args unsafe.Pointer, kwargs unsafe.Pointer, for
 	formatStr := GoString(format)
 	units, _, hasOptional := parseFormatUnits(formatStr)
 	outPtrs := readPtrArray(outArr, min(formatOutputCount(units), maxVarArgs))
-
-	// Handle keywords: build positional list + kw dict mapping
-	items := argsVal.AsTuple().Items
-	// If kwargs present and kwlist present, map by name
 	if kwargs != nil && kwlist != nil {
-		kwVal := val.ArenaFromStub(kwargs)
-		if kwVal.IsDict() {
-			// kwlist: array of char* until NULL
-			var names []string
-			for _, p := range readPtrArrayUntilNil(kwlist, maxVarArgs) {
-				names = append(names, GoString(p))
-			}
-			dmap := make(map[string]val.Value)
-			for _, it := range kwVal.AsDict().Items() {
-				if it.Key.IsAnyString() {
-					dmap[it.Key.AsString()] = it.Value
-				}
-			}
-			// Check unknown kwargs
-			for k := range dmap {
-				if !slices.Contains(names, k) {
-					pyErrSetTypeError("got an unexpected keyword argument '" + k + "'")
-					return 0
-				}
-			}
-			extended := make([]val.Value, 0, len(units))
-			extended = append(extended, items...)
-			for idx := len(items); idx < len(units); idx++ {
-				kwName := ""
-				if idx < len(names) {
-					kwName = names[idx]
-				}
-				if v, ok := dmap[kwName]; ok {
-					extended = append(extended, v)
-				} else if !hasOptional {
-					extended = append(extended, val.NoneVal())
-				} else {
-					break
-				}
-			}
-			argsVal = val.NewTupleVal(extended...)
+		var ok bool
+		argsVal, ok = mergeKeywordArgs(argsVal, kwargs, kwlist, units, hasOptional)
+		if !ok {
+			return 0
 		}
 	}
 	if unpackTuple(argsVal, formatStr, outPtrs) {
 		return 1
 	}
 	return 0
+}
+
+// mergeKeywordArgs keeps the rare keyword path out of the positional fast
+// path's stack frame.
+//
+//go:noinline
+func mergeKeywordArgs(argsVal val.Value, kwargs unsafe.Pointer, kwlist unsafe.Pointer, units []formatUnit, hasOptional bool) (val.Value, bool) {
+	kwVal := val.ArenaFromStub(kwargs)
+	if !kwVal.IsDict() {
+		return argsVal, true
+	}
+	// kwlist: array of char* until NULL
+	var names []string
+	for _, p := range readPtrArrayUntilNil(kwlist, maxVarArgs) {
+		names = append(names, GoString(p))
+	}
+	dmap := make(map[string]val.Value)
+	for _, it := range kwVal.AsDict().Items() {
+		if it.Key.IsAnyString() {
+			dmap[it.Key.AsString()] = it.Value
+		}
+	}
+	// Check unknown kwargs
+	for k := range dmap {
+		if !slices.Contains(names, k) {
+			pyErrSetTypeError("got an unexpected keyword argument '" + k + "'")
+			return argsVal, false
+		}
+	}
+	items := argsVal.AsTuple().Items
+	extended := make([]val.Value, 0, len(units))
+	extended = append(extended, items...)
+	for idx := len(items); idx < len(units); idx++ {
+		kwName := ""
+		if idx < len(names) {
+			kwName = names[idx]
+		}
+		if v, ok := dmap[kwName]; ok {
+			extended = append(extended, v)
+		} else if !hasOptional {
+			extended = append(extended, val.NoneVal())
+		} else {
+			break
+		}
+	}
+	return val.NewTupleVal(extended...), true
 }
 
 // PyArg_UnpackTuple implements the CPython signature
@@ -518,20 +791,27 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			pyErrSetTypeError("invalid format")
 			return val.NoneVal(), stolen, false
 		}
-		if strings.ContainsRune("ilLkKn", rune(c)) {
+		if strings.ContainsRune("bBhHiIlLkKn", rune(c)) {
 			_, bits, _, _ := get(argIdx)
 			argIdx++
-			v := int64(bits)
-			if c == 'k' || c == 'K' || c == 'n' {
+			switch c {
+			case 'I', 'H', 'k', 'K':
 				// unsigned — treat as int64 if fits else bigint
 				if bits <= uint64(maxInt64) {
 					stack = append(stack, val.Int64Val(int64(bits)))
 				} else {
 					stack = append(stack, val.NewBigIntVal(new(big.Int).SetUint64(bits)))
 				}
-			} else {
-				stack = append(stack, val.Int64Val(v))
+			default:
+				stack = append(stack, val.Int64Val(int64(bits)))
 			}
+			i++
+			continue
+		}
+		if c == 'p' {
+			_, bits, _, _ := get(argIdx)
+			argIdx++
+			stack = append(stack, val.BoolVal(bits != 0))
 			i++
 			continue
 		}
@@ -562,6 +842,26 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 		}
 		if c == 's' || c == 'z' || c == 'y' || c == 'Y' {
 			_, _, ptr, _ := get(argIdx)
+			if i+1 < len(s) && s[i+1] == '#' {
+				_, bitsLen, _, _ := get(argIdx + 1)
+				argIdx += 2
+				n := int64(bitsLen)
+				switch {
+				case ptr == nil:
+					if c == 'z' {
+						stack = append(stack, val.NoneVal())
+					} else {
+						pyErrSetTypeError("NULL string")
+						return val.NoneVal(), stolen, false
+					}
+				case c == 'y' || c == 'Y':
+					stack = append(stack, val.NewBytesVal(GoBytes(ptr, n)))
+				default:
+					stack = append(stack, val.NewStringVal(string(GoBytes(ptr, n))))
+				}
+				i += 2
+				continue
+			}
 			argIdx++
 			if ptr == nil {
 				if c == 'z' {
@@ -578,7 +878,7 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			continue
 		}
 		if c == 'S' || c == 'T' {
-			// S: unicode object? T: ?
+			// S: bytes object? T: ?
 			_, _, ptr, _ := get(argIdx)
 			argIdx++
 			if ptr != nil {
@@ -606,18 +906,9 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 		}
 		if c == '(' {
 			// Tuple until ')'
-			// Collect sub-stack until ')'
-			start := len(stack)
-			i++ // skip '('
-			for i < len(s) && s[i] != ')' {
-				// Recursively parse one unit? Simplify: handle O/l/s/f inside tuple by same loop logic but stacking.
-				// To avoid complex recursion, process one char at a time using same dispatch above by not advancing stack yet?
-				// We'll parse via sub-call: extract substring until match and recurse.
-				break
-			}
 			// Find matching )
 			depth := 1
-			j := i
+			j := i + 1
 			for j < len(s) && depth > 0 {
 				if s[j] == '(' {
 					depth++
@@ -633,16 +924,8 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 				pyErrSetTypeError("unmatched '(' in format")
 				return val.NoneVal(), stolen, false
 			}
-			innerFmt := s[i:j]
-			// Need to account for args already consumed? Inner format consumes next args; count them.
-			// Parse inner format via same buildValue but sharing argIdx? Our get uses argIdx global — need to share.
-			// For simplicity, count units in innerFmt and consume that many, but nested tuples need correct values.
-			// Implement recursive helper that shares argIdx.
+			innerFmt := s[i+1 : j]
 			innerCount := countBuildUnits(innerFmt)
-			innerArgsBase := argIdx
-			_ = innerArgsBase
-			// Build inner tuple by calling a closure that uses get with offset
-			// Simplify: create sub-builder that reads from argsArr at offset argIdx
 			subArgs := unsafe.Add(argsArr, int(argIdx)*32)
 			innerVal, innerStolen, ok := buildValueAt(innerFmt, subArgs, innerCount)
 			if !ok {
@@ -651,16 +934,11 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 			}
 			stolen = append(stolen, innerStolen...)
 			argIdx += innerCount
-			_ = start
 			stack = append(stack, innerVal)
 			i = j + 1
 			continue
 		}
 		if c == ']' || c == '[' || c == '{' || c == '}' || c == ';' || c == ':' || c == ',' || c == ' ' {
-			i++
-			continue
-		}
-		if c == '[' || c == ']' {
 			i++
 			continue
 		}
@@ -684,16 +962,25 @@ func buildValueAt(format string, argsArr unsafe.Pointer, count int64) (val.Value
 }
 
 func countBuildUnits(format string) int64 {
-	n := 0
-	for _, c := range []byte(format) {
+	n := int64(0)
+	for i := 0; i < len(format); i++ {
+		c := format[i]
 		if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ';' || c == ':' || c == ',' || c == ' ' {
 			continue
 		}
-		if strings.ContainsRune("ilLkKnNfOdouslyzSTc", rune(c)) {
+		if !strings.ContainsRune("bBhHiIlLkKqQnNfdpOsYyzUtESc", rune(c)) {
+			continue
+		}
+		n++
+		if i+1 < len(format) && format[i+1] == '#' {
+			// s#/y#/z# consume a pointer plus a Py_ssize_t length.
 			n++
+			i++
+		} else if i+1 < len(format) && format[i+1] == '*' {
+			i++
 		}
 	}
-	return int64(n)
+	return n
 }
 
 func itoa(n int) string {
