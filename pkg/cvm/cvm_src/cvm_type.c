@@ -5819,6 +5819,10 @@ static CvmValue cvm_type_call_direct(CvmVM *vm, CvmType *t, const CvmValue *args
             CvmValue bv = vm->type_int->tp_call(vm, cvm_from_obj(vm->type_int), args, argc, kwargs);
             if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
             inst->base_val = bv;
+        } else if (cvm_type_is_subclass(t, vm->type_float) && t != vm->type_float) {
+            CvmValue bv = vm->type_float->tp_call(vm, cvm_from_obj(vm->type_float), args, argc, kwargs);
+            if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
+            inst->base_val = bv;
         } else if (cvm_type_is_subclass(t, vm->type_tuple) && t != vm->type_tuple) {
             CvmValue bv = vm->type_tuple->tp_call(vm, cvm_from_obj(vm->type_tuple), args, argc, kwargs);
             if (bv == CVM_UNBOUND && vm->exc_pending) { cvm_decref(vm, obj); return CVM_UNBOUND; }
@@ -7344,6 +7348,9 @@ static CvmValue builtin_str_new(CvmVM *vm, const CvmValue *args, uint32_t argc, 
 }
 static CvmValue builtin_int_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     return builtin_subclass_new(vm, vm->type_int, args, argc, kw);
+}
+static CvmValue builtin_float_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    return builtin_subclass_new(vm, vm->type_float, args, argc, kw);
 }
 static CvmValue builtin_property_new(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     return builtin_subclass_new(vm, vm->type_property, args, argc, kw);
@@ -9387,7 +9394,16 @@ static CvmValue builtin_val_repr(CvmVM *vm, const CvmValue *args, uint32_t argc,
     CvmValue v = args[0];
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
         CvmValue bv = ((CvmInstance *)cvm_as_obj(v))->base_val;
-        if (bv != CVM_UNBOUND) v = bv;
+        if (bv != CVM_UNBOUND) {
+            v = bv;
+        } else {
+            const CvmType *t = ((const CvmInstance *)cvm_as_obj(v))->type;
+            char ttmp[8]; const char *tp = "object"; uint32_t tl = 6;
+            if (t != NULL) cvm_str_view(t->name, ttmp, &tp, &tl);
+            char buf[160];
+            int n = snprintf(buf, sizeof(buf), "<%.*s object>", (int)(tl < 120 ? tl : 120), tp);
+            return cvm_string_new(vm, buf, (uint32_t)(n > 0 ? n : 0));
+        }
     }
     return cvm_val_to_repr(vm, v);
 }
@@ -9398,7 +9414,16 @@ static CvmValue builtin_val_str(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     CvmValue v = args[0];
     if (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_INSTANCE) {
         CvmValue bv = ((CvmInstance *)cvm_as_obj(v))->base_val;
-        if (bv != CVM_UNBOUND) v = bv;
+        if (bv != CVM_UNBOUND) {
+            v = bv;
+        } else {
+            const CvmType *t = ((const CvmInstance *)cvm_as_obj(v))->type;
+            char ttmp[8]; const char *tp = "object"; uint32_t tl = 6;
+            if (t != NULL) cvm_str_view(t->name, ttmp, &tp, &tl);
+            char buf[160];
+            int n = snprintf(buf, sizeof(buf), "<%.*s object>", (int)(tl < 120 ? tl : 120), tp);
+            return cvm_string_new(vm, buf, (uint32_t)(n > 0 ? n : 0));
+        }
     }
     return cvm_val_to_str(vm, v);
 }
@@ -11204,6 +11229,7 @@ void cvm_types_init(CvmVM *vm) {
     }
     reg_type_new(vm, vm->type_str, builtin_str_new);
     reg_type_new(vm, vm->type_int, builtin_int_new);
+    reg_type_new(vm, vm->type_float, builtin_float_new);
     reg_type_new(vm, vm->type_tuple, builtin_tuple_new);
     reg_type_new(vm, vm->type_bytes, builtin_bytes_new);
     reg_type_new(vm, vm->type_list, builtin_list_new);

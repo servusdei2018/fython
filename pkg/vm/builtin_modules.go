@@ -28,6 +28,7 @@ func init() {
 		"json":    func(vm *VM) val.Value { return vm.engine.createJSONModule() },
 		"filecmp": func(vm *VM) val.Value { return vm.engine.createFilecmpModule() },
 		"netrc":   func(vm *VM) val.Value { return vm.engine.createNetrcModule() },
+		"cmath":   func(vm *VM) val.Value { return vm.engine.createCmathModule() },
 		"math": func(vm *VM) val.Value {
 			mathModVal := vm.engine.createMathModule()
 			mathIntModVal := vm.engine.createMathIntegerModule(mathModVal.AsModule())

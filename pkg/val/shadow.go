@@ -2942,6 +2942,7 @@ func ArenaAllocFloatSubclassStub(t *PyType, f float64) unsafe.Pointer {
 	obj := &PyInstance{
 		Header: ObjectHeader{Kind: KindInstance, Type: t},
 		Slots:  []Value{Float64Val(f)},
+		Shape:  DefaultRootShape(),
 	}
 	v := Value{num: 0, ptr: &obj.Header}
 	basicsize := max(effectiveBasicsize(t), 24)

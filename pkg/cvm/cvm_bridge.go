@@ -1962,7 +1962,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			}
 		}
 		if tp := C.cvm_instance_type_of(cv); tp != nil {
-			for _, dn := range []string{"__trunc__", "__floor__", "__ceil__"} {
+			for _, dn := range []string{"__trunc__", "__floor__", "__ceil__", "__complex__", "__float__", "__index__"} {
 				kn := v.newCvmString(dn)
 				found := C.cvm_type_lookup_mro(tp, kn) != C.cvm_val_unbound()
 				C.cvm_decref(v.cvm, kn)

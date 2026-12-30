@@ -1922,6 +1922,17 @@ func spoofedInstanceClass(ctx *val.ExecContext, obj val.Value) (*val.PyType, boo
 	return nil, false
 }
 
+func invokeTypeCheckDunder(ctx *val.ExecContext, fn, target, arg val.Value) val.Value {
+	if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+		bound := val.BindDunder(ctx, fn, target)
+		if ctx != nil && ctx.HasException() {
+			return val.BoolVal(false)
+		}
+		return ctx.Invoke1(bound, arg)
+	}
+	return ctx.Invoke2(fn, target, arg)
+}
+
 func checkIsInstance(ctx *val.ExecContext, obj, target val.Value) bool {
 	if target.IsType() {
 		tp := target.AsType()
@@ -1946,7 +1957,7 @@ func checkIsInstance(ctx *val.ExecContext, obj, target val.Value) bool {
 	}
 	targetType := target.Type()
 	if fn, _, ok := targetType.LookupMRO(nameInstanceCheck); ok {
-		res := ctx.Invoke2(fn, target, obj)
+		res := invokeTypeCheckDunder(ctx, fn, target, obj)
 		return res.IsTruthy()
 	}
 	if target.IsType() {
@@ -1979,7 +1990,7 @@ func checkIsSubclass(ctx *val.ExecContext, cls, target val.Value) bool {
 	}
 	targetType := target.Type()
 	if fn, _, ok := targetType.LookupMRO(nameSubclassCheck); ok {
-		res := ctx.Invoke2(fn, target, cls)
+		res := invokeTypeCheckDunder(ctx, fn, target, cls)
 		return res.IsTruthy()
 	}
 	if !cls.IsType() {

@@ -228,6 +228,7 @@ var goExtensionModules = map[string]bool{
 	"asyncio.subprocess":         true,
 	"atexit":                     true,
 	"binascii":                   true,
+	"cmath":                      true,
 	"encodings":                  true,
 	"encodings.aliases":          true,
 	"encodings.idna":             true,
@@ -1279,6 +1280,12 @@ var nativeModuleAttrRegistry = map[nativeModuleAttrKey]nativeModuleAttrBuilder{
 	{"math", "isclose"}: func(v *VM, modName, attrName string, _ *val.PyModule) (C.CvmValue, bool, bool) {
 		return v.goValToCvm(mathIscloseValue(), modName, attrName), true, true
 	},
+	{"cmath", "isclose"}: func(v *VM, modName, attrName string, goMod *val.PyModule) (C.CvmValue, bool, bool) {
+		if gv, ok := goMod.Dict.Get(val.InternString(attrName)); ok {
+			return v.goValToCvm(gv, modName, attrName), true, true
+		}
+		return 0, false, false
+	},
 }
 
 func buildWeakrefNativeAttr(proxyFlag C.int) nativeModuleAttrBuilder {
@@ -1307,6 +1314,7 @@ func (v *VM) resolveNativeModuleAttr(modName, attrName string, goMod *val.PyModu
 // attributes are eagerly populated during the single import crossing so
 // subsequent attribute reads hit CVM module dicts directly with 0 CGO crossings.
 var eagerAllAttrsModules = map[string]bool{
+	"cmath":                      true,
 	"math":                       true,
 	"_hashlib":                   true,
 	"_frozen_importlib":          true,

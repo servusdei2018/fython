@@ -632,6 +632,17 @@ func iterNextVal(ctx *val.ExecContext, it val.Value) (val.Value, bool) {
 	return val.NoneVal(), false
 }
 
+func callTypeCheckDunder(ctx *val.ExecContext, fn, target, arg val.Value) val.Value {
+	if !fn.IsFunction() && !fn.IsBuiltinFunc() {
+		bound := val.BindDunder(ctx, fn, target)
+		if ctx != nil && ctx.HasException() {
+			return val.BoolVal(false)
+		}
+		return ctx.Call(bound, []val.Value{arg}, nil)
+	}
+	return ctx.Call(fn, []val.Value{target, arg}, nil)
+}
+
 func isInstanceRecursive(ctx *val.ExecContext, inst val.Value, instType *val.PyType, cls val.Value) int32 {
 	if cls.IsType() {
 		t := cls.AsType()
@@ -644,7 +655,7 @@ func isInstanceRecursive(ctx *val.ExecContext, inst val.Value, instType *val.PyT
 				var rec any
 				func() {
 					defer func() { rec = recover() }()
-					res = ctx.Call(fn, []val.Value{cls, inst}, nil)
+					res = callTypeCheckDunder(ctx, fn, cls, inst)
 				}()
 				if rec != nil {
 					if ev, ok := rec.(val.Value); ok {
@@ -701,7 +712,7 @@ func isInstanceRecursive(ctx *val.ExecContext, inst val.Value, instType *val.PyT
 				var rec any
 				func() {
 					defer func() { rec = recover() }()
-					res = ctx.Call(fn, []val.Value{cls, inst}, nil)
+					res = callTypeCheckDunder(ctx, fn, cls, inst)
 				}()
 				if rec != nil {
 					if ev, ok := rec.(val.Value); ok {
@@ -752,7 +763,7 @@ func isSubclassRecursive(ctx *val.ExecContext, derived *val.PyType, cls val.Valu
 				var rec any
 				func() {
 					defer func() { rec = recover() }()
-					res = ctx.Call(fn, []val.Value{cls, val.TypeVal(derived)}, nil)
+					res = callTypeCheckDunder(ctx, fn, cls, val.TypeVal(derived))
 				}()
 				if rec != nil {
 					if ev, ok := rec.(val.Value); ok {
@@ -809,7 +820,7 @@ func isSubclassRecursive(ctx *val.ExecContext, derived *val.PyType, cls val.Valu
 				var rec any
 				func() {
 					defer func() { rec = recover() }()
-					res = ctx.Call(fn, []val.Value{cls, val.TypeVal(derived)}, nil)
+					res = callTypeCheckDunder(ctx, fn, cls, val.TypeVal(derived))
 				}()
 				if rec != nil {
 					if ev, ok := rec.(val.Value); ok {

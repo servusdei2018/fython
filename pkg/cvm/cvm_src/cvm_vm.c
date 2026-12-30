@@ -1287,14 +1287,38 @@ CVM_COLD_HELPER static CvmValue cvm_pos_slow(CvmVM *vm, CvmValue a) {
 }
 
 CVM_COLD_HELPER static CvmValue cvm_invert_slow(CvmVM *vm, CvmValue a) {
-    if (cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE) {
-        CvmValue k = cvm_string_new(vm, "__invert__", 10);
-        CvmValue fn = cvm_type_lookup_mro(((const CvmInstance *)cvm_as_obj(a))->type, k);
-        cvm_decref(vm, k);
-        if (fn != CVM_UNBOUND) {
-            CvmValue r = cvm_call_value(vm, fn, &a, 1, NULL);
-            cvm_decref(vm, a);
-            return r;
+    if (cvm_is_obj(a)) {
+        uint8_t kind = cvm_as_obj(a)->kind;
+        if (kind == CVM_OBJ_INSTANCE) {
+            CvmValue k = cvm_string_new(vm, "__invert__", 10);
+            CvmValue fn = cvm_type_lookup_mro(((const CvmInstance *)cvm_as_obj(a))->type, k);
+            cvm_decref(vm, k);
+            if (fn != CVM_UNBOUND) {
+                CvmValue r = cvm_call_value(vm, fn, &a, 1, NULL);
+                cvm_decref(vm, a);
+                return r;
+            }
+        }
+        if (kind == CVM_OBJ_GO_PROXY || kind == CVM_OBJ_INSTANCE) {
+            CvmValue prox = (kind == CVM_OBJ_GO_PROXY) ? a : cvm_proxy_base_of(a);
+            if (prox != CVM_UNBOUND) {
+                CvmValue k = cvm_string_new(vm, "__invert__", 10);
+                CvmValue fn = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(prox), k);
+                cvm_decref(vm, k);
+                if (fn == CVM_UNBOUND) {
+                    if (vm->exc_pending && strcmp(vm->exc_type, "AttributeError") == 0) {
+                        cvm_clear_exception(vm);
+                    } else if (vm->exc_pending) {
+                        cvm_decref(vm, a);
+                        return CVM_UNBOUND;
+                    }
+                } else {
+                    CvmValue res = cvm_call_value(vm, fn, NULL, 0, NULL);
+                    cvm_decref(vm, fn);
+                    cvm_decref(vm, a);
+                    return res;
+                }
+            }
         }
     }
     if (cvm_is_int_like(a)) {
