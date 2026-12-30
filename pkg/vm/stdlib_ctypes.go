@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"runtime"
 	"strings"
 	"sync"
 
@@ -134,9 +135,15 @@ func sizeofTypeCode(code string) int {
 		return 2
 	case "i", "I", "f":
 		return 4
-	case "l", "L", "q", "Q", "d", "P", "O", "Z", "u":
-		// P (pointer), O (py_object), Z (wchar_p), u (wchar) are 8 on LP64
+	case "l", "L", "q", "Q", "d", "P", "O", "Z":
+		// P (pointer), O (py_object), Z (wchar_p) are 8 on LP64
 		return 8
+	case "u":
+		// c_wchar is 2 bytes (UTF-16) on Windows, 4 bytes (UTF-32) on LP64
+		if runtime.GOOS == "windows" {
+			return 2
+		}
+		return 4
 	case "g":
 		return 16 // c_longdouble long double (x87 80-bit stored as 16B) — matches sizeof(c_double) check fallback
 	case "z":

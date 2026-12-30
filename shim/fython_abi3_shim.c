@@ -4214,6 +4214,18 @@ PyObject *PySequence_GetItem(PyObject *sequence, Py_ssize_t index) {
     return result;
 }
 
+int PySequence_SetItem(PyObject *sequence, Py_ssize_t index, PyObject *value) {
+    if (!sequence) {
+        PyErr_SetString(PyExc_SystemError, "PySequence_SetItem called with NULL sequence");
+        return -1;
+    }
+    PyObject *key = PyLong_FromSsize_t(index);
+    if (!key) return -1;
+    int result = (value == NULL) ? PyObject_DelItem(sequence, key) : PyObject_SetItem(sequence, key, value);
+    _Py_DecRef(key);
+    return result;
+}
+
 PyObject *PySequence_InPlaceConcat(PyObject *left, PyObject *right) {
     return PyNumber_InPlaceAdd(left, right);
 }
@@ -6736,4 +6748,101 @@ int PyUnicode_FSConverter(PyObject *arg, void *addr) {
     }
     *(PyObject **)addr = output;
     return 1;
+}
+
+// --- Zero-slot C-API helpers (no dispatch table slots added) ---
+
+int PyContextVar_Reset(PyObject *var, PyObject *token) {
+    if (!var || !token) {
+        PyErr_SetString(PyExc_TypeError, "PyContextVar_Reset called with NULL argument");
+        return -1;
+    }
+    PyObject *res = PyObject_CallMethod(var, "reset", "O", token);
+    if (!res) {
+        return -1;
+    }
+    _Py_DecRef(res);
+    return 0;
+}
+
+PyObject *PyErr_GetHandledException(void) {
+    PyObject *exc = _fython_dummy_exc_state.exc_value;
+    if (!exc) return NULL;
+    _Py_IncRef(exc);
+    return exc;
+}
+
+void PyErr_SetHandledException(PyObject *exc) {
+    PyObject *old = _fython_dummy_exc_state.exc_value;
+    if (exc == (PyObject *)&_Py_NoneStruct) exc = NULL;
+    if (exc) _Py_IncRef(exc);
+    _fython_dummy_exc_state.exc_value = exc;
+    if (old) _Py_DecRef(old);
+}
+
+typedef struct {
+    int slot;
+    void *value;
+} _fython_mod_def_slot;
+
+static _fython_mod_def_slot *_fython_moduledef_slots(PyModuleDef *def) {
+    // Matches pyModDefSlotsOff = 72 in pkg/capi/helpers.go.
+    return *(_fython_mod_def_slot **)((char *)def + 72);
+}
+
+int PyModule_ExecDef(PyObject *module, PyModuleDef *def) {
+    if (!module || !def) {
+        PyErr_SetString(PyExc_SystemError, "PyModule_ExecDef called with NULL argument");
+        return -1;
+    }
+    _fython_mod_def_slot *slots = _fython_moduledef_slots(def);
+    if (!slots) return 0;
+    for (_fython_mod_def_slot *s = slots; s->slot != 0; s++) {
+        if (s->slot == 2 || s->slot == 85) {
+            int (*exec_fn)(PyObject *) = (int (*)(PyObject *))s->value;
+            if (!exec_fn) continue;
+            if (exec_fn(module) != 0 || PyErr_Occurred()) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+PyObject *PyModule_FromDefAndSpec2(PyModuleDef *def, PyObject *spec, int module_api_version) {
+    if (!def) {
+        PyErr_SetString(PyExc_SystemError, "PyModule_FromDefAndSpec2 called with NULL def");
+        return NULL;
+    }
+    _fython_mod_def_slot *slots = _fython_moduledef_slots(def);
+    PyObject *(*create_fn)(PyObject *, PyModuleDef *) = NULL;
+    if (slots) {
+        for (_fython_mod_def_slot *s = slots; s->slot != 0; s++) {
+            if (s->slot == 1 || s->slot == 84) {
+                create_fn = (PyObject *(*)(PyObject *, PyModuleDef *))s->value;
+                break;
+            }
+        }
+    }
+    PyObject *mod = NULL;
+    if (create_fn) {
+        mod = create_fn(spec, def);
+        if (!mod) {
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_SystemError,
+                    "Py_mod_create returned NULL without setting an exception");
+            }
+            return NULL;
+        }
+    } else {
+        mod = PyModule_Create2(def, module_api_version);
+        if (!mod) return NULL;
+    }
+    if (spec && spec != (PyObject *)&_Py_NoneStruct) {
+        if (PyObject_SetAttrString(mod, "__spec__", spec) < 0) {
+            _Py_DecRef(mod);
+            return NULL;
+        }
+    }
+    return mod;
 }

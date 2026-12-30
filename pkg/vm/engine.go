@@ -575,6 +575,122 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 		}
 		return val.Int64Val(3)
 	}))
+	sysMod.Dict.Set(val.InternString("getsizeof"), val.NewBuiltinFuncVal("getsizeof", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) != 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getsizeof() takes no keyword arguments"))
+			return val.NoneVal()
+		}
+		if len(args) < 1 || len(args) > 2 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "getsizeof() expected 1 or 2 arguments"))
+			return val.NoneVal()
+		}
+		obj := args[0]
+		hasDefault := len(args) == 2
+		var defVal val.Value
+		if hasDefault {
+			defVal = args[1]
+		}
+		tp := obj.Type()
+		if tp == nil {
+			if hasDefault {
+				return defVal
+			}
+			ctx.Raise(val.NewException(val.TypeErrorType, "Type does not define __sizeof__"))
+			return val.NoneVal()
+		}
+		sizeofAttr := val.InternString("__sizeof__")
+		method, owner, ok := tp.LookupMRO(sizeofAttr)
+		if !ok {
+			if hasDefault {
+				return defVal
+			}
+			ctx.Raise(val.NewException(val.TypeErrorType, "Type does not define __sizeof__"))
+			return val.NoneVal()
+		}
+		var res val.Value
+		if owner == val.ObjectType && tp.Basicsize > 0 {
+			sz := int64(tp.Basicsize)
+			if tp.Itemsize > 0 {
+				var n int64
+				switch obj.Kind() {
+				case val.KindList:
+					n = int64(len(obj.AsList().Items))
+				case val.KindTuple:
+					n = int64(len(obj.AsTuple().Items))
+				case val.KindDict:
+					n = int64(obj.AsDict().Len())
+				case val.KindSet:
+					n = int64(obj.AsSet().Len())
+				case val.KindBytes:
+					n = int64(len(obj.AsBytes().Data))
+				case val.KindString, val.KindInlineStr:
+					n = int64(obj.StringLen())
+				}
+				sz += int64(tp.Itemsize) * n
+			}
+			res = val.Int64Val(sz)
+		} else {
+			res = ctx.Call(method, []val.Value{obj}, nil)
+			if ctx.HasException() {
+				exc := ctx.ActiveException
+				if hasDefault && exc.Type() != nil && val.IsSubclass(exc.Type(), val.TypeErrorType) {
+					ctx.ClearException()
+					return defVal
+				}
+				return val.NoneVal()
+			}
+		}
+		num := res
+		if res.IsInstance() {
+			inst := res.AsInstance()
+			if inst.Header.Type != nil && (inst.Header.Type.Flags&val.FlagIsIntSub) != 0 && len(inst.Slots) > 0 {
+				num = inst.Slots[0]
+			} else {
+				if hasDefault {
+					return defVal
+				}
+				ctx.Raise(val.NewException(val.TypeErrorType, "an integer is required"))
+				return val.NoneVal()
+			}
+		}
+		var szInt int64
+		var isNeg bool
+		switch {
+		case num.IsInt64():
+			szInt = num.AsInt64()
+			isNeg = szInt < 0
+		case num.IsBool():
+			if num.AsBool() {
+				szInt = 1
+			}
+		case num.IsBigInt():
+			bi := &num.AsBigInt().Val
+			switch {
+			case bi.Sign() < 0:
+				isNeg = true
+			case bi.IsInt64():
+				szInt = bi.Int64()
+			default:
+				return num
+			}
+		default:
+			if hasDefault {
+				return defVal
+			}
+			ctx.Raise(val.NewException(val.TypeErrorType, "an integer is required"))
+			return val.NoneVal()
+		}
+		if isNeg {
+			ctx.Raise(val.NewException(val.ValueErrorType, "__sizeof__() should return >= 0"))
+			return val.NoneVal()
+		}
+		// Add GC header overhead for GC-tracked containers and user instances.
+		switch obj.Kind() {
+		case val.KindList, val.KindDict, val.KindSet, val.KindInstance:
+			szInt += 16
+		}
+		return val.Int64Val(szInt)
+	}))
 	sysMod.Dict.Set(val.InternString("gettrace"), val.NewBuiltinFuncVal("gettrace", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return val.NoneVal()
 	}))

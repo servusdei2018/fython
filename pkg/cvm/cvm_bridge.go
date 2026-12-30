@@ -2009,7 +2009,7 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 		if gt := goTypeForCvmType(v.cvm, cv); gt != nil {
 			return v.storeGoValCache(cv, val.TypeVal(gt))
 		}
-		if v.extOwnedAny.Load() {
+		if v.extOwnedAny.Load() || v.cvmTypeHasGoProxyBase(unsafe.Pointer(uintptr(cv))) {
 			if mt := v.mirroredGoTypeForCvm(unsafe.Pointer(uintptr(cv))); mt != nil {
 				return v.storeGoValCache(cv, val.TypeVal(mt))
 			}
@@ -2254,6 +2254,43 @@ func instPtrOf(v val.Value) unsafe.Pointer {
 // subclasses a host type (cvm_go_base_shadow); that shadow carries no
 // tp_basicsize, so mapping it back to the owning Go type preserves the C
 // payload size for extension subclasses.
+func (v *VM) cvmTypeHasGoProxyBase(ct unsafe.Pointer) bool {
+	if ct == nil {
+		return false
+	}
+	tp := (*C.CvmType)(ct)
+	if tp.mro == nil {
+		return false
+	}
+	v.handleMu.Lock()
+	hasTypeHandles := len(v.typeHandleCache) > 0
+	if !hasTypeHandles {
+		v.handleMu.Unlock()
+		return false
+	}
+	mroV := C.cvm_from_obj(unsafe.Pointer(tp.mro))
+	n := uint32(C.cvm_tuple_len(mroV))
+	for i := uint32(0); i < n; i++ {
+		e := C.cvm_tuple_item(mroV, C.uint32_t(i))
+		kind := int(C.cvm_val_kind_go(e))
+		if kind == int(C.CVM_OBJ_GO_PROXY) {
+			v.handleMu.Unlock()
+			return true
+		}
+		if kind == int(C.CVM_OBJ_TYPE) {
+			for _, ent := range v.typeHandleCache {
+				sh := C.cvm_go_proxy_cached_shadow(ent.cv)
+				if sh != C.cvm_val_unbound() && unsafe.Pointer(uintptr(sh)) == unsafe.Pointer(uintptr(e)) {
+					v.handleMu.Unlock()
+					return true
+				}
+			}
+		}
+	}
+	v.handleMu.Unlock()
+	return false
+}
+
 func (v *VM) goTypeForCvmShadow(ct unsafe.Pointer) *val.PyType {
 	if ct == nil {
 		return nil
@@ -2339,6 +2376,9 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	}
 	if qn := v.cvmTypeStrAttr((*C.CvmType)(ct), "__qualname__"); qn != "" {
 		pt.Dict.Set(val.InternString("__qualname__"), val.NewStringVal(qn))
+	}
+	if tc := v.cvmTypeStrAttr((*C.CvmType)(ct), "_type_"); tc != "" {
+		pt.Dict.Set(val.InternString("_type_"), val.NewStringVal(tc))
 	}
 	selfType := pt
 	vmSelf := v
@@ -2646,7 +2686,8 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 			return res
 		}))
 	}
-	pt.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal("__call__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	callKey := val.InternString("__call__")
+	pt.Dict.Set(callKey, val.NewBuiltinFuncVal("__call__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			val.RaiseTypeError(ctx, "unbound method __call__() needs an argument")
 			return val.NoneVal()
@@ -2655,6 +2696,17 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(args[0])]
 		vmSelf.pendingMu.Unlock()
 		if !hasSrc {
+			for _, base := range pt.MRO[1:] {
+				vmSelf.pendingMu.Lock()
+				_, isMirror := vmSelf.mirrorTypeByGo[base]
+				vmSelf.pendingMu.Unlock()
+				if isMirror || base.Dict == nil {
+					continue
+				}
+				if baseCall, ok := base.Dict.Get(callKey); ok {
+					return ctx.Call(baseCall, args, kwnames)
+				}
+			}
 			val.RaiseTypeError(ctx, "'"+pt.Name+"' object is not callable")
 			return val.NoneVal()
 		}

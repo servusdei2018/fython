@@ -6781,6 +6781,15 @@ func initTypes() {
 		}
 		return Int64Val(0)
 	}))
+	StrType.Dict.Set(DunderLen, NewBuiltinFuncVal("str.__len__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return raiseTypeError(ctx, "descriptor '__len__' of 'str' object needs an argument")
+		}
+		if _, ok := unwrapStrVal(args[0]); !ok {
+			return raiseTypeError(ctx, "descriptor '__len__' for 'str' objects doesn't apply to a '"+args[0].Type().Name+"' object")
+		}
+		return Int64Val(strSqLen(ctx, args[0]))
+	}))
 	StrType.Dict.Set(DunderAdd, NewBuiltinFuncVal("str.__add__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) != 2 {
 			return raiseTypeError(ctx, "str.__add__ takes 2 arguments")
@@ -12125,6 +12134,15 @@ func initTypes() {
 	BytesType.Slots.TpCall = bytesTpCall
 	BytesType.Slots.TpRichCompare = bytesRichCompare
 	BytesType.Slots.TpIter = func(ctx *ExecContext, o Value) Value { return NewIterVal(o) }
+	BytesType.Dict.Set(DunderLen, NewBuiltinFuncVal("bytes.__len__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 1 {
+			return raiseTypeError(ctx, "descriptor '__len__' of 'bytes' object needs an argument")
+		}
+		if args[0].ptr == nil || (args[0].ptr.Kind != KindBytes && (args[0].ptr.Kind != KindInstance || len(args[0].AsInstance().Slots) == 0 || !args[0].AsInstance().Slots[0].IsBytes())) {
+			return raiseTypeError(ctx, "descriptor '__len__' for 'bytes' objects doesn't apply to a '"+args[0].Type().Name+"' object")
+		}
+		return Int64Val(bytesSqLen(ctx, args[0]))
+	}))
 	BytesType.Dict.Set(DunderIter, NewBuiltinFuncVal("__iter__", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {
 			ctx.Raise(NewException(TypeErrorType, "descriptor '__iter__' of 'bytes' object needs an argument"))

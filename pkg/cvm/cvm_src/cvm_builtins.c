@@ -4323,6 +4323,131 @@ static CvmValue sys_getrefcount(CvmVM *vm, const CvmValue *args, uint32_t argc, 
     return cvm_from_smi(1);
 }
 
+__attribute__((noinline))
+static CvmValue sys_getsizeof(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
+    if (kw != NULL && cvm_dict_nentries(kw) != 0) {
+        cvm_set_exception(vm, "TypeError", "getsizeof() takes no keyword arguments");
+        return CVM_UNBOUND;
+    }
+    if (argc < 1 || argc > 2) {
+        cvm_set_exception(vm, "TypeError", "getsizeof() expected 1 or 2 arguments");
+        return CVM_UNBOUND;
+    }
+    CvmValue obj = args[0];
+    bool has_default = (argc == 2);
+    CvmValue def_val = has_default ? args[1] : CVM_UNBOUND;
+    CvmType *tp = cvm_val_type(vm, obj);
+    if (tp == NULL) {
+        if (has_default) {
+            cvm_incref(def_val);
+            return def_val;
+        }
+        cvm_set_exception(vm, "TypeError", "Type does not define __sizeof__");
+        return CVM_UNBOUND;
+    }
+    CvmValue k_sizeof = cvm_string_new(vm, "__sizeof__", 10);
+    CvmValue method = cvm_type_lookup_mro(tp, k_sizeof);
+    cvm_decref(vm, k_sizeof);
+    if (method == CVM_UNBOUND) {
+        if (has_default) {
+            cvm_incref(def_val);
+            return def_val;
+        }
+        cvm_set_exception(vm, "TypeError", "Type does not define __sizeof__");
+        return CVM_UNBOUND;
+    }
+    /* method is borrowed from tp->mro; hold a ref across the call. */
+    cvm_incref(method);
+    CvmValue res = cvm_call_value(vm, method, &obj, 1, NULL);
+    cvm_decref(vm, method);
+    if (res == CVM_UNBOUND) {
+        if (has_default && vm->exc_pending &&
+            (strcmp(vm->exc_type, "TypeError") == 0 ||
+             (vm->type_type_error != NULL && vm->exc_val != CVM_UNBOUND &&
+              cvm_exc_matches(vm, vm->exc_val, cvm_from_obj(vm->type_type_error))))) {
+            cvm_clear_exception(vm);
+            cvm_incref(def_val);
+            return def_val;
+        }
+        return CVM_UNBOUND;
+    }
+    CvmValue num = res;
+    if (cvm_is_obj(res) && cvm_as_obj(res)->kind == CVM_OBJ_INSTANCE) {
+        const CvmInstance *ri = (const CvmInstance *)cvm_as_obj(res);
+        bool is_int_sub = false;
+        if (ri->type != NULL && ri->type->mro != NULL && vm->type_int != NULL) {
+            CvmValue int_tv = cvm_from_obj(vm->type_int);
+            for (uint32_t i = 0; i < ri->type->mro->len; i++) {
+                if (ri->type->mro->items[i] == int_tv) {
+                    is_int_sub = true;
+                    break;
+                }
+            }
+        }
+        if (is_int_sub && ri->base_val != CVM_UNBOUND) {
+            num = ri->base_val;
+        } else {
+            cvm_decref(vm, res);
+            if (has_default) {
+                cvm_incref(def_val);
+                return def_val;
+            }
+            cvm_set_exception(vm, "TypeError", "an integer is required");
+            return CVM_UNBOUND;
+        }
+    }
+    int64_t sz = 0;
+    bool is_neg = false;
+    bool is_big = false;
+    if (cvm_is_smi(num)) {
+        sz = cvm_as_smi(num);
+        is_neg = (sz < 0);
+    } else if (num == CVM_TRUE || num == CVM_FALSE) {
+        sz = (num == CVM_TRUE) ? 1 : 0;
+    } else if (cvm_is_obj(num) && cvm_as_obj(num)->kind == CVM_OBJ_BIGINT) {
+        const CvmBigInt *bi = (const CvmBigInt *)cvm_as_obj(num);
+        if (bi->hdr.aux != 0) {
+            is_neg = true;
+        } else if (cvm_bigint_to_i64(bi, &sz)) {
+            is_neg = (sz < 0);
+        } else {
+            is_big = true;
+        }
+    } else {
+        cvm_decref(vm, res);
+        if (has_default) {
+            cvm_incref(def_val);
+            return def_val;
+        }
+        cvm_set_exception(vm, "TypeError", "an integer is required");
+        return CVM_UNBOUND;
+    }
+    if (is_neg) {
+        cvm_decref(vm, res);
+        cvm_set_exception(vm, "ValueError", "__sizeof__() should return >= 0");
+        return CVM_UNBOUND;
+    }
+    if (is_big) {
+        if (num == res) {
+            return res;
+        }
+        cvm_incref(num);
+        cvm_decref(vm, res);
+        return num;
+    }
+    cvm_decref(vm, res);
+    /* Add GC header overhead for GC-tracked containers and user instances. */
+    if (cvm_is_obj(obj)) {
+        uint8_t k = cvm_as_obj(obj)->kind;
+        if (k == CVM_OBJ_LIST || k == CVM_OBJ_DICT ||
+            k == CVM_OBJ_SET || k == CVM_OBJ_FROZENSET ||
+            k == CVM_OBJ_INSTANCE) {
+            sz += 16;
+        }
+    }
+    return cvm_from_smi(sz);
+}
+
 static CvmValue sys_getrecursionlimit(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kw) {
     (void)args; (void)argc; (void)kw;
     return cvm_from_smi((int64_t)vm->max_frames);
@@ -4574,6 +4699,7 @@ static CvmModule *get_or_create_builtin_module(CvmVM *vm, const char *name) {
         mod_set_fn(vm, m->dict, "set_int_max_str_digits", sys_set_int_max_str_digits);
         mod_set_fn(vm, m->dict, "audit", sys_audit);
         mod_set_fn(vm, m->dict, "getrefcount", sys_getrefcount);
+        mod_set_fn(vm, m->dict, "getsizeof", sys_getsizeof);
         mod_set_fn(vm, m->dict, "gettrace", mon_noop);
         mod_set_fn(vm, m->dict, "getrecursionlimit", sys_getrecursionlimit);
         mod_set_fn(vm, m->dict, "setrecursionlimit", sys_setrecursionlimit);

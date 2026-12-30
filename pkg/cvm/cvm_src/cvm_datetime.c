@@ -1173,6 +1173,34 @@ static CvmValue dt_strftime_impl(CvmVM *vm, CvmValue self, const DtFields *f, co
             snprintf(nb, sizeof(nb), "%06d", f->us);
             dt_appends(&ffmt, &flen, &fcap, nb);
             p += 2;
+        } else if (c == 'Y') {
+            char nb[16];
+            snprintf(nb, sizeof(nb), "%04d", f->y);
+            dt_appends(&ffmt, &flen, &fcap, nb);
+            p += 2;
+        } else if (c == 'C') {
+            char nb[16];
+            snprintf(nb, sizeof(nb), "%02d", f->y / 100);
+            dt_appends(&ffmt, &flen, &fcap, nb);
+            p += 2;
+        } else if (c == 'F') {
+            char nb[32];
+            snprintf(nb, sizeof(nb), "%04d-%02d-%02d", f->y, f->mo, f->d);
+            dt_appends(&ffmt, &flen, &fcap, nb);
+            p += 2;
+        } else if (c == 'G') {
+            int64_t thu = ord - wday_mon0 + 3;
+            int iy = f->y, im = 0, id = 0;
+            if (thu >= 1) {
+                dt_ord_to_ymd(thu, &iy, &im, &id);
+            } else {
+                iy = 0;
+            }
+            (void)im; (void)id;
+            char nb[16];
+            snprintf(nb, sizeof(nb), "%04d", iy);
+            dt_appends(&ffmt, &flen, &fcap, nb);
+            p += 2;
         } else if (c == 'z') {
             char obuf[64];
             dt_format_offset(vm, tz_arg, f->tz, 0, obuf, sizeof(obuf));

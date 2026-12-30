@@ -189,6 +189,7 @@ var goExtensionModules = map[string]bool{
 	"_colorize":                  true,
 	"_contextvars":               true,
 	"_csv":                       true,
+	"_ctypes":                    true,
 	"_datetime":                  true,
 	"_decimal":                   true,
 	"_frozen_importlib":          true,
