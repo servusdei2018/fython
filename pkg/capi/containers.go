@@ -756,6 +756,32 @@ func PyVectorcall_Call(callable unsafe.Pointer, tuple unsafe.Pointer, dict unsaf
 	if total > 0 {
 		argsPtr = unsafe.Pointer(&argPtrs[0])
 	}
+	if fn.Type() != nil {
+		if shadow := val.ArenaShadowType(fn.Type()); shadow != nil {
+			if vcOffset := *(*int64)(unsafe.Add(shadow, 56)); vcOffset > 0 {
+				vcPtr := *(*unsafe.Pointer)(unsafe.Add(callable, vcOffset))
+				if vcPtr != nil {
+					ctx := CurrentContext()
+					rel := AcquireGIL(ctx)
+					res := cCallFastCallKw(vcPtr, callable, argsPtr, int64(len(positional)), namesStub)
+					rel()
+					if res == nil {
+						pullErrorFromTstate(ctx)
+						if ctx == nil || !ctx.HasException() {
+							pyErrSetString(val.SystemErrorType, fn.Type().Name+".__call__ returned NULL without setting an exception")
+						}
+						return nil
+					}
+					syncErrorFromTstate()
+					return res
+				}
+				if vectorcallCallAddr != 0 && uintptr(*(*unsafe.Pointer)(unsafe.Add(shadow, 128))) == vectorcallCallAddr {
+					pyErrSetTypeError(fn.Type().Name + " object has no vectorcall function")
+					return nil
+				}
+			}
+		}
+	}
 	return PyObject_Vectorcall(callable, argsPtr, int64(len(positional)), namesStub)
 }
 

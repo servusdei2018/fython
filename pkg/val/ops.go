@@ -1297,6 +1297,9 @@ func GetItemCtx(ctx *ExecContext, obj, key Value) Value {
 	if tp.Slots.SqItem != nil {
 		return tp.Slots.SqItem(ctx, obj, key)
 	}
+	if fn, _, ok := tp.LookupMRO(DunderGetItem); ok {
+		return ctx.Invoke2(fn, obj, key)
+	}
 	return raiseTypeError(ctx, "'"+tp.Name+"' object is not subscriptable")
 }
 

@@ -218,6 +218,7 @@ func readSlotArray(p unsafe.Pointer) []typeSlotEntry {
 // init registers the GC finalizer and shadow type initialization hooks.
 func init() {
 	val.ShadowTypeInitHook = populateShadowTypeCallbacks
+	val.ShadowTypeSlotsHook = populateShadowTypeSlotsOnly
 	val.CDeallocHook = func(v val.Value) {
 		if v.HeaderPtr() == nil || v.Kind() != val.KindNative {
 			return
@@ -948,41 +949,46 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			// Handled by GenericAlloc wrapper; do not clobber t.Native.CNew.
 		case slot_tp_call:
 			cptr := s.pfunc
-			callFn := func(ctx *val.ExecContext, self val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				// ternaryfunc: (callable, args_tuple, kwargs_dict)
-				selfStub := val.ArenaBorrowStub(self)
-				posArgs := args
-				var kwStub unsafe.Pointer
-				if len(kwnames) > 0 {
-					nkw := len(kwnames)
-					npos := max(len(args)-nkw, 0)
-					posArgs = args[:npos]
-					kwDict := val.NewDictVal(nkw).AsDict()
-					for i, kn := range kwnames {
-						if npos+i < len(args) {
-							kwDict.Set(kn, args[npos+i])
+			var callFn func(ctx *val.ExecContext, self val.Value, args []val.Value, kwnames []val.Value) val.Value
+			if vectorcallCallAddr != 0 && uintptr(cptr) == vectorcallCallAddr {
+				callFn = makeVectorcallSlotCallFn(t, nil)
+			} else {
+				callFn = func(ctx *val.ExecContext, self val.Value, args []val.Value, kwnames []val.Value) val.Value {
+					// ternaryfunc: (callable, args_tuple, kwargs_dict)
+					selfStub := val.ArenaBorrowStub(self)
+					posArgs := args
+					var kwStub unsafe.Pointer
+					if len(kwnames) > 0 {
+						nkw := len(kwnames)
+						npos := max(len(args)-nkw, 0)
+						posArgs = args[:npos]
+						kwDict := val.NewDictVal(nkw).AsDict()
+						for i, kn := range kwnames {
+							if npos+i < len(args) {
+								kwDict.Set(kn, args[npos+i])
+							}
 						}
+						kwStub = val.ArenaToStub(val.DictVal(kwDict))
 					}
-					kwStub = val.ArenaToStub(val.DictVal(kwDict))
-				}
-				tupVal := val.NewTupleVal(posArgs...)
-				tupStub := val.ArenaToStub(tupVal)
-				rel := AcquireGIL(ctx)
-				defer rel()
-				var res unsafe.Pointer
-				func() {
-					defer func() { _ = recover() }()
-					res = cCallPtr3(cptr, selfStub, tupStub, kwStub)
-				}()
-				if res == nil {
-					pullErrorFromTstate(ctx)
-					if ctx == nil || !ctx.HasException() {
-						pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
+					tupVal := val.NewTupleVal(posArgs...)
+					tupStub := val.ArenaToStub(tupVal)
+					rel := AcquireGIL(ctx)
+					defer rel()
+					var res unsafe.Pointer
+					func() {
+						defer func() { _ = recover() }()
+						res = cCallPtr3(cptr, selfStub, tupStub, kwStub)
+					}()
+					if res == nil {
+						pullErrorFromTstate(ctx)
+						if ctx == nil || !ctx.HasException() {
+							pyErrSetString(val.SystemErrorType, t.Name+".__call__ returned NULL without setting an exception")
+						}
+						return val.NoneVal()
 					}
-					return val.NoneVal()
+					syncErrorFromTstate()
+					return finishCResult(res, nil)
 				}
-				syncErrorFromTstate()
-				return finishCResult(res, nil)
 			}
 			t.Slots.TpCall = callFn
 			t.Dict.Set(val.InternString("__call__"), val.NewBuiltinFuncVal(t.Name+".__call__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
@@ -1160,6 +1166,31 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			t.Slots.NbAbs = func(ctx *val.ExecContext, a val.Value) val.Value { return callCUnary(ctx, cptr, a) }
 			t.Dict.Set(val.InternString("__abs__"), val.NewBuiltinFuncVal(t.Name+".__abs__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				return callCUnary(ctx, cptr, args[0])
+			}))
+		case slot_nb_power:
+			cptr := s.pfunc
+			t.Dict.Set(val.InternString("__pow__"), val.NewBuiltinFuncVal(t.Name+".__pow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				mod := val.NoneVal()
+				if len(args) >= 3 && args[2].HeaderPtr() != nil {
+					mod = args[2]
+				}
+				return callCTernaryPow(ctx, cptr, args[0], args[1], mod)
+			}))
+			t.Dict.Set(val.InternString("__rpow__"), val.NewBuiltinFuncVal(t.Name+".__rpow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				mod := val.NoneVal()
+				if len(args) >= 3 && args[2].HeaderPtr() != nil {
+					mod = args[2]
+				}
+				return callCTernaryPow(ctx, cptr, args[1], args[0], mod)
+			}))
+		case slot_nb_inplace_power:
+			cptr := s.pfunc
+			t.Dict.Set(val.InternString("__ipow__"), val.NewBuiltinFuncVal(t.Name+".__ipow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				mod := val.NoneVal()
+				if len(args) >= 3 && args[2].HeaderPtr() != nil {
+					mod = args[2]
+				}
+				return callCTernaryPow(ctx, cptr, args[0], args[1], mod)
 			}))
 		case slot_nb_bool:
 			cptr := s.pfunc
@@ -1525,6 +1556,11 @@ func addMembersToType(t *val.PyType, membersPtr unsafe.Pointer) {
 		typ := *(*int32)(unsafe.Add(addr, 8))
 		offset := *(*int64)(unsafe.Add(addr, 16))
 		flags := *(*int32)(unsafe.Add(addr, 24))
+		if name == "__vectorcalloffset__" && typ == 19 && offset > 0 {
+			if shadow := val.ArenaShadowType(t); shadow != nil {
+				*(*int64)(unsafe.Add(shadow, 56)) = offset
+			}
+		}
 		t.Dict.Set(val.InternString(name), makeMemberProperty(int(typ), offset, flags, ""))
 	}
 }
@@ -1795,6 +1831,69 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	return 0
 }
 
+func makeVectorcallSlotCallFn(gt *val.PyType, shadowType unsafe.Pointer) func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	return func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		rel := AcquireGIL(ctx)
+		defer rel()
+		shadow := val.ArenaShadowType(gt)
+		if shadow == nil {
+			shadow = shadowType
+		}
+		var vcOffset int64
+		if shadow != nil {
+			vcOffset = *(*int64)(unsafe.Add(shadow, 56))
+		}
+		selfStub := val.ArenaBorrowStub(callable)
+		if vcOffset <= 0 || selfStub == nil {
+			pyErrSetTypeError(gt.Name + " object has no vectorcall slot")
+			return val.NoneVal()
+		}
+		vcPtr := *(*unsafe.Pointer)(unsafe.Add(selfStub, vcOffset))
+		if vcPtr == nil {
+			pyErrSetTypeError(gt.Name + " object has no vectorcall function")
+			return val.NoneVal()
+		}
+		nkw := len(kwnames)
+		npos := len(args) - nkw
+		if npos < 0 {
+			npos = len(args)
+			nkw = 0
+		}
+		var stackBuf [8]uintptr
+		var stubs []uintptr
+		if len(args) <= len(stackBuf) {
+			stubs = stackBuf[:len(args)]
+		} else {
+			stubs = make([]uintptr, len(args))
+		}
+		for i, a := range args {
+			stubs[i] = cPtrAddr(val.ArenaBorrowStub(a))
+		}
+		var arrPtr unsafe.Pointer
+		if len(stubs) > 0 {
+			arrPtr = unsafe.Pointer(&stubs[0])
+		}
+		var kwTupleStub unsafe.Pointer
+		var tempStubs []uintptr
+		if nkw > 0 {
+			tup := val.NewTupleVal(kwnames...)
+			kwTupleStub = val.ArenaToStub(tup)
+			tempStubs = []uintptr{cPtrAddr(kwTupleStub)}
+		}
+		res := cCallFastCallKw(vcPtr, selfStub, arrPtr, int64(npos), kwTupleStub)
+		if res == nil {
+			releaseTempStubs(tempStubs)
+			pullErrorFromTstate(ctx)
+			if ctx == nil || !ctx.HasException() {
+				pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
+			}
+			return val.NoneVal()
+		}
+		syncErrorFromTstate()
+		return finishCResult(res, tempStubs)
+	}
+}
+
 func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 	if cp := *(*unsafe.Pointer)(unsafe.Add(t, 88)); cp != nil {
 		cptr := cp
@@ -1805,60 +1904,8 @@ func applyStaticMethodSlots(gt *val.PyType, t unsafe.Pointer) {
 	if cp := *(*unsafe.Pointer)(unsafe.Add(t, 128)); cp != nil {
 		cptr := cp
 		var callFn func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value
-		if uintptr(cptr) == vectorcallCallAddr {
-			vcOffset := *(*int64)(unsafe.Add(t, 56))
-			callFn = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-				rel := AcquireGIL(ctx)
-				defer rel()
-				selfStub := val.ArenaBorrowStub(callable)
-				if vcOffset <= 0 || selfStub == nil {
-					pyErrSetTypeError(gt.Name + " object has no vectorcall slot")
-					return val.NoneVal()
-				}
-				vcPtr := *(*unsafe.Pointer)(unsafe.Add(selfStub, vcOffset))
-				if vcPtr == nil {
-					pyErrSetTypeError(gt.Name + " object has no vectorcall function")
-					return val.NoneVal()
-				}
-				nkw := len(kwnames)
-				npos := len(args) - nkw
-				if npos < 0 {
-					npos = len(args)
-					nkw = 0
-				}
-				var stackBuf [8]uintptr
-				var stubs []uintptr
-				if len(args) <= len(stackBuf) {
-					stubs = stackBuf[:len(args)]
-				} else {
-					stubs = make([]uintptr, len(args))
-				}
-				for i, a := range args {
-					stubs[i] = cPtrAddr(val.ArenaBorrowStub(a))
-				}
-				var arrPtr unsafe.Pointer
-				if len(stubs) > 0 {
-					arrPtr = unsafe.Pointer(&stubs[0])
-				}
-				var kwTupleStub unsafe.Pointer
-				var tempStubs []uintptr
-				if nkw > 0 {
-					tup := val.NewTupleVal(kwnames...)
-					kwTupleStub = val.ArenaToStub(tup)
-					tempStubs = []uintptr{cPtrAddr(kwTupleStub)}
-				}
-				res := cCallFastCallKw(vcPtr, selfStub, arrPtr, int64(npos), kwTupleStub)
-				if res == nil {
-					releaseTempStubs(tempStubs)
-					pullErrorFromTstate(ctx)
-					if ctx == nil || !ctx.HasException() {
-						pyErrSetString(val.SystemErrorType, gt.Name+".__call__ returned NULL without setting an exception")
-					}
-					return val.NoneVal()
-				}
-				syncErrorFromTstate()
-				return finishCResult(res, tempStubs)
-			}
+		if vectorcallCallAddr != 0 && uintptr(cptr) == vectorcallCallAddr {
+			callFn = makeVectorcallSlotCallFn(gt, t)
 		} else {
 			callFn = func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 				rel := AcquireGIL(ctx)
@@ -2017,6 +2064,26 @@ func applyStaticNumberSequenceMapping(gt *val.PyType, t unsafe.Pointer) {
 	}
 }
 
+// callCTernaryPow invokes a C nb_power / nb_inplace_power ternaryfunc, passing
+// a non-NULL Py_None stub when the modulus argument is omitted or None (matching CPython).
+func callCTernaryPow(ctx *val.ExecContext, cptr unsafe.Pointer, a, b, c val.Value) val.Value {
+	rel := AcquireGIL(ctx)
+	defer rel()
+	aStub := val.ArenaToStub(a)
+	bStub := val.ArenaToStub(b)
+	cStub := val.ArenaToStub(c)
+	defer _Py_DecRef(aStub)
+	defer _Py_DecRef(bStub)
+	defer _Py_DecRef(cStub)
+	res := cCallPtr3(cptr, aStub, bStub, cStub)
+	if res == nil {
+		pullErrorFromTstate(ctx)
+		return val.NoneVal()
+	}
+	syncErrorFromTstate()
+	return finishCResult(res, nil)
+}
+
 func applyNumberMethods(gt *val.PyType, num unsafe.Pointer) {
 	get := func(idx int) unsafe.Pointer {
 		return *(*unsafe.Pointer)(unsafe.Add(num, idx*8))
@@ -2099,70 +2166,31 @@ func applyNumberMethods(gt *val.PyType, num unsafe.Pointer) {
 	if p := get(5); p != nil { // nb_power
 		cptr := p
 		gt.Dict.Set(val.InternString("__pow__"), val.NewBuiltinFuncVal(gt.Name+".__pow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			rel := AcquireGIL(ctx)
-			defer rel()
-			aStub := val.ArenaToStub(args[0])
-			bStub := val.ArenaToStub(args[1])
-			defer _Py_DecRef(aStub)
-			defer _Py_DecRef(bStub)
-			var cStub unsafe.Pointer
-			if len(args) >= 3 && !args[2].IsNone() && args[2].HeaderPtr() != nil {
-				cStub = val.ArenaToStub(args[2])
-				defer _Py_DecRef(cStub)
+			mod := val.NoneVal()
+			if len(args) >= 3 && args[2].HeaderPtr() != nil {
+				mod = args[2]
 			}
-			res := cCallPtr3(cptr, aStub, bStub, cStub)
-			if res == nil {
-				pullErrorFromTstate(ctx)
-				return val.NoneVal()
-			}
-			syncErrorFromTstate()
-			return finishCResult(res, nil)
+			return callCTernaryPow(ctx, cptr, args[0], args[1], mod)
 		}))
 	}
 	if p := get(5); p != nil { // nb_power reflected
 		cptr := p
 		gt.Dict.Set(val.InternString("__rpow__"), val.NewBuiltinFuncVal(gt.Name+".__rpow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			rel := AcquireGIL(ctx)
-			defer rel()
-			aStub := val.ArenaToStub(args[0])
-			bStub := val.ArenaToStub(args[1])
-			defer _Py_DecRef(aStub)
-			defer _Py_DecRef(bStub)
-			var cStub unsafe.Pointer
-			if len(args) >= 3 && !args[2].IsNone() && args[2].HeaderPtr() != nil {
-				cStub = val.ArenaToStub(args[2])
-				defer _Py_DecRef(cStub)
+			mod := val.NoneVal()
+			if len(args) >= 3 && args[2].HeaderPtr() != nil {
+				mod = args[2]
 			}
-			res := cCallPtr3(cptr, bStub, aStub, cStub)
-			if res == nil {
-				pullErrorFromTstate(ctx)
-				return val.NoneVal()
-			}
-			syncErrorFromTstate()
-			return finishCResult(res, nil)
+			return callCTernaryPow(ctx, cptr, args[1], args[0], mod)
 		}))
 	}
 	if p := get(23); p != nil { // nb_inplace_power
 		cptr := p
 		gt.Dict.Set(val.InternString("__ipow__"), val.NewBuiltinFuncVal(gt.Name+".__ipow__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-			rel := AcquireGIL(ctx)
-			defer rel()
-			aStub := val.ArenaToStub(args[0])
-			bStub := val.ArenaToStub(args[1])
-			defer _Py_DecRef(aStub)
-			defer _Py_DecRef(bStub)
-			var cStub unsafe.Pointer
-			if len(args) >= 3 && !args[2].IsNone() && args[2].HeaderPtr() != nil {
-				cStub = val.ArenaToStub(args[2])
-				defer _Py_DecRef(cStub)
+			mod := val.NoneVal()
+			if len(args) >= 3 && args[2].HeaderPtr() != nil {
+				mod = args[2]
 			}
-			res := cCallPtr3(cptr, aStub, bStub, cStub)
-			if res == nil {
-				pullErrorFromTstate(ctx)
-				return val.NoneVal()
-			}
-			syncErrorFromTstate()
-			return finishCResult(res, nil)
+			return callCTernaryPow(ctx, cptr, args[0], args[1], mod)
 		}))
 	}
 	if p := get(16); p != nil { // nb_int
@@ -2429,11 +2457,39 @@ func goTpIterNext(iter unsafe.Pointer) unsafe.Pointer {
 	return nil
 }
 
+var (
+	shadowMpSubscriptOnce sync.Once
+	shadowMpSubscriptTbl  unsafe.Pointer
+)
+
+func ensureShadowMpSubscriptTable() unsafe.Pointer {
+	shadowMpSubscriptOnce.Do(func() {
+		tbl := val.ArenaAllocBytes(24)
+		mpSub := dynload.NewCallback(PyObject_GetItem)
+		*(*uintptr)(unsafe.Add(tbl, 8)) = mpSub
+		shadowMpSubscriptTbl = tbl
+	})
+	return shadowMpSubscriptTbl
+}
+
+func populateShadowTypeSlotsOnly(t *val.PyType) {
+	blk := val.ArenaShadowType(t)
+	if blk == nil {
+		return
+	}
+	populateShadowTypeSlotPtrs(t, blk)
+}
+
 func populateShadowTypeCallbacks(t *val.PyType) {
 	blk := val.ArenaShadowType(t)
 	if blk == nil {
 		return
 	}
+	populateShadowTypeSlotPtrs(t, blk)
+	populateTypeMetaFields(t, blk)
+}
+
+func populateShadowTypeSlotPtrs(t *val.PyType, blk unsafe.Pointer) {
 	ensureGenericTpCallbacks()
 	// Ensure tp_alloc/tp_free/tp_new/tp_init/tp_dealloc/tp_repr/tp_str in shadow block point at Go callbacks.
 	// Offsets: tp_alloc 304, tp_free 320, tp_new 312, tp_init 296, tp_dealloc 48, tp_repr 88, tp_str 136.
@@ -2499,6 +2555,15 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 			setIfNil(224, genericTpIterNextCb)
 		}
 	}
+	if *(*unsafe.Pointer)(unsafe.Add(blk, 112)) == nil {
+		hasGetItem := t.Slots.MpSubscript != nil
+		if !hasGetItem {
+			_, _, hasGetItem = t.LookupMRO(val.DunderGetItem)
+		}
+		if hasGetItem {
+			storeCPtr(unsafe.Add(blk, 112), ensureShadowMpSubscriptTable())
+		}
+	}
 	if *(*unsafe.Pointer)(unsafe.Add(blk, 8)) == nil {
 		if mt := val.ArenaShadowType(val.TypeType); mt != nil && t != val.TypeType {
 			storeCPtr(unsafe.Add(blk, 8), mt)
@@ -2527,7 +2592,6 @@ func populateShadowTypeCallbacks(t *val.PyType) {
 		item = existingIS
 	}
 	*(*int64)(unsafe.Add(blk, 40)) = int64(item)
-	populateTypeMetaFields(t, blk)
 }
 
 const pyTPFlagsReady uint64 = 1 << 12           // Py_TPFLAGS_READY (0x1000)

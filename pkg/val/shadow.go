@@ -111,6 +111,11 @@ var CDeallocHook func(v Value)
 // (tp_new, tp_init, tp_basicsize, metadata) when a new shadow type block is allocated.
 var ShadowTypeInitHook func(t *PyType)
 
+// ShadowTypeSlotsHook is registered by capi to populate only the C function-pointer
+// slots (tp_as_mapping, tp_repr, tp_str, etc.) when an instance of a previously
+// unshadowed type is first shadowed, without allocating metadata stubs.
+var ShadowTypeSlotsHook func(t *PyType)
+
 // Default CPython PyTypeObject callbacks registered by capi so lazily shadowed
 // pure-Python classes expose valid tp_alloc/tp_free/tp_new/tp_init/tp_dealloc
 // pointers to C/Rust extensions (e.g., pydantic_core).
@@ -1184,17 +1189,15 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 	if t, ok := a.typeReverse[uintptr(p)]; ok {
 		return TypeVal(t)
 	}
+	if !a.isArenaPointerLocked(p) {
+		return a.registerExternalObjectLocked(p)
+	}
 	idx := *stubHandle(p)
 	if idx >= uint64(len(a.handleTable)) {
-		if !a.isArenaPointerLocked(p) {
-			return a.registerExternalObjectLocked(p)
-		}
 		return NoneVal()
 	}
 	if a.handleTable[idx].IsUnbound() {
-		if !a.isArenaPointerLocked(p) {
-			return a.registerExternalObjectLocked(p)
-		}
+		return NoneVal()
 	}
 	return a.handleTable[idx]
 }
@@ -1821,13 +1824,19 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
+	vt := v.Type()
+	_, typeExisted := a.typeMap[vt]
+	typeBlk := a.shadowTypeLocked(vt)
 	stub := a.allocStubLocked()
 	*stubRefcnt(stub) = 1
-	storeOffHeapPtr(unsafe.Add(stub, StubOffType), a.shadowTypeLocked(v.Type()))
+	storeOffHeapPtr(unsafe.Add(stub, StubOffType), typeBlk)
 	idx := a.allocHandleLocked(v)
 	*stubHandle(stub) = idx
 	a.setReverse(v, stub)
 	a.mu.Unlock()
+	if !typeExisted && ShadowTypeSlotsHook != nil {
+		ShadowTypeSlotsHook(vt)
+	}
 	return stub
 }
 
@@ -1964,13 +1973,19 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
+	vt := v.Type()
+	_, typeExisted := a.typeMap[vt]
+	typeBlk := a.shadowTypeLocked(vt)
 	stub := a.allocStubLocked()
 	*stubRefcnt(stub) = 1
-	storeOffHeapPtr(unsafe.Add(stub, StubOffType), a.shadowTypeLocked(v.Type()))
+	storeOffHeapPtr(unsafe.Add(stub, StubOffType), typeBlk)
 	idx := a.allocHandleLocked(v)
 	*stubHandle(stub) = idx
 	a.setReverse(v, stub)
 	a.mu.Unlock()
+	if !typeExisted && ShadowTypeSlotsHook != nil {
+		ShadowTypeSlotsHook(vt)
+	}
 	return stub
 }
 
@@ -2485,6 +2500,7 @@ func AliasShadowStub(a *ShadowArena, v Value, blk unsafe.Pointer) {
 	idx := a.allocHandleLocked(v)
 	*stubHandle(blk) = idx
 	*stubFlags(blk) = 0
+	a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindNone}
 	a.setReverse(v, blk)
 	if v.IsNone() || v.IsBool() || v.IsNotImplemented() || v.IsEllipsis() {
 		a.immortalStubs[v] = ptrAddr(blk)
