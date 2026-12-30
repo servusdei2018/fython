@@ -2128,7 +2128,7 @@ func (v *VM) cExtBaseForCvmType(tp *C.CvmType) *val.PyType {
 			hid := uint64(C.cvm_go_proxy_handle_id(e))
 			if pv, _, _, ok := v.lookupGoValHandle(hid); ok && pv.Kind() == val.KindType {
 				bt := pv.AsType()
-				if (bt.Flags&val.FlagHasCExtBase) != 0 || bt.Basicsize > 16 {
+				if (bt.Flags&val.FlagHasCExtBase) != 0 || (bt.Basicsize > 16 && bt.InstanceAlloc == nil) {
 					return bt
 				}
 				if nf, _, ok := bt.LookupMRO(val.DunderNew); ok && nf.HeaderPtr() != val.ObjectNewBuiltin.HeaderPtr() {
@@ -3769,8 +3769,12 @@ func goTypeForCvmType(cvm *C.CvmVM, cls C.CvmValue) *val.PyType {
 		return val.BoolType
 	case cvm.type_float:
 		return val.FloatType
+	case cvm.type_complex:
+		return val.ComplexType
 	case cvm.type_str:
 		return val.StrType
+	case cvm.type_bytes:
+		return val.BytesType
 	case cvm.type_tuple:
 		return val.TupleType
 	case cvm.type_list:

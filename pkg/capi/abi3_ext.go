@@ -359,7 +359,7 @@ func PyObject_DelItem(oPtr, kPtr unsafe.Pointer) int32 {
 	ctx := CurrentContext()
 	o := val.ArenaFromStub(oPtr)
 	k := val.ArenaFromStub(kPtr)
-	if o.IsDict() {
+	if o.IsDict() && o.Type() == val.DictType {
 		if !o.AsDict().Delete(k) {
 			pyErrSetString(val.KeyErrorType, k.String())
 			return -1
@@ -404,7 +404,7 @@ func PyObject_GetItem(oPtr, kPtr unsafe.Pointer) unsafe.Pointer {
 	ctx := CurrentContext()
 	o := val.ArenaFromStub(oPtr)
 	k := val.ArenaFromStub(kPtr)
-	if o.IsDict() {
+	if o.IsDict() && o.Type() == val.DictType {
 		got, ok := o.AsDict().Get(k)
 		if !ok {
 			pyErrSetString(val.KeyErrorType, k.String())

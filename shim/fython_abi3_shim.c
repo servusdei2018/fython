@@ -147,6 +147,7 @@ PyObject *PyNumber_Float(PyObject *);
 PyObject *PyNumber_InPlaceAdd(PyObject *, PyObject *);
 PyObject *PyNumber_InPlaceSubtract(PyObject *, PyObject *);
 PyObject *PyNumber_InPlaceMultiply(PyObject *, PyObject *);
+PyObject *PyNumber_InPlaceLshift(PyObject *, PyObject *);
 PyObject *PyNumber_InPlaceRshift(PyObject *, PyObject *);
 PyObject *PyNumber_InPlaceOr(PyObject *, PyObject *);
 PyObject *PyNumber_FloorDivide(PyObject *, PyObject *);
@@ -181,7 +182,7 @@ static FythonNumberMethods _fython_number_methods = {
     PyNumber_InPlaceMultiply,
     NULL,
     NULL,
-    NULL,
+    PyNumber_InPlaceLshift,
     PyNumber_InPlaceRshift,
     NULL,
     NULL,
@@ -293,6 +294,7 @@ void *PyExc_ReferenceError;
 void *PyExc_FloatingPointError;
 void *PyExc_UnboundLocalError;
 void *PyExc_ModuleNotFoundError;
+void *PyExc_UnicodeError;
 void *PyExc_UnicodeDecodeError;
 void *PyExc_Warning;
 void *PyExc_UserWarning;
@@ -800,10 +802,92 @@ PyObject *Py_BuildValue(const char *fmt, ...)
 }
 
 // --- Module / Capsule ---
+typedef struct {
+    PyModuleDef *def;
+    PyObject *module;
+} FythonStateModuleEntry;
+
+static pthread_mutex_t _fython_state_modules_mu = PTHREAD_MUTEX_INITIALIZER;
+static FythonStateModuleEntry *_fython_state_modules = NULL;
+static size_t _fython_state_modules_len = 0;
+static size_t _fython_state_modules_cap = 0;
+
+static void _fython_state_record_module(PyModuleDef *def, PyObject *mod) {
+    if (!def || !mod) return;
+    pthread_mutex_lock(&_fython_state_modules_mu);
+    for (size_t i = 0; i < _fython_state_modules_len; i++) {
+        if (_fython_state_modules[i].def == def) {
+            _fython_state_modules[i].module = mod;
+            pthread_mutex_unlock(&_fython_state_modules_mu);
+            return;
+        }
+    }
+    if (_fython_state_modules_len == _fython_state_modules_cap) {
+        size_t new_cap = _fython_state_modules_cap ? _fython_state_modules_cap * 2 : 16;
+        FythonStateModuleEntry *grown = (FythonStateModuleEntry *)realloc(
+            _fython_state_modules, new_cap * sizeof(*grown));
+        if (!grown) {
+            pthread_mutex_unlock(&_fython_state_modules_mu);
+            return;
+        }
+        _fython_state_modules = grown;
+        _fython_state_modules_cap = new_cap;
+    }
+    _fython_state_modules[_fython_state_modules_len].def = def;
+    _fython_state_modules[_fython_state_modules_len].module = mod;
+    _fython_state_modules_len++;
+    pthread_mutex_unlock(&_fython_state_modules_mu);
+}
+
+int PyState_AddModule(PyObject *module, PyModuleDef *def) {
+    if (!module || !def) {
+        PyErr_SetString(PyExc_SystemError, "PyState_AddModule: NULL argument");
+        return -1;
+    }
+    _fython_state_record_module(def, module);
+    return 0;
+}
+
+PyObject *PyState_FindModule(PyModuleDef *def) {
+    if (!def) return NULL;
+    PyObject *found = NULL;
+    pthread_mutex_lock(&_fython_state_modules_mu);
+    for (size_t i = 0; i < _fython_state_modules_len; i++) {
+        if (_fython_state_modules[i].def == def) {
+            found = _fython_state_modules[i].module;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_fython_state_modules_mu);
+    return found;
+}
+
+int PyState_RemoveModule(PyModuleDef *def) {
+    if (!def) {
+        PyErr_SetString(PyExc_SystemError, "PyState_RemoveModule: NULL argument");
+        return -1;
+    }
+    pthread_mutex_lock(&_fython_state_modules_mu);
+    for (size_t i = 0; i < _fython_state_modules_len; i++) {
+        if (_fython_state_modules[i].def == def) {
+            _fython_state_modules[i] = _fython_state_modules[_fython_state_modules_len - 1];
+            _fython_state_modules_len--;
+            pthread_mutex_unlock(&_fython_state_modules_mu);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&_fython_state_modules_mu);
+    return 0;
+}
+
 PyObject *PyModule_Create2(PyModuleDef *def, int state) {
     if (!dispatch[43]) return NULL;
     // dispatch handler signature: func(def unsafe.Pointer, _ int32) unsafe.Pointer ; state is int.
-    return ((PyObject *(*)(PyModuleDef *, int))dispatch[43])(def, state);
+    PyObject *mod = ((PyObject *(*)(PyModuleDef *, int))dispatch[43])(def, state);
+    if (mod && def) {
+        _fython_state_record_module(def, mod);
+    }
+    return mod;
 }
 PyModuleDef *PyModuleDef_Init(PyModuleDef *def) {
     if (!dispatch[44]) return NULL;
@@ -1264,6 +1348,10 @@ void *PyMem_Malloc(size_t n) { return malloc(n); }
 void *PyMem_Realloc(void *p, size_t n) { return realloc(p, n); }
 void PyMem_Free(void *p) { free(p); }
 void *PyObject_Malloc(size_t n) { return malloc(n); }
+void *PyObject_Realloc(void *ptr, size_t new_size) {
+    if (new_size == 0) new_size = 1;
+    return realloc(ptr, new_size);
+}
 void PyObject_Free(void *p) { free(p); }
 void PyObject_GC_UnTrack(void *op) { (void)op; }
 void PyMutex_Lock(uint8_t *m) {
@@ -2500,6 +2588,123 @@ PyObject *PyUnicode_EncodeFSDefault(PyObject *unicode) {
     if (!unicode) return NULL;
     return PyUnicode_AsUTF8String(unicode);
 }
+PyObject *PyUnicode_DecodeLocale(const char *str, const char *errors) {
+    if (!str) return NULL;
+    return PyUnicode_DecodeUTF8(str, (Py_ssize_t)strlen(str), errors ? errors : "strict");
+}
+PyObject *PyUnicode_EncodeLocale(PyObject *unicode, const char *errors) {
+    if (!unicode) return NULL;
+    return PyUnicode_AsEncodedString(unicode, "utf-8", errors ? errors : "strict");
+}
+
+#ifndef Py_DTSF_SIGN
+#define Py_DTSF_SIGN      0x01
+#define Py_DTSF_ADD_DOT_0 0x02
+#define Py_DTSF_ALT       0x04
+#define Py_DTSF_NO_NEG_0  0x08
+#endif
+#ifndef Py_DTST_FINITE
+#define Py_DTST_FINITE    0
+#define Py_DTST_INFINITE  1
+#define Py_DTST_NAN       2
+#endif
+
+static int _fython_is_zero_digits(const char *s) {
+    if (*s == '+' || *s == '-') s++;
+    int saw_digit = 0;
+    while (*s) {
+        if (*s == 'e' || *s == 'E') break;
+        if (*s >= '1' && *s <= '9') return 0;
+        if (*s == '0') saw_digit = 1;
+        s++;
+    }
+    return saw_digit;
+}
+
+char *PyOS_double_to_string(double val, char format_code, int precision, int flags, int *type) {
+    int upper = (format_code == 'E' || format_code == 'F' || format_code == 'G');
+    if (isnan(val)) {
+        if (type) *type = Py_DTST_NAN;
+        const char *lit = upper ? "NAN" : "nan";
+        size_t n = strlen(lit) + 1;
+        char *buf = (char *)PyMem_Malloc(n);
+        if (!buf) return NULL;
+        memcpy(buf, lit, n);
+        return buf;
+    }
+    if (isinf(val)) {
+        if (type) *type = Py_DTST_INFINITE;
+        const char *sign = signbit(val) ? "-" : ((flags & Py_DTSF_SIGN) ? "+" : "");
+        const char *lit = upper ? "INF" : "inf";
+        size_t slen = strlen(sign);
+        size_t llen = strlen(lit);
+        char *buf = (char *)PyMem_Malloc(slen + llen + 1);
+        if (!buf) return NULL;
+        memcpy(buf, sign, slen);
+        memcpy(buf + slen, lit, llen + 1);
+        return buf;
+    }
+    if (type) *type = Py_DTST_FINITE;
+
+    if ((flags & Py_DTSF_NO_NEG_0) && val == 0.0 && signbit(val)) {
+        val = 0.0;
+    }
+
+    char spec = format_code;
+    char fmt[32];
+    size_t pos = 0;
+    fmt[pos++] = '%';
+    if (flags & Py_DTSF_SIGN) fmt[pos++] = '+';
+    if (flags & Py_DTSF_ALT) fmt[pos++] = '#';
+    if (spec == 'r') {
+        spec = 'g';
+        int prec = (precision >= 0) ? precision : 17;
+        int w = snprintf(fmt + pos, sizeof(fmt) - pos, ".%d%c", prec, spec);
+        if (w < 0) return NULL;
+        pos += (size_t)w;
+    } else if (spec == 'e' || spec == 'E' || spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G') {
+        if (precision >= 0) {
+            int w = snprintf(fmt + pos, sizeof(fmt) - pos, ".%d%c", precision, spec);
+            if (w < 0) return NULL;
+            pos += (size_t)w;
+        } else {
+            fmt[pos++] = spec;
+            fmt[pos] = '\0';
+        }
+    } else {
+        PyErr_SetString(PyExc_ValueError, "invalid format code");
+        return NULL;
+    }
+
+    int needed = snprintf(NULL, 0, fmt, val);
+    if (needed < 0) return NULL;
+    char *buf = (char *)PyMem_Malloc((size_t)needed + 3);
+    if (!buf) return NULL;
+    int written = snprintf(buf, (size_t)needed + 1, fmt, val);
+    if (written < 0) {
+        PyMem_Free(buf);
+        return NULL;
+    }
+
+    if ((flags & Py_DTSF_NO_NEG_0) && buf[0] == '-' && _fython_is_zero_digits(buf)) {
+        if (flags & Py_DTSF_SIGN) {
+            buf[0] = '+';
+        } else {
+            memmove(buf, buf + 1, (size_t)written);
+            written--;
+        }
+    }
+
+    if ((flags & Py_DTSF_ADD_DOT_0) &&
+        strchr(buf, '.') == NULL &&
+        strchr(buf, 'e') == NULL &&
+        strchr(buf, 'E') == NULL) {
+        buf[written++] = '.';
+        buf[written++] = '0';
+        buf[written] = '\0';
+    }
+    return buf;
+}
 
 // --- Slot 265: _PyMemoryView_GetContiguous ---
 PyObject *PyMemoryView_GetContiguous(PyObject *obj, int buffertype, char order) {
@@ -3324,6 +3529,7 @@ PyObject *PyNumber_InPlaceMultiply(PyObject *o1, PyObject *o2) {
     return ((PyObject *(*)(PyObject *, PyObject *))dispatch[271])(o1, o2);
 }
 PyObject *PyNumber_InPlaceSubtract(PyObject *o1, PyObject *o2) { return fython_call_op("isub", o1, o2); }
+PyObject *PyNumber_InPlaceLshift(PyObject *o1, PyObject *o2) { return fython_call_op("ilshift", o1, o2); }
 PyObject *PyNumber_InPlaceRshift(PyObject *o1, PyObject *o2) { return fython_call_op("irshift", o1, o2); }
 PyObject *PyNumber_InPlaceTrueDivide(PyObject *o1, PyObject *o2) { return fython_call_op("itruediv", o1, o2); }
 PyObject *PyNumber_MatrixMultiply(PyObject *o1, PyObject *o2) { return fython_call_op("matmul", o1, o2); }

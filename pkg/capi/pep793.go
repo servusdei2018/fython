@@ -1033,7 +1033,7 @@ func PyObject_SetItem(o unsafe.Pointer, key unsafe.Pointer, valPtr unsafe.Pointe
 	obj := val.ArenaFromStub(o)
 	k := val.ArenaFromStub(key)
 	v := val.ArenaFromStub(valPtr)
-	if obj.IsDict() {
+	if obj.IsDict() && obj.Type() == val.DictType {
 		val.ArenaOwnActivate(obj)
 		obj.AsDict().Set(k, v)
 		return 0

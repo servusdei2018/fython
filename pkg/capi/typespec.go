@@ -1567,31 +1567,32 @@ func PyType_Ready(t unsafe.Pointer) int32 {
 	if v := *(*int64)(unsafe.Add(t, 40)); v > 0 {
 		itemsize = int(v)
 	}
-	// tp_base @256
+	// tp_bases @336 takes priority over tp_base @256 (matching CPython's type_ready_set_bases).
 	var baseTypes []*val.PyType
-	basePtr := *(*unsafe.Pointer)(unsafe.Add(t, 256))
-	if basePtr != nil && basePtr != t {
-		bt := val.ArenaTypeFromShadow(basePtr)
-		if bt == nil {
-			if PyType_Ready(basePtr) == 0 {
-				bt = val.ArenaTypeFromShadow(basePtr)
+	if basesPtr := *(*unsafe.Pointer)(unsafe.Add(t, 336)); basesPtr != nil {
+		bv := val.ArenaFromStub(basesPtr)
+		if bv.IsTuple() {
+			for _, item := range bv.AsTuple().Items {
+				if item.IsType() {
+					baseTypes = append(baseTypes, item.AsType())
+				}
 			}
 		}
-		if bt != nil {
-			baseTypes = []*val.PyType{bt}
-		} else if v := val.ArenaFromStub(basePtr); v.IsType() {
-			baseTypes = []*val.PyType{v.AsType()}
-		}
 	}
+	// Fall back to tp_base @256 when tp_bases is nil or yields no bases.
 	if len(baseTypes) == 0 {
-		if basesPtr := *(*unsafe.Pointer)(unsafe.Add(t, 336)); basesPtr != nil {
-			bv := val.ArenaFromStub(basesPtr)
-			if bv.IsTuple() {
-				for _, item := range bv.AsTuple().Items {
-					if item.IsType() {
-						baseTypes = append(baseTypes, item.AsType())
-					}
+		basePtr := *(*unsafe.Pointer)(unsafe.Add(t, 256))
+		if basePtr != nil && basePtr != t {
+			bt := val.ArenaTypeFromShadow(basePtr)
+			if bt == nil {
+				if PyType_Ready(basePtr) == 0 {
+					bt = val.ArenaTypeFromShadow(basePtr)
 				}
+			}
+			if bt != nil {
+				baseTypes = []*val.PyType{bt}
+			} else if v := val.ArenaFromStub(basePtr); v.IsType() {
+				baseTypes = []*val.PyType{v.AsType()}
 			}
 		}
 	}

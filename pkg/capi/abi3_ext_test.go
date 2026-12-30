@@ -2571,3 +2571,121 @@ func TestStaticTpIterNextNullExhausts(t *testing.T) {
 type errSimple string
 
 func (e errSimple) Error() string { return string(e) }
+
+func TestDictSubclassItemDispatch(t *testing.T) {
+	arena := val.GetDefaultArena()
+	ctx := &val.ExecContext{}
+	rel := AcquireGIL(ctx)
+	defer rel()
+	ClearError()
+
+	var setLog, getLog, delLog []string
+
+	subDict := val.NewDictVal(3).AsDict()
+	subDict.Set(val.InternString("__setitem__"), val.NewBuiltinFuncVal("__setitem__", func(_ *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 3 {
+			t.Fatalf("expected 3 args to __setitem__, got %d", len(args))
+		}
+		k := args[1].AsString()
+		setLog = append(setLog, k)
+		args[0].AsDict().Set(args[1], args[2])
+		return val.NoneVal()
+	}))
+	subDict.Set(val.InternString("__getitem__"), val.NewBuiltinFuncVal("__getitem__", func(c *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 2 {
+			t.Fatalf("expected 2 args to __getitem__, got %d", len(args))
+		}
+		k := args[1].AsString()
+		getLog = append(getLog, k)
+		v, ok := args[0].AsDict().Get(args[1])
+		if !ok {
+			c.Raise(val.NewException(val.KeyErrorType, k))
+			return val.NoneVal()
+		}
+		return v
+	}))
+	subDict.Set(val.InternString("__delitem__"), val.NewBuiltinFuncVal("__delitem__", func(c *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		if len(args) != 2 {
+			t.Fatalf("expected 2 args to __delitem__, got %d", len(args))
+		}
+		k := args[1].AsString()
+		delLog = append(delLog, k)
+		if !args[0].AsDict().Delete(args[1]) {
+			c.Raise(val.NewException(val.KeyErrorType, k))
+		}
+		return val.NoneVal()
+	}))
+	subType, err := val.NewType("TrackedDict", []*val.PyType{val.DictType}, subDict)
+	if err != nil {
+		t.Fatalf("NewType TrackedDict failed: %v", err)
+	}
+
+	// Create a dict instance and give it the TrackedDict subclass type.
+	subObj := val.NewDictVal(0)
+	subObj.AsDict().Header.Type = subType
+
+	// Warm immortal/cached type shadows before snapshotting live counts.
+	kWarm := val.ArenaToStub(val.NewStringVal("warm"))
+	vWarm := val.ArenaToStub(val.Int64Val(1))
+	exactWarm := val.ArenaToStub(val.NewDictVal(0))
+	_Py_DecRef(exactWarm)
+	_Py_DecRef(vWarm)
+	_Py_DecRef(kWarm)
+
+	h0, c0, r0 := arena.LiveCounts()
+
+	dStub := val.ArenaToStub(subObj)
+	kStub := val.ArenaToStub(val.NewStringVal("alpha"))
+	vStub := val.ArenaToStub(val.Int64Val(77))
+
+	if rc := PyObject_SetItem(dStub, kStub, vStub); rc != 0 {
+		t.Fatalf("PyObject_SetItem on dict subclass failed: rc=%d err=%v", rc, HasError())
+	}
+	if len(setLog) != 1 || setLog[0] != "alpha" {
+		t.Fatalf("expected __setitem__ hook for 'alpha', got %v", setLog)
+	}
+
+	got := PyObject_GetItem(dStub, kStub)
+	if got == nil || val.ArenaFromStub(got).AsInt64() != 77 {
+		t.Fatalf("PyObject_GetItem on dict subclass got %v, want 77", got)
+	}
+	if len(getLog) != 1 || getLog[0] != "alpha" {
+		t.Fatalf("expected __getitem__ hook for 'alpha', got %v", getLog)
+	}
+	_Py_DecRef(got)
+
+	if rc := PyObject_DelItem(dStub, kStub); rc != 0 {
+		t.Fatalf("PyObject_DelItem on dict subclass failed: rc=%d err=%v", rc, HasError())
+	}
+	if len(delLog) != 1 || delLog[0] != "alpha" {
+		t.Fatalf("expected __delitem__ hook for 'alpha', got %v", delLog)
+	}
+
+	// Exact dict fast path still works without invoking subclass hooks.
+	exactStub := val.ArenaToStub(val.NewDictVal(0))
+	if rc := PyObject_SetItem(exactStub, kStub, vStub); rc != 0 {
+		t.Fatalf("PyObject_SetItem on exact dict failed: rc=%d", rc)
+	}
+	egot := PyObject_GetItem(exactStub, kStub)
+	if egot == nil || val.ArenaFromStub(egot).AsInt64() != 77 {
+		t.Fatalf("PyObject_GetItem on exact dict got %v, want 77", egot)
+	}
+	_Py_DecRef(egot)
+	if rc := PyObject_DelItem(exactStub, kStub); rc != 0 {
+		t.Fatalf("PyObject_DelItem on exact dict failed: rc=%d", rc)
+	}
+	if len(setLog) != 1 || len(getLog) != 1 || len(delLog) != 1 {
+		t.Fatalf("exact dict unexpectedly hit subclass hooks: set=%v get=%v del=%v", setLog, getLog, delLog)
+	}
+
+	_Py_DecRef(exactStub)
+	_Py_DecRef(vStub)
+	_Py_DecRef(kStub)
+	_Py_DecRef(dStub)
+	ClearError()
+
+	h1, c1, r1 := arena.LiveCounts()
+	if h1 != h0 || c1 != c0 || r1 != r0 {
+		t.Fatalf("dict subclass item dispatch arena leak: before=(%d,%d,%d) after=(%d,%d,%d)", h0, c0, r0, h1, c1, r1)
+	}
+}

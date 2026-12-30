@@ -492,6 +492,7 @@ func BindToShim(shimHandle dynload.Handle) error {
 		"PyExc_ReferenceError":         val.ReferenceErrorType,
 		"PyExc_UnboundLocalError":      val.UnboundLocalErrorType,
 		"PyExc_ModuleNotFoundError":    val.ModuleNotFoundErrorType,
+		"PyExc_UnicodeError":           val.UnicodeErrorType,
 		"PyExc_UnicodeDecodeError":     val.UnicodeDecodeErrorType,
 		"PyExc_UnicodeEncodeError":     val.UnicodeEncodeErrorType,
 		"PyExc_Warning":                val.WarningType,

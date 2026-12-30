@@ -3,6 +3,7 @@
 package capi
 
 /*
+#cgo linux LDFLAGS: -lm
 #include <stdint.h>
 
 typedef void *(*fython_fn_ptr0)(void);
