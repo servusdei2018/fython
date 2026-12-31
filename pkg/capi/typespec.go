@@ -2984,7 +2984,7 @@ func PyObject_GetBuffer(obj unsafe.Pointer, view unsafe.Pointer, flags int32) in
 		pyErrSetString(val.BufferErrorType, err.Error())
 		return -1
 	}
-	return publishBuffer(v, val.Value{}, &pybuf, view)
+	return publishBuffer(v, val.Value{}, &pybuf, view, int(flags))
 }
 
 // getBufferViaBufferHook implements the PEP 688 __buffer__ protocol. It
@@ -3045,13 +3045,13 @@ func getBufferViaBufferHook(obj val.Value, view unsafe.Pointer, flags int) (bool
 	}
 	// The memoryview produced by __buffer__ owns the exported storage, so it
 	// has to stay alive until the C side releases the view.
-	return true, publishBuffer(obj, result, &pybuf, view)
+	return true, publishBuffer(obj, result, &pybuf, view, flags)
 }
 
 // publishBuffer writes a Go buffer view into the C Py_buffer and registers the
 // view so that PyBuffer_Release can undo it. keepAlive, when it is not the
 // zero value, owns the exported storage and is dropped on release.
-func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, view unsafe.Pointer) int32 {
+func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, view unsafe.Pointer, flags int) int32 {
 	pin := &bufferPin{
 		pinner:    &val.PinnerState{},
 		bufPtr:    0,
@@ -3120,7 +3120,23 @@ func publishBuffer(owner val.Value, keepAlive val.Value, pybuf *val.PyBuffer, vi
 	if pybuf.ReadOnly {
 		readonly = 1
 	}
+	if (flags & val.PyBUF_ND) == 0 {
+		pin.shape = nil
+	}
+	if (flags & val.PyBUF_STRIDES) != val.PyBUF_STRIDES {
+		pin.strides = nil
+	}
+	if (flags & val.PyBUF_INDIRECT) != val.PyBUF_INDIRECT {
+		pin.suboffsets = nil
+	}
+	if (flags & val.PyBUF_FORMAT) == 0 {
+		fmtStr = ""
+		pin.format = nil
+	}
 	off, offSize, fmtPtr, shapePtr, stridesPtr, suboffsetsPtr := allocBufferMetadata(fmtStr, pin.shape, pin.strides, pin.suboffsets)
+	if (flags & val.PyBUF_FORMAT) == 0 {
+		fmtPtr = nil
+	}
 	pin.offheap = cPtrAddr(off)
 	pin.offheapSize = offSize
 	pin.id = nextBufferID.Add(1)
@@ -3282,6 +3298,10 @@ func PyBuffer_IsContiguous(view unsafe.Pointer, order byte) int32 {
 	if view == nil {
 		return 0
 	}
+	suboffsetsPtr := *(*unsafe.Pointer)(unsafe.Add(view, 64))
+	if suboffsetsPtr != nil {
+		return 0
+	}
 	shapePtr := *(*unsafe.Pointer)(unsafe.Add(view, 48))
 	stridesPtr := *(*unsafe.Pointer)(unsafe.Add(view, 56))
 	itemsize := *(*int64)(unsafe.Add(view, 24))
@@ -3289,7 +3309,19 @@ func PyBuffer_IsContiguous(view unsafe.Pointer, order byte) int32 {
 	if ndim <= 0 {
 		return 1
 	}
-	if shapePtr == nil || stridesPtr == nil {
+	if stridesPtr == nil {
+		if order == 'F' || order == 'f' {
+			if ndim <= 1 {
+				return 1
+			}
+			return 0
+		}
+		if order == 'C' || order == 'c' || order == 'A' || order == 'a' {
+			return 1
+		}
+		return 0
+	}
+	if shapePtr == nil {
 		return 0
 	}
 	shape := make([]int, ndim)

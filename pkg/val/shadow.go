@@ -214,6 +214,7 @@ const (
 	customKindDateTime   uint8 = 9
 	customKindByteArray  uint8 = 10
 	customKindSlice      uint8 = 11
+	customKindComplex    uint8 = 12
 )
 
 // ShadowDateTimePacker extracts CPython PyDateTime_Date/Time/DateTime/Delta
@@ -740,6 +741,30 @@ func (a *ShadowArena) allocCompactFloatLocked(v Value) unsafe.Pointer {
 	return stub
 }
 
+// allocCompactComplexLocked lays out a CPython 3.15 PyComplexObject (32 bytes):
+//
+//	@0  ob_refcnt (8)
+//	@8  ob_type   (8)
+//	@16 cval.real (8, float64)
+//	@24 cval.imag (8, float64)
+func (a *ShadowArena) allocCompactComplexLocked(v Value) unsafe.Pointer {
+	const total = 32
+	stub := a.allocCustomBytesLocked(total)
+	*stubRefcnt(stub) = 1
+	tp := v.Type()
+	if tp == nil {
+		tp = ComplexType
+	}
+	storeOffHeapPtr(unsafe.Add(stub, StubOffType), a.shadowTypeLocked(tp))
+	c := v.AsComplex()
+	*(*float64)(unsafe.Add(stub, 16)) = c.Real
+	*(*float64)(unsafe.Add(stub, 24)) = c.Imag
+	hidx := a.allocHandleLocked(v)
+	a.customStubs[uintptr(stub)] = customStubInfo{size: total, handle: hidx, kind: customKindComplex}
+	a.setReverse(v, stub)
+	return stub
+}
+
 // allocCompactLongLocked lays out a CPython 3.12-3.15 PyLongObject:
 //
 //	@0  ob_refcnt (8)
@@ -1054,6 +1079,9 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	}
 	if v.IsFloat64() {
 		return a.allocCompactFloatLocked(v)
+	}
+	if v.IsComplex() {
+		return a.allocCompactComplexLocked(v)
 	}
 	if v.IsBytes() && v.Type() == BytesType {
 		return a.allocCompactBytesLocked(v)
@@ -1929,6 +1957,11 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
+	if v.IsComplex() {
+		stub := a.allocCompactComplexLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
 	if v.IsBytes() && v.Type() == BytesType {
 		stub := a.allocCompactBytesLocked(v)
 		a.mu.Unlock()
@@ -2126,6 +2159,11 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 	}
 	if v.IsFloat64() {
 		stub := a.allocCompactFloatLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.IsComplex() {
+		stub := a.allocCompactComplexLocked(v)
 		a.mu.Unlock()
 		return stub
 	}
@@ -2775,7 +2813,8 @@ func AliasShadowStub(a *ShadowArena, v Value, blk unsafe.Pointer) {
 	storeOffHeapPtr(unsafe.Add(blk, StubOffType), a.shadowTypeLocked(v.Type()))
 	idx := a.allocHandleLocked(v)
 	*stubFlags(blk) = 0
-	if v.IsBool() {
+	switch {
+	case v.IsBool():
 		initBoolLongHeader(blk, v.AsBool())
 		if v.AsBool() {
 			a.boolTrueStub = ptrAddr(blk)
@@ -2783,7 +2822,12 @@ func AliasShadowStub(a *ShadowArena, v Value, blk unsafe.Pointer) {
 			a.boolFalseStub = ptrAddr(blk)
 		}
 		a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindLong}
-	} else {
+	case v.IsComplex():
+		c := v.AsComplex()
+		*(*float64)(unsafe.Add(blk, 16)) = c.Real
+		*(*float64)(unsafe.Add(blk, 24)) = c.Imag
+		a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindComplex}
+	default:
 		*stubHandle(blk) = idx
 		a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindNone}
 	}

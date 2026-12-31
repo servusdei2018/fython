@@ -310,6 +310,7 @@ func (e *Engine) newSysModulesWithDiscovery() (*val.PyDict, []string, []startEnt
 	sysMod.Dict.Set(val.InternString("winver"), val.NoneVal())
 	sysMod.Dict.Set(val.InternString("byteorder"), val.InternString("little"))
 	sysMod.Dict.Set(val.InternString("maxsize"), val.Int64Val(9223372036854775807))
+	sysMod.Dict.Set(val.InternString("maxunicode"), val.Int64Val(1114111))
 	sysMod.Dict.Set(val.InternString("float_info"), newFloatInfo())
 	sysMod.Dict.Set(val.InternString("hash_info"), newHashInfo())
 	sysMod.Dict.Set(val.InternString("dont_write_bytecode"), val.BoolVal(eff.DontWriteBytecode))

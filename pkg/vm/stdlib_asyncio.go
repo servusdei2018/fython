@@ -444,58 +444,75 @@ func runnerLazyInit(ctx *val.ExecContext, r *pyRunner, e *Engine) error {
 	if r.state == 1 {
 		return nil
 	}
+	var curVM *VM
+	if ctx != nil && ctx.VM != nil {
+		curVM, _ = ctx.VM.(*VM)
+	}
 	// Create loop with its own VM (ownsVM=True) so multiple run() calls reuse the loop.
 	// Using the caller VM would be consumed by RunUntilCompleteIn (sets l.vm=nil).
 	var loop *EventLoop
-	if !r.loopFactory.IsNone() && r.loopFactory.HeaderPtr() != nil {
-		// Call factory with no args.
+	var loopVal val.Value
+	hasCustomFactory := !r.loopFactory.IsNone() && r.loopFactory.HeaderPtr() != nil
+	if hasCustomFactory {
 		factoryRes := ctx.Call(r.loopFactory, nil, nil)
 		if ctx.HasException() {
 			return errRunnerFactoryFailed
 		}
-		// If result wraps an EventLoop, use it.
-		if factoryRes.HeaderPtr() != nil {
-			// Try pyEventLoop extraction via type name.
-			if factoryRes.Type() != nil && factoryRes.Type().Name == "_EventLoop" {
-				// asEventLoopObj is in stdlib_asyncio_sync.go (same package).
-				loop = asEventLoopObj(factoryRes).loop
+		loopVal = factoryRes
+	} else if curVM != nil && curVM.modules != nil {
+		if aioMod, ok := curVM.modules.Get(val.InternString("asyncio")); ok && aioMod.IsModule() {
+			if newLoopFn, ok := aioMod.AsModule().Dict.Get(val.InternString("new_event_loop")); ok && !newLoopFn.IsNone() {
+				loopVal = ctx.Call(newLoopFn, nil, nil)
+				if ctx.HasException() {
+					return errRunnerFactoryFailed
+				}
 			}
 		}
-		var curVM *VM
-		if ctx != nil && ctx.VM != nil {
-			curVM, _ = ctx.VM.(*VM)
-		}
-		if loop == nil {
-			loop = NewEventLoopWithVM(e, e.asyncMode, curVM)
+	}
+	if loopVal.HeaderPtr() != nil && !loopVal.IsNone() {
+		if loopVal.Type() == EventLoopType {
+			loop = asEventLoopObj(loopVal).loop
 		}
 	} else {
-		var curVM *VM
-		if ctx != nil && ctx.VM != nil {
-			curVM, _ = ctx.VM.(*VM)
-		}
 		loop = NewEventLoopWithVM(e, e.asyncMode, curVM)
+		loopVal = newPyEventLoopVal(loop)
 	}
-	// Debug flag ignored (no loop debug support), stored for compat.
-	r.loop = loop
-	r.loopVal = newPyEventLoopVal(loop)
-	// Copy current context for persistence across run() calls.
-	if ctx != nil && ctx.VM != nil {
-		if vm, ok := ctx.VM.(*VM); ok {
-			r.runCtx = vm.ActiveContext().ShallowCopy()
+	if !r.debug.IsNone() && loopVal.HeaderPtr() != nil && !loopVal.IsNone() {
+		if setDebugFn, ok := val.LookupAttrOptional(ctx, loopVal, val.InternString("set_debug")); ok && !setDebugFn.IsNone() {
+			ctx.Call(setDebugFn, []val.Value{r.debug}, nil)
+			if ctx.HasException() {
+				return errRunnerFactoryFailed
+			}
 		}
+	}
+	r.loop = loop
+	r.loopVal = loopVal
+	// Copy current context for persistence across run() calls.
+	if curVM != nil {
+		r.runCtx = curVM.ActiveContext().ShallowCopy()
 	}
 	if r.runCtx == nil {
 		r.runCtx = val.NewPyContext()
 	}
 	// Set as current event loop once (mirrors CPython set_event_loop).
 	if !r.setLoop {
-		SetCurrentEventLoop(loop)
-		if ctx != nil && ctx.VM != nil {
-			if vm, ok := ctx.VM.(*VM); ok {
-				vm.eventLoop = loop
+		if loop != nil {
+			SetCurrentEventLoop(loop)
+			if curVM != nil {
+				curVM.eventLoop = loop
+			}
+			r.setLoop = true
+		} else if !hasCustomFactory && curVM != nil && curVM.modules != nil {
+			if aioMod, ok := curVM.modules.Get(val.InternString("asyncio")); ok && aioMod.IsModule() {
+				if setLoopFn, ok := aioMod.AsModule().Dict.Get(val.InternString("set_event_loop")); ok && !setLoopFn.IsNone() {
+					ctx.Call(setLoopFn, []val.Value{loopVal}, nil)
+					if ctx.HasException() {
+						return errRunnerFactoryFailed
+					}
+					r.setLoop = true
+				}
 			}
 		}
-		r.setLoop = true
 	}
 	r.state = 1
 	return nil
@@ -557,12 +574,23 @@ func runnerClose(ctx *val.ExecContext, callable val.Value, args []val.Value, kwn
 }
 
 func runnerDoClose(ctx *val.ExecContext, r *pyRunner) {
+	savedExc := val.NoneVal()
+	if ctx != nil && ctx.HasException() {
+		savedExc = ctx.ActiveException
+		ctx.ClearException()
+	}
+	defer func() {
+		if ctx != nil && !savedExc.IsNone() && savedExc.HeaderPtr() != nil {
+			ctx.Raise(savedExc)
+		}
+	}()
 	r.mu.Lock()
 	if r.state != 1 {
 		r.mu.Unlock()
 		return
 	}
 	loop := r.loop
+	loopVal := r.loopVal
 	r.mu.Unlock()
 	// Cancel all tasks.
 	if loop != nil {
@@ -586,9 +614,31 @@ func runnerDoClose(ctx *val.ExecContext, r *pyRunner) {
 			case <-time.After(2 * time.Second):
 			}
 		}
-	}
-	if loop != nil {
 		loop.closed.Store(true)
+	} else if !loopVal.IsNone() && loopVal.HeaderPtr() != nil && ctx != nil {
+		for _, methodName := range []string{"shutdown_asyncgens", "shutdown_default_executor"} {
+			if fn, ok := val.LookupAttrOptional(ctx, loopVal, val.InternString(methodName)); ok && !fn.IsNone() {
+				coro := ctx.Call(fn, nil, nil)
+				if ctx.HasException() {
+					ctx.ClearException()
+					continue
+				}
+				if !coro.IsNone() && coro.HeaderPtr() != nil {
+					if ruc, rok := val.LookupAttrOptional(ctx, loopVal, val.InternString("run_until_complete")); rok && !ruc.IsNone() {
+						ctx.Call(ruc, []val.Value{coro}, nil)
+						if ctx.HasException() {
+							ctx.ClearException()
+						}
+					}
+				}
+			}
+		}
+		if closeFn, ok := val.LookupAttrOptional(ctx, loopVal, val.InternString("close")); ok && !closeFn.IsNone() {
+			ctx.Call(closeFn, nil, nil)
+			if ctx.HasException() {
+				ctx.ClearException()
+			}
+		}
 	}
 	r.mu.Lock()
 	r.state = 2
@@ -603,6 +653,17 @@ func runnerDoClose(ctx *val.ExecContext, r *pyRunner) {
 		if ctx != nil && ctx.VM != nil {
 			if vm, ok := ctx.VM.(*VM); ok {
 				vm.eventLoop = nil
+				vm.extEventLoop = val.NoneVal()
+				if vm.modules != nil {
+					if aioMod, ok := vm.modules.Get(val.InternString("asyncio")); ok && aioMod.IsModule() {
+						if setLoopFn, ok := aioMod.AsModule().Dict.Get(val.InternString("set_event_loop")); ok && !setLoopFn.IsNone() {
+							ctx.Call(setLoopFn, []val.Value{val.NoneVal()}, nil)
+							if ctx.HasException() {
+								ctx.ClearException()
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -627,7 +688,7 @@ func runnerGetLoop(ctx *val.ExecContext, callable val.Value, args []val.Value, k
 		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
 		return val.NoneVal()
 	}
-	if st != 1 || loop == nil {
+	if st != 1 || (loop == nil && (loopVal.IsNone() || loopVal.HeaderPtr() == nil)) {
 		var e *Engine
 		if ctx != nil && ctx.VM != nil {
 			if vm, ok := ctx.VM.(*VM); ok {
@@ -638,7 +699,9 @@ func runnerGetLoop(ctx *val.ExecContext, callable val.Value, args []val.Value, k
 			e = DefaultEngine()
 		}
 		if err := runnerLazyInit(ctx, r, e); err != nil {
-			ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+			if !ctx.HasException() {
+				ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+			}
 			return val.NoneVal()
 		}
 		r.mu.Lock()
@@ -689,6 +752,12 @@ func runnerRun(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnam
 		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner.run() cannot be called from a running event loop"))
 		return val.NoneVal()
 	}
+	if ctx != nil && ctx.VM != nil {
+		if vm, ok := ctx.VM.(*VM); ok && !vm.extEventLoop.IsNone() && vm.extEventLoop.HeaderPtr() != nil {
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner.run() cannot be called from a running event loop"))
+			return val.NoneVal()
+		}
+	}
 	r.mu.Lock()
 	if r.state == 2 {
 		r.mu.Unlock()
@@ -706,16 +775,27 @@ func runnerRun(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnam
 		e = DefaultEngine()
 	}
 	if err := runnerLazyInit(ctx, r, e); err != nil {
-		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+		if !ctx.HasException() {
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+		}
 		return val.NoneVal()
 	}
 	r.mu.Lock()
 	loop := r.loop
+	loopVal := r.loopVal
 	storedCtx := r.runCtx
 	r.mu.Unlock()
 	if loop == nil {
-		ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
-		return val.NoneVal()
+		if loopVal.IsNone() || loopVal.HeaderPtr() == nil {
+			ctx.Raise(val.NewException(val.RuntimeErrorType, "Runner is closed"))
+			return val.NoneVal()
+		}
+		ruc, ok := val.LookupAttrOptional(ctx, loopVal, val.InternString("run_until_complete"))
+		if !ok || ruc.IsNone() {
+			ctx.Raise(val.NewException(val.TypeErrorType, "event loop has no run_until_complete method"))
+			return val.NoneVal()
+		}
+		return ctx.Call(ruc, []val.Value{coro}, nil)
 	}
 	// RunUntilCompleteIn consumes loop.vm (sets nil); ensure valid VM for this run.
 	if loop.vm == nil {
@@ -852,34 +932,41 @@ func (e *Engine) createAsyncioModule() val.Value {
 		return val.BoolVal(co != nil && co.IsCoroutine && !co.IsGenerator)
 	}))
 
-	// asyncio.run(coro)
+	// asyncio.run(main, *, debug=None, loop_factory=None)
 	mod.Dict.Set(val.InternString("run"), val.NewBuiltinFuncVal("run", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
+		nkw := len(kwnames)
+		posCount := len(args) - nkw
+		if posCount < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "run() takes at least 1 argument"))
 			return val.NoneVal()
 		}
-		target := args[0]
-		var parent *val.PyContext
-		var currentVM *VM
-		if ctx != nil && ctx.VM != nil {
-			currentVM = ctx.VM.(*VM)
-			parent = currentVM.ActiveContext()
-		}
-		loop := NewEventLoopWithVM(e, e.asyncMode, currentVM)
-		res, err := loop.RunUntilCompleteIn(target, parent)
-		if err != nil {
-			if ctx != nil && !ctx.HasException() {
-				if pyErr, ok := err.(*asyncPyError); ok {
-					ctx.Raise(pyErr.exc)
-				} else if msg, ok := strings.CutPrefix(err.Error(), "TypeError: "); ok {
-					ctx.Raise(val.NewException(val.TypeErrorType, msg))
-				} else {
-					ctx.Raise(val.NewException(val.RuntimeErrorType, err.Error()))
-				}
-			}
+		if posCount > 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "run() takes 1 positional argument but more were given"))
 			return val.NoneVal()
 		}
-		return res
+		target := args[0]
+		debugVal := val.NoneVal()
+		loopFactoryVal := val.NoneVal()
+		for i, kn := range kwnames {
+			v := args[posCount+i]
+			switch kn.AsString() {
+			case "debug":
+				debugVal = v
+			case "loop_factory":
+				loopFactoryVal = v
+			default:
+				ctx.Raise(val.NewException(val.TypeErrorType, "run() got an unexpected keyword argument '"+kn.AsString()+"'"))
+				return val.NoneVal()
+			}
+		}
+		r := &pyRunner{
+			Header:      val.ObjectHeader{Kind: val.KindNative, Type: RunnerType},
+			debug:       debugVal,
+			loopFactory: loopFactoryVal,
+		}
+		rVal := val.ObjectVal(&r.Header)
+		defer runnerDoClose(ctx, r)
+		return runnerRun(ctx, val.NoneVal(), []val.Value{rVal, target}, nil)
 	}))
 
 	// asyncio.sleep(delay, result=None)
@@ -899,31 +986,62 @@ func (e *Engine) createAsyncioModule() val.Value {
 			result = args[1]
 		}
 
+		if ctx != nil && ctx.VM != nil {
+			if vmInst, ok := ctx.VM.(*VM); ok && !vmInst.extEventLoop.IsNone() && vmInst.extEventLoop.HeaderPtr() != nil {
+				extLoop := vmInst.extEventLoop
+				if cf, cok := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_future")); cok && !cf.IsNone() {
+					efut := ctx.Call(cf, nil, nil)
+					if !ctx.HasException() {
+						if secs > 1e15 {
+							return efut
+						}
+						setResCB := val.NewBuiltinFuncVal("sleep._set_result", func(cctx *val.ExecContext, callable val.Value, cargs []val.Value, ckwnames []val.Value) val.Value {
+							if cancFn, ok := val.LookupAttrOptional(cctx, efut, val.InternString("cancelled")); ok && !cancFn.IsNone() {
+								isCanc := cctx.Call(cancFn, nil, nil)
+								if cctx.HasException() {
+									cctx.ClearException()
+									return val.NoneVal()
+								}
+								if isCanc.IsBool() && isCanc.AsBool() {
+									return val.NoneVal()
+								}
+							}
+							if sr, srok := val.LookupAttrOptional(cctx, efut, val.InternString("set_result")); srok && !sr.IsNone() {
+								cctx.Call(sr, []val.Value{result}, nil)
+								if cctx.HasException() {
+									cctx.ClearException()
+								}
+							}
+							return val.NoneVal()
+						})
+						if secs <= 0 {
+							if cs, csok := val.LookupAttrOptional(ctx, extLoop, val.InternString("call_soon")); csok && !cs.IsNone() {
+								ctx.Call(cs, []val.Value{setResCB}, nil)
+								if !ctx.HasException() {
+									return efut
+								}
+								ctx.ClearException()
+							}
+						} else {
+							if cl, clok := val.LookupAttrOptional(ctx, extLoop, val.InternString("call_later")); clok && !cl.IsNone() {
+								ctx.Call(cl, []val.Value{val.Float64Val(secs), setResCB}, nil)
+								if !ctx.HasException() {
+									return efut
+								}
+								ctx.ClearException()
+							}
+						}
+					} else {
+						ctx.ClearException()
+					}
+				}
+			}
+		}
+
 		futVal := val.NewFutureVal()
 		fut := futVal.AsFuture()
 
 		if secs <= 0 {
-			if ctx != nil && ctx.VM != nil {
-				if vmInst, ok := ctx.VM.(*VM); ok && !vmInst.extEventLoop.IsNone() && vmInst.extEventLoop.HeaderPtr() != nil {
-					extLoop := vmInst.extEventLoop
-					if cf, cok := val.LookupAttrOptional(ctx, extLoop, val.InternString("create_future")); cok && !cf.IsNone() {
-						efut := ctx.Call(cf, nil, nil)
-						if !ctx.HasException() {
-							if sr, srok := val.LookupAttrOptional(ctx, efut, val.InternString("set_result")); srok && !sr.IsNone() {
-								if cs, csok := val.LookupAttrOptional(ctx, extLoop, val.InternString("call_soon")); csok && !cs.IsNone() {
-									ctx.Call(cs, []val.Value{sr, result}, nil)
-									if !ctx.HasException() {
-										return efut
-									}
-									ctx.ClearException()
-								}
-							}
-						} else {
-							ctx.ClearException()
-						}
-					}
-				}
-			}
 			loop := GetCurrentEventLoopCtx(ctx)
 			if loop != nil && loop.running.Load() {
 				loop.CallSoonThreadsafe(func() {
@@ -1581,22 +1699,27 @@ func (e *Engine) createAsyncioModule() val.Value {
 		return futVal
 	}))
 
-	// Event loop management
-	mod.Dict.Set(val.InternString("get_running_loop"), val.NewBuiltinFuncVal("get_running_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		var loop *EventLoop
+	// Event loop policy & management
+	abstractPolicyType := val.MustNewType("AbstractEventLoopPolicy", []*val.PyType{val.ObjectType}, nil)
+	abstractPolicyType.Dict.Set(val.InternString("__module__"), val.InternString("asyncio"))
+	for _, mname := range []string{"get_event_loop", "set_event_loop", "new_event_loop", "get_child_watcher", "set_child_watcher"} {
+		mn := mname
+		abstractPolicyType.Dict.Set(val.InternString(mn), val.NewBuiltinFuncVal(mn, func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			ctx.Raise(val.NewException(val.NotImplementedErrorType, mn))
+			return val.NoneVal()
+		}))
+	}
+	abstractPolicyType.InvalidateVersion()
+	mod.Dict.Set(val.InternString("AbstractEventLoopPolicy"), val.TypeVal(abstractPolicyType))
+
+	defaultPolicyType := val.MustNewType("_DefaultEventLoopPolicy", []*val.PyType{abstractPolicyType}, nil)
+	defaultPolicyType.Dict.Set(val.InternString("__module__"), val.InternString("asyncio"))
+	defaultPolicyType.Dict.Set(val.InternString("get_event_loop"), val.NewBuiltinFuncVal("get_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if ctx != nil && ctx.VM != nil {
-			if v, ok := ctx.VM.(*VM); ok {
-				loop = v.EventLoop()
+			if vmInst, ok := ctx.VM.(*VM); ok && !vmInst.extEventLoop.IsNone() && vmInst.extEventLoop.HeaderPtr() != nil {
+				return vmInst.extEventLoop
 			}
 		}
-		if loop == nil || !loop.IsRunning() {
-			ctx.Raise(val.NewRuntimeError("no running event loop"))
-			return val.NoneVal()
-		}
-		return newPyEventLoopVal(loop)
-	}))
-
-	mod.Dict.Set(val.InternString("get_event_loop"), val.NewBuiltinFuncVal("get_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		loop := GetCurrentEventLoopCtx(ctx)
 		if loop == nil {
 			var curVM *VM
@@ -1615,8 +1738,7 @@ func (e *Engine) createAsyncioModule() val.Value {
 		}
 		return newPyEventLoopVal(loop)
 	}))
-
-	mod.Dict.Set(val.InternString("new_event_loop"), val.NewBuiltinFuncVal("new_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	defaultPolicyType.Dict.Set(val.InternString("new_event_loop"), val.NewBuiltinFuncVal("new_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		var curVM *VM
 		if ctx != nil && ctx.VM != nil {
 			curVM, _ = ctx.VM.(*VM)
@@ -1631,17 +1753,164 @@ func (e *Engine) createAsyncioModule() val.Value {
 		}
 		return newPyEventLoopVal(loop)
 	}))
-
-	mod.Dict.Set(val.InternString("set_event_loop"), val.NewBuiltinFuncVal("set_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 || args[0].IsNone() {
-			SetCurrentEventLoop(nil)
+	defaultPolicyType.Dict.Set(val.InternString("set_event_loop"), val.NewBuiltinFuncVal("set_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewTypeError("set_event_loop() missing 1 required positional argument: 'loop'"))
 			return val.NoneVal()
 		}
-		if val.IsInstance(args[0], EventLoopType) {
-			pe := (*pyEventLoop)(val.AsPointer(args[0]))
+		loopVal := args[1]
+		var vmInst *VM
+		if ctx != nil && ctx.VM != nil {
+			vmInst, _ = ctx.VM.(*VM)
+		}
+		if loopVal.IsNone() {
+			SetCurrentEventLoop(nil)
+			if vmInst != nil {
+				vmInst.extEventLoop = val.NoneVal()
+			}
+			return val.NoneVal()
+		}
+		if val.IsInstance(loopVal, EventLoopType) {
+			pe := (*pyEventLoop)(val.AsPointer(loopVal))
 			SetCurrentEventLoop(pe.loop)
+			if vmInst != nil {
+				vmInst.extEventLoop = val.NoneVal()
+			}
+			return val.NoneVal()
+		}
+		if vmInst != nil {
+			vmInst.extEventLoop = loopVal
 		}
 		return val.NoneVal()
+	}))
+	defaultPolicyType.InvalidateVersion()
+
+	var policyMu sync.Mutex
+	defaultPolicyVal := val.NewInstanceOfType(defaultPolicyType)
+	currentPolicyVal := defaultPolicyVal
+
+	getRunningLoopVal := func(ctx *val.ExecContext) val.Value {
+		if ctx != nil && ctx.VM != nil {
+			if v, ok := ctx.VM.(*VM); ok {
+				if !v.extEventLoop.IsNone() && v.extEventLoop.HeaderPtr() != nil {
+					return v.extEventLoop
+				}
+				if loop := v.EventLoop(); loop != nil && loop.IsRunning() {
+					return newPyEventLoopVal(loop)
+				}
+			}
+		}
+		return val.NoneVal()
+	}
+
+	mod.Dict.Set(val.InternString("get_event_loop_policy"), val.NewBuiltinFuncVal("get_event_loop_policy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		policyMu.Lock()
+		p := currentPolicyVal
+		policyMu.Unlock()
+		return p
+	}))
+
+	mod.Dict.Set(val.InternString("set_event_loop_policy"), val.NewBuiltinFuncVal("set_event_loop_policy", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewTypeError("set_event_loop_policy() missing 1 required positional argument: 'policy'"))
+			return val.NoneVal()
+		}
+		p := args[0]
+		if p.IsNone() {
+			policyMu.Lock()
+			currentPolicyVal = defaultPolicyVal
+			policyMu.Unlock()
+			return val.NoneVal()
+		}
+		if !val.IsInstance(p, abstractPolicyType) {
+			ctx.Raise(val.NewTypeError("policy must be an instance of AbstractEventLoopPolicy or None"))
+			return val.NoneVal()
+		}
+		policyMu.Lock()
+		currentPolicyVal = p
+		policyMu.Unlock()
+		return val.NoneVal()
+	}))
+
+	mod.Dict.Set(val.InternString("_get_running_loop"), val.NewBuiltinFuncVal("_get_running_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		return getRunningLoopVal(ctx)
+	}))
+
+	mod.Dict.Set(val.InternString("_set_running_loop"), val.NewBuiltinFuncVal("_set_running_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 1 {
+			ctx.Raise(val.NewTypeError("_set_running_loop() missing 1 required positional argument: 'loop'"))
+			return val.NoneVal()
+		}
+		loopVal := args[0]
+		if ctx != nil && ctx.VM != nil {
+			if v, ok := ctx.VM.(*VM); ok {
+				switch {
+				case loopVal.IsNone():
+					v.extEventLoop = val.NoneVal()
+					if cur := v.EventLoop(); cur != nil && !cur.IsRunning() {
+						v.SetEventLoop(nil)
+					}
+				case val.IsInstance(loopVal, EventLoopType):
+					v.extEventLoop = val.NoneVal()
+					v.SetEventLoop((*pyEventLoop)(val.AsPointer(loopVal)).loop)
+				default:
+					v.extEventLoop = loopVal
+				}
+			}
+		}
+		return val.NoneVal()
+	}))
+
+	mod.Dict.Set(val.InternString("get_running_loop"), val.NewBuiltinFuncVal("get_running_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		res := getRunningLoopVal(ctx)
+		if res.IsNone() {
+			ctx.Raise(val.NewRuntimeError("no running event loop"))
+			return val.NoneVal()
+		}
+		return res
+	}))
+
+	mod.Dict.Set(val.InternString("get_event_loop"), val.NewBuiltinFuncVal("get_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if cur := getRunningLoopVal(ctx); !cur.IsNone() {
+			return cur
+		}
+		policyMu.Lock()
+		p := currentPolicyVal
+		policyMu.Unlock()
+		fn, ok := val.LookupAttrOptional(ctx, p, val.InternString("get_event_loop"))
+		if !ok || fn.IsNone() {
+			ctx.Raise(val.NewTypeError("event loop policy has no get_event_loop method"))
+			return val.NoneVal()
+		}
+		return ctx.Call(fn, nil, nil)
+	}))
+
+	mod.Dict.Set(val.InternString("new_event_loop"), val.NewBuiltinFuncVal("new_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		policyMu.Lock()
+		p := currentPolicyVal
+		policyMu.Unlock()
+		fn, ok := val.LookupAttrOptional(ctx, p, val.InternString("new_event_loop"))
+		if !ok || fn.IsNone() {
+			ctx.Raise(val.NewTypeError("event loop policy has no new_event_loop method"))
+			return val.NoneVal()
+		}
+		return ctx.Call(fn, nil, nil)
+	}))
+
+	mod.Dict.Set(val.InternString("set_event_loop"), val.NewBuiltinFuncVal("set_event_loop", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		var loopArg = val.NoneVal()
+		if len(args) >= 1 {
+			loopArg = args[0]
+		}
+		policyMu.Lock()
+		p := currentPolicyVal
+		policyMu.Unlock()
+		fn, ok := val.LookupAttrOptional(ctx, p, val.InternString("set_event_loop"))
+		if !ok || fn.IsNone() {
+			ctx.Raise(val.NewTypeError("event loop policy has no set_event_loop method"))
+			return val.NoneVal()
+		}
+		return ctx.Call(fn, []val.Value{loopArg}, nil)
 	}))
 
 	// Abstract & base loop/protocol/transport classes

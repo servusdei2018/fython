@@ -1023,19 +1023,26 @@ void PyErr_Clear(void) {
 //                                           const char *format, ...)
 // The formatter runs on the Go side so CPython object units (%S/%R/%A/%U/%V)
 // are honoured and no fixed-size buffer truncates the message. Returns NULL.
-PyObject *PyErr_Format(PyObject *exctype, const char *format, ...) {
+PyObject *PyErr_FormatV(PyObject *exctype, const char *format, va_list vargs) {
     if (!dispatch[57]) return NULL;
     struct BuildArg stack_args[32];
     struct BuildArg *args = stack_args;
     uint64_t count = 0;
     if (format) {
-        va_list ap; va_start(ap, format);
-        args = fython_pack_format_args_dyn(format, ap, stack_args, &count);
-        va_end(ap);
+        args = fython_pack_format_args_dyn(format, vargs, stack_args, &count);
         if (!args) return NULL;
     }
     PyObject *res = ((PyObject *(*)(PyObject *, const char *, struct BuildArg *, uint64_t))dispatch[57])(exctype, format, args, count);
     if (args != stack_args) free(args);
+    return res;
+}
+
+PyObject *PyErr_Format(PyObject *exctype, const char *format, ...) {
+    if (!dispatch[57]) return NULL;
+    va_list ap;
+    va_start(ap, format);
+    PyObject *res = PyErr_FormatV(exctype, format, ap);
+    va_end(ap);
     return res;
 }
 int PyGILState_Ensure(void) {
@@ -2848,6 +2855,17 @@ PyObject *PyErr_SetFromErrno(PyObject *exc) {
     int err = errno;
     PyErr_SetString(exc ? exc : PyExc_OSError, strerror(err));
     return NULL;
+}
+
+PyObject *PyErr_SetFromErrnoWithFilename(PyObject *exc, const char *filename) {
+    int err = errno;
+    PyObject *target = exc ? exc : PyExc_OSError;
+    const char *msg = strerror(err);
+    if (!filename) {
+        PyErr_SetString(target, msg ? msg : "error");
+        return NULL;
+    }
+    return PyErr_Format(target, "[Errno %d] %s: '%s'", err, msg ? msg : "error", filename);
 }
 
 void PyErr_FormatUnraisable(const char *format, ...) {

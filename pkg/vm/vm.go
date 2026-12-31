@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -519,6 +520,7 @@ func (vm *VM) buildClass(classBody, nameVal val.Value, origBases []val.Value, kw
 	newClsVal := vm.Vectorcall(metaCallable, createArgs, createKWNames)
 	if newClsVal.IsType() {
 		t := newClsVal.AsType()
+		installHeapDictDescriptor(t)
 		if qualName != "" {
 			t.QualName = qualName
 		} else if t.QualName == "" {
@@ -561,6 +563,127 @@ func wrapImplicitClassMethods(ns *val.PyDict) {
 			ns.Set(key, val.NewClassMethodVal(v))
 		}
 	}
+}
+
+var typeDictDescriptorOnce sync.Once
+
+func ensureTypeDictDescriptor() {
+	typeDictDescriptorOnce.Do(func() {
+		if val.TypeType.Dict == nil {
+			return
+		}
+		if _, exists := val.TypeType.Dict.Get(nameDunderDict); !exists {
+			getter := val.NewBuiltinFuncVal("type.__dict__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+				if len(args) != 1 || !args[0].IsType() {
+					ctx.Raise(val.NewTypeError("descriptor '__dict__' requires a 'type' object"))
+					return val.NoneVal()
+				}
+				tp := args[0].AsType()
+				if tp.Dict != nil {
+					return val.NewMappingProxyVal(val.ObjectVal(&tp.Dict.Header))
+				}
+				return val.NewMappingProxyVal(val.NewDictVal(0))
+			})
+			val.TypeType.Dict.Set(nameDunderDict, val.NewPropertyVal(getter, val.Value{}, val.Value{}))
+			val.TypeType.InvalidateVersion()
+		}
+	})
+}
+
+func attrsSlotPtr(obj val.Value) (**val.PyDict, bool) {
+	tp := obj.Type()
+	switch {
+	case obj.IsCInstance():
+		ci := obj.AsCInstance()
+		return &ci.Dict, true
+	case obj.IsModule():
+		return &obj.AsModule().Dict, true
+	case obj.IsDict() && tp != val.DictType:
+		return &obj.AsDict().Attrs, true
+	case obj.IsList() && tp != val.ListType:
+		return &obj.AsList().Attrs, true
+	case obj.IsTuple() && tp != val.TupleType:
+		return &obj.AsTuple().Attrs, true
+	case obj.IsProperty() && tp != val.PropertyType:
+		return &obj.AsProperty().Attrs, true
+	default:
+		return nil, false
+	}
+}
+
+func installHeapDictDescriptor(t *val.PyType) {
+	if t == nil || t.Dict == nil || t.Flags&val.FlagHeapType == 0 || val.IsSubclass(t, val.TypeType) {
+		return
+	}
+	if _, hasSlots := t.Dict.Get(val.DunderSlots); hasSlots {
+		return
+	}
+	if _, ok := t.Dict.Get(nameDunderDict); ok {
+		return
+	}
+	fget := val.NewBuiltinFuncVal(t.Name+".__dict__.__get__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) == 0 {
+			ctx.Raise(val.NewAttributeError("'" + t.Name + "' object has no attribute '__dict__'"))
+			return val.NoneVal()
+		}
+		obj := args[0]
+		if obj.IsInstance() {
+			inst := obj.AsInstance()
+			if inst.Header.Type != nil && inst.Header.Type.Flags&val.FlagForbidDynamicAttrs != 0 {
+				ctx.Raise(val.NewAttributeError("'" + inst.Header.Type.Name + "' object has no attribute '__dict__'"))
+				return val.NoneVal()
+			}
+			return val.NewInstanceDictProxy(inst)
+		}
+		if slot, ok := attrsSlotPtr(obj); ok {
+			if obj.Type() != nil && obj.Type().Flags&val.FlagForbidDynamicAttrs != 0 {
+				ctx.Raise(val.NewAttributeError("'" + obj.Type().Name + "' object has no attribute '__dict__'"))
+				return val.NoneVal()
+			}
+			if *slot == nil {
+				*slot = val.NewDictVal(4).AsDict()
+			}
+			return val.DictVal(*slot)
+		}
+		ctx.Raise(val.NewAttributeError("'" + t.Name + "' object has no attribute '__dict__'"))
+		return val.NoneVal()
+	})
+	fset := val.NewBuiltinFuncVal(t.Name+".__dict__.__set__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) < 2 {
+			ctx.Raise(val.NewAttributeError("'" + t.Name + "' object has no attribute '__dict__'"))
+			return val.NoneVal()
+		}
+		obj := args[0]
+		if obj.IsInstance() {
+			inst := obj.AsInstance()
+			if inst.Header.Type != nil && inst.Header.Type.Flags&val.FlagForbidDynamicAttrs != 0 {
+				ctx.Raise(val.NewAttributeError("'" + inst.Header.Type.Name + "' object has no attribute '__dict__'"))
+				return val.NoneVal()
+			}
+			val.ReplaceInstanceDict(ctx, inst, args[1])
+			return val.NoneVal()
+		}
+		if slot, ok := attrsSlotPtr(obj); ok {
+			if obj.Type() != nil && obj.Type().Flags&val.FlagForbidDynamicAttrs != 0 {
+				ctx.Raise(val.NewAttributeError("'" + obj.Type().Name + "' object has no attribute '__dict__'"))
+				return val.NoneVal()
+			}
+			if !args[1].IsDict() {
+				ctx.Raise(val.NewTypeError("__dict__ must be set to a dictionary, not a '" + args[1].Type().Name + "'"))
+				return val.NoneVal()
+			}
+			*slot = args[1].AsDict()
+			return val.NoneVal()
+		}
+		ctx.Raise(val.NewAttributeError("'" + t.Name + "' object has no attribute '__dict__'"))
+		return val.NoneVal()
+	})
+	fdel := val.NewBuiltinFuncVal(t.Name+".__dict__.__delete__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		ctx.Raise(val.NewTypeError("cannot delete __dict__"))
+		return val.NoneVal()
+	})
+	t.Dict.Set(nameDunderDict, val.NewPropertyVal(fget, fset, fdel))
+	t.InvalidateVersion()
 }
 
 // Vectorcall invokes a Python or native callable using a contiguous argument slice and optional keyword names.
@@ -1719,6 +1842,7 @@ func (vm *VM) initBuiltins() {
 	vm.builtins.Set(val.InternString("bytearray"), val.TypeVal(val.ByteArrayType))
 	vm.builtins.Set(val.InternString("memoryview"), val.TypeVal(val.MemoryViewType))
 	vm.builtins.Set(val.InternString("slice"), val.TypeVal(val.SliceType))
+	ensureTypeDictDescriptor()
 	vm.builtins.Set(val.InternString("type"), val.TypeVal(val.TypeType))
 	vm.builtins.Set(val.InternString("classmethod"), val.TypeVal(val.ClassMethodType))
 	vm.builtins.Set(val.InternString("staticmethod"), val.TypeVal(val.StaticMethodType))

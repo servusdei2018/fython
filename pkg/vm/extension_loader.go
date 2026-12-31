@@ -74,6 +74,10 @@ func ensureShim() (dynload.Handle, error) {
 			}()
 			return mod, err
 		})
+		if runtime.GOOS == "linux" {
+			// Make libm symbols (e.g. log2 for brotli) globally visible before loading extensions.
+			_, _ = dynload.Open("libm.so.6")
+		}
 		candidates := shimCandidates()
 		for _, p := range candidates {
 			h, err := dynload.Open(p)
