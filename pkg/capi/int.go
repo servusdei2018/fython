@@ -430,7 +430,12 @@ func PyComplex_ImagAsDoublePtr(o unsafe.Pointer, out unsafe.Pointer) {
 		*((*float64)(out)) = 0.0
 		return
 	}
-	pyErrSetTypeError("complex expected")
+	var scratch float64
+	PyFloat_AsDoublePtr(o, unsafe.Pointer(&scratch))
+	if HasError() {
+		return
+	}
+	*((*float64)(out)) = 0.0
 }
 
 func PyLong_FromInt32(v int32) unsafe.Pointer {

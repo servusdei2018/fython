@@ -1116,6 +1116,16 @@ func (v *VM) goValToCvmWithSyncs(pv val.Value, modName, symName string, syncs []
 		return C.cvm_val_not_impl()
 	case val.KindEllipsis:
 		return C.cvm_val_ellipsis()
+	case val.KindSlice:
+		sl := pv.AsSlice()
+		start := v.goValToCvmWithSyncs(sl.Start, modName, symName, syncs)
+		stop := v.goValToCvmWithSyncs(sl.Stop, modName, symName, syncs)
+		step := v.goValToCvmWithSyncs(sl.Step, modName, symName, syncs)
+		cs := C.cvm_slice_new(v.cvm, start, stop, step)
+		C.cvm_decref(v.cvm, start)
+		C.cvm_decref(v.cvm, stop)
+		C.cvm_decref(v.cvm, step)
+		return C.cvm_from_obj(unsafe.Pointer(cs))
 	case val.KindTuple:
 		if pv.Type() != nil && pv.Type() != val.TupleType {
 			return v.WrapGoValue(pv, modName, symName)

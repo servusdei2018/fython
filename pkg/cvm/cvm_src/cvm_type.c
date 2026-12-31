@@ -6848,11 +6848,15 @@ static bool isinstance_check_val(CvmVM *vm, CvmValue obj, CvmType *obj_type, Cvm
                 return cvm_type_has_fspath(vm, obj_type);
             }
         }
-        if (h->kind == CVM_OBJ_GO_PROXY ||
-            (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_GO_PROXY)) {
+        if (h->kind == CVM_OBJ_GO_PROXY) {
             int r = cvm_proxy_isinstance(vm, obj, cls_arg);
             if (r < 0) return false;
             return r != 0;
+        }
+        if (cvm_is_obj(obj) && cvm_as_obj(obj)->kind == CVM_OBJ_GO_PROXY) {
+            int r = cvm_proxy_isinstance(vm, obj, cls_arg);
+            if (r < 0) return false;
+            if (r != 0) return true;
         }
         if (h->kind == CVM_OBJ_TYPE) {
             CvmType *target = (CvmType *)h;

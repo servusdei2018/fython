@@ -8619,11 +8619,61 @@ CVM_OP_CC CvmValue cvm_op_call_isinstance(CvmVM *vm, const uint32_t *ip, CvmValu
     [[clang::musttail]] return cvm_op_call(vm, ip, sp, locals, consts, inst);
 }
 
+__attribute__((noinline, cold))
+CVM_OP_CC static CvmValue cvm_op_jump_if_false_or_pop_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
+                                                           CvmValue *locals, const CvmValue *consts,
+                                                           uint32_t inst) {
+    uint16_t target = cvm_decode_argBx(inst);
+    CvmValue v = sp[-1];
+    CvmValue *prev_sp = vm->sp_cursor;
+    vm->sp_cursor = sp;
+    bool truth = cvm_val_truthy_vm(vm, v);
+    vm->sp_cursor = prev_sp;
+    if (CVM_UNLIKELY(vm->exc_pending)) {
+        return cvm_unwind_all(vm, sp, locals);
+    }
+    if (!truth) {
+        ip = vm->frames[vm->fp - 1].code->code + target;
+    } else {
+        sp--;
+        cvm_decref(vm, v);
+    }
+    CVM_DISPATCH_NEXT();
+}
+
 CVM_OP_CC CvmValue cvm_op_jump_if_false_or_pop(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
                                      CvmValue *locals, const CvmValue *consts, uint32_t inst) {
     uint16_t target = cvm_decode_argBx(inst);
     CvmValue v = sp[-1];
+    if (cvm_is_obj(v)) {
+        uint8_t k = cvm_as_obj(v)->kind;
+        if (CVM_UNLIKELY(k == CVM_OBJ_GO_PROXY || k == CVM_OBJ_INSTANCE || k == CVM_OBJ_WEAKREF)) {
+            [[clang::musttail]] return cvm_op_jump_if_false_or_pop_cold(vm, ip, sp, locals, consts, inst);
+        }
+    }
     if (!cvm_val_truthy(v)) {
+        ip = vm->frames[vm->fp - 1].code->code + target;
+    } else {
+        sp--;
+        cvm_decref(vm, v);
+    }
+    CVM_DISPATCH_NEXT();
+}
+
+__attribute__((noinline, cold))
+CVM_OP_CC static CvmValue cvm_op_jump_if_true_or_pop_cold(CvmVM *vm, const uint32_t *ip, CvmValue *sp,
+                                                          CvmValue *locals, const CvmValue *consts,
+                                                          uint32_t inst) {
+    uint16_t target = cvm_decode_argBx(inst);
+    CvmValue v = sp[-1];
+    CvmValue *prev_sp = vm->sp_cursor;
+    vm->sp_cursor = sp;
+    bool truth = cvm_val_truthy_vm(vm, v);
+    vm->sp_cursor = prev_sp;
+    if (CVM_UNLIKELY(vm->exc_pending)) {
+        return cvm_unwind_all(vm, sp, locals);
+    }
+    if (truth) {
         ip = vm->frames[vm->fp - 1].code->code + target;
     } else {
         sp--;
@@ -8636,6 +8686,12 @@ CVM_OP_CC CvmValue cvm_op_jump_if_true_or_pop(CvmVM *vm, const uint32_t *ip, Cvm
                                     CvmValue *locals, const CvmValue *consts, uint32_t inst) {
     uint16_t target = cvm_decode_argBx(inst);
     CvmValue v = sp[-1];
+    if (cvm_is_obj(v)) {
+        uint8_t k = cvm_as_obj(v)->kind;
+        if (CVM_UNLIKELY(k == CVM_OBJ_GO_PROXY || k == CVM_OBJ_INSTANCE || k == CVM_OBJ_WEAKREF)) {
+            [[clang::musttail]] return cvm_op_jump_if_true_or_pop_cold(vm, ip, sp, locals, consts, inst);
+        }
+    }
     if (cvm_val_truthy(v)) {
         ip = vm->frames[vm->fp - 1].code->code + target;
     } else {

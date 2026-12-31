@@ -3059,8 +3059,7 @@ func sliceGetAttr(ctx *ExecContext, obj, name Value) Value {
 	case "step":
 		return sl.Step
 	default:
-		ctx.Raise(NewException(AttributeErrorType, "'slice' object has no attribute '"+attr+"'"))
-		return NoneVal()
+		return objectGetAttr(ctx, obj, name)
 	}
 }
 
