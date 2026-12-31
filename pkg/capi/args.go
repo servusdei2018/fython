@@ -756,6 +756,10 @@ func Py_BuildValue(format unsafe.Pointer, argsArr unsafe.Pointer, count int64) u
 }
 
 func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, []unsafe.Pointer, bool) {
+	return buildValueInternal(format, argsArr, count, false)
+}
+
+func buildValueInternal(format string, argsArr unsafe.Pointer, count int64, forceTuple bool) (val.Value, []unsafe.Pointer, bool) {
 	// argsArr is array of buildArg (32 bytes each: tag int32, padding, bits uint64, ptr, double overlap?) Define layout in shim.
 	// Layout: struct BuildArg { int tag; int _pad; uint64 bits; const void* ptr; double d; } but expand to 32B: tag(4)+pad(4)+bits(8)+ptr(8)+d(8)
 	// Shim fills accordingly. Go reads tag/bits/ptr.
@@ -947,6 +951,12 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 		return val.NoneVal(), stolen, false
 	}
 	// BuildValue returns single object: if stack has 1 element, return it; if 0, return None; if >1, return tuple? Actually CPython returns tuple when format contains multiple units without enclosing parens? E.g., Py_BuildValue("ll", a,b) returns tuple? No, CPython docs: "If format contains no conversion, returns None. If single conversion, returns that object. Otherwise returns tuple." Implement.
+	if forceTuple {
+		if len(stack) == 0 {
+			return val.EmptyTupleVal(), stolen, true
+		}
+		return val.NewTupleVal(stack...), stolen, true
+	}
 	if len(stack) == 0 {
 		return val.NoneVal(), stolen, true
 	}
@@ -957,8 +967,8 @@ func buildValue(format string, argsArr unsafe.Pointer, count int64) (val.Value, 
 }
 
 func buildValueAt(format string, argsArr unsafe.Pointer, count int64) (val.Value, []unsafe.Pointer, bool) {
-	// Wrapper that reads from offset pointer (argsArr already offset)
-	return buildValue(format, argsArr, count)
+	// Parenthesized group: always return a tuple (even for 0 or 1 items).
+	return buildValueInternal(format, argsArr, count, true)
 }
 
 func countBuildUnits(format string) int64 {

@@ -1395,6 +1395,45 @@ CVM_COLD_HELPER static CvmValue cvm_format_via_dunder_cold(CvmVM *vm, CvmValue v
     return CVM_UNBOUND;
 }
 
+CVM_COLD_HELPER static bool cvm_format_complex_cold(CvmVM *vm, CvmValue v, StrBuf *core,
+                                                    char type, int precision, char sign) {
+    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return false;
+    CvmInstance *inst = (CvmInstance *)cvm_as_obj(v);
+    if (vm->type_complex == NULL || inst->type != vm->type_complex) {
+        if (vm->type_complex == NULL || !cvm_type_is_subclass(inst->type, vm->type_complex)) {
+            return false;
+        }
+    }
+    CvmValue bv = inst->base_val;
+    while (cvm_is_obj(bv) && cvm_as_obj(bv)->kind == CVM_OBJ_INSTANCE) {
+        bv = ((CvmInstance *)cvm_as_obj(bv))->base_val;
+    }
+    if (!cvm_is_obj(bv) || cvm_as_obj(bv)->kind != CVM_OBJ_TUPLE) return false;
+    const CvmTuple *t = (const CvmTuple *)cvm_as_obj(bv);
+    if (t->len != 2) return false;
+    if (!cvm_is_obj(t->items[0]) || cvm_as_obj(t->items[0])->kind != CVM_OBJ_FLOAT) return false;
+    if (!cvm_is_obj(t->items[1]) || cvm_as_obj(t->items[1])->kind != CVM_OBJ_FLOAT) return false;
+    double re = ((const CvmFloat *)cvm_as_obj(t->items[0]))->val;
+    double im = ((const CvmFloat *)cvm_as_obj(t->items[1]))->val;
+    if (type == '%') {
+        cvm_set_exception(vm, "ValueError", "Unknown format code '%' for object of type 'complex'");
+        return false;
+    }
+    int prec = (precision >= 0) ? precision : 6;
+    char cfmt[16];
+    snprintf(cfmt, sizeof(cfmt), "%%.%d%c", prec, type);
+    char nbuf[128];
+    if (!__builtin_signbit(re) && sign == '+') sb_append_char(core, '+');
+    else if (!__builtin_signbit(re) && sign == ' ') sb_append_char(core, ' ');
+    int nr = snprintf(nbuf, sizeof(nbuf), cfmt, re);
+    if (nr > 0) sb_append(core, nbuf, (size_t)nr);
+    if (!__builtin_signbit(im)) sb_append_char(core, '+');
+    int ni = snprintf(nbuf, sizeof(nbuf), cfmt, im);
+    if (ni > 0) sb_append(core, nbuf, (size_t)ni);
+    sb_append_char(core, 'j');
+    return true;
+}
+
 CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conversion) {
     CvmValue v = val;
     bool owned = false;
@@ -1489,23 +1528,32 @@ CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conver
 
     if (type == 'f' || type == 'F' || type == 'e' || type == 'E' || type == 'g' || type == 'G' || type == '%') {
         is_num = true;
-        double d = 0.0;
-        if (cvm_is_obj(nv) && cvm_as_obj(nv)->kind == CVM_OBJ_FLOAT) {
-            d = ((const CvmFloat *)cvm_as_obj(nv))->val;
-        } else if (cvm_is_int_like(nv)) {
-            d = cvm_int_to_double(nv);
+        if (cvm_format_complex_cold(vm, nv, &core, type, precision, sign)) {
+            /* handled */
+        } else if (vm->exc_pending) {
+            free(core.data);
+            if (nv_owned) cvm_decref(vm, nv);
+            if (owned) cvm_decref(vm, v);
+            return CVM_UNBOUND;
+        } else {
+            double d = 0.0;
+            if (cvm_is_obj(nv) && cvm_as_obj(nv)->kind == CVM_OBJ_FLOAT) {
+                d = ((const CvmFloat *)cvm_as_obj(nv))->val;
+            } else if (cvm_is_int_like(nv)) {
+                d = cvm_int_to_double(nv);
+            }
+            if (type == '%') d *= 100.0;
+            int prec = (precision >= 0) ? precision : 6;
+            char cfmt[16];
+            char ct = (type == '%') ? 'f' : type;
+            snprintf(cfmt, sizeof(cfmt), "%%.%d%c", prec, ct);
+            char nbuf[128];
+            if (d >= 0.0 && sign == '+') sb_append_char(&core, '+');
+            else if (d >= 0.0 && sign == ' ') sb_append_char(&core, ' ');
+            int n = snprintf(nbuf, sizeof(nbuf), cfmt, d);
+            sb_append(&core, nbuf, (size_t)n);
+            if (type == '%') sb_append_char(&core, '%');
         }
-        if (type == '%') d *= 100.0;
-        int prec = (precision >= 0) ? precision : 6;
-        char cfmt[16];
-        char ct = (type == '%') ? 'f' : type;
-        snprintf(cfmt, sizeof(cfmt), "%%.%d%c", prec, ct);
-        char nbuf[128];
-        if (d >= 0.0 && sign == '+') sb_append_char(&core, '+');
-        else if (d >= 0.0 && sign == ' ') sb_append_char(&core, ' ');
-        int n = snprintf(nbuf, sizeof(nbuf), cfmt, d);
-        sb_append(&core, nbuf, (size_t)n);
-        if (type == '%') sb_append_char(&core, '%');
     } else if (cvm_is_int_like(nv) && (type == 0 || type == 'd' || type == 'x' || type == 'X' || type == 'o' || type == 'b')) {
         is_num = true;
         int base = (type == 'x' || type == 'X') ? 16 : (type == 'o' ? 8 : (type == 'b' ? 2 : 10));
@@ -1830,8 +1878,10 @@ static CvmValue str_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, Cv
         return cvm_str_slice(vm, selfv, sl->start, sl->stop, sl->step);
     }
     int64_t idx = 0;
-    if (!cvm_val_as_i64(key, &idx)) {
-        cvm_set_exception(vm, "TypeError", "string indices must be integers or slices");
+    if (!cvm_val_as_index_i64(vm, key, &idx)) {
+        if (!vm->exc_pending) {
+            cvm_set_exception(vm, "TypeError", "string indices must be integers or slices");
+        }
         return CVM_UNBOUND;
     }
     return cvm_str_getitem(vm, selfv, idx);

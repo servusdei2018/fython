@@ -1820,9 +1820,7 @@ CVM_COLD_HELPER static CvmValue cvm_compare_slow(CvmVM *vm, CvmValue a, CvmValue
     return cvm_from_bool(res);
 }
 
-bool cvm_val_as_index_i64(CvmVM *vm, CvmValue v, int64_t *out) {
-    if (cvm_val_as_i64(v, out)) return true;
-    if (!cvm_is_obj(v) || cvm_as_obj(v)->kind != CVM_OBJ_INSTANCE) return false;
+CVM_COLD_HELPER static bool cvm_val_as_index_i64_slow(CvmVM *vm, CvmValue v, int64_t *out) {
     CvmValue k = cvm_string_new_ascii(vm, "__index__", 9);
     CvmValue fn = cvm_getattr(vm, v, k);
     cvm_decref(vm, k);
@@ -1844,6 +1842,27 @@ bool cvm_val_as_index_i64(CvmVM *vm, CvmValue v, int64_t *out) {
     }
     cvm_decref(vm, r);
     return true;
+}
+
+bool cvm_val_as_index_i64(CvmVM *vm, CvmValue v, int64_t *out) {
+    if (cvm_val_as_i64(v, out)) return true;
+    if (!cvm_is_obj(v)) return false;
+    uint8_t kind = cvm_as_obj(v)->kind;
+    if (kind != CVM_OBJ_INSTANCE && kind != CVM_OBJ_GO_PROXY) return false;
+    return cvm_val_as_index_i64_slow(vm, v, out);
+}
+
+CVM_COLD_HELPER static bool cvm_cmp_val_truthy_decref(CvmVM *vm, CvmValue *sp, CvmValue *locals,
+                                                      CvmValue cv) {
+    CvmValue *prev_sp = vm->sp_cursor;
+    CvmValue *prev_loc = vm->active_locals;
+    vm->sp_cursor = sp;
+    vm->active_locals = locals;
+    bool res = cvm_val_truthy_full(vm, cv);
+    vm->sp_cursor = prev_sp;
+    vm->active_locals = prev_loc;
+    cvm_decref(vm, cv);
+    return res;
 }
 
 CVM_COLD_HELPER static CvmValue cvm_subscr_slow(CvmVM *vm, CvmValue cont, CvmValue key) {
@@ -6809,7 +6828,16 @@ CVM_OP_CC static CvmValue cvm_op_compare_jump_if_false_cold(CvmVM *vm, const uin
     if (CVM_UNLIKELY(cv == CVM_UNBOUND && vm->exc_pending)) {
         [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
     }
-    if (cv != CVM_TRUE) {
+    bool take;
+    if (CVM_LIKELY(cv == CVM_TRUE || cv == CVM_FALSE)) {
+        take = (cv == CVM_TRUE);
+    } else {
+        take = cvm_cmp_val_truthy_decref(vm, sp, locals, cv);
+        if (CVM_UNLIKELY(vm->exc_pending)) {
+            [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
+        }
+    }
+    if (!take) {
         ip = vm->frames[vm->fp - 1].code->code + target;
     } else if ((*ip >> 24) == CVM_OP_NOP) {
         ip++;
@@ -8641,7 +8669,14 @@ CVM_OP_CC CvmValue cvm_op_compare_jump_if_true(CvmVM *vm, const uint32_t *ip, Cv
         if (CVM_UNLIKELY(cv == CVM_UNBOUND && vm->exc_pending)) {
             [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
         }
-        res = (cv == CVM_TRUE);
+        if (CVM_LIKELY(cv == CVM_TRUE || cv == CVM_FALSE)) {
+            res = (cv == CVM_TRUE);
+        } else {
+            res = cvm_cmp_val_truthy_decref(vm, sp, locals, cv);
+            if (CVM_UNLIKELY(vm->exc_pending)) {
+                [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
+            }
+        }
     }
     if (res) {
         ip = vm->frames[vm->fp - 1].code->code + target;
@@ -8731,7 +8766,16 @@ CVM_OP_CC static CvmValue cvm_op_cmp_const_jump_if_false_cold(CvmVM *vm, const u
     if (CVM_UNLIKELY(cv == CVM_UNBOUND && vm->exc_pending)) {
         [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
     }
-    if (cv != CVM_TRUE) {
+    bool take;
+    if (CVM_LIKELY(cv == CVM_TRUE || cv == CVM_FALSE)) {
+        take = (cv == CVM_TRUE);
+    } else {
+        take = cvm_cmp_val_truthy_decref(vm, sp, locals, cv);
+        if (CVM_UNLIKELY(vm->exc_pending)) {
+            [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
+        }
+    }
+    if (!take) {
         ip = (ip - 1) + rel;
     } else {
         while ((*ip >> 24) == CVM_OP_NOP) ip++;
@@ -8829,7 +8873,14 @@ CVM_OP_CC CvmValue cvm_op_cmp_const_jump_if_true(CvmVM *vm, const uint32_t *ip, 
         if (CVM_UNLIKELY(cv == CVM_UNBOUND && vm->exc_pending)) {
             [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
         }
-        res = (cv == CVM_TRUE);
+        if (CVM_LIKELY(cv == CVM_TRUE || cv == CVM_FALSE)) {
+            res = (cv == CVM_TRUE);
+        } else {
+            res = cvm_cmp_val_truthy_decref(vm, sp, locals, cv);
+            if (CVM_UNLIKELY(vm->exc_pending)) {
+                [[clang::musttail]] return cvm_unwind_exception(vm, ip, sp, locals, consts, 0U);
+            }
+        }
     }
     if (res) {
         ip = (ip - 1) + rel;

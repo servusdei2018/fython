@@ -453,8 +453,10 @@ static CvmValue list_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, C
         return cvm_list_slice(vm, lst, sl->start, sl->stop, sl->step);
     }
     int64_t idx = 0;
-    if (!cvm_val_as_i64(key, &idx)) {
-        cvm_set_exception(vm, "TypeError", "list indices must be integers or slices");
+    if (!cvm_val_as_index_i64(vm, key, &idx)) {
+        if (!vm->exc_pending) {
+            cvm_set_exception(vm, "TypeError", "list indices must be integers or slices");
+        }
         return CVM_UNBOUND;
     }
     int64_t n = (int64_t)lst->len;
@@ -494,8 +496,10 @@ static CvmValue tuple_m_getitem(CvmVM *vm, const CvmValue *args, uint32_t argc, 
         return cvm_tuple_slice(vm, t, sl->start, sl->stop, sl->step);
     }
     int64_t idx = 0;
-    if (!cvm_val_as_i64(key, &idx)) {
-        cvm_set_exception(vm, "TypeError", "tuple indices must be integers or slices");
+    if (!cvm_val_as_index_i64(vm, key, &idx)) {
+        if (!vm->exc_pending) {
+            cvm_set_exception(vm, "TypeError", "tuple indices must be integers or slices");
+        }
         return CVM_UNBOUND;
     }
     int64_t n = (int64_t)t->len;

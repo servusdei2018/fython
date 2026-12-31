@@ -6451,7 +6451,6 @@ static CvmValue builtin_classmethod(CvmVM *vm, const CvmValue *args, uint32_t ar
 }
 
 static CvmValue builtin_property(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
-    (void)kwargs;
     if (argc > 4) {
         cvm_set_exception(vm, "TypeError", "property() takes at most 4 arguments");
         return CVM_UNBOUND;
@@ -6460,6 +6459,59 @@ static CvmValue builtin_property(CvmVM *vm, const CvmValue *args, uint32_t argc,
     CvmValue fset = (argc >= 2) ? args[1] : CVM_NONE;
     CvmValue fdel = (argc >= 3) ? args[2] : CVM_NONE;
     CvmValue doc  = (argc >= 4) ? args[3] : CVM_NONE;
+    bool has_fget = (argc >= 1);
+    bool has_fset = (argc >= 2);
+    bool has_fdel = (argc >= 3);
+    bool has_doc  = (argc >= 4);
+    if (kwargs != NULL && kwargs->count != 0) {
+        uint32_t n = cvm_dict_nentries(kwargs);
+        for (uint32_t i = 0; i < n; i++) {
+            CvmValue kk = CVM_UNBOUND, vv = CVM_UNBOUND;
+            if (!cvm_dict_entry_at_idx(kwargs, i, &kk, &vv)) continue;
+            char tmp[8];
+            const char *kp = NULL;
+            uint32_t kl = 0;
+            if (!cvm_str_view(kk, tmp, &kp, &kl)) {
+                cvm_set_exception(vm, "TypeError", "property() keywords must be strings");
+                return CVM_UNBOUND;
+            }
+            if (kl == 4 && memcmp(kp, "fget", 4) == 0) {
+                if (has_fget) {
+                    cvm_set_exception(vm, "TypeError", "property() got multiple values for argument 'fget'");
+                    return CVM_UNBOUND;
+                }
+                fget = vv;
+                has_fget = true;
+            } else if (kl == 4 && memcmp(kp, "fset", 4) == 0) {
+                if (has_fset) {
+                    cvm_set_exception(vm, "TypeError", "property() got multiple values for argument 'fset'");
+                    return CVM_UNBOUND;
+                }
+                fset = vv;
+                has_fset = true;
+            } else if (kl == 4 && memcmp(kp, "fdel", 4) == 0) {
+                if (has_fdel) {
+                    cvm_set_exception(vm, "TypeError", "property() got multiple values for argument 'fdel'");
+                    return CVM_UNBOUND;
+                }
+                fdel = vv;
+                has_fdel = true;
+            } else if (kl == 3 && memcmp(kp, "doc", 3) == 0) {
+                if (has_doc) {
+                    cvm_set_exception(vm, "TypeError", "property() got multiple values for argument 'doc'");
+                    return CVM_UNBOUND;
+                }
+                doc = vv;
+                has_doc = true;
+            } else {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "'%.*s' is an invalid keyword argument for property()",
+                         (int)(kl < 64 ? kl : 64), kp);
+                cvm_set_exception(vm, "TypeError", msg);
+                return CVM_UNBOUND;
+            }
+        }
+    }
     return cvm_from_obj(cvm_property_new(vm, fget, fset, fdel, doc));
 }
 

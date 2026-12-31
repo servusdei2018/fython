@@ -525,7 +525,7 @@ func PyDict_GetItemKnownHash(mpPtr, keyPtr unsafe.Pointer, _ int64) unsafe.Point
 	return PyDict_GetItem(mpPtr, keyPtr)
 }
 func PyDict_Next(o unsafe.Pointer, pos unsafe.Pointer, keyPtr unsafe.Pointer, valPtr unsafe.Pointer) int32 {
-	if o == nil || pos == nil || keyPtr == nil || valPtr == nil {
+	if o == nil || pos == nil {
 		pyErrSetTypeError("PyDict_Next called with NULL")
 		return 0
 	}
@@ -543,8 +543,12 @@ func PyDict_Next(o unsafe.Pointer, pos unsafe.Pointer, keyPtr unsafe.Pointer, va
 		return 0
 	}
 	*p = int64(nextIdx)
-	storeCPtr(keyPtr, val.ArenaBorrowStub(it.Key))
-	storeCPtr(valPtr, val.ArenaBorrowStub(it.Value))
+	if keyPtr != nil {
+		storeCPtr(keyPtr, val.ArenaBorrowStub(it.Key))
+	}
+	if valPtr != nil {
+		storeCPtr(valPtr, val.ArenaBorrowStub(it.Value))
+	}
 	return 1
 }
 

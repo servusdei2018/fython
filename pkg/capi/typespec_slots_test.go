@@ -5,6 +5,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/servusdei2018/fython/pkg/dynload"
 	"github.com/servusdei2018/fython/pkg/val"
 )
 
@@ -182,4 +183,134 @@ func TestPyTypeFromSlotsIntptrGeneralZeroLeak(t *testing.T) {
 	}
 	_ = h1
 	_ = r1
+}
+
+// TestSlotSqContainsErrorSyncZeroLeak verifies that PyType_FromSlots's
+// slot_sq_contains wrapper returns true/false normally, clears a stale Go
+// exception when C caught it inline and returned 0, and propagates genuine
+// res < 0 errors (and Python __contains__ errors) with zero arena leaks.
+func TestSlotSqContainsErrorSyncZeroLeak(t *testing.T) {
+	_ = foundationOpenShim(t)
+	ctx := &val.ExecContext{}
+	rel := AcquireGIL(ctx)
+	defer rel()
+	ClearError()
+	foundationWarmup()
+
+	arena := val.GetDefaultArena()
+	_ = val.ArenaShadowType(val.KeyErrorType)
+	_ = val.ArenaShadowType(val.StrType)
+	_ = val.ArenaShadowType(val.IntType)
+
+	type pySlot struct {
+		id       uint16
+		flags    uint16
+		reserved uint32
+		ptr      uintptr
+	}
+
+	sqContainsCB := dynload.NewCallback(func(self, item unsafe.Pointer) int32 {
+		v := val.ArenaFromStub(item)
+		if v.IsAnyString() {
+			switch v.AsString() {
+			case "hit":
+				return 1
+			case "miss":
+				return 0
+			case "caught":
+				// Simulate a C sq_contains that raised KeyError in Go/C and
+				// cleared the C thread state before returning 0 (miss).
+				ctx.Raise(val.NewException(val.KeyErrorType, "caught inline"))
+				ClearError()
+				return 0
+			case "error":
+				pyErrSetString(val.KeyErrorType, "genuine key error")
+				return -1
+			}
+		}
+		return 0
+	})
+
+	typeName := []byte("seqprobe.Contains\x00")
+	slots := []pySlot{
+		{id: uint16(slot_tp_name), flags: pySlotFlagIntptr, ptr: uintptr(unsafe.Pointer(&typeName[0]))},
+		{id: uint16(slot_sq_contains), flags: 0, ptr: sqContainsCB},
+		{id: 0},
+	}
+	tpStub := PyType_FromSlots(unsafe.Pointer(&slots[0]))
+	if tpStub == nil {
+		t.Fatalf("PyType_FromSlots returned nil (hasErr=%v)", HasError())
+	}
+	defer _Py_DecRef(tpStub)
+
+	tp := val.ArenaFromStub(tpStub).AsType()
+	containsFn, ok := tp.Dict.Get(val.InternString("__contains__"))
+	if !ok {
+		t.Fatal("expected __contains__ to be installed by slot_sq_contains")
+	}
+	inst := val.NewInstanceOfType(tp)
+	hitVal := val.NewStringVal("hit")
+	missVal := val.NewStringVal("miss")
+	caughtVal := val.NewStringVal("caught")
+	errorVal := val.NewStringVal("error")
+
+	pyType := val.MustNewType("PyContainsRaise", []*val.PyType{val.ObjectType}, nil)
+	pyType.Dict.Set(val.DunderContains, val.NewBuiltinFuncVal("PyContainsRaise.__contains__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+		ctx.Raise(val.NewException(val.KeyErrorType, "py key error"))
+		return val.BoolVal(false)
+	}))
+	_ = val.ArenaShadowType(pyType)
+
+	h0, c0, r0 := arena.LiveCounts()
+
+	// Own stubs for the borrowed args passed through slot_sq_contains.
+	instStub := val.ArenaToStub(inst)
+	hitStub := val.ArenaToStub(hitVal)
+	missStub := val.ArenaToStub(missVal)
+	caughtStub := val.ArenaToStub(caughtVal)
+	errorStub := val.ArenaToStub(errorVal)
+
+	if got := ctx.Invoke2(containsFn, inst, hitVal); !got.IsBool() || !got.AsBool() || ctx.HasException() {
+		t.Fatalf("hit = (%v, exc=%v), want (true, nil)", got, ctx.ActiveException)
+	}
+	if got := ctx.Invoke2(containsFn, inst, missVal); !got.IsBool() || got.AsBool() || ctx.HasException() {
+		t.Fatalf("miss = (%v, exc=%v), want (false, nil)", got, ctx.ActiveException)
+	}
+	if got := ctx.Invoke2(containsFn, inst, caughtVal); !got.IsBool() || got.AsBool() || ctx.HasException() {
+		t.Fatalf("caught = (%v, exc=%v), want (false, nil)", got, ctx.ActiveException)
+	}
+	got := ctx.Invoke2(containsFn, inst, errorVal)
+	if !got.IsBool() || got.AsBool() {
+		t.Fatalf("error return = %v, want false", got)
+	}
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.KeyErrorType) {
+		t.Fatalf("error exc = %v, want KeyError", ctx.ActiveException)
+	}
+	ClearError()
+
+	_Py_DecRef(errorStub)
+	_Py_DecRef(caughtStub)
+	_Py_DecRef(missStub)
+	_Py_DecRef(hitStub)
+	_Py_DecRef(instStub)
+
+	// Python __contains__ raising KeyError propagates unchanged.
+	pyInst := val.NewInstanceOfType(pyType)
+	pyStub := val.ArenaToStub(pyInst)
+	keyStub := val.ArenaToStub(val.NewStringVal("k"))
+	if rc := PySequence_Contains(pyStub, keyStub); rc != -1 {
+		_Py_DecRef(keyStub)
+		_Py_DecRef(pyStub)
+		t.Fatalf("PySequence_Contains(py raising) = %d, want -1", rc)
+	}
+	if !ctx.HasException() || !val.IsInstance(ctx.ActiveException, val.KeyErrorType) {
+		_Py_DecRef(keyStub)
+		_Py_DecRef(pyStub)
+		t.Fatalf("PySequence_Contains(py raising) exc = %v, want KeyError", ctx.ActiveException)
+	}
+	ClearError()
+	_Py_DecRef(keyStub)
+	_Py_DecRef(pyStub)
+
+	foundationCheckCounts(t, arena, h0, c0, r0)
 }

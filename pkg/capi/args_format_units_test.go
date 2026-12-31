@@ -745,3 +745,151 @@ func TestUnicodeWideCharAndFSConverterZeroLeak(t *testing.T) {
 
 	foundationCheckCounts(t, arena, h0, c0, r0)
 }
+
+func TestBuildValueParenthesizedTupleZeroLeak(t *testing.T) {
+	_ = foundationOpenShim(t)
+	release := AcquireGIL(&val.ExecContext{})
+	defer release()
+	ClearError()
+	foundationWarmup()
+	arena := val.GetDefaultArena()
+	h0, c0, r0 := arena.LiveCounts()
+
+	// "()" -> ()
+	r := Py_BuildValue(keepTestBytes([]byte("()\x00")), nil, 0)
+	if r == nil {
+		t.Fatalf("Py_BuildValue(\"()\") returned nil: %v", ErrOccurred())
+	}
+	if got := val.ArenaFromStub(r); !got.IsTuple() || len(got.AsTuple().Items) != 0 {
+		_Py_DecRef(r)
+		t.Fatalf("Py_BuildValue(\"()\") = %v, want ()", got)
+	}
+	_Py_DecRef(r)
+
+	// "(i)" -> (42,)
+	arg42 := testBuildArg{Tag: testBAInt, Bits: 42}
+	r = Py_BuildValue(keepTestBytes([]byte("(i)\x00")), unsafe.Pointer(&arg42), 1)
+	if r == nil {
+		t.Fatalf("Py_BuildValue(\"(i)\") returned nil: %v", ErrOccurred())
+	}
+	if got := val.ArenaFromStub(r); !got.IsTuple() || len(got.AsTuple().Items) != 1 || got.AsTuple().Items[0].AsInt64() != 42 {
+		_Py_DecRef(r)
+		t.Fatalf("Py_BuildValue(\"(i)\") = %v, want (42,)", got)
+	}
+	_Py_DecRef(r)
+
+	// "(ii)" -> (1, 2)
+	args12 := [2]testBuildArg{
+		{Tag: testBAInt, Bits: 1},
+		{Tag: testBAInt, Bits: 2},
+	}
+	r = Py_BuildValue(keepTestBytes([]byte("(ii)\x00")), unsafe.Pointer(&args12[0]), 2)
+	if r == nil {
+		t.Fatalf("Py_BuildValue(\"(ii)\") returned nil: %v", ErrOccurred())
+	}
+	if got := val.ArenaFromStub(r); !got.IsTuple() || len(got.AsTuple().Items) != 2 ||
+		got.AsTuple().Items[0].AsInt64() != 1 || got.AsTuple().Items[1].AsInt64() != 2 {
+		_Py_DecRef(r)
+		t.Fatalf("Py_BuildValue(\"(ii)\") = %v, want (1, 2)", got)
+	}
+	_Py_DecRef(r)
+
+	// "((i))" -> ((42,),)
+	r = Py_BuildValue(keepTestBytes([]byte("((i))\x00")), unsafe.Pointer(&arg42), 1)
+	if r == nil {
+		t.Fatalf("Py_BuildValue(\"((i))\") returned nil: %v", ErrOccurred())
+	}
+	gotNested := val.ArenaFromStub(r)
+	if !gotNested.IsTuple() || len(gotNested.AsTuple().Items) != 1 ||
+		!gotNested.AsTuple().Items[0].IsTuple() || len(gotNested.AsTuple().Items[0].AsTuple().Items) != 1 ||
+		gotNested.AsTuple().Items[0].AsTuple().Items[0].AsInt64() != 42 {
+		_Py_DecRef(r)
+		t.Fatalf("Py_BuildValue(\"((i))\") = %v, want ((42,),)", gotNested)
+	}
+	_Py_DecRef(r)
+
+	// Top-level "" -> None
+	r = Py_BuildValue(keepTestBytes([]byte("\x00")), nil, 0)
+	if r == nil {
+		t.Fatalf("Py_BuildValue(\"\") returned nil: %v", ErrOccurred())
+	}
+	if got := val.ArenaFromStub(r); !got.IsNone() {
+		_Py_DecRef(r)
+		t.Fatalf("Py_BuildValue(\"\") = %v, want None", got)
+	}
+	_Py_DecRef(r)
+
+	// Top-level "i" -> 42
+	r = Py_BuildValue(keepTestBytes([]byte("i\x00")), unsafe.Pointer(&arg42), 1)
+	if r == nil {
+		t.Fatalf("Py_BuildValue(\"i\") returned nil: %v", ErrOccurred())
+	}
+	if got := val.ArenaFromStub(r); !got.IsInt64() || got.AsInt64() != 42 {
+		_Py_DecRef(r)
+		t.Fatalf("Py_BuildValue(\"i\") = %v, want 42", got)
+	}
+	_Py_DecRef(r)
+
+	foundationCheckCounts(t, arena, h0, c0, r0)
+}
+
+func TestPyDictNextNullOutputsZeroLeak(t *testing.T) {
+	_ = foundationOpenShim(t)
+	release := AcquireGIL(&val.ExecContext{})
+	defer release()
+	ClearError()
+	foundationWarmup()
+	arena := val.GetDefaultArena()
+	_ = val.ArenaShadowType(val.DictType)
+	_ = val.ArenaShadowType(val.StrType)
+	_ = val.ArenaShadowType(val.IntType)
+	_ = val.ArenaShadowType(val.TypeErrorType)
+	h0, c0, r0 := arena.LiveCounts()
+
+	dStub := PyDict_New()
+	k1 := val.ArenaToStub(val.NewStringVal("a"))
+	k2 := val.ArenaToStub(val.NewStringVal("b"))
+	v1 := PyLong_FromInt32(1)
+	v2 := PyLong_FromInt32(2)
+	PyDict_SetItem(dStub, k1, v1)
+	PyDict_SetItem(dStub, k2, v2)
+
+	// Keys only (valPtr == nil)
+	var pos int64
+	var keyOut unsafe.Pointer
+	var keys []string
+	for PyDict_Next(dStub, unsafe.Pointer(&pos), unsafe.Pointer(&keyOut), nil) != 0 {
+		keys = append(keys, val.ArenaFromStub(keyOut).AsString())
+	}
+	if HasError() || len(keys) != 2 || keys[0] != "a" || keys[1] != "b" {
+		t.Fatalf("PyDict_Next(valPtr=nil) keys=%v hasErr=%v", keys, HasError())
+	}
+
+	// Values only (keyPtr == nil)
+	pos = 0
+	var valOut unsafe.Pointer
+	var vals []int64
+	for PyDict_Next(dStub, unsafe.Pointer(&pos), nil, unsafe.Pointer(&valOut)) != 0 {
+		vals = append(vals, val.ArenaFromStub(valOut).AsInt64())
+	}
+	if HasError() || len(vals) != 2 || vals[0] != 1 || vals[1] != 2 {
+		t.Fatalf("PyDict_Next(keyPtr=nil) vals=%v hasErr=%v", vals, HasError())
+	}
+
+	// NULL dict or pos still rejected with TypeError.
+	if rc := PyDict_Next(nil, unsafe.Pointer(&pos), nil, nil); rc != 0 || !HasError() {
+		t.Fatalf("PyDict_Next(nil, pos) rc=%d hasErr=%v", rc, HasError())
+	}
+	ClearError()
+	if rc := PyDict_Next(dStub, nil, nil, nil); rc != 0 || !HasError() {
+		t.Fatalf("PyDict_Next(dict, nil) rc=%d hasErr=%v", rc, HasError())
+	}
+	ClearError()
+
+	_Py_DecRef(k1)
+	_Py_DecRef(k2)
+	_Py_DecRef(v1)
+	_Py_DecRef(v2)
+	_Py_DecRef(dStub)
+	foundationCheckCounts(t, arena, h0, c0, r0)
+}

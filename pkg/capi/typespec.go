@@ -1271,6 +1271,11 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 				rel := AcquireGIL(ctx)
 				defer rel()
 				res := cCallPtr2I32(cptr, val.ArenaBorrowStub(args[0]), val.ArenaBorrowStub(args[1]))
+				if res < 0 {
+					pullErrorFromTstate(ctx)
+					return val.BoolVal(false)
+				}
+				syncErrorFromTstate()
 				return val.BoolVal(res != 0)
 			}))
 		case slot_mp_subscript:
