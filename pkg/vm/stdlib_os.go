@@ -5,6 +5,7 @@ package vm
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -723,6 +724,15 @@ func (e *Engine) createOSModule() val.Value {
 			return raiseOSError(ctx, err, "")
 		}
 		return val.Int64Val(int64(writtenN))
+	}))
+
+	// cpu_count()
+	osMod.Dict.Set(val.InternString("cpu_count"), val.NewBuiltinFuncVal("cpu_count", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(args) != 0 || len(kwnames) != 0 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "os.cpu_count() takes no arguments"))
+			return val.NoneVal()
+		}
+		return val.Int64Val(int64(runtime.NumCPU()))
 	}))
 
 	// os.path is bound to the upstream posixpath module on first import of os

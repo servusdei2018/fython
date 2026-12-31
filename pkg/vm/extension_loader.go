@@ -54,7 +54,25 @@ func ensureShim() (dynload.Handle, error) {
 					return hv, nil
 				}
 			}
-			return v.ImportModule(name, 0, false, nil)
+			// Preserve any prior unhandled exception across speculative or failed
+			// C-API imports so a later PyErr_Clear() does not leave a stale
+			// unhandledException that aborts ImportNativeExtensionDirect.
+			prevUnhandled := v.unhandledException
+			var mod val.Value
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						v.unhandledException = prevUnhandled
+						panic(r)
+					}
+				}()
+				mod, err = v.ImportModule(name, 0, false, nil)
+				if err != nil || ctx.HasException() {
+					v.unhandledException = prevUnhandled
+				}
+			}()
+			return mod, err
 		})
 		candidates := shimCandidates()
 		for _, p := range candidates {

@@ -2484,7 +2484,28 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 			C.cvm_decref(vmSelf.cvm, cn)
 			if res != C.cvm_val_unbound() {
 				rk := int(C.cvm_val_kind_go(res))
-				if rk != int(C.CVM_OBJ_GO_PROXY) && rk != int(C.CVM_OBJ_PROPERTY) {
+				if rk == int(C.CVM_OBJ_PROPERTY) {
+					if ctx == nil {
+						return val.NoneVal()
+					}
+					kfget := vmSelf.newCvmString("fget")
+					fget := C.cvm_getattr(vmSelf.cvm, res, kfget)
+					C.cvm_decref(vmSelf.cvm, kfget)
+					if fget == C.cvm_val_unbound() {
+						C.cvm_clear_exception(vmSelf.cvm)
+						val.RaiseAttributeError(ctx, selfType, nameVal)
+						return val.NoneVal()
+					}
+					if fget == C.cvm_val_none() {
+						C.cvm_decref(vmSelf.cvm, fget)
+						val.RaiseAttributeError(ctx, selfType, nameVal)
+						return val.NoneVal()
+					}
+					goFget := vmSelf.cvmValToGoVal(fget, nil)
+					C.cvm_decref(vmSelf.cvm, fget)
+					return ctx.Call(goFget, []val.Value{obj}, nil)
+				}
+				if rk != int(C.CVM_OBJ_GO_PROXY) {
 					gv := vmSelf.cvmValToGoVal(res, nil)
 					if gv.IsFunction() || (gv.IsBuiltinFunc() && !gv.AsBuiltinFunc().NoBind) {
 						return val.NewBoundMethodVal(obj, gv)

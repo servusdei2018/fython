@@ -1502,10 +1502,11 @@ func (v *VM) wrapCvmModuleForGo(name string, cvModule C.CvmValue) val.Value {
 			if !bool(C.cvm_dict_entry_at_idx(cDict, C.uint32_t(i), &ck, &cval)) {
 				continue
 			}
-			if C.cvm_val_kind_go(ck) != C.CVM_OBJ_STRING {
+			kKind := int(C.cvm_val_kind_go(ck))
+			if kKind != 101 && kKind != int(C.CVM_OBJ_STRING) {
 				continue
 			}
-			k := v.cvmStringValFromC(ck, int(C.CVM_OBJ_STRING)).AsString()
+			k := v.cvmStringValFromC(ck, kKind).AsString()
 			if k == "__builtins__" || k == "__name__" {
 				continue
 			}

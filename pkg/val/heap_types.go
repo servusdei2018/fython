@@ -7336,6 +7336,10 @@ func FormatValueBytesCtx(ctx *ExecContext, v Value, spec []byte, conversion uint
 		if v.IsNone() {
 			return NewStringVal("None")
 		}
+		switch v.Kind() {
+		case KindList, KindTuple, KindDict, KindSet:
+			return NewStringVal(PyRepr(ctx, v))
+		}
 		return NewStringVal(v.String())
 	}
 
@@ -7386,6 +7390,10 @@ func FormatValueCtx(ctx *ExecContext, v Value, spec string, conversion uint8) Va
 		}
 		if v.IsNone() {
 			return NewStringVal("None")
+		}
+		switch v.Kind() {
+		case KindList, KindTuple, KindDict, KindSet:
+			return NewStringVal(PyRepr(ctx, v))
 		}
 		return NewStringVal(v.String())
 	}

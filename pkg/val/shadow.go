@@ -155,6 +155,8 @@ type ShadowArena struct {
 	freeTypeBlk   []uintptr
 	immortalDone  bool
 	immortalStubs map[Value]uintptr
+	boolTrueStub  uintptr
+	boolFalseStub uintptr
 	// Custom (tp_basicsize > 16) allocation: side map keyed by returned PyObject* base.
 	customPages     []arenaPage
 	customStubs     map[uintptr]customStubInfo // base -> size/handle/kind
@@ -1247,6 +1249,15 @@ func (a *ShadowArena) fromStubLocked(p unsafe.Pointer) Value {
 	if p == nil {
 		return NoneVal()
 	}
+	if a.boolTrueStub != 0 {
+		addr := uintptr(p)
+		if addr == a.boolTrueStub {
+			return BoolVal(true)
+		}
+		if addr == a.boolFalseStub {
+			return BoolVal(false)
+		}
+	}
 	if info, ok := a.customStubs[uintptr(p)]; ok {
 		if info.handle >= uint64(len(a.handleTable)) {
 			return NoneVal()
@@ -1595,6 +1606,19 @@ func (a *ShadowArena) allocHandleLocked(v Value) uint64 {
 	return idx
 }
 
+// initBoolLongHeader initializes CPython 3.12-3.15 PyLongObject fields on an
+// immortal PyBoolObject stub so lv_tag (@+16) and ob_digit[0] (@+24) match
+// int(1) for True and int(0) for False.
+func initBoolLongHeader(stub unsafe.Pointer, b bool) {
+	if b {
+		*(*uint64)(unsafe.Add(stub, 16)) = 1 << 3 // ndigits=1, sign=0 (positive)
+		*(*uint32)(unsafe.Add(stub, 24)) = 1
+	} else {
+		*(*uint64)(unsafe.Add(stub, 16)) = 1 // ndigits=0, sign=1 (_PyLong_SIGN_ZERO)
+		*(*uint32)(unsafe.Add(stub, 24)) = 0
+	}
+}
+
 // ensureImmortalsLocked creates immortal singletons. Caller holds mu.
 func (a *ShadowArena) ensureImmortalsLocked() {
 	if a.immortalDone {
@@ -1613,7 +1637,16 @@ func (a *ShadowArena) ensureImmortalsLocked() {
 		stub := a.allocStubLocked()
 		*stubRefcnt(stub) = ImmortalRefcnt
 		idx := a.allocHandleLocked(v)
-		*stubHandle(stub) = idx
+		if v.IsBool() {
+			initBoolLongHeader(stub, v.AsBool())
+			if v.AsBool() {
+				a.boolTrueStub = ptrAddr(stub)
+			} else {
+				a.boolFalseStub = ptrAddr(stub)
+			}
+		} else {
+			*stubHandle(stub) = idx
+		}
 		// type pointer set below after type map ready
 		a.setReverse(v, stub)
 		a.immortalStubs[v] = ptrAddr(stub)
@@ -2741,9 +2774,19 @@ func AliasShadowStub(a *ShadowArena, v Value, blk unsafe.Pointer) {
 	*stubRefcnt(blk) = ImmortalRefcnt
 	storeOffHeapPtr(unsafe.Add(blk, StubOffType), a.shadowTypeLocked(v.Type()))
 	idx := a.allocHandleLocked(v)
-	*stubHandle(blk) = idx
 	*stubFlags(blk) = 0
-	a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindNone}
+	if v.IsBool() {
+		initBoolLongHeader(blk, v.AsBool())
+		if v.AsBool() {
+			a.boolTrueStub = ptrAddr(blk)
+		} else {
+			a.boolFalseStub = ptrAddr(blk)
+		}
+		a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindLong}
+	} else {
+		*stubHandle(blk) = idx
+		a.customStubs[uintptr(blk)] = customStubInfo{handle: idx, kind: customKindNone}
+	}
 	a.setReverse(v, blk)
 	if v.IsNone() || v.IsBool() || v.IsNotImplemented() || v.IsEllipsis() {
 		a.immortalStubs[v] = ptrAddr(blk)
