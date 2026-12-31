@@ -610,17 +610,14 @@ func (vm *VM) callSimpleFuncFromHook(ctx *val.ExecContext, co *CodeObject, fnGlo
 			ctx.Stack = stack
 		case minStack <= 1024:
 			// Pooled growth for generator/non-VM stacks: acquire an exact
-			// tier (64/256/512/1024), copy, and recycle the old slice. This
-			// avoids ensureStack make() churn when a hook re-enters a deep
-			// Python frame. Growth beyond 1024 falls back to ensureStack and
-			// is dropped on release by design, so pooled resident memory stays
-			// bounded by the per-tier caps enforced in releaseStackSlice.
+			// tier (64/256/512/1024) and copy. Do not release the old slice
+			// here because active caller frames, generators, coroutines,
+			// frameAux, or enclosing callSimpleFuncFromHook defers may still
+			// hold and restore it. Growth beyond 1024 falls back to ensureStack.
 			s, _ := vm.acquireGeneratorStack(minStack)
 			copy(s, stack)
-			old := stack
 			stack = s
 			ctx.Stack = stack
-			vm.releaseStackSlice(old)
 		default:
 			stack = ensureStack(stack, minStack)
 			ctx.Stack = stack

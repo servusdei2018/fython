@@ -1771,18 +1771,30 @@ func (vm *VM) ActiveContext() *val.PyContext {
 	return vm.context
 }
 
+func (vm *VM) activeStack() []val.Value {
+	if vm.activeState != nil && vm.activeState.stack != nil {
+		return vm.activeState.stack
+	}
+	if vm.execCtx.Stack != nil {
+		return vm.execCtx.Stack
+	}
+	return vm.stack
+}
+
 // GetStackVal satisfies val.FrameVM.
 func (vm *VM) GetStackVal(offset int) val.Value {
-	if offset >= 0 && offset < len(vm.stack) {
-		return vm.stack[offset]
+	s := vm.activeStack()
+	if offset >= 0 && offset < len(s) {
+		return s[offset]
 	}
 	return val.NoneVal()
 }
 
 // SetStackVal satisfies val.FrameVM.
 func (vm *VM) SetStackVal(offset int, v val.Value) {
-	if offset >= 0 && offset < len(vm.stack) {
-		vm.stack[offset] = v
+	s := vm.activeStack()
+	if offset >= 0 && offset < len(s) {
+		s[offset] = v
 	}
 }
 

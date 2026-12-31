@@ -271,16 +271,15 @@ static void sync_exc_strings(CvmVM *vm, CvmValue exc_obj) {
     if (cvm_is_obj(exc_obj) && cvm_as_obj(exc_obj)->kind == CVM_OBJ_EXC) {
         CvmException *e = (CvmException *)cvm_as_obj(exc_obj);
         if (e->args != NULL && e->args->len > 0) {
-            CvmValue msg_v = cvm_val_to_str(vm, e->args->items[0]);
+            CvmValue arg0 = e->args->items[0];
             char tmp[8];
             const char *p = NULL;
             uint32_t len = 0;
-            if (cvm_str_view(msg_v, tmp, &p, &len)) {
+            if (cvm_str_view(arg0, tmp, &p, &len)) {
                 size_t n = (len < sizeof(vm->exc_msg) - 1) ? len : (sizeof(vm->exc_msg) - 1);
                 memcpy(vm->exc_msg, p, n);
                 vm->exc_msg[n] = '\0';
             }
-            cvm_decref(vm, msg_v);
         }
     }
 }

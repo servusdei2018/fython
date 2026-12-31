@@ -1753,7 +1753,10 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 			})
 		}
 		return gs
-	case C.CVM_OBJ_GEN, C.CVM_OBJ_ITER, C.CVM_OBJ_RANGE, C.CVM_OBJ_DICT_VIEW:
+	case C.CVM_OBJ_GEN, C.CVM_OBJ_ITER:
+		C.cvm_incref(cv)
+		return v.wrapCvmIterator(cv)
+	case C.CVM_OBJ_RANGE, C.CVM_OBJ_DICT_VIEW:
 		drained := C.cvm_iter_drain_to_list(v.cvm, cv)
 		if drained == C.cvm_val_unbound() {
 			return val.NoneVal()
@@ -2570,8 +2573,24 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	pt.Slots.TpIter = func(ctx *val.ExecContext, obj val.Value) val.Value {
 		vmSelf.pendingMu.Lock()
 		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+		closed := vmSelf.closed || vmSelf.cvm == nil
 		vmSelf.pendingMu.Unlock()
-		if !hasSrc {
+		if !hasSrc || closed {
+			if fn, _, ok := pt.LookupMRO(val.InternString("__iter__")); ok {
+				return ctx.Invoke1(fn, obj)
+			}
+			for _, base := range pt.MRO[1:] {
+				vmSelf.pendingMu.Lock()
+				_, isMirror := vmSelf.mirrorTypeByGo[base]
+				vmSelf.pendingMu.Unlock()
+				if isMirror {
+					continue
+				}
+				if base.Slots.TpIter != nil {
+					return base.Slots.TpIter(ctx, obj)
+				}
+			}
+			val.RaiseTypeError(ctx, "'"+pt.Name+"' object is not iterable")
 			return val.NoneVal()
 		}
 		itCv := C.cvm_get_iter(vmSelf.cvm, src)
