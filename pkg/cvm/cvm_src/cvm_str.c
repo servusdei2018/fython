@@ -1308,6 +1308,93 @@ static CvmValue cvm_try_num_dunder(CvmVM *vm, CvmValue v, const char *name) {
     return r;
 }
 
+static bool cvm_is_str_or_sub(CvmVM *vm, CvmValue v) {
+    if (cvm_is_sstr(v)) return true;
+    if (!cvm_is_obj(v)) return false;
+    uint8_t k = cvm_as_obj(v)->kind;
+    if (k == CVM_OBJ_STRING) return true;
+    if (k == CVM_OBJ_INSTANCE && vm->type_str != NULL) {
+        CvmType *t = ((CvmInstance *)cvm_as_obj(v))->type;
+        return t != NULL && cvm_type_is_subclass(t, vm->type_str);
+    }
+    return false;
+}
+
+static CvmValue cvm_check_format_str_result(CvmVM *vm, CvmValue r) {
+    if (r == CVM_UNBOUND || cvm_is_str_or_sub(vm, r)) return r;
+    CvmType *rt = cvm_val_type(vm, r);
+    char rtmp[8];
+    const char *rp = "object";
+    uint32_t rl = 6;
+    if (rt != NULL) cvm_str_view(rt->name, rtmp, &rp, &rl);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "__format__ must return str, not %.*s",
+             (int)(rl < 60 ? rl : 60), rp);
+    cvm_decref(vm, r);
+    cvm_set_exception(vm, "TypeError", buf);
+    return CVM_UNBOUND;
+}
+
+CVM_COLD_HELPER static CvmValue cvm_format_via_dunder_cold(CvmVM *vm, CvmValue v, CvmValue spec) {
+    CvmValue spec_arg = (spec == CVM_NONE || spec == CVM_UNBOUND) ? cvm_from_sstr("", 0) : spec;
+    uint8_t vk = cvm_as_obj(v)->kind;
+    if (vk == CVM_OBJ_GO_PROXY) {
+        CvmGoProxy *gp = (CvmGoProxy *)cvm_as_obj(v);
+        if ((gp->proxy_flags & CVM_PROXY_FLAG_TYPE) != 0) {
+            return CVM_UNBOUND;
+        }
+        CvmValue k_fmt = cvm_string_new(vm, "__format__", 10);
+        CvmValue pfn = cvm_proxy_getattr(vm, gp, k_fmt);
+        cvm_decref(vm, k_fmt);
+        if (pfn == CVM_UNBOUND) {
+            if (vm->exc_pending) cvm_clear_exception(vm);
+            return CVM_UNBOUND;
+        }
+        CvmValue r = cvm_call_value(vm, pfn, &spec_arg, 1, NULL);
+        cvm_decref(vm, pfn);
+        return cvm_check_format_str_result(vm, r);
+    }
+    if (vk == CVM_OBJ_INSTANCE) {
+        CvmInstance *inst = (CvmInstance *)cvm_as_obj(v);
+        CvmType *tp = inst->type;
+        if (tp != NULL && tp->mro != NULL) {
+            CvmValue k_fmt = cvm_string_new(vm, "__format__", 10);
+            CvmValue fn = CVM_UNBOUND;
+            uint32_t n = tp->mro->len;
+            for (uint32_t i = 0; i < n; i++) {
+                CvmType *c = (CvmType *)cvm_as_obj(tp->mro->items[i]);
+                if (c == vm->type_object) break;
+                if (c->dict != NULL) {
+                    CvmValue found = CVM_UNBOUND;
+                    if (cvm_dict_get_str(c->dict, k_fmt, &found)) {
+                        fn = found;
+                        break;
+                    }
+                }
+            }
+            cvm_decref(vm, k_fmt);
+            if (fn != CVM_UNBOUND) {
+                CvmValue r = cvm_call_type_dunder(vm, v, fn, &spec_arg, 1);
+                return cvm_check_format_str_result(vm, r);
+            }
+        }
+        CvmValue prox = cvm_proxy_base_of(v);
+        if (prox != CVM_UNBOUND && cvm_is_obj(prox) && cvm_as_obj(prox)->kind == CVM_OBJ_GO_PROXY) {
+            CvmValue k_fmt = cvm_string_new(vm, "__format__", 10);
+            CvmValue pfn = cvm_proxy_getattr(vm, (CvmGoProxy *)cvm_as_obj(prox), k_fmt);
+            cvm_decref(vm, k_fmt);
+            if (pfn == CVM_UNBOUND) {
+                if (vm->exc_pending) cvm_clear_exception(vm);
+                return CVM_UNBOUND;
+            }
+            CvmValue r = cvm_call_value(vm, pfn, &spec_arg, 1, NULL);
+            cvm_decref(vm, pfn);
+            return cvm_check_format_str_result(vm, r);
+        }
+    }
+    return CVM_UNBOUND;
+}
+
 CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conversion) {
     CvmValue v = val;
     bool owned = false;
@@ -1319,6 +1406,14 @@ CvmValue cvm_format_value(CvmVM *vm, CvmValue val, CvmValue spec, uint8_t conver
         owned = true;
     }
     if (v == CVM_UNBOUND) return CVM_UNBOUND;
+
+    if (conversion == 0 && CVM_UNLIKELY(cvm_is_obj(v))) {
+        uint8_t vk = cvm_as_obj(v)->kind;
+        if (vk == CVM_OBJ_GO_PROXY || vk == CVM_OBJ_INSTANCE) {
+            CvmValue dr = cvm_format_via_dunder_cold(vm, v, spec);
+            if (dr != CVM_UNBOUND || vm->exc_pending) return dr;
+        }
+    }
 
     char tspec[8];
     const char *pspec = "";

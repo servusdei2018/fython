@@ -2,6 +2,7 @@ package capi
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1442,12 +1443,18 @@ func installCNew(t *val.PyType, cptr unsafe.Pointer) {
 			rel := AcquireGIL(ctx)
 			defer rel()
 			var res unsafe.Pointer
+			var panicVal any
 			func() {
-				defer func() { _ = recover() }()
+				defer func() { panicVal = recover() }()
 				res = cCallPtr3(cptr, typeStub, tupStub, kwStub)
 			}()
 			if res == nil {
+				pullErrorFromTstate(ctx)
 				if CurrentContext() != nil && CurrentContext().HasException() {
+					return val.NoneVal()
+				}
+				if panicVal != nil {
+					pyErrSetString(val.RuntimeErrorType, fmt.Sprintf("tp_new panicked: %v", panicVal))
 					return val.NoneVal()
 				}
 				pyErrSetString(val.RuntimeErrorType, "tp_new returned NULL")

@@ -146,6 +146,7 @@ type ShadowArena struct {
 	freeHandles   []uint64
 	reverse       map[Value]uintptr
 	typeMap       map[*PyType]uintptr
+	typeSlotsDone map[*PyType]struct{}
 	typeReverse   map[uintptr]*PyType
 	typeNames     map[uintptr][]byte
 	strCache      map[uintptr][]byte
@@ -209,6 +210,7 @@ const (
 	customKindMemoryView uint8 = 8
 	customKindDateTime   uint8 = 9
 	customKindByteArray  uint8 = 10
+	customKindSlice      uint8 = 11
 )
 
 // ShadowDateTimePacker extracts CPython PyDateTime_Date/Time/DateTime fields
@@ -339,6 +341,10 @@ const (
 	pyByteArrayStartOff   = 0x28
 	pyByteArrayExportsOff = 0x30
 	pyByteArrayStructSize = 0x40
+	pySliceStartOff       = 0x10
+	pySliceStopOff        = 0x18
+	pySliceStepOff        = 0x20
+	pySliceStructSize     = 0x28
 )
 
 var (
@@ -894,6 +900,51 @@ func (a *ShadowArena) allocCompactDateTimeLocked(v Value, dtKind uint8, data [10
 	return stub
 }
 
+func sliceFieldOrNone(v Value) Value {
+	if v.ptr == nil {
+		return NoneVal()
+	}
+	return v
+}
+
+func (a *ShadowArena) decrefStub(p unsafe.Pointer) {
+	if p == nil {
+		return
+	}
+	a.mu.Lock()
+	rc := *stubRefcnt(p)
+	if rc >= ImmortalRefcnt || rc <= 0 {
+		a.mu.Unlock()
+		return
+	}
+	rc--
+	*stubRefcnt(p) = rc
+	a.mu.Unlock()
+	if rc == 0 {
+		a.DeallocStub(p)
+	}
+}
+
+// allocCompactSliceLocked lays out a CPython 3.15 PySliceObject (40 bytes):
+//
+//	@0x00 ob_refcnt (8)
+//	@0x08 ob_type   (8)
+//	@0x10 start     (8, strong ref)
+//	@0x18 stop      (8, strong ref)
+//	@0x20 step      (8, strong ref)
+func (a *ShadowArena) allocCompactSliceLocked(v Value, startStub, stopStub, stepStub unsafe.Pointer) unsafe.Pointer {
+	stub := a.allocCustomBytesLocked(pySliceStructSize)
+	*stubRefcnt(stub) = 1
+	storeOffHeapPtr(unsafe.Add(stub, StubOffType), a.shadowTypeLocked(SliceType))
+	storeOffHeapPtr(unsafe.Add(stub, pySliceStartOff), startStub)
+	storeOffHeapPtr(unsafe.Add(stub, pySliceStopOff), stopStub)
+	storeOffHeapPtr(unsafe.Add(stub, pySliceStepOff), stepStub)
+	hidx := a.allocHandleLocked(v)
+	a.customStubs[uintptr(stub)] = customStubInfo{size: pySliceStructSize, handle: hidx, kind: customKindSlice}
+	a.setReverse(v, stub)
+	return stub
+}
+
 func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	if v.ptr == nil {
 		return nil
@@ -909,6 +960,24 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	}
 	if v.IsMemoryView() {
 		return a.allocCompactMemoryViewLocked(v)
+	}
+	if v.Kind() == KindSlice {
+		sl := v.AsSlice()
+		s0, s1, s2 := sliceFieldOrNone(sl.Start), sliceFieldOrNone(sl.Stop), sliceFieldOrNone(sl.Step)
+		a.mu.Unlock()
+		startStub := a.toStubRaw(s0)
+		stopStub := a.toStubRaw(s1)
+		stepStub := a.toStubRaw(s2)
+		a.mu.Lock()
+		if stub, ok := a.reverseStub(v); ok {
+			a.mu.Unlock()
+			a.decrefStub(startStub)
+			a.decrefStub(stopStub)
+			a.decrefStub(stepStub)
+			a.mu.Lock()
+			return stub
+		}
+		return a.allocCompactSliceLocked(v, startStub, stopStub, stepStub)
 	}
 	if isDateTimeInstance(v) != 0 {
 		a.mu.Unlock()
@@ -1716,6 +1785,10 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 		blk := addrPtr(blkAddr)
 		if !existed {
 			blk = a.shadowTypeLocked(t)
+			if a.typeSlotsDone == nil {
+				a.typeSlotsDone = make(map[*PyType]struct{})
+			}
+			a.typeSlotsDone[t] = struct{}{}
 		}
 		a.mu.Unlock()
 		if !existed && ShadowTypeInitHook != nil {
@@ -1798,6 +1871,29 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 	}
 	if v.IsMemoryView() {
 		stub := a.allocCompactMemoryViewLocked(v)
+		a.mu.Unlock()
+		return stub
+	}
+	if v.Kind() == KindSlice {
+		sl := v.AsSlice()
+		s0, s1, s2 := sliceFieldOrNone(sl.Start), sliceFieldOrNone(sl.Stop), sliceFieldOrNone(sl.Step)
+		a.mu.Unlock()
+		startStub := a.toStubRaw(s0)
+		stopStub := a.toStubRaw(s1)
+		stepStub := a.toStubRaw(s2)
+		a.mu.Lock()
+		if stub, ok := a.reverseStub(v); ok {
+			rc := *stubRefcnt(stub)
+			if rc < ImmortalRefcnt {
+				*stubRefcnt(stub) = rc + 1
+			}
+			a.mu.Unlock()
+			a.decrefStub(startStub)
+			a.decrefStub(stopStub)
+			a.decrefStub(stepStub)
+			return stub
+		}
+		stub := a.allocCompactSliceLocked(v, startStub, stopStub, stepStub)
 		a.mu.Unlock()
 		return stub
 	}
@@ -1826,8 +1922,14 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 		return stub
 	}
 	vt := v.Type()
-	_, typeExisted := a.typeMap[vt]
 	typeBlk := a.shadowTypeLocked(vt)
+	_, slotsDone := a.typeSlotsDone[vt]
+	if !slotsDone {
+		if a.typeSlotsDone == nil {
+			a.typeSlotsDone = make(map[*PyType]struct{})
+		}
+		a.typeSlotsDone[vt] = struct{}{}
+	}
 	stub := a.allocStubLocked()
 	*stubRefcnt(stub) = 1
 	storeOffHeapPtr(unsafe.Add(stub, StubOffType), typeBlk)
@@ -1835,7 +1937,7 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 	*stubHandle(stub) = idx
 	a.setReverse(v, stub)
 	a.mu.Unlock()
-	if !typeExisted && ShadowTypeSlotsHook != nil {
+	if !slotsDone && ShadowTypeSlotsHook != nil {
 		ShadowTypeSlotsHook(vt)
 	}
 	return stub
@@ -1863,6 +1965,10 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 		blk := addrPtr(blkAddr)
 		if !existed {
 			blk = a.shadowTypeLocked(t)
+			if a.typeSlotsDone == nil {
+				a.typeSlotsDone = make(map[*PyType]struct{})
+			}
+			a.typeSlotsDone[t] = struct{}{}
 		}
 		a.mu.Unlock()
 		if !existed && ShadowTypeInitHook != nil {
@@ -1898,6 +2004,10 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 		blk := addrPtr(blkAddr)
 		if !existed {
 			blk = a.shadowTypeLocked(t)
+			if a.typeSlotsDone == nil {
+				a.typeSlotsDone = make(map[*PyType]struct{})
+			}
+			a.typeSlotsDone[t] = struct{}{}
 		}
 		a.mu.Unlock()
 		if !existed && ShadowTypeInitHook != nil {
@@ -1954,6 +2064,25 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 		a.mu.Unlock()
 		return stub
 	}
+	if v.Kind() == KindSlice {
+		sl := v.AsSlice()
+		s0, s1, s2 := sliceFieldOrNone(sl.Start), sliceFieldOrNone(sl.Stop), sliceFieldOrNone(sl.Step)
+		a.mu.Unlock()
+		startStub := a.toStubRaw(s0)
+		stopStub := a.toStubRaw(s1)
+		stepStub := a.toStubRaw(s2)
+		a.mu.Lock()
+		if stub, ok := a.reverseStub(v); ok {
+			a.mu.Unlock()
+			a.decrefStub(startStub)
+			a.decrefStub(stopStub)
+			a.decrefStub(stepStub)
+			return stub
+		}
+		stub := a.allocCompactSliceLocked(v, startStub, stopStub, stepStub)
+		a.mu.Unlock()
+		return stub
+	}
 	if isDateTimeInstance(v) != 0 {
 		a.mu.Unlock()
 		dtKind, data, fold, tz := extractDateTimeFields(v)
@@ -1975,8 +2104,14 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 		return stub
 	}
 	vt := v.Type()
-	_, typeExisted := a.typeMap[vt]
 	typeBlk := a.shadowTypeLocked(vt)
+	_, slotsDone := a.typeSlotsDone[vt]
+	if !slotsDone {
+		if a.typeSlotsDone == nil {
+			a.typeSlotsDone = make(map[*PyType]struct{})
+		}
+		a.typeSlotsDone[vt] = struct{}{}
+	}
 	stub := a.allocStubLocked()
 	*stubRefcnt(stub) = 1
 	storeOffHeapPtr(unsafe.Add(stub, StubOffType), typeBlk)
@@ -1984,7 +2119,7 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 	*stubHandle(stub) = idx
 	a.setReverse(v, stub)
 	a.mu.Unlock()
-	if !typeExisted && ShadowTypeSlotsHook != nil {
+	if !slotsDone && ShadowTypeSlotsHook != nil {
 		ShadowTypeSlotsHook(vt)
 	}
 	return stub
@@ -2149,6 +2284,15 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 	}
 	if isCustom {
 		kind := info.kind
+		var sliceStart, sliceStop, sliceStep unsafe.Pointer
+		if kind == customKindSlice {
+			sliceStart = *(*unsafe.Pointer)(unsafe.Add(p, pySliceStartOff))
+			sliceStop = *(*unsafe.Pointer)(unsafe.Add(p, pySliceStopOff))
+			sliceStep = *(*unsafe.Pointer)(unsafe.Add(p, pySliceStepOff))
+			storeOffHeapPtr(unsafe.Add(p, pySliceStartOff), nil)
+			storeOffHeapPtr(unsafe.Add(p, pySliceStopOff), nil)
+			storeOffHeapPtr(unsafe.Add(p, pySliceStepOff), nil)
+		}
 		if kind == customKindByteArray {
 			*(*int64)(unsafe.Add(p, pyByteArraySizeOff)) = 0
 			*(*int64)(unsafe.Add(p, pyByteArrayAllocOff)) = 0
@@ -2172,6 +2316,11 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 		}
 		hook := CDeallocHook
 		a.mu.Unlock()
+		if kind == customKindSlice {
+			a.decrefStub(sliceStart)
+			a.decrefStub(sliceStop)
+			a.decrefStub(sliceStep)
+		}
 		if kind == customKindList {
 			a.syncListFromStubValue(p, v, mirrorReady)
 			storeOffHeapPtr(unsafe.Add(p, pyListItemsPtrOff), nil)

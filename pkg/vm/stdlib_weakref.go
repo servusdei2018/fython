@@ -170,14 +170,38 @@ func isWeakrefableValue(v val.Value) bool {
 	if hasWeakrefInMRO {
 		return true
 	}
-	if tp.Dict != nil {
-		if _, ok := tp.Dict.Get(val.DunderSlots); ok {
-			return false
-		}
-	}
 	for _, b := range tp.MRO {
 		if b == val.IntType || b == val.BytesType || b == val.TupleType {
 			return false
+		}
+	}
+	if tp.Dict != nil {
+		if _, ok := tp.Dict.Get(val.DunderSlots); ok {
+			// A class with __slots__ still inherits weakrefability if a
+			// non-object base in its MRO exposes __weakref__ (e.g. a
+			// non-slotted heap class, or a weakrefable extension base).
+			inheritedWeakref := false
+			for _, b := range tp.MRO[1:] {
+				if b == nil || b == val.ObjectType || b == val.NoneType || b == val.BoolType || b == val.IntType || b == val.FloatType || b == val.StrType || b == val.BytesType || b == val.ByteArrayType || b == val.TupleType || b == val.ListType || b == val.DictType {
+					continue
+				}
+				if b.Flags&val.FlagHeapType != 0 {
+					if b.Dict != nil {
+						if _, hasSl := b.Dict.Get(val.DunderSlots); !hasSl {
+							inheritedWeakref = true
+							break
+						}
+					}
+					continue
+				}
+				if b.Flags&val.FlagForbidDynamicAttrs == 0 && (b.Flags&val.FlagHasCExtBase != 0 || b == val.SetType || b == val.FrozenSetType) {
+					inheritedWeakref = true
+					break
+				}
+			}
+			if !inheritedWeakref {
+				return false
+			}
 		}
 	}
 	return true
