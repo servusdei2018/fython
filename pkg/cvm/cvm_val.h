@@ -1335,6 +1335,7 @@ typedef enum : uint8_t {
     CVM_PROXY_ISSUBCLASS   = 20,
     CVM_PROXY_MEMORYVIEW   = 21,
     CVM_PROXY_TOBYTES      = 22,
+    CVM_PROXY_CALLABLE     = 23,
 } CvmProxyOp;
 
 /* Return codes for CvmGoProxyOpFn:
@@ -2382,6 +2383,7 @@ __attribute__((noinline, cold)) CvmValue cvm_matmul_proxy(CvmVM *vm, CvmValue a,
 CVM_COLD_HELPER CvmValue cvm_instance_binop(CvmVM *vm, CvmValue a, CvmValue b, const char *dunder, const char *rdunder);
 CVM_COLD_HELPER CvmValue cvm_matmul_slow(CvmVM *vm, CvmValue a, CvmValue b);
 CVM_COLD_HELPER bool     cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p);
+CVM_COLD_HELPER bool     cvm_proxy_callable(CvmVM *vm, CvmGoProxy *p);
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
                                            uint8_t cmp_op, bool a_is_proxy);
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp_p(CvmVM *vm, CvmValue pval, CvmValue other,

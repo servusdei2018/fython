@@ -1113,9 +1113,11 @@ static CvmValue bi_iter(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict 
         if (cvm_is_obj(f)) {
             uint8_t k = cvm_as_obj(f)->kind;
             if (k == CVM_OBJ_FUNC || k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_METHOD_DESCR ||
-                k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE || k == CVM_OBJ_GO_PROXY ||
+                k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE ||
                 k == CVM_OBJ_PARTIAL || k == CVM_OBJ_LRU_CACHE) {
                 callable_ok = true;
+            } else if (k == CVM_OBJ_GO_PROXY) {
+                callable_ok = cvm_proxy_callable(vm, (CvmGoProxy *)cvm_as_obj(f));
             } else if (k == CVM_OBJ_INSTANCE) {
                 CvmValue ck = cvm_string_new(vm, "__call__", 8);
                 callable_ok = cvm_type_lookup_mro(((const CvmInstance *)cvm_as_obj(f))->type, ck) != CVM_UNBOUND;
@@ -1854,9 +1856,12 @@ static CvmValue bi_callable(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmD
     if (!cvm_is_obj(args[0])) return CVM_FALSE;
     uint8_t k = cvm_as_obj(args[0])->kind;
     if (k == CVM_OBJ_FUNC || k == CVM_OBJ_BUILTIN_FN || k == CVM_OBJ_METHOD_DESCR ||
-        k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE || k == CVM_OBJ_GO_PROXY ||
+        k == CVM_OBJ_BOUND_METHOD || k == CVM_OBJ_TYPE ||
         k == CVM_OBJ_PARTIAL || k == CVM_OBJ_LRU_CACHE) {
         return CVM_TRUE;
+    }
+    if (k == CVM_OBJ_GO_PROXY) {
+        return cvm_from_bool(cvm_proxy_callable(vm, (CvmGoProxy *)cvm_as_obj(args[0])));
     }
     if (k == CVM_OBJ_INSTANCE) {
         CvmValue ck = cvm_string_new(vm, "__call__", 8);

@@ -368,6 +368,8 @@ func proxyOpName(op uint8) string {
 		return "memoryview"
 	case C.CVM_PROXY_TOBYTES:
 		return "tobytes"
+	case C.CVM_PROXY_CALLABLE:
+		return "callable"
 	default:
 		return fmt.Sprintf("op_%d", op)
 	}
@@ -2518,18 +2520,21 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 					C.cvm_decref(vmSelf.cvm, fget)
 					return ctx.Call(goFget, []val.Value{obj}, nil)
 				}
-				if rk != int(C.CVM_OBJ_GO_PROXY) {
-					gv := vmSelf.cvmValToGoVal(res, nil)
-					if gv.IsFunction() || (gv.IsBuiltinFunc() && !gv.AsBuiltinFunc().NoBind) {
-						return val.NewBoundMethodVal(obj, gv)
+				gv := vmSelf.cvmValToGoVal(res, nil)
+				if gv.IsFunction() || (gv.IsBuiltinFunc() && !gv.AsBuiltinFunc().NoBind) {
+					return val.NewBoundMethodVal(obj, gv)
+				}
+				if dt := gv.Type(); dt != nil {
+					if dt.Slots.TpDescrGet != nil {
+						return dt.Slots.TpDescrGet(ctx, gv, obj, selfType)
 					}
-					if dt := gv.Type(); dt != nil && dt.Dict != nil && ctx != nil {
+					if dt.Dict != nil && ctx != nil {
 						if getFn, hasGet := dt.Dict.Get(val.InternString("__get__")); hasGet {
 							return ctx.Call(getFn, []val.Value{gv, obj, val.TypeVal(selfType)}, nil)
 						}
 					}
-					return gv
 				}
+				return gv
 			}
 		}
 		// Fall back to inherited attributes on Go-side base types in the mirror's
@@ -2654,12 +2659,105 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	}
 	pt.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, nameVal, value val.Value) val.Value {
 		inst := obj.AsInstanceChecked()
+		vmSelf.pendingMu.Lock()
+		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
+		closed := vmSelf.closed || vmSelf.cvm == nil
+		vmSelf.pendingMu.Unlock()
+
+		if !hasSrc {
+			if !closed && ct != nil {
+				attr := nameVal.AsString()
+				isDelete := value.IsUnbound()
+				cn := vmSelf.newCvmString(attr)
+				res := C.cvm_type_lookup_mro((*C.CvmType)(ct), cn)
+				C.cvm_decref(vmSelf.cvm, cn)
+				if res != C.cvm_val_unbound() {
+					rk := int(C.cvm_val_kind_go(res))
+					if rk == int(C.CVM_OBJ_PROPERTY) {
+						if !isDelete {
+							kfset := vmSelf.newCvmString("fset")
+							fset := C.cvm_getattr(vmSelf.cvm, res, kfset)
+							C.cvm_decref(vmSelf.cvm, kfset)
+							if fset == C.cvm_val_unbound() {
+								C.cvm_clear_exception(vmSelf.cvm)
+								val.RaiseAttributeErrorMsg(ctx, "property '"+attr+"' of '"+selfType.Name+"' object has no setter")
+								return val.NoneVal()
+							}
+							if fset == C.cvm_val_none() {
+								C.cvm_decref(vmSelf.cvm, fset)
+								val.RaiseAttributeErrorMsg(ctx, "property '"+attr+"' of '"+selfType.Name+"' object has no setter")
+								return val.NoneVal()
+							}
+							goFset := vmSelf.cvmValToGoVal(fset, nil)
+							C.cvm_decref(vmSelf.cvm, fset)
+							if ctx != nil {
+								ctx.Call(goFset, []val.Value{obj, value}, nil)
+							}
+							return val.NoneVal()
+						}
+						kfdel := vmSelf.newCvmString("fdel")
+						fdel := C.cvm_getattr(vmSelf.cvm, res, kfdel)
+						C.cvm_decref(vmSelf.cvm, kfdel)
+						if fdel == C.cvm_val_unbound() {
+							C.cvm_clear_exception(vmSelf.cvm)
+							val.RaiseAttributeErrorMsg(ctx, "property '"+attr+"' of '"+selfType.Name+"' object has no deleter")
+							return val.NoneVal()
+						}
+						if fdel == C.cvm_val_none() {
+							C.cvm_decref(vmSelf.cvm, fdel)
+							val.RaiseAttributeErrorMsg(ctx, "property '"+attr+"' of '"+selfType.Name+"' object has no deleter")
+							return val.NoneVal()
+						}
+						goFdel := vmSelf.cvmValToGoVal(fdel, nil)
+						C.cvm_decref(vmSelf.cvm, fdel)
+						if ctx != nil {
+							ctx.Call(goFdel, []val.Value{obj}, nil)
+						}
+						return val.NoneVal()
+					}
+					if rk != int(C.CVM_OBJ_GO_PROXY) {
+						gv := vmSelf.cvmValToGoVal(res, nil)
+						if dt := gv.Type(); dt != nil {
+							if dt.Slots.TpDescrSet != nil {
+								dt.Slots.TpDescrSet(ctx, gv, obj, value)
+								return val.NoneVal()
+							}
+							if ctx != nil {
+								if !isDelete {
+									if setFn, _, hasSet := dt.LookupMRO(val.InternString("__set__")); hasSet {
+										ctx.Call(setFn, []val.Value{gv, obj, value}, nil)
+										return val.NoneVal()
+									}
+								} else {
+									if delFn, _, hasDel := dt.LookupMRO(val.InternString("__delete__")); hasDel {
+										ctx.Call(delFn, []val.Value{gv, obj}, nil)
+										return val.NoneVal()
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if inst != nil {
+				if val.ObjectType != nil && val.ObjectType.Slots.TpSetAttr != nil {
+					return val.ObjectType.Slots.TpSetAttr(ctx, obj, nameVal, value)
+				}
+				return val.NoneVal()
+			}
+			for _, base := range selfType.MRO[1:] {
+				if base != nil && base != val.ObjectType && base.Slots.TpSetAttr != nil {
+					return base.Slots.TpSetAttr(ctx, obj, nameVal, value)
+				}
+			}
+			if val.ObjectType != nil && val.ObjectType.Slots.TpSetAttr != nil {
+				return val.ObjectType.Slots.TpSetAttr(ctx, obj, nameVal, value)
+			}
+			return val.NoneVal()
+		}
+
 		if inst == nil {
-			vmSelf.pendingMu.Lock()
-			src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
-			closed := vmSelf.closed || vmSelf.cvm == nil
-			vmSelf.pendingMu.Unlock()
-			if hasSrc && !closed {
+			if !closed {
 				attr := nameVal.AsString()
 				cn := vmSelf.newCvmString(attr)
 				cv := vmSelf.goValToCvm(value, "", "")
@@ -2701,40 +2799,35 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 		// authoritative state. A native extension that populates a model in
 		// place (pydantic-core assigning __dict__ plus the model's slot
 		// attributes) would otherwise lose every field it assigns.
-		vmSelf.pendingMu.Lock()
-		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
-		vmSelf.pendingMu.Unlock()
-		if hasSrc {
-			attr := nameVal.AsString()
-			if attr == "__dict__" && !value.IsDict() {
-				return val.RaiseTypeError(ctx, "__dict__ must be set to a dictionary")
-			}
-			cn := vmSelf.newCvmString(attr)
-			cv := vmSelf.goValToCvm(value, "", "")
-			C.cvm_setattr(vmSelf.cvm, src, cn, cv)
-			C.cvm_decref(vmSelf.cvm, cn)
-			C.cvm_decref(vmSelf.cvm, cv)
-			if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
-				excType := C.GoString(&vmSelf.cvm.exc_type[0])
-				excMsg := C.GoString(&vmSelf.cvm.exc_msg[0])
-				cvmExc := C.cvm_take_exc_val(vmSelf.cvm)
-				if cvmExc != C.cvm_val_unbound() {
-					var goExc val.Value
-					if int(C.cvm_val_kind_go(cvmExc)) == int(C.CVM_OBJ_GO_PROXY) {
-						goExc = vmSelf.cvmValToGoVal(cvmExc, nil)
-					}
-					if goExc.HeaderPtr() == nil || goExc.Type() == nil || !val.IsSubclass(goExc.Type(), val.BaseExceptionType) {
-						goExc = vmSelf.cvmExcToGoExc(cvmExc, excType, excMsg)
-					}
-					C.cvm_decref(vmSelf.cvm, cvmExc)
-					ctx.Raise(goExc)
-					return val.NoneVal()
+		attr := nameVal.AsString()
+		if attr == "__dict__" && !value.IsDict() {
+			return val.RaiseTypeError(ctx, "__dict__ must be set to a dictionary")
+		}
+		cn := vmSelf.newCvmString(attr)
+		cv := vmSelf.goValToCvm(value, "", "")
+		C.cvm_setattr(vmSelf.cvm, src, cn, cv)
+		C.cvm_decref(vmSelf.cvm, cn)
+		C.cvm_decref(vmSelf.cvm, cv)
+		if C.cvm_vm_has_exc(vmSelf.cvm) != 0 {
+			excType := C.GoString(&vmSelf.cvm.exc_type[0])
+			excMsg := C.GoString(&vmSelf.cvm.exc_msg[0])
+			cvmExc := C.cvm_take_exc_val(vmSelf.cvm)
+			if cvmExc != C.cvm_val_unbound() {
+				var goExc val.Value
+				if int(C.cvm_val_kind_go(cvmExc)) == int(C.CVM_OBJ_GO_PROXY) {
+					goExc = vmSelf.cvmValToGoVal(cvmExc, nil)
 				}
-				C.cvm_clear_exception(vmSelf.cvm)
-			}
-			if attr == "__dict__" {
+				if goExc.HeaderPtr() == nil || goExc.Type() == nil || !val.IsSubclass(goExc.Type(), val.BaseExceptionType) {
+					goExc = vmSelf.cvmExcToGoExc(cvmExc, excType, excMsg)
+				}
+				C.cvm_decref(vmSelf.cvm, cvmExc)
+				ctx.Raise(goExc)
 				return val.NoneVal()
 			}
+			C.cvm_clear_exception(vmSelf.cvm)
+		}
+		if attr == "__dict__" {
+			return val.NoneVal()
 		}
 		if idx, ok := inst.Shape.Lookup(nameVal); ok && idx < len(inst.Slots) {
 			inst.Slots[idx] = value
@@ -4889,6 +4982,15 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 			goto done
 		}
 		rc = 1
+		goto done
+
+	case C.CVM_PROXY_CALLABLE:
+		if val.IsCallable(pv) {
+			*outRes = C.cvm_val_true()
+		} else {
+			*outRes = C.cvm_val_false()
+		}
+		rc = 0
 		goto done
 
 	case C.CVM_PROXY_MEMORYVIEW:

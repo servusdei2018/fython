@@ -3424,7 +3424,15 @@ static CvmValue str_format_expand_spec(CvmVM *vm, const char *spec, uint32_t spe
             }
             const char *nf = spec + start;
             uint32_t nfl = j - start;
+            const char *nspec_p = "";
+            uint32_t nspec_l = 0;
             uint8_t conv = 0;
+            const char *colon = (const char *)memchr(nf, ':', nfl);
+            if (colon != NULL) {
+                nspec_p = colon + 1;
+                nspec_l = (uint32_t)((nf + nfl) - nspec_p);
+                nfl = (uint32_t)(colon - nf);
+            }
             const char *bang = (const char *)memchr(nf, '!', nfl);
             if (bang != NULL && (bang + 1) < (nf + nfl)) {
                 conv = (uint8_t)bang[1];
@@ -3490,11 +3498,46 @@ static CvmValue str_format_expand_spec(CvmVM *vm, const char *spec, uint32_t spe
                     cvm_incref(val);
                 }
             }
+            uint32_t pos = base_end;
+            while (pos < nfl) {
+                if (nf[pos] == '.') {
+                    pos++;
+                    uint32_t astart = pos;
+                    while (pos < nfl && nf[pos] != '.' && nf[pos] != '[') pos++;
+                    CvmValue an = cvm_string_new(vm, nf + astart, pos - astart);
+                    CvmValue next = cvm_getattr(vm, val, an);
+                    cvm_decref(vm, an);
+                    cvm_decref(vm, val);
+                    if (next == CVM_UNBOUND && vm->exc_pending) { free(sb.data); return CVM_UNBOUND; }
+                    val = next;
+                } else if (nf[pos] == '[') {
+                    pos++;
+                    uint32_t kstart = pos;
+                    while (pos < nfl && nf[pos] != ']') pos++;
+                    uint32_t klen = pos - kstart;
+                    if (pos < nfl && nf[pos] == ']') pos++;
+                    CvmValue key_v = cvm_string_new(vm, nf + kstart, klen);
+                    CvmValue k_gi = cvm_string_new(vm, "__getitem__", 11);
+                    CvmValue gi_fn = cvm_getattr(vm, val, k_gi);
+                    cvm_decref(vm, k_gi);
+                    CvmValue next = CVM_UNBOUND;
+                    if (gi_fn != CVM_UNBOUND) {
+                        next = cvm_call_value(vm, gi_fn, &key_v, 1, NULL);
+                        cvm_decref(vm, gi_fn);
+                    }
+                    cvm_decref(vm, key_v);
+                    cvm_decref(vm, val);
+                    if (next == CVM_UNBOUND && vm->exc_pending) { free(sb.data); return CVM_UNBOUND; }
+                    val = next;
+                } else {
+                    break;
+                }
+            }
             CvmValue sv;
-            if (conv == 'r') {
-                sv = cvm_val_to_repr(vm, val);
-            } else if (conv == 'a') {
-                sv = cvm_val_to_repr(vm, val);
+            if (nspec_l > 0 || conv != 0) {
+                CvmValue nspec_v = cvm_string_new(vm, nspec_p, nspec_l);
+                sv = cvm_format_value(vm, val, nspec_v, conv);
+                cvm_decref(vm, nspec_v);
             } else {
                 sv = cvm_val_to_str(vm, val);
             }

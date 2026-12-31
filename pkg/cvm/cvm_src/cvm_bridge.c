@@ -376,6 +376,21 @@ CVM_COLD_HELPER bool cvm_proxy_bool(CvmVM *vm, CvmGoProxy *p) {
     return res;
 }
 
+CVM_COLD_HELPER bool cvm_proxy_callable(CvmVM *vm, CvmGoProxy *p) {
+    if ((p->proxy_flags & CVM_PROXY_FLAG_VAL) == 0 ||
+        (p->proxy_flags & (CVM_PROXY_FLAG_BUILTIN_FN | CVM_PROXY_FLAG_TYPE | CVM_PROXY_FLAG_BOUND_METHOD)) != 0) {
+        return true;
+    }
+    CvmValue out = CVM_FALSE;
+    int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_CALLABLE, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);
+    if (rc != 0) {
+        return false;
+    }
+    bool res = (out == CVM_TRUE);
+    cvm_decref(vm, out);
+    return res;
+}
+
 /* Richcmp with an explicit proxy value (for instances wrapping a proxy
  * base_val, where the operand itself is not the proxy object). */
 CVM_COLD_HELPER CvmValue cvm_proxy_richcmp_p(CvmVM *vm, CvmValue pval, CvmValue other,
