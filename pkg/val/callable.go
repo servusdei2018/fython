@@ -2152,16 +2152,74 @@ func strSqLen(ctx *ExecContext, a Value) int64 {
 	return int64(a.StringLen())
 }
 
-func strSqItem(ctx *ExecContext, a, idxVal Value) Value {
-	if !idxVal.IsInt64() {
-		if ctx != nil {
-			ctx.Raise(NewTypeError("string indices must be integers, not '" + idxVal.Type().Name + "'"))
-			return NoneVal()
+func sequenceIndexInt64(ctx *ExecContext, idxVal Value, seqName string) (int64, bool) {
+	if idxVal.IsInt64() {
+		return idxVal.AsInt64(), true
+	}
+	return sequenceIndexInt64Slow(ctx, idxVal, seqName)
+}
+
+func sequenceIndexInt64Slow(ctx *ExecContext, idxVal Value, seqName string) (int64, bool) {
+	switch {
+	case idxVal.IsBool():
+		if idxVal.AsBool() {
+			return 1, true
 		}
-		ctx.Raise(NewException(TypeErrorType, "string indices must be integers, not '"+idxVal.Type().Name+"'"))
+		return 0, true
+	case idxVal.IsBigInt():
+		bi := &idxVal.AsBigInt().Val
+		if !bi.IsInt64() {
+			RaiseIndexError(ctx, "cannot fit 'int' into an index-sized integer")
+			return 0, false
+		}
+		return bi.Int64(), true
+	default:
+		if tp := idxVal.Type(); tp != nil {
+			if idxFn, _, ok := tp.LookupMRO(strIndex); ok {
+				res := ctx.Invoke1(idxFn, idxVal)
+				if ctx != nil && ctx.HasException() {
+					return 0, false
+				}
+				if res.IsInt64() {
+					return res.AsInt64(), true
+				}
+				if res.IsBool() {
+					if res.AsBool() {
+						return 1, true
+					}
+					return 0, true
+				}
+				if res.IsBigInt() {
+					bi := &res.AsBigInt().Val
+					if !bi.IsInt64() {
+						RaiseIndexError(ctx, "cannot fit 'int' into an index-sized integer")
+						return 0, false
+					}
+					return bi.Int64(), true
+				}
+				tpName := "object"
+				if rtp := res.Type(); rtp != nil {
+					tpName = rtp.Name
+				}
+				raiseTypeError(ctx, "__index__ returned non-int (type "+tpName+")")
+				return 0, false
+			}
+		}
+		tpName := "object"
+		if tp := idxVal.Type(); tp != nil {
+			tpName = tp.Name
+		}
+		raiseTypeError(ctx, seqName+" indices must be integers or slices, not "+tpName)
+		return 0, false
+	}
+}
+
+func strSqItem(ctx *ExecContext, a, idxVal Value) Value {
+	idx64, ok := sequenceIndexInt64(ctx, idxVal, "string")
+	if !ok {
 		return NoneVal()
 	}
-	idx := int(idxVal.AsInt64())
+	idx := int(idx64)
 	s := a.AsString()
 	if isASCII(s) {
 		if idx < 0 {
@@ -2363,7 +2421,11 @@ func listSqLen(ctx *ExecContext, a Value) int64 {
 }
 
 func listSqItem(ctx *ExecContext, a, idxVal Value) Value {
-	val, ok := a.AsList().Get(int(idxVal.AsInt64()))
+	idx64, ok := sequenceIndexInt64(ctx, idxVal, "list")
+	if !ok {
+		return NoneVal()
+	}
+	val, ok := a.AsList().Get(int(idx64))
 	if !ok {
 		ctx.Raise(NewException(IndexErrorType, "list index out of range"))
 		return NoneVal()
@@ -2399,7 +2461,11 @@ func listMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 }
 
 func listSqAssItem(ctx *ExecContext, a, idxVal, val Value) Value {
-	if !a.AsList().Set(int(idxVal.AsInt64()), val) {
+	idx64, ok := sequenceIndexInt64(ctx, idxVal, "list")
+	if !ok {
+		return NoneVal()
+	}
+	if !a.AsList().Set(int(idx64), val) {
 		ctx.Raise(NewException(IndexErrorType, "list assignment index out of range"))
 		return NoneVal()
 	}
@@ -2460,8 +2526,12 @@ func tupleSqLen(ctx *ExecContext, a Value) int64 {
 }
 
 func tupleSqItem(ctx *ExecContext, a, idxVal Value) Value {
+	idx64, ok := sequenceIndexInt64(ctx, idxVal, "tuple")
+	if !ok {
+		return NoneVal()
+	}
 	items := a.AsTuple().Items
-	idx := int(idxVal.AsInt64())
+	idx := int(idx64)
 	if idx < 0 {
 		idx += len(items)
 	}
@@ -2543,7 +2613,11 @@ func bytesMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 		attachByteMapping(obj, m)
 		return Value{num: 0, ptr: &obj.Header}
 	}
-	idx := int(idxVal.AsInt64())
+	idx64, ok := sequenceIndexInt64(ctx, idxVal, "byte")
+	if !ok {
+		return NoneVal()
+	}
+	idx := int(idx64)
 	if idx < 0 {
 		idx += len(data)
 	}
@@ -2589,7 +2663,11 @@ func byteArrayMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 		}
 		return NewByteArrayVal(res)
 	}
-	idx := int(idxVal.AsInt64())
+	idx64, ok := sequenceIndexInt64(ctx, idxVal, "bytearray")
+	if !ok {
+		return NoneVal()
+	}
+	idx := int(idx64)
 	if idx < 0 {
 		idx += len(data)
 	}
@@ -10045,6 +10123,135 @@ func initTypes() {
 		}
 		last := start + int64(n-1)*step
 		return NewRangeIterVal(last, start-step, -step)
+	}))
+	rangeIndexOf := func(ctx *ExecContext, o, item Value) (int64, bool) {
+		start, stop, step, ok := o.RangeBounds()
+		if !ok {
+			return 0, false
+		}
+		var x int64
+		switch {
+		case item.IsInt64():
+			x = item.AsInt64()
+		case item.IsBool():
+			if item.AsBool() {
+				x = 1
+			}
+		case item.IsFloat64():
+			f := item.AsFloat64()
+			if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+				return 0, false
+			}
+			if f < math.MinInt64 || f >= 9223372036854775808.0 {
+				return 0, false
+			}
+			x = int64(f)
+		case item.IsBigInt():
+			bi := &item.AsBigInt().Val
+			if !bi.IsInt64() {
+				return 0, false
+			}
+			x = bi.Int64()
+		default:
+			if item.Type() != nil {
+				if idxFn, _, found := item.Type().LookupMRO(strIndex); found {
+					// Keep CPython semantics: non-int values compare via ==,
+					// so check exact numeric equality if not an int subclass.
+					_ = idxFn
+				}
+			}
+			nInt, _ := rangeLen(start, stop, step)
+			for i := range int64(nInt) {
+				if eq := RichCompare(ctx, Int64Val(start+i*step), item, CmpEQ); eq.IsBool() && eq.AsBool() {
+					return i, true
+				}
+				if ctx != nil && ctx.HasException() {
+					return 0, false
+				}
+			}
+			return 0, false
+		}
+		if step > 0 {
+			if x >= start && x < stop && (x-start)%step == 0 {
+				return (x - start) / step, true
+			}
+			return 0, false
+		}
+		if x <= start && x > stop && (start-x)%(-step) == 0 {
+			return (start - x) / (-step), true
+		}
+		return 0, false
+	}
+	RangeType.Dict.Set(InternString("index"), NewBuiltinFuncVal("range.index", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) < 2 {
+			return raiseTypeError(ctx, "range.index() takes at least one argument")
+		}
+		if len(args) > 4 {
+			return raiseTypeError(ctx, "range.index() takes at most three arguments")
+		}
+		r := args[0]
+		start, stop, step, ok := r.RangeBounds()
+		if !ok {
+			return raiseTypeError(ctx, "descriptor 'index' for 'range' objects doesn't apply to a '"+r.Type().Name+"' object")
+		}
+		nInt, _ := rangeLen(start, stop, step)
+		n := int64(nInt)
+		lo := int64(0)
+		hi := n
+		if len(args) >= 3 && !args[2].IsNone() {
+			s, ok := sequenceIndexInt64(ctx, args[2], "range")
+			if !ok {
+				return NoneVal()
+			}
+			if s < 0 {
+				s += n
+			}
+			if s < 0 {
+				s = 0
+			} else if s > n {
+				s = n
+			}
+			lo = s
+		}
+		if len(args) >= 4 && !args[3].IsNone() {
+			e, ok := sequenceIndexInt64(ctx, args[3], "range")
+			if !ok {
+				return NoneVal()
+			}
+			if e < 0 {
+				e += n
+			}
+			if e < 0 {
+				e = 0
+			} else if e > n {
+				e = n
+			}
+			hi = e
+		}
+		idx, found := rangeIndexOf(ctx, r, args[1])
+		if ctx != nil && ctx.HasException() {
+			return NoneVal()
+		}
+		if !found || idx < lo || idx >= hi {
+			if ctx != nil {
+				ctx.Raise(NewException(ValueErrorType, PyRepr(ctx, args[1])+" is not in range"))
+			}
+			return NoneVal()
+		}
+		return Int64Val(idx)
+	}))
+	RangeType.Dict.Set(InternString("count"), NewBuiltinFuncVal("range.count", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
+		if len(args) != 2 {
+			return raiseTypeError(ctx, "range.count() takes exactly one argument")
+		}
+		_, found := rangeIndexOf(ctx, args[0], args[1])
+		if ctx != nil && ctx.HasException() {
+			return NoneVal()
+		}
+		if found {
+			return Int64Val(1)
+		}
+		return Int64Val(0)
 	}))
 	RangeType.Dict.Set(InternString("start"), NewPropertyVal(NewBuiltinFuncVal("range.start", func(ctx *ExecContext, callable Value, args []Value, kwnames []Value) Value {
 		if len(args) < 1 {

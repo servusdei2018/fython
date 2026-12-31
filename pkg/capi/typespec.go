@@ -2819,6 +2819,42 @@ func goTpNew(typ unsafe.Pointer, args, kwargs unsafe.Pointer) unsafe.Pointer {
 		}
 		return val.ArenaAllocFloatSubclassStub(t, f)
 	}
+	if val.DateTimeNewHook != nil && val.IsDateTimeSubclass(t) {
+		ctx := CurrentContext()
+		var argVals []val.Value
+		if args != nil {
+			av := val.ArenaFromStub(args)
+			if av.IsTuple() {
+				argVals = av.AsTuple().Items
+			}
+		}
+		var kwnames []val.Value
+		if kwargs != nil {
+			kv := val.ArenaFromStub(kwargs)
+			if kv.IsDict() {
+				d := kv.AsDict()
+				if n := d.Len(); n > 0 {
+					pos := make([]val.Value, len(argVals), len(argVals)+n)
+					copy(pos, argVals)
+					kwnames = make([]val.Value, 0, n)
+					for _, it := range d.Items() {
+						kwnames = append(kwnames, it.Key)
+						pos = append(pos, it.Value)
+					}
+					argVals = pos
+				}
+			}
+		}
+		res, ok := val.DateTimeNewHook(ctx, t, argVals, kwnames)
+		if ctx != nil && ctx.HasException() {
+			SetError(ctx.ActiveException)
+			ctx.ClearException()
+			return nil
+		}
+		if ok {
+			return val.ArenaToStub(res)
+		}
+	}
 	v := val.NewInstanceOfType(t)
 	return val.AllocCInstanceStub(v)
 }

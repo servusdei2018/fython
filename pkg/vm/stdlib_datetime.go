@@ -924,11 +924,44 @@ func initDatetimeTypes() {
 		initTimeType()
 		initDateTimeType()
 		val.ShadowDateTimePacker = packShadowDateTime
+		val.DateTimeNewHook = newDateTimeSubclass
 	})
 }
 
-func packShadowDateTime(v val.Value) (uint8, [10]byte, byte, val.Value) {
-	var data [10]byte
+func newDateTimeSubclass(ctx *val.ExecContext, cls *val.PyType, args []val.Value, kwnames []val.Value) (val.Value, bool) {
+	if cls == nil {
+		return val.NoneVal(), false
+	}
+	if cls == datetimeType || val.IsSubclass(cls, datetimeType) {
+		y, mo, d, h, mi, s, us, tz, fold, ok := parseDateTimeArgs(ctx, args, kwnames)
+		if !ok {
+			return val.NoneVal(), false
+		}
+		return allocDateTime(cls, y, mo, d, h, mi, s, us, tz, fold), true
+	}
+	if cls == timeType || val.IsSubclass(cls, timeType) {
+		h, m, s, us, tz, fold, ok := parseTimeArgs(ctx, args, kwnames)
+		if !ok {
+			return val.NoneVal(), false
+		}
+		return allocTime(cls, h, m, s, us, tz, fold), true
+	}
+	if cls == dateType || val.IsSubclass(cls, dateType) {
+		y, m, d, ok := parseDateArgs(ctx, args, kwnames)
+		if !ok {
+			return val.NoneVal(), false
+		}
+		return allocDate(cls, y, m, d), true
+	}
+	if cls == timedeltaType || val.IsSubclass(cls, timedeltaType) {
+		d, s, us := parseTimeDeltaArgs(args, kwnames)
+		return newTimeDeltaForType(cls, d, s, us), true
+	}
+	return val.NoneVal(), false
+}
+
+func packShadowDateTime(v val.Value) (uint8, [12]byte, byte, val.Value) {
+	var data [12]byte
 	tp := v.Type()
 	if tp == nil || !v.IsInstance() {
 		return 0, data, 0, val.NoneVal()
@@ -964,6 +997,16 @@ func packShadowDateTime(v val.Value) (uint8, [10]byte, byte, val.Value) {
 		data[2] = byte(d.month)
 		data[3] = byte(d.day)
 		return 1, data, 0, val.NoneVal()
+	}
+	if tp == timedeltaType || val.IsSubclass(tp, timedeltaType) {
+		td := (*pyTimeDelta)(val.AsPointer(v))
+		d := int32(td.days)
+		s := int32(td.seconds)
+		us := int32(td.microseconds)
+		data[0], data[1], data[2], data[3] = byte(d), byte(d>>8), byte(d>>16), byte(d>>24)
+		data[4], data[5], data[6], data[7] = byte(s), byte(s>>8), byte(s>>16), byte(s>>24)
+		data[8], data[9], data[10], data[11] = byte(us), byte(us>>8), byte(us>>16), byte(us>>24)
+		return 4, data, 0, val.NoneVal()
 	}
 	return 0, data, 0, val.NoneVal()
 }

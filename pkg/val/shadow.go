@@ -132,9 +132,10 @@ var (
 // handle index, and compact-stub kind) into a single map entry so each stub
 // allocation performs one map write instead of three.
 type customStubInfo struct {
-	size   int
-	handle uint64
-	kind   uint8
+	size    int
+	handle  uint64
+	kind    uint8
+	subKind uint8
 }
 
 // ShadowArena holds handle table + reverse identity maps + freelist.
@@ -213,35 +214,61 @@ const (
 	customKindSlice      uint8 = 11
 )
 
-// ShadowDateTimePacker extracts CPython PyDateTime_Date/Time/DateTime fields
-// from native datetime instances so C extensions reading datetime.h structs
-// directly (e.g. orjson) observe exact year/month/day/time/tzinfo bytes.
-// kind: 0 = not datetime, 1 = date, 2 = time, 3 = datetime.
-var ShadowDateTimePacker func(v Value) (kind uint8, data [10]byte, fold byte, tz Value)
+// ShadowDateTimePacker extracts CPython PyDateTime_Date/Time/DateTime/Delta
+// fields from native datetime instances so C extensions reading datetime.h
+// structs directly observe exact field bytes.
+// kind: 0 = not datetime/timedelta, 1 = date, 2 = time, 3 = datetime, 4 = timedelta.
+var ShadowDateTimePacker func(v Value) (kind uint8, data [12]byte, fold byte, tz Value)
+
+// DateTimeNewHook constructs initialized datetime.date, datetime.time,
+// datetime.datetime, or datetime.timedelta subclass instances from tp_new.
+var DateTimeNewHook func(ctx *ExecContext, tp *PyType, args []Value, kwnames []Value) (Value, bool)
+
+func dateTimeTypeKind(tp *PyType) uint8 {
+	if tp == nil {
+		return 0
+	}
+	mro := tp.MRO
+	if len(mro) == 0 {
+		mro = []*PyType{tp}
+	}
+	for _, base := range mro {
+		if base == nil {
+			continue
+		}
+		var k uint8
+		switch base.Name {
+		case "date":
+			k = 1
+		case "time":
+			k = 2
+		case "datetime":
+			k = 3
+		case "timedelta":
+			k = 4
+		default:
+			continue
+		}
+		if base.Dict != nil {
+			if mod, ok := base.Dict.Get(InternString("__module__")); ok && mod.IsAnyString() && mod.AsString() == "datetime" {
+				return k
+			}
+		}
+	}
+	return 0
+}
+
+// IsDateTimeSubclass reports whether tp is datetime.date, datetime.time,
+// datetime.datetime, datetime.timedelta, or a subclass thereof.
+func IsDateTimeSubclass(tp *PyType) bool {
+	return dateTimeTypeKind(tp) != 0
+}
 
 func isDateTimeInstance(v Value) uint8 {
 	if !v.IsInstance() {
 		return 0
 	}
-	tp := v.Type()
-	if tp == nil {
-		return 0
-	}
-	var k uint8
-	switch tp.Name {
-	case "date":
-		k = 1
-	case "time":
-		k = 2
-	case "datetime":
-		k = 3
-	default:
-		return 0
-	}
-	if mod, ok := tp.Dict.Get(InternString("__module__")); ok && mod.IsAnyString() && mod.AsString() == "datetime" {
-		return k
-	}
-	return 0
+	return dateTimeTypeKind(v.Type())
 }
 
 func dtReadAttr(v Value, tp *PyType, name string) (Value, bool) {
@@ -265,14 +292,14 @@ func dtReadInt(v Value, tp *PyType, pub string) int {
 	return 0
 }
 
-func extractDateTimeFields(v Value) (uint8, [10]byte, byte, Value) {
+func extractDateTimeFields(v Value) (uint8, [12]byte, byte, Value) {
 	if ShadowDateTimePacker != nil {
 		if k, d, f, tz := ShadowDateTimePacker(v); k != 0 {
 			return k, d, f, tz
 		}
 	}
 	k := isDateTimeInstance(v)
-	var data [10]byte
+	var data [12]byte
 	if k == 0 {
 		return 0, data, 0, NoneVal()
 	}
@@ -308,6 +335,14 @@ func extractDateTimeFields(v Value) (uint8, [10]byte, byte, Value) {
 		data[4], data[5], data[6] = byte(h), byte(mi), byte(s)
 		data[7], data[8], data[9] = byte(us>>16), byte((us>>8)&0xFF), byte(us&0xFF)
 		return 3, data, fold, tz
+	case 4:
+		days := int32(dtReadInt(v, tp, "days"))
+		secs := int32(dtReadInt(v, tp, "seconds"))
+		us := int32(dtReadInt(v, tp, "microseconds"))
+		data[0], data[1], data[2], data[3] = byte(days), byte(days>>8), byte(days>>16), byte(days>>24)
+		data[4], data[5], data[6], data[7] = byte(secs), byte(secs>>8), byte(secs>>16), byte(secs>>24)
+		data[8], data[9], data[10], data[11] = byte(us), byte(us>>8), byte(us>>16), byte(us>>24)
+		return 4, data, 0, NoneVal()
 	}
 	return 0, data, 0, NoneVal()
 }
@@ -867,35 +902,45 @@ func (a *ShadowArena) allocCompactMemoryViewLocked(v Value) unsafe.Pointer {
 }
 
 // allocCompactDateTimeLocked lays out a CPython 3.15 PyDateTime_Date,
-// PyDateTime_Time, or PyDateTime_DateTime header (48 bytes).
-func (a *ShadowArena) allocCompactDateTimeLocked(v Value, dtKind uint8, data [10]byte, fold byte, tz Value) unsafe.Pointer {
-	const total = 48
+// PyDateTime_Time, PyDateTime_DateTime, or PyDateTime_Delta header.
+// When tzStub is non-nil (time/datetime with tzinfo), ownership of tzStub is
+// transferred to the allocated stub and released in DeallocStub.
+func (a *ShadowArena) allocCompactDateTimeLocked(v Value, dtKind uint8, data [12]byte, fold byte, tzStub unsafe.Pointer) unsafe.Pointer {
+	minSize := 48
+	if dtKind == 4 {
+		minSize = 40
+	}
+	total := max(minSize, effectiveBasicsize(v.Type()))
 	stub := a.allocCustomBytesLocked(total)
 	*stubRefcnt(stub) = 1
 	storeOffHeapPtr(unsafe.Add(stub, StubOffType), a.shadowTypeLocked(v.Type()))
 	*(*int64)(unsafe.Add(stub, 16)) = -1 // hashcode
-	hasTZ := tz.ptr != nil && !tz.IsNone()
-	if hasTZ {
-		*(*byte)(unsafe.Add(stub, 24)) = 1
-	}
 	switch dtKind {
 	case 1: // date: 4 bytes @25
 		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 25)), 4), data[:4])
 	case 2: // time: 6 bytes @25, fold @31, tzinfo @32
+		if tzStub != nil {
+			*(*byte)(unsafe.Add(stub, 24)) = 1
+		}
 		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 25)), 6), data[:6])
 		*(*byte)(unsafe.Add(stub, 31)) = fold
-		if hasTZ {
-			storeOffHeapPtr(unsafe.Add(stub, 32), a.borrowStubNoLockCheck(tz))
+		if tzStub != nil {
+			storeOffHeapPtr(unsafe.Add(stub, 32), tzStub)
 		}
 	case 3: // datetime: 10 bytes @25, fold @35, tzinfo @40
+		if tzStub != nil {
+			*(*byte)(unsafe.Add(stub, 24)) = 1
+		}
 		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 25)), 10), data[:10])
 		*(*byte)(unsafe.Add(stub, 35)) = fold
-		if hasTZ {
-			storeOffHeapPtr(unsafe.Add(stub, 40), a.borrowStubNoLockCheck(tz))
+		if tzStub != nil {
+			storeOffHeapPtr(unsafe.Add(stub, 40), tzStub)
 		}
+	case 4: // timedelta: days @24, seconds @28, microseconds @32
+		copy(unsafe.Slice((*byte)(unsafe.Add(stub, 24)), 12), data[:12])
 	}
 	hidx := a.allocHandleLocked(v)
-	a.customStubs[uintptr(stub)] = customStubInfo{size: total, handle: hidx, kind: customKindDateTime}
+	a.customStubs[uintptr(stub)] = customStubInfo{size: total, handle: hidx, kind: customKindDateTime, subKind: dtKind}
 	a.setReverse(v, stub)
 	return stub
 }
@@ -982,12 +1027,24 @@ func (a *ShadowArena) borrowStubNoLockCheck(v Value) unsafe.Pointer {
 	if isDateTimeInstance(v) != 0 {
 		a.mu.Unlock()
 		dtKind, data, fold, tz := extractDateTimeFields(v)
+		var tzStub unsafe.Pointer
+		if (dtKind == 2 || dtKind == 3) && tz.ptr != nil && !tz.IsNone() {
+			tzStub = a.toStubRaw(tz)
+		}
 		a.mu.Lock()
 		if stub, ok := a.reverseStub(v); ok {
+			a.mu.Unlock()
+			a.decrefStub(tzStub)
+			a.mu.Lock()
 			return stub
 		}
 		if dtKind != 0 {
-			return a.allocCompactDateTimeLocked(v, dtKind, data, fold, tz)
+			return a.allocCompactDateTimeLocked(v, dtKind, data, fold, tzStub)
+		}
+		if tzStub != nil {
+			a.mu.Unlock()
+			a.decrefStub(tzStub)
+			a.mu.Lock()
 		}
 	}
 	if v.IsInt64() || v.Kind() == KindBigInt {
@@ -1900,6 +1957,10 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 	if isDateTimeInstance(v) != 0 {
 		a.mu.Unlock()
 		dtKind, data, fold, tz := extractDateTimeFields(v)
+		var tzStub unsafe.Pointer
+		if (dtKind == 2 || dtKind == 3) && tz.ptr != nil && !tz.IsNone() {
+			tzStub = a.toStubRaw(tz)
+		}
 		a.mu.Lock()
 		if stub, ok := a.reverseStub(v); ok {
 			rc := *stubRefcnt(stub)
@@ -1907,12 +1968,18 @@ func (a *ShadowArena) toStubRaw(v Value) unsafe.Pointer {
 				*stubRefcnt(stub) = rc + 1
 			}
 			a.mu.Unlock()
+			a.decrefStub(tzStub)
 			return stub
 		}
 		if dtKind != 0 {
-			stub := a.allocCompactDateTimeLocked(v, dtKind, data, fold, tz)
+			stub := a.allocCompactDateTimeLocked(v, dtKind, data, fold, tzStub)
 			a.mu.Unlock()
 			return stub
+		}
+		if tzStub != nil {
+			a.mu.Unlock()
+			a.decrefStub(tzStub)
+			a.mu.Lock()
 		}
 	}
 	if needsCustomLocked(v) {
@@ -2086,15 +2153,25 @@ func (a *ShadowArena) toBorrowRaw(v Value) unsafe.Pointer {
 	if isDateTimeInstance(v) != 0 {
 		a.mu.Unlock()
 		dtKind, data, fold, tz := extractDateTimeFields(v)
+		var tzStub unsafe.Pointer
+		if (dtKind == 2 || dtKind == 3) && tz.ptr != nil && !tz.IsNone() {
+			tzStub = a.toStubRaw(tz)
+		}
 		a.mu.Lock()
 		if stub, ok := a.reverseStub(v); ok {
 			a.mu.Unlock()
+			a.decrefStub(tzStub)
 			return stub
 		}
 		if dtKind != 0 {
-			stub := a.allocCompactDateTimeLocked(v, dtKind, data, fold, tz)
+			stub := a.allocCompactDateTimeLocked(v, dtKind, data, fold, tzStub)
 			a.mu.Unlock()
 			return stub
+		}
+		if tzStub != nil {
+			a.mu.Unlock()
+			a.decrefStub(tzStub)
+			a.mu.Lock()
 		}
 	}
 	if needsCustomLocked(v) {
@@ -2293,6 +2370,19 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 			storeOffHeapPtr(unsafe.Add(p, pySliceStopOff), nil)
 			storeOffHeapPtr(unsafe.Add(p, pySliceStepOff), nil)
 		}
+		var dtTz unsafe.Pointer
+		if kind == customKindDateTime && *(*byte)(unsafe.Add(p, 24)) != 0 {
+			switch info.subKind {
+			case 2:
+				dtTz = *(*unsafe.Pointer)(unsafe.Add(p, 32))
+				*(*byte)(unsafe.Add(p, 24)) = 0
+				storeOffHeapPtr(unsafe.Add(p, 32), nil)
+			case 3:
+				dtTz = *(*unsafe.Pointer)(unsafe.Add(p, 40))
+				*(*byte)(unsafe.Add(p, 24)) = 0
+				storeOffHeapPtr(unsafe.Add(p, 40), nil)
+			}
+		}
 		if kind == customKindByteArray {
 			*(*int64)(unsafe.Add(p, pyByteArraySizeOff)) = 0
 			*(*int64)(unsafe.Add(p, pyByteArrayAllocOff)) = 0
@@ -2320,6 +2410,9 @@ func (a *ShadowArena) DeallocStub(p unsafe.Pointer) {
 			a.decrefStub(sliceStart)
 			a.decrefStub(sliceStop)
 			a.decrefStub(sliceStep)
+		}
+		if dtTz != nil {
+			a.decrefStub(dtTz)
 		}
 		if kind == customKindList {
 			a.syncListFromStubValue(p, v, mirrorReady)

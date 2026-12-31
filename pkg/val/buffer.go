@@ -114,7 +114,7 @@ func FormatSize(format string) (int, error) {
 		return 4, nil
 	case 'Q', 'q', 'd':
 		return 8, nil
-	case 'P', 'n', 'N':
+	case 'P', 'n', 'N', 'O':
 		return 8, nil // pointer size on 64-bit (LP64 / LLM still 8 for pointers)
 	case 's':
 		return 1, nil // treated as bytes; count gives total len

@@ -1639,7 +1639,8 @@ func PyType_GetModuleByDef(tpPtr, defPtr unsafe.Pointer) unsafe.Pointer {
 	return nil
 }
 
-// PyMemoryView_FromObject creates a memoryview wrapping a bytes-like object.
+// PyMemoryView_FromObject creates a memoryview wrapping a bytes-like or
+// buffer-protocol object.
 func PyMemoryView_FromObject(basePtr unsafe.Pointer) unsafe.Pointer {
 	if basePtr == nil {
 		pyErrSetTypeError("PyMemoryView_FromObject called with NULL")
@@ -1652,6 +1653,31 @@ func PyMemoryView_FromObject(basePtr unsafe.Pointer) unsafe.Pointer {
 	case v.IsBytes(), v.IsByteArray():
 		return val.ArenaToStub(val.NewMemoryViewVal(v))
 	default:
+		var mv val.Value
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			mv = val.NewMemoryViewVal(v)
+		}()
+		if rec != nil {
+			if ev, ok := rec.(val.Value); ok {
+				SetError(ev)
+				return nil
+			}
+			msg := fmt.Sprint(rec)
+			switch {
+			case strings.HasPrefix(msg, "BufferError: "):
+				pyErrSetString(val.BufferErrorType, strings.TrimPrefix(msg, "BufferError: "))
+			case strings.HasPrefix(msg, "TypeError: "):
+				pyErrSetTypeError(strings.TrimPrefix(msg, "TypeError: "))
+			default:
+				pyErrSetTypeError("memoryview: a bytes-like object is required")
+			}
+			return nil
+		}
+		if mv.IsMemoryView() {
+			return val.ArenaToStub(mv)
+		}
 		pyErrSetTypeError("memoryview: a bytes-like object is required")
 		return nil
 	}
@@ -3295,6 +3321,11 @@ func PyType_FromMetaclass(metaclassPtr, modulePtr, specPtr, basesPtr unsafe.Poin
 	return res
 }
 
+// MirrorTypeLookupHook allows the CVM bridge to supply borrowed-ref lookups
+// for CVM-defined attributes (including dunders and dynamically added class
+// attributes) on mirrored subclass types during PyType_Lookup.
+var MirrorTypeLookupHook func(tp *val.PyType, name val.Value) (val.Value, bool)
+
 func PyType_Lookup(tpPtr, namePtr unsafe.Pointer) unsafe.Pointer {
 	if tpPtr == nil || namePtr == nil {
 		return nil
@@ -3313,7 +3344,28 @@ func PyType_Lookup(tpPtr, namePtr unsafe.Pointer) unsafe.Pointer {
 	if !name.IsAnyString() {
 		return nil
 	}
-	if got, _, ok := tp.LookupMRO(val.InternString(name.AsString())); ok {
+	nameVal := val.InternString(name.AsString())
+	if MirrorTypeLookupHook != nil {
+		mro := tp.MRO
+		if len(mro) == 0 {
+			mro = []*val.PyType{tp}
+		}
+		for _, base := range mro {
+			if base == nil {
+				continue
+			}
+			if got, ok := MirrorTypeLookupHook(base, nameVal); ok {
+				return val.ArenaBorrowStub(got)
+			}
+			if base.Dict != nil {
+				if got, ok := base.Dict.Get(nameVal); ok {
+					return val.ArenaBorrowStub(got)
+				}
+			}
+		}
+		return nil
+	}
+	if got, _, ok := tp.LookupMRO(nameVal); ok {
 		return val.ArenaBorrowStub(got)
 	}
 	return nil

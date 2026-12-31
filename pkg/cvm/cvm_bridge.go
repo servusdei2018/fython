@@ -126,6 +126,15 @@ static inline CvmValue cvm_dict_as_val(CvmDict *d) {
     return cvm_from_obj(d);
 }
 
+static inline CvmValue cvm_type_dict_lookup(const CvmType *t, CvmValue name) {
+    if (t == NULL || t->dict == NULL) return CVM_UNBOUND;
+    CvmValue found = CVM_UNBOUND;
+    if (cvm_dict_get_str(t->dict, name, &found)) {
+        return found;
+    }
+    return CVM_UNBOUND;
+}
+
 static inline const CvmCodeObject *cvm_code_of(CvmValue v) {
     return (cvm_is_obj(v) && cvm_as_obj(v)->kind == CVM_OBJ_CODE)
         ? (const CvmCodeObject *)cvm_as_obj(v) : NULL;
@@ -2418,15 +2427,25 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 					return gd
 				}
 			}
-			d := val.NewDictVal(4)
 			if inst := obj.AsInstanceChecked(); inst != nil {
+				d := val.NewDictVal(4)
 				for _, a := range inst.Shape.Attrs {
 					if a.Index < len(inst.Slots) {
 						d.AsDict().Set(a.Name, inst.Slots[a.Index])
 					}
 				}
+				return d
 			}
-			return d
+			if ci := obj.AsCInstance(); ci != nil {
+				if ci.Dict == nil {
+					ci.Dict = val.NewDictVal(4).AsDict()
+				}
+				return val.DictVal(ci.Dict)
+			}
+			if val.ObjectType != nil && val.ObjectType.Slots.TpGetAttr != nil {
+				return val.ObjectType.Slots.TpGetAttr(ctx, obj, nameVal)
+			}
+			return val.NewDictVal(4)
 		}
 		vmSelf.pendingMu.Lock()
 		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(obj)]
@@ -2784,6 +2803,7 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 	// this class cross to Go; drop cached conversions so they re-evaluate.
 	v.goValByCv = nil
 	v.pendingMu.Unlock()
+	registerMirrorTypeOwner(pt, v)
 	if tp := (*C.CvmType)(ct); tp != nil && tp.dict != nil {
 		dv := C.cvm_dict_as_val(tp.dict)
 		capN := uint32(C.cvm_dict_cap(dv))
@@ -2791,7 +2811,7 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 			var ck, cv C.CvmValue
 			if C.cvm_dict_entry_at(dv, C.uint32_t(i), &ck, &cv) != 0 {
 				ks, ok := v.cvmValToGo(ck).(string)
-				if !ok || strings.HasPrefix(ks, "__") {
+				if !ok || skipMirrorTypeDunder(ks) {
 					continue
 				}
 				kVal := val.InternString(ks)
@@ -2916,6 +2936,120 @@ func (v *VM) cvmClassPtrForMirrorGoType(t *val.PyType) (unsafe.Pointer, bool) {
 	ct, ok := v.mirrorTypeByGo[t]
 	v.pendingMu.Unlock()
 	return cvmAddrPtr(ct), ok
+}
+
+type mirrorLookupKey struct {
+	tp   *val.PyType
+	name string
+}
+
+type mirrorLookupEntry struct {
+	cv uintptr
+	gv val.Value
+}
+
+var (
+	mirrorLookupOnce   sync.Once
+	mirrorTypeOwnerMu  sync.RWMutex
+	mirrorTypeOwners   = make(map[*val.PyType]*VM)
+	mirrorLookupCached = make(map[mirrorLookupKey]mirrorLookupEntry)
+)
+
+func skipMirrorTypeDunder(k string) bool {
+	switch k {
+	case "__new__", "__init__", "__dict__", "__weakref__", "__doc__",
+		"__module__", "__qualname__", "__slots__", "__mro__", "__bases__",
+		"__base__", "__subclasses__", "__class__", "__firstlineno__",
+		"__static_attributes__":
+		return true
+	}
+	return false
+}
+
+func registerMirrorTypeOwner(pt *val.PyType, v *VM) {
+	if pt == nil || v == nil {
+		return
+	}
+	mirrorLookupOnce.Do(func() {
+		capi.MirrorTypeLookupHook = mirrorTypeLookup
+	})
+	mirrorTypeOwnerMu.Lock()
+	for k, owner := range mirrorTypeOwners {
+		if owner == nil || owner.closed || owner.cvm == nil {
+			delete(mirrorTypeOwners, k)
+			for ck := range mirrorLookupCached {
+				if ck.tp == k {
+					delete(mirrorLookupCached, ck)
+				}
+			}
+		}
+	}
+	mirrorTypeOwners[pt] = v
+	mirrorTypeOwnerMu.Unlock()
+}
+
+func mirrorTypeLookup(base *val.PyType, name val.Value) (val.Value, bool) {
+	if base == nil || !name.IsAnyString() {
+		return val.NoneVal(), false
+	}
+	mirrorTypeOwnerMu.RLock()
+	v := mirrorTypeOwners[base]
+	mirrorTypeOwnerMu.RUnlock()
+	if v == nil {
+		return val.NoneVal(), false
+	}
+	if v.closed || v.cvm == nil {
+		mirrorTypeOwnerMu.Lock()
+		if mirrorTypeOwners[base] == v {
+			delete(mirrorTypeOwners, base)
+			for ck := range mirrorLookupCached {
+				if ck.tp == base {
+					delete(mirrorLookupCached, ck)
+				}
+			}
+		}
+		mirrorTypeOwnerMu.Unlock()
+		return val.NoneVal(), false
+	}
+	v.pendingMu.Lock()
+	ct := v.mirrorTypeByGo[base]
+	v.pendingMu.Unlock()
+	if ct == 0 {
+		return val.NoneVal(), false
+	}
+	attr := name.AsString()
+	cn := v.newCvmString(attr)
+	cv := C.cvm_type_dict_lookup((*C.CvmType)(unsafe.Pointer(ct)), cn)
+	C.cvm_decref(v.cvm, cn)
+	key := mirrorLookupKey{tp: base, name: attr}
+	if cv == C.cvm_val_unbound() {
+		mirrorTypeOwnerMu.Lock()
+		delete(mirrorLookupCached, key)
+		mirrorTypeOwnerMu.Unlock()
+		return val.NoneVal(), false
+	}
+	mirrorTypeOwnerMu.RLock()
+	cached, ok := mirrorLookupCached[key]
+	mirrorTypeOwnerMu.RUnlock()
+	if ok && cached.cv == uintptr(cv) {
+		return cached.gv, true
+	}
+	var gv val.Value
+	if C.cvm_val_kind_go(cv) == C.CVM_OBJ_INSTANCE {
+		if mr, ok := v.mirroredInstanceForGo(cv, nil); ok {
+			gv = mr
+		} else {
+			gv = v.cvmValToGoVal(cv, nil)
+		}
+	} else {
+		gv = v.cvmValToGoVal(cv, nil)
+	}
+	mirrorTypeOwnerMu.Lock()
+	if mirrorTypeOwners[base] == v && !v.closed {
+		mirrorLookupCached[key] = mirrorLookupEntry{cv: uintptr(cv), gv: gv}
+	}
+	mirrorTypeOwnerMu.Unlock()
+	return gv, true
 }
 
 // cvmTypeOwnedByExt reports whether tp, or any class in its MRO, is defined in
@@ -4222,7 +4356,11 @@ func cvmInvokeGoProxyOp(vmID C.uint64_t, handleID C.uint64_t, op C.uint8_t,
 		if symName != "" && symName != modName {
 			childSym = symName + "." + attrName
 		}
-		*outRes = v.goValToCvm(res, modName, childSym)
+		if attrName == "__dict__" && res.IsDict() {
+			*outRes = v.WrapGoValue(res, modName, childSym)
+		} else {
+			*outRes = v.goValToCvm(res, modName, childSym)
+		}
 		rc = 0
 		goto done
 
