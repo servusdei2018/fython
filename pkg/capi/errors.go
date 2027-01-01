@@ -48,6 +48,10 @@ func PyErr_SetObject(exctype unsafe.Pointer, value unsafe.Pointer) {
 		// C-extension exception instances), raise it as-is; otherwise normalize
 		// exactly as CPython's _PyErr_CreateException.
 		if (v.IsInstance() || v.Kind() == val.KindNative) && v.Type() != nil && (v.Type() == t || val.IsSubclass(v.Type(), t)) {
+			if v.Kind() == val.KindNative && val.ArenaTypeFromShadow(value) == nil {
+				_Py_IncRef(value)
+				registerNativeExcCleanup(value, v)
+			}
 			SetError(v)
 			return
 		}
@@ -56,6 +60,10 @@ func PyErr_SetObject(exctype unsafe.Pointer, value unsafe.Pointer) {
 	}
 	// Fallback: exctype is exception instance Value stub
 	v := val.ArenaFromStub(exctype)
+	if v.Kind() == val.KindNative && val.ArenaTypeFromShadow(exctype) == nil {
+		_Py_IncRef(exctype)
+		registerNativeExcCleanup(exctype, v)
+	}
 	SetError(v)
 }
 

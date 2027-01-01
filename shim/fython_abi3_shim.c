@@ -3700,6 +3700,162 @@ PyObject *PyUnicode_DecodeASCII(const char *s, Py_ssize_t size, const char *erro
     return PyUnicode_Decode(s, size, "ascii", errors);
 }
 
+static void fython_utf8_encode(uint32_t cp, char *dst, size_t *pos) {
+    size_t p = *pos;
+    if (cp <= 0x7Fu) {
+        dst[p++] = (char)cp;
+    } else if (cp <= 0x7FFu) {
+        dst[p++] = (char)(0xC0u | (cp >> 6));
+        dst[p++] = (char)(0x80u | (cp & 0x3Fu));
+    } else if (cp <= 0xFFFFu) {
+        dst[p++] = (char)(0xE0u | (cp >> 12));
+        dst[p++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[p++] = (char)(0x80u | (cp & 0x3Fu));
+    } else {
+        dst[p++] = (char)(0xF0u | (cp >> 18));
+        dst[p++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        dst[p++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[p++] = (char)(0x80u | (cp & 0x3Fu));
+    }
+    *pos = p;
+}
+
+static void fython_set_utf32_decode_error(const char *encoding, const char *s, Py_ssize_t size,
+                                          Py_ssize_t start, Py_ssize_t end, const char *reason) {
+    PyObject *err = PyUnicodeDecodeError_Create(encoding, s, size, start, end, reason);
+    if (err) {
+        PyErr_SetObject(PyExc_UnicodeDecodeError, err);
+        Py_DecRef(err);
+    } else {
+        PyErr_SetString(PyExc_UnicodeDecodeError, reason);
+    }
+}
+
+PyObject *PyUnicode_DecodeUTF32Stateful(const char *s, Py_ssize_t size, const char *errors,
+                                        int *byteorder, Py_ssize_t *consumed) {
+    if (size < 0) {
+        PyErr_SetString(PyExc_ValueError, "negative size passed to PyUnicode_DecodeUTF32");
+        return NULL;
+    }
+    if (!s) {
+        PyErr_SetString(PyExc_SystemError, "NULL buffer passed to PyUnicode_DecodeUTF32");
+        return NULL;
+    }
+    int mode = 0; /* 0 = strict, 1 = ignore, 2 = replace */
+    if (errors && strcmp(errors, "strict") != 0) {
+        if (strcmp(errors, "ignore") == 0) {
+            mode = 1;
+        } else if (strcmp(errors, "replace") == 0) {
+            mode = 2;
+        } else {
+            PyErr_SetString(PyExc_LookupError, "unknown error handler name");
+            return NULL;
+        }
+    }
+    int bo = byteorder ? *byteorder : 0;
+    const char *enc = "utf-32";
+    Py_ssize_t start_off = 0;
+    if (bo == 0) {
+        if (size >= 4) {
+            const unsigned char *u = (const unsigned char *)s;
+            if (u[0] == 0xFF && u[1] == 0xFE && u[2] == 0x00 && u[3] == 0x00) {
+                bo = -1;
+                start_off = 4;
+                if (byteorder) *byteorder = -1;
+            } else if (u[0] == 0x00 && u[1] == 0x00 && u[2] == 0xFE && u[3] == 0xFF) {
+                bo = 1;
+                start_off = 4;
+                if (byteorder) *byteorder = 1;
+            }
+        }
+        if (bo == 0) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            bo = 1;
+#else
+            bo = -1;
+#endif
+        }
+    } else if (bo < 0) {
+        enc = "utf-32-le";
+    } else {
+        enc = "utf-32-be";
+    }
+    if (size == 0 || start_off == size) {
+        if (consumed) *consumed = size;
+        return PyUnicode_FromStringAndSize("", 0);
+    }
+    Py_ssize_t nbytes = size - start_off;
+    Py_ssize_t nunits = nbytes / 4;
+    Py_ssize_t rem = nbytes % 4;
+    if (consumed) {
+        *consumed = start_off + nunits * 4;
+    }
+    size_t un = (size_t)nunits;
+    if (un > (SIZE_MAX - 4) / 4) {
+        PyErr_SetString(PyExc_MemoryError, "UTF-32 buffer too large");
+        return NULL;
+    }
+    size_t cap = un * 4 + 3;
+    if (cap == 0) cap = 1;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        PyErr_SetString(PyExc_MemoryError, "out of memory decoding UTF-32");
+        return NULL;
+    }
+    size_t pos = 0;
+    const unsigned char *u = (const unsigned char *)s;
+    for (Py_ssize_t i = 0; i < nunits; i++) {
+        Py_ssize_t off = start_off + i * 4;
+        uint32_t cp;
+        if (bo < 0) {
+            cp = ((uint32_t)u[off]) |
+                 ((uint32_t)u[off + 1] << 8) |
+                 ((uint32_t)u[off + 2] << 16) |
+                 ((uint32_t)u[off + 3] << 24);
+        } else {
+            cp = ((uint32_t)u[off] << 24) |
+                 ((uint32_t)u[off + 1] << 16) |
+                 ((uint32_t)u[off + 2] << 8) |
+                 ((uint32_t)u[off + 3]);
+        }
+        if (cp > 0x10FFFFu) {
+            if (mode == 0) {
+                free(out);
+                fython_set_utf32_decode_error(enc, s, size, off, off + 4, "code point not in range(0x110000)");
+                return NULL;
+            }
+            if (mode == 2) fython_utf8_encode(0xFFFDu, out, &pos);
+            continue;
+        }
+        if (cp >= 0xD800u && cp <= 0xDFFFu) {
+            if (mode == 0) {
+                free(out);
+                fython_set_utf32_decode_error(enc, s, size, off, off + 4, "code point in surrogate code point range(0xd800, 0xe000)");
+                return NULL;
+            }
+            if (mode == 2) fython_utf8_encode(0xFFFDu, out, &pos);
+            continue;
+        }
+        fython_utf8_encode(cp, out, &pos);
+    }
+    if (!consumed && rem != 0) {
+        Py_ssize_t off = start_off + nunits * 4;
+        if (mode == 0) {
+            free(out);
+            fython_set_utf32_decode_error(enc, s, size, off, size, "truncated data");
+            return NULL;
+        }
+        if (mode == 2) fython_utf8_encode(0xFFFDu, out, &pos);
+    }
+    PyObject *res = PyUnicode_FromStringAndSize(out, (Py_ssize_t)pos);
+    free(out);
+    return res;
+}
+
+PyObject *PyUnicode_DecodeUTF32(const char *s, Py_ssize_t size, const char *errors, int *byteorder) {
+    return PyUnicode_DecodeUTF32Stateful(s, size, errors, byteorder, NULL);
+}
+
 PyObject *PyUnicode_AsASCIIString(PyObject *unicode) {
     return PyUnicode_AsEncodedString(unicode, "ascii", "strict");
 }

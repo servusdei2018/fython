@@ -813,7 +813,7 @@ func installUnionMethods() {
 			return val.ObjectGetAttr(ctx, obj, name)
 		}
 	}
-	UnionType.Dict.Set(val.InternString("__class_getitem__"), val.NewBuiltinFuncVal("Union.__class_getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	UnionType.Dict.Set(val.InternString("__class_getitem__"), val.NewClassMethodVal(val.NewBuiltinFuncVal("Union.__class_getitem__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 2 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "Union[...] expected a type argument"))
 			return val.NoneVal()
@@ -830,7 +830,7 @@ func installUnionMethods() {
 			return val.NoneVal()
 		}
 		return makeUnion(parts)
-	}))
+	})))
 	UnionType.Dict.Set(val.InternString("__repr__"), val.NewBuiltinFuncVal("UnionType.__repr__", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) < 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "descriptor '__repr__' requires an argument"))

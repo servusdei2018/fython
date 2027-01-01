@@ -4542,6 +4542,9 @@ func (d *PyDict) rlockDict() bool {
 }
 
 func (d *PyDict) Set(key, value Value) {
+	if d == nil || d.Header.Kind != KindDict {
+		return
+	}
 	if d.Live != nil {
 		d.Live.SetAttr(InternValue(key), value)
 		return
@@ -5979,7 +5982,12 @@ func (d *PyDict) Copy() *PyDict {
 // UpdateFromDict copies all active entries from other into d, using a pre-sized
 // PutNewHashed fast path for concrete single-threaded non-live dicts.
 func (d *PyDict) UpdateFromDict(other *PyDict) {
-	if other == d {
+	if d == nil || other == nil || other == d {
+		return
+	}
+	// A C-extension subclass of dict (KindNative) is not laid out as a Go
+	// PyDict; touching its fields here would corrupt memory or SIGSEGV.
+	if d.Header.Kind != KindDict || other.Header.Kind != KindDict {
 		return
 	}
 	if d.Live == nil && other.Live == nil && !d.IsShared() && !other.IsShared() && !MultiThreadedFlag.Load() {

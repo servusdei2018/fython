@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -418,13 +419,32 @@ func PyErr_GetRaisedException() unsafe.Pointer {
 	return val.ArenaToStub(exc)
 }
 
+// registerNativeExcCleanup retains a balanced GC cleanup for a KindNative
+// exception stub whose +1 ref is owned by Go.
+func registerNativeExcCleanup(stub unsafe.Pointer, v val.Value) {
+	if stub == nil || v.HeaderPtr() == nil {
+		return
+	}
+	arg := capsuleCleanupArg{stub: cPtrAddr(stub), obj: uintptr(unsafe.Pointer(v.HeaderPtr()))}
+	runtime.AddCleanup(v.HeaderPtr(), func(a capsuleCleanupArg) {
+		if val.ArenaStubMatchesValueAddr(cAddrPtr(a.stub), a.obj) {
+			_Py_DecRef(cAddrPtr(a.stub))
+		}
+	}, arg)
+}
+
 // PyErr_SetRaisedException sets the active exception (stealing a reference).
 func PyErr_SetRaisedException(exc unsafe.Pointer) {
 	if exc == nil {
 		ClearError()
 		return
 	}
-	SetError(val.ArenaFromStub(exc))
+	v := val.ArenaFromStub(exc)
+	SetError(v)
+	if v.Kind() == val.KindNative && val.ArenaTypeFromShadow(exc) == nil {
+		registerNativeExcCleanup(exc, v)
+		return
+	}
 	_Py_DecRef(exc)
 }
 

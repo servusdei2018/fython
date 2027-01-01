@@ -586,8 +586,10 @@ func ensureDateTimeCAPI() unsafe.Pointer {
 	toTypePtr := func(v val.Value, basicsize int) unsafe.Pointer {
 		if v.IsType() {
 			tp := v.AsType()
-			if basicsize > tp.Basicsize {
-				tp.Basicsize = basicsize
+			// Preserve mirror-type identity: writing tp.Basicsize would flip
+			// FlagHasCExtBase on pure-CVM mirror types (see cvm_bridge.go).
+			if basicsize > tp.CExtBasicsize {
+				tp.CExtBasicsize = basicsize
 			}
 			p := val.ArenaShadowType(tp)
 			if p != nil && basicsize > 0 {
