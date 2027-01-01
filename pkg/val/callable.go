@@ -2305,7 +2305,7 @@ func strMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 		sl := idxVal.AsSlice()
 		s := a.AsString()
 		if isASCII(s) {
-			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(s))
+			start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(s))
 			if err != nil {
 				panic(err.Error())
 			}
@@ -2330,7 +2330,7 @@ func strMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 			}
 		}
 		if cachedRunes != nil {
-			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(cachedRunes))
+			start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(cachedRunes))
 			if err != nil {
 				panic(err.Error())
 			}
@@ -2349,7 +2349,7 @@ func strMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 			return NewStringVal(string(resRunes))
 		}
 		nRunes := utf8.RuneCountInString(s)
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, nRunes)
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, nRunes)
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2437,7 +2437,7 @@ func listMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
 		items := a.AsList().Items
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(items))
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(items))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2476,7 +2476,7 @@ func listMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
 		l := a.AsList()
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(l.Items))
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(l.Items))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2546,7 +2546,7 @@ func tupleMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
 		items := a.AsTuple().Items
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(items))
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(items))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2589,7 +2589,7 @@ func bytesMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	data := unwrapBytesObj(a).Data
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(data))
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(data))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2643,7 +2643,7 @@ func byteArrayMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	data := ba.Bytes()
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(data))
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(data))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2684,7 +2684,7 @@ func byteArrayMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 	defer ba.mu.Unlock()
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Bytes()))
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(ba.Bytes()))
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2832,7 +2832,7 @@ func memoryViewMpSubscript(ctx *ExecContext, a, idxVal Value) Value {
 	// Slice on first dimension (PEP 3118: mv[start:stop:step] keeps ndim).
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
-		start, _, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, shape[0])
+		start, _, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, shape[0])
 		if err != nil {
 			panic(err.Error())
 		}
@@ -2965,7 +2965,7 @@ func memoryViewMpAssSubscript(ctx *ExecContext, a, idxVal, val Value) Value {
 	}
 	if idxVal.IsSlice() {
 		sl := idxVal.AsSlice()
-		start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, shape[0])
+		start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, shape[0])
 		if err != nil {
 			panic(err.Error())
 		}
@@ -8073,7 +8073,7 @@ func initTypes() {
 			// `del lst[a:b:c]` deletes a (possibly strided) slice, matching
 			// CPython's list.__delitem__ slice semantics.
 			sl := args[1].AsSlice()
-			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(list.Items))
+			start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(list.Items))
 			if err != nil {
 				panic(err.Error())
 			}
@@ -9995,7 +9995,7 @@ func initTypes() {
 		n := int64(nInt)
 		if key.IsSlice() {
 			sl := key.AsSlice()
-			s, e, st, _, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, int(n))
+			s, e, st, _, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, int(n))
 			if err != nil {
 				return raiseTypeError(ctx, err.Error())
 			}
@@ -12911,7 +12911,7 @@ func initTypes() {
 		}
 		sl := args[0].AsSlice()
 		length := int(args[1].AsInt64())
-		start, stop, step, _, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, length)
+		start, stop, step, _, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, length)
 		if err != nil {
 			panic(err.Error())
 		}

@@ -1291,6 +1291,8 @@ static CvmValue bi_abs(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *
     return CVM_UNBOUND;
 }
 
+CVM_COLD_HELPER int cvm_proxy_cmp_three_way(CvmVM *vm, CvmValue a, CvmValue b, bool *handled, bool *err);
+
 static int bi_cmp_values(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
     if (cvm_is_int_like(a) && cvm_is_int_like(b)) return cvm_int_cmp(a, b);
     bool af = cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_FLOAT;
@@ -1319,15 +1321,25 @@ static int bi_cmp_values(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
         if (ka == CVM_OBJ_LIST && kb == CVM_OBJ_LIST) {
             return cvm_list_richcmp(vm, (const CvmList *)cvm_as_obj(a), (const CvmList *)cvm_as_obj(b), err);
         }
-        if (ka == CVM_OBJ_INSTANCE || kb == CVM_OBJ_INSTANCE ||
-            ka == CVM_OBJ_GO_PROXY || kb == CVM_OBJ_GO_PROXY) {
-            /* Instance rich comparison via __lt__/__gt__/__eq__ dunders,
-             * mirroring cvm_instance_richcmp in the VM compare path. */
+    }
+    if ((cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_GO_PROXY) ||
+        (cvm_is_obj(b) && cvm_as_obj(b)->kind == CVM_OBJ_GO_PROXY)) {
+        bool handled = false;
+        int c = cvm_proxy_cmp_three_way(vm, a, b, &handled, err);
+        if (*err || handled) return c;
+    }
+    {
+        bool a_inst = cvm_is_obj(a) &&
+            (cvm_as_obj(a)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(a)->kind == CVM_OBJ_GO_PROXY);
+        bool b_inst = cvm_is_obj(b) &&
+            (cvm_as_obj(b)->kind == CVM_OBJ_INSTANCE || cvm_as_obj(b)->kind == CVM_OBJ_GO_PROXY);
+        if (a_inst || b_inst) {
+            /* Instance rich comparison via __lt__/__gt__/__eq__ dunders and reflected
+             * __gt__/__lt__, mirroring cvm_instance_richcmp in the VM compare path. */
             CvmType *ta = cvm_val_type(vm, a);
             CvmType *tb = cvm_val_type(vm, b);
             const char *names[3] = { "__lt__", "__gt__", "__eq__" };
-            CvmType *types2[3] = { ta, ta, ta };
-            (void)types2;
+            bool any_tried = false;
             for (int step = 0; step < 3; step++) {
                 CvmValue k = cvm_string_new(vm, names[step], (uint32_t)strlen(names[step]));
                 CvmValue fn = (ta != NULL) ? cvm_type_lookup_mro(ta, k) : CVM_UNBOUND;
@@ -1337,13 +1349,13 @@ static int bi_cmp_values(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
                 CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
                 if (r == CVM_UNBOUND) { *err = true; return 0; }
                 if (r == CVM_NOT_IMPL) { cvm_decref(vm, r); continue; }
+                any_tried = true;
                 bool t = cvm_val_truthy_full(vm, r);
                 cvm_decref(vm, r);
                 if (vm->exc_pending) { *err = true; return 0; }
                 if (step == 0 && t) return -1;
                 if (step == 1 && t) return 1;
                 if (step == 2) return t ? 0 : 1;
-                if (step == 0 || step == 1) continue;
             }
             /* Reflected __gt__ on the right operand's type (a < b iff b > a). */
             {
@@ -1355,13 +1367,37 @@ static int bi_cmp_values(CvmVM *vm, CvmValue a, CvmValue b, bool *err) {
                     CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
                     if (r == CVM_UNBOUND) { *err = true; return 0; }
                     if (r != CVM_NOT_IMPL) {
+                        any_tried = true;
                         bool t = cvm_val_truthy_full(vm, r);
                         cvm_decref(vm, r);
                         if (vm->exc_pending) { *err = true; return 0; }
-                        return t ? -1 : 0;
+                        if (t) return -1;
+                    } else {
+                        cvm_decref(vm, r);
+                    }
+                }
+            }
+            /* Reflected __lt__ on the right operand's type (a > b iff b < a). */
+            {
+                CvmValue k = cvm_string_new(vm, "__lt__", 6);
+                CvmValue fn = (tb != NULL) ? cvm_type_lookup_mro(tb, k) : CVM_UNBOUND;
+                cvm_decref(vm, k);
+                if (fn != CVM_UNBOUND) {
+                    CvmValue cargs[2] = { b, a };
+                    CvmValue r = cvm_call_value(vm, fn, cargs, 2, NULL);
+                    if (r == CVM_UNBOUND) { *err = true; return 0; }
+                    if (r != CVM_NOT_IMPL) {
+                        any_tried = true;
+                        bool t = cvm_val_truthy_full(vm, r);
+                        cvm_decref(vm, r);
+                        if (vm->exc_pending) { *err = true; return 0; }
+                        return t ? 1 : 0;
                     }
                     cvm_decref(vm, r);
                 }
+            }
+            if (any_tried) {
+                return 0;
             }
         }
     }

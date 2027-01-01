@@ -1652,7 +1652,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
             const CvmTuple *t = (const CvmTuple *)cvm_as_obj(eff_arg);
             args = t->items;
             nargs = t->len;
-        } else if (k == CVM_OBJ_DICT) {
+        } else if (k == CVM_OBJ_DICT && cvm_as_obj(arg)->kind == CVM_OBJ_DICT) {
             mapping = (CvmDict *)cvm_as_obj(eff_arg);
         }
     }
@@ -1795,6 +1795,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
         }
         if (i >= lf) {
             free(sb.data);
+            if (cur_owned) cvm_decref(vm, cur);
             cvm_set_exception(vm, "ValueError", "incomplete format");
             return CVM_UNBOUND;
         }
@@ -1830,6 +1831,7 @@ CvmValue cvm_str_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
         cvm_decref(vm, spv);
         if (formatted == CVM_UNBOUND) {
             free(sb.data);
+            if (cur_owned) cvm_decref(vm, cur);
             return CVM_UNBOUND;
         }
         char tmp[8]; const char *fp = NULL; uint32_t fl = 0;
@@ -1954,6 +1956,18 @@ static CvmValue str_m_mod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDic
     return cvm_str_mod_format(vm, args[0], args[1]);
 }
 
+static CvmValue str_m_rmod(CvmVM *vm, const CvmValue *args, uint32_t argc, CvmDict *kwargs) {
+    (void)kwargs;
+    if (argc != 2) {
+        cvm_set_exception(vm, "TypeError", "str.__rmod__() takes exactly one argument");
+        return CVM_UNBOUND;
+    }
+    if (!cvm_is_str_or_sub(vm, args[1])) {
+        return CVM_NOT_IMPL;
+    }
+    return cvm_str_mod_format(vm, args[1], args[0]);
+}
+
 __attribute__((noinline))
 CvmValue cvm_bytes_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
     const uint8_t *pf = NULL;
@@ -1978,7 +1992,7 @@ CvmValue cvm_bytes_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
             const CvmTuple *t = (const CvmTuple *)cvm_as_obj(eff_arg);
             args = t->items;
             nargs = t->len;
-        } else if (k == CVM_OBJ_DICT) {
+        } else if (k == CVM_OBJ_DICT && cvm_as_obj(arg)->kind == CVM_OBJ_DICT) {
             mapping = (CvmDict *)cvm_as_obj(eff_arg);
         }
     }
@@ -2082,6 +2096,7 @@ CvmValue cvm_bytes_mod_format(CvmVM *vm, CvmValue fmt, CvmValue arg) {
         if (i < lf && (pf[i] == 'h' || pf[i] == 'l' || pf[i] == 'L')) i++;
         if (i >= lf) {
             free(sb.data);
+            if (cur_owned) cvm_decref(vm, cur);
             cvm_set_exception(vm, "ValueError", "incomplete format");
             return CVM_UNBOUND;
         }
@@ -4440,7 +4455,7 @@ void cvm_str_register_methods(CvmVM *vm) {
     reg_str_method(vm, "__mul__", str_m_mul);
     reg_str_method(vm, "__rmul__", str_m_mul);
     reg_str_method(vm, "__mod__", str_m_mod);
-    reg_str_method(vm, "__rmod__", str_m_mod);
+    reg_str_method(vm, "__rmod__", str_m_rmod);
     reg_str_method(vm, "__eq__", str_m_eq);
     reg_str_method(vm, "__ne__", str_m_ne);
     reg_str_method(vm, "__lt__", str_m_lt);

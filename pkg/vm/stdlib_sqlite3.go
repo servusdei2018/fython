@@ -1164,7 +1164,7 @@ func initSqliteTypes() {
 		}
 		if key.IsSlice() {
 			sl := key.AsSlice()
-			start, _, step, sliceLen, err := val.NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(rst.values))
+			start, _, step, sliceLen, err := val.NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(rst.values))
 			if err != nil {
 				ctx.Raise(val.NewException(val.TypeErrorType, "slice indices must be integers or None"))
 				return val.NoneVal()

@@ -6363,7 +6363,7 @@ func (vm *VM) delSubscrSafe(obj, key val.Value) {
 		}
 		if key.IsSlice() {
 			sl := key.AsSlice()
-			start, stop, step, sliceLen, err := val.NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(lst.Items))
+			start, stop, step, sliceLen, err := val.NormalizeSliceIndicesCtx(&vm.execCtx, sl.Start, sl.Stop, sl.Step, len(lst.Items))
 			if err != nil {
 				vm.execCtx.Raise(panicToPyException(err))
 				return

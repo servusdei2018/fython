@@ -188,7 +188,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 		} else if mv.ItemSize > 1 {
 			mvLen = len(mv.Buf) / mv.ItemSize
 		}
-		start, stop, _, sliceLen, err := val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), mvLen)
+		start, stop, _, sliceLen, err := val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), mvLen)
 		if err != nil {
 			exc := val.NewTypeError(err.Error())
 			st.raiseExc = exc
@@ -277,7 +277,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 		start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, len(data))
 		var err error
 		if !ok {
-			start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), len(data))
+			start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), len(data))
 		}
 		if err == nil {
 			switch {
@@ -299,7 +299,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 		start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, len(data))
 		var err error
 		if !ok {
-			start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), len(data))
+			start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), len(data))
 		}
 		if err == nil {
 			if sliceLen == 0 {
@@ -320,7 +320,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 		start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, len(items))
 		var err error
 		if !ok {
-			start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), len(items))
+			start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), len(items))
 		}
 		if err == nil {
 			if sliceLen == 0 {
@@ -341,7 +341,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 		start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, len(items))
 		var err error
 		if !ok {
-			start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), len(items))
+			start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), len(items))
 		}
 		if err == nil {
 			switch {
@@ -374,7 +374,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 		start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, n)
 		var err error
 		if !ok {
-			start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), n)
+			start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), n)
 		}
 		if err == nil {
 			switch {
@@ -403,7 +403,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 			start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, len(s))
 			var err error
 			if !ok {
-				start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), len(s))
+				start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), len(s))
 			}
 			if err == nil {
 				switch {
@@ -425,7 +425,7 @@ func (vm *VM) opBinarySlice(st *loopState, ip, sp int) (int, int, loopCtl) {
 			start, stop, sliceLen, ok := normalizeSimpleSlice(startVal, stopVal, len(runes))
 			var err error
 			if !ok {
-				start, stop, _, sliceLen, err = val.NormalizeSliceIndices(startVal, stopVal, val.NoneVal(), len(runes))
+				start, stop, _, sliceLen, err = val.NormalizeSliceIndicesCtx(&vm.execCtx, startVal, stopVal, val.NoneVal(), len(runes))
 			}
 			if err == nil {
 				switch {

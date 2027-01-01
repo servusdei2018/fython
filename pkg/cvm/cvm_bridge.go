@@ -2136,12 +2136,25 @@ func (v *VM) wrapCvmIterator(iterCv C.CvmValue) val.Value {
 		var exhausted C.bool
 		item := C.cvm_iter_next(v.cvm, h.val, &exhausted)
 		if bool(exhausted) {
+			if C.cvm_vm_has_exc(v.cvm) != 0 {
+				if C.GoString(&v.cvm.exc_type[0]) == "StopIteration" {
+					C.cvm_clear_exception(v.cvm)
+				} else {
+					_, goCtx := v.ensureGoHost()
+					v.propagateCvmExcToGoCtx(goCtx)
+				}
+			}
 			h.Release()
 			return val.NoneVal(), false
 		}
 		if item == C.cvm_val_unbound() {
 			if C.cvm_vm_has_exc(v.cvm) != 0 {
-				C.cvm_clear_exception(v.cvm)
+				if C.GoString(&v.cvm.exc_type[0]) == "StopIteration" {
+					C.cvm_clear_exception(v.cvm)
+				} else {
+					_, goCtx := v.ensureGoHost()
+					v.propagateCvmExcToGoCtx(goCtx)
+				}
 			}
 			h.Release()
 			return val.NoneVal(), false
@@ -2905,35 +2918,40 @@ func (v *VM) mirroredGoTypeForCvm(ct unsafe.Pointer) *val.PyType {
 			return res
 		}))
 	}
-	callKey := val.InternString("__call__")
-	pt.Dict.Set(callKey, val.NewBuiltinFuncVal("__call__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
-		if len(args) < 1 {
-			val.RaiseTypeError(ctx, "unbound method __call__() needs an argument")
-			return val.NoneVal()
-		}
-		vmSelf.pendingMu.Lock()
-		src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(args[0])]
-		vmSelf.pendingMu.Unlock()
-		if !hasSrc {
-			for _, base := range pt.MRO[1:] {
-				vmSelf.pendingMu.Lock()
-				_, isMirror := vmSelf.mirrorTypeByGo[base]
-				vmSelf.pendingMu.Unlock()
-				if isMirror || base.Dict == nil {
-					continue
-				}
-				if baseCall, ok := base.Dict.Get(callKey); ok {
-					return ctx.Call(baseCall, args, kwnames)
-				}
+	ck := v.newCvmString("__call__")
+	hasCall := C.cvm_type_lookup_mro((*C.CvmType)(ct), ck) != C.cvm_val_unbound()
+	C.cvm_decref(v.cvm, ck)
+	if hasCall {
+		callKey := val.InternString("__call__")
+		pt.Dict.Set(callKey, val.NewBuiltinFuncVal("__call__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				val.RaiseTypeError(ctx, "unbound method __call__() needs an argument")
+				return val.NoneVal()
 			}
-			val.RaiseTypeError(ctx, "'"+pt.Name+"' object is not callable")
-			return val.NoneVal()
-		}
-		C.cvm_incref(src)
-		res := vmSelf.invokeCvmValueForGo(ctx, src, args[1:], kwnames)
-		C.cvm_decref(vmSelf.cvm, src)
-		return res
-	}))
+			vmSelf.pendingMu.Lock()
+			src, hasSrc := vmSelf.mirrorBackrefs[instPtrOf(args[0])]
+			vmSelf.pendingMu.Unlock()
+			if !hasSrc {
+				for _, base := range pt.MRO[1:] {
+					vmSelf.pendingMu.Lock()
+					_, isMirror := vmSelf.mirrorTypeByGo[base]
+					vmSelf.pendingMu.Unlock()
+					if isMirror || base.Dict == nil {
+						continue
+					}
+					if baseCall, ok := base.Dict.Get(callKey); ok {
+						return ctx.Call(baseCall, args, kwnames)
+					}
+				}
+				val.RaiseTypeError(ctx, "'"+pt.Name+"' object is not callable")
+				return val.NoneVal()
+			}
+			C.cvm_incref(src)
+			res := vmSelf.invokeCvmValueForGo(ctx, src, args[1:], kwnames)
+			C.cvm_decref(vmSelf.cvm, src)
+			return res
+		}))
+	}
 	pt.Slots.TpRichCompare = func(ctx *val.ExecContext, a, b val.Value, op int) val.Value {
 		if op == 2 {
 			return val.BoolVal(a.HeaderPtr() == b.HeaderPtr())

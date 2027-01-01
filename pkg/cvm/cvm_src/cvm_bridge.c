@@ -439,6 +439,34 @@ CVM_COLD_HELPER CvmValue cvm_proxy_richcmp(CvmVM *vm, CvmValue a, CvmValue b,
     return out;
 }
 
+/* Three-way ordering (-1, 0, +1) for min/max/sort/sequence richcmp when at
+ * least one operand is a CVM_OBJ_GO_PROXY. Sets *handled=true if the proxy
+ * resolved either '<' or '>', or *err=true if an exception was raised. */
+CVM_COLD_HELPER int cvm_proxy_cmp_three_way(CvmVM *vm, CvmValue a, CvmValue b,
+                                            bool *handled, bool *err) {
+    bool a_proxy = cvm_is_obj(a) && cvm_as_obj(a)->kind == CVM_OBJ_GO_PROXY;
+    *handled = false;
+    CvmValue r_lt = cvm_proxy_richcmp(vm, a, b, CVM_CMP_LT, a_proxy);
+    if (r_lt == CVM_UNBOUND) { *err = true; return 0; }
+    if (r_lt != CVM_NOT_IMPL) {
+        *handled = true;
+        bool t = cvm_val_truthy_full(vm, r_lt);
+        cvm_decref(vm, r_lt);
+        if (vm->exc_pending) { *err = true; return 0; }
+        if (t) return -1;
+    }
+    CvmValue r_gt = cvm_proxy_richcmp(vm, a, b, CVM_CMP_GT, a_proxy);
+    if (r_gt == CVM_UNBOUND) { *err = true; return 0; }
+    if (r_gt != CVM_NOT_IMPL) {
+        *handled = true;
+        bool t = cvm_val_truthy_full(vm, r_gt);
+        cvm_decref(vm, r_gt);
+        if (vm->exc_pending) { *err = true; return 0; }
+        if (t) return 1;
+    }
+    return 0;
+}
+
 CVM_COLD_HELPER CvmValue cvm_proxy_repr(CvmVM *vm, CvmGoProxy *p) {
     CvmValue out = CVM_UNBOUND;
     int rc = cvm_proxy_dispatch(vm, p, CVM_PROXY_REPR, 0, CVM_NONE, CVM_NONE, NULL, 0, NULL, &out);

@@ -3646,22 +3646,38 @@ func findNativeExtensionPathOnPaths(searchPaths []string, leaf string) (string, 
 	return "", false
 }
 
-func findOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgDir string, isPkg bool, found bool) {
+func findModuleOnSearchPaths(searchPaths []string, leaf string) (filePath string, pkgDir string, isPkg bool, isExt bool, found bool) {
+	if leaf == "" {
+		return "", "", false, false, false
+	}
+	suffixes := vm.ExtensionSuffixes()
 	for _, dir := range searchPaths {
 		if dir == "" {
 			dir = "."
 		}
 		candPkgDir := filepath.Join(dir, leaf)
+		for _, suf := range suffixes {
+			extInit := filepath.Join(candPkgDir, "__init__"+suf)
+			if info, err := os.Stat(extInit); err == nil && !info.IsDir() {
+				return extInit, candPkgDir, true, true, true
+			}
+		}
 		candInit := filepath.Join(candPkgDir, "__init__.py")
 		if info, err := os.Stat(candInit); err == nil && !info.IsDir() {
-			return candInit, candPkgDir, true, true
+			return candInit, candPkgDir, true, false, true
+		}
+		for _, suf := range suffixes {
+			extPath := filepath.Join(dir, leaf+suf)
+			if info, err := os.Stat(extPath); err == nil && !info.IsDir() {
+				return extPath, "", false, true, true
+			}
 		}
 		candPy := filepath.Join(dir, leaf+".py")
 		if info, err := os.Stat(candPy); err == nil && !info.IsDir() {
-			return candPy, "", false, true
+			return candPy, "", false, false, true
 		}
 	}
-	return "", "", false, false
+	return "", "", false, false, false
 }
 
 // findNamespaceDirs collects PEP 420 namespace package portions on the search
@@ -4186,42 +4202,51 @@ func cvmGoImportModule(vmID C.uint64_t, name C.CvmValue, level C.uint8_t,
 				}
 			}
 
-			if fp, pkgDir, isPkg, found := findOnSearchPaths(searchPaths, leaf); found {
-				cCode, err := v.loadOrCompileDiskPyC(fp)
-				if err != nil {
-					setCvmException(v.cvm, "SyntaxError", err.Error())
-					return -1
-				}
-				modV, err := v.execPurePythonModuleC(currName, fp, pkgDir, isPkg, cCode)
-				if err != nil {
-					setCvmException(v.cvm, "ImportError", err.Error())
-					return -1
-				}
-				if C.cvm_vm_has_exc(v.cvm) != 0 {
-					return -1
-				}
-				loaded = modV
-			} else if (isUnderNativeExtModule(currName) || findNativeExtensionOnPaths(searchPaths, leaf)) && v.goHostHasModule(currName) {
-				// Native extension (or a submodule of one) already loaded
-				// by the Go host, for example when another extension's init
-				// imported it. Reuse it instead of re-initializing the module.
+			if isUnderNativeExtModule(currName) && v.goHostHasModule(currName) {
+				// Native extension submodule already loaded by the Go host.
 				modV, err := v.materializeGoExtensionModule(currName)
 				if err != nil {
 					setCvmGoError(v, err)
 					return -1
 				}
 				loaded = modV
-			} else if extPath, ok := findNativeExtensionPathOnPaths(searchPaths, leaf); ok {
-				// Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded directly
-				// via Go shim bridge without re-executing parent packages on goVM.
-				rollbackNativeExt := recordNativeExtModule(currName)
-				modV, err := v.materializeNativeExtensionDirect(currName, extPath)
-				if err != nil {
-					rollbackNativeExt()
-					setCvmGoError(v, err)
-					return -1
+			} else if fp, pkgDir, isPkg, isExt, found := findModuleOnSearchPaths(searchPaths, leaf); found {
+				if isExt {
+					if v.goHostHasModule(currName) {
+						modV, err := v.materializeGoExtensionModule(currName)
+						if err != nil {
+							setCvmGoError(v, err)
+							return -1
+						}
+						loaded = modV
+					} else {
+						// Native extension (.so/.abi3.so/.abi3t*.so/.pyd) loaded directly
+						// via Go shim bridge without re-executing parent packages on goVM.
+						rollbackNativeExt := recordNativeExtModule(currName)
+						modV, err := v.materializeNativeExtensionDirect(currName, fp)
+						if err != nil {
+							rollbackNativeExt()
+							setCvmGoError(v, err)
+							return -1
+						}
+						loaded = modV
+					}
+				} else {
+					cCode, err := v.loadOrCompileDiskPyC(fp)
+					if err != nil {
+						setCvmException(v.cvm, "SyntaxError", err.Error())
+						return -1
+					}
+					modV, err := v.execPurePythonModuleC(currName, fp, pkgDir, isPkg, cCode)
+					if err != nil {
+						setCvmException(v.cvm, "ImportError", err.Error())
+						return -1
+					}
+					if C.cvm_vm_has_exc(v.cvm) != 0 {
+						return -1
+					}
+					loaded = modV
 				}
-				loaded = modV
 			} else if zOrigin, zSrc, zPkgDir, zIsPkg, zFound := findInZipPaths(searchPaths, leaf); zFound {
 				// Zip archive entry on the search path (zipimport hook).
 				opt := 0

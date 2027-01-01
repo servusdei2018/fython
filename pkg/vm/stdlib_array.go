@@ -404,7 +404,7 @@ func initArrayType() {
 		}
 		if args[1].IsSlice() {
 			sl := args[1].AsSlice()
-			start, _, step, length, err := val.NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, a.count())
+			start, _, step, length, err := val.NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, a.count())
 			if err != nil {
 				ctx.Raise(val.NewException(val.ValueErrorType, err.Error()))
 				return val.NoneVal()

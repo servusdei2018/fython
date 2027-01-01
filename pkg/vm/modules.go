@@ -228,9 +228,6 @@ func (e *Engine) findModuleFile(moduleName string, searchDirs []string) (string,
 			if dl.dirs[moduleName] {
 				subListing := e.getDirListing(filepath.Join(dir, moduleName))
 				if subListing != nil {
-					if subListing.files["__init__.py"] {
-						return filepath.Join(dir, moduleName, "__init__.py"), true, true
-					}
 					if subListing.hasExt {
 						for _, suf := range extensionSuffixes() {
 							if subListing.files["__init__"+suf] {
@@ -238,10 +235,10 @@ func (e *Engine) findModuleFile(moduleName string, searchDirs []string) (string,
 							}
 						}
 					}
+					if subListing.files["__init__.py"] {
+						return filepath.Join(dir, moduleName, "__init__.py"), true, true
+					}
 				}
-			}
-			if dl.files[moduleName+".py"] {
-				return filepath.Join(dir, moduleName+".py"), false, true
 			}
 			if dl.hasExt {
 				for _, suf := range extensionSuffixes() {
@@ -250,34 +247,36 @@ func (e *Engine) findModuleFile(moduleName string, searchDirs []string) (string,
 					}
 				}
 			}
+			if dl.files[moduleName+".py"] {
+				return filepath.Join(dir, moduleName+".py"), false, true
+			}
 			continue
 		}
 
-		// 1. Check directory package: dir/pkg/__init__.py
+		// 1. Check extension package __init__<suffix> before __init__.py (matching CPython FileFinder)
+		for _, suf := range extensionSuffixes() {
+			extInit := filepath.Join(dir, relPath, "__init__"+suf)
+			if info, err := os.Stat(extInit); err == nil && !info.IsDir() {
+				return extInit, true, true
+			}
+		}
+		// Directory package: dir/pkg/__init__.py
 		initPath := filepath.Join(dir, relPath, "__init__.py")
 		if info, err := os.Stat(initPath); err == nil && !info.IsDir() {
 			return initPath, true, true
 		}
 
-		// 2. Check single file module: dir/mod.py
-		modPath := filepath.Join(dir, relPath+".py")
-		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
-			return modPath, false, true
-		}
-
-		// Extension suffixes (cpython-315-*.so / abi3.so / .so / .pyd)
+		// 2. Check extension suffixes (cpython-315-*.so / abi3.so / .so / .pyd) before .py
 		for _, suf := range extensionSuffixes() {
 			extPath := filepath.Join(dir, relPath+suf)
 			if info, err := os.Stat(extPath); err == nil && !info.IsDir() {
 				return extPath, false, true
 			}
 		}
-		// Extension package __init__<suffix>
-		for _, suf := range extensionSuffixes() {
-			extInit := filepath.Join(dir, relPath, "__init__"+suf)
-			if info, err := os.Stat(extInit); err == nil && !info.IsDir() {
-				return extInit, true, true
-			}
+		// Single file module: dir/mod.py
+		modPath := filepath.Join(dir, relPath+".py")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			return modPath, false, true
 		}
 	}
 

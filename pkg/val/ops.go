@@ -2008,14 +2008,89 @@ func NotInCtx(ctx *ExecContext, item, container Value) Value {
 	return BoolVal(!res.AsBool())
 }
 
+// resolveSliceIndex converts a non-None slice bound/step to an int, invoking
+// __index__() on non-integer objects when ctx is provided.
+func resolveSliceIndex(ctx *ExecContext, v Value, isStep bool) (int, error) {
+	if v.IsInt64() {
+		return int(v.AsInt64()), nil
+	}
+	if v.IsBool() {
+		if v.AsBool() {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	if v.IsBigInt() {
+		bi := &v.AsBigInt().Val
+		if bi.IsInt64() {
+			return int(bi.Int64()), nil
+		}
+		if isStep {
+			if bi.Sign() < 0 {
+				return math.MinInt / 2, nil
+			}
+			return math.MaxInt / 2, nil
+		}
+		if bi.Sign() < 0 {
+			return math.MinInt, nil
+		}
+		return math.MaxInt, nil
+	}
+	if ctx != nil && v.HeaderPtr() != nil && v.Type() != nil {
+		if idxFn, _, ok := v.Type().LookupMRO(strIndex); ok {
+			res := ctx.Invoke1(idxFn, v)
+			if ctx.HasException() {
+				return 0, errors.New(PyStr(ctx, ctx.ActiveException))
+			}
+			if res.IsInt64() {
+				return int(res.AsInt64()), nil
+			}
+			if res.IsBool() {
+				if res.AsBool() {
+					return 1, nil
+				}
+				return 0, nil
+			}
+			if res.IsBigInt() {
+				bi := &res.AsBigInt().Val
+				if bi.IsInt64() {
+					return int(bi.Int64()), nil
+				}
+				if isStep {
+					if bi.Sign() < 0 {
+						return math.MinInt / 2, nil
+					}
+					return math.MaxInt / 2, nil
+				}
+				if bi.Sign() < 0 {
+					return math.MinInt, nil
+				}
+				return math.MaxInt, nil
+			}
+			tpName := "object"
+			if rtp := res.Type(); rtp != nil {
+				tpName = rtp.Name
+			}
+			return 0, errors.New("TypeError: __index__ returned non-int (type " + tpName + ")")
+		}
+	}
+	return 0, errors.New("TypeError: slice indices must be integers or None or have an __index__ method")
+}
+
 // NormalizeSliceIndices normalizes slice start, stop, step for a sequence of the given length according to PEP / Python slice semantics.
 func NormalizeSliceIndices(startVal, stopVal, stepVal Value, length int) (start, stop, step, sliceLen int, err error) {
+	return NormalizeSliceIndicesCtx(nil, startVal, stopVal, stepVal, length)
+}
+
+// NormalizeSliceIndicesCtx normalizes slice start, stop, step for a sequence of
+// the given length, invoking __index__() on non-int64 bounds when ctx is non-nil.
+func NormalizeSliceIndicesCtx(ctx *ExecContext, startVal, stopVal, stepVal Value, length int) (start, stop, step, sliceLen int, err error) {
 	step = 1
 	if !stepVal.IsNone() && stepVal.ptr != nil {
-		if !stepVal.IsInt64() {
-			return 0, 0, 0, 0, errors.New("TypeError: slice step must be an integer")
+		step, err = resolveSliceIndex(ctx, stepVal, true)
+		if err != nil {
+			return 0, 0, 0, 0, err
 		}
-		step = int(stepVal.AsInt64())
 		if step == 0 {
 			return 0, 0, 0, 0, errors.New("ValueError: slice step cannot be zero")
 		}
@@ -2025,10 +2100,10 @@ func NormalizeSliceIndices(startVal, stopVal, stepVal Value, length int) (start,
 		if startVal.IsNone() || startVal.ptr == nil {
 			start = 0
 		} else {
-			if !startVal.IsInt64() {
-				return 0, 0, 0, 0, errors.New("TypeError: slice indices must be integers")
+			start, err = resolveSliceIndex(ctx, startVal, false)
+			if err != nil {
+				return 0, 0, 0, 0, err
 			}
-			start = int(startVal.AsInt64())
 			if start < 0 {
 				start += length
 				if start < 0 {
@@ -2042,10 +2117,10 @@ func NormalizeSliceIndices(startVal, stopVal, stepVal Value, length int) (start,
 		if stopVal.IsNone() || stopVal.ptr == nil {
 			stop = length
 		} else {
-			if !stopVal.IsInt64() {
-				return 0, 0, 0, 0, errors.New("TypeError: slice indices must be integers")
+			stop, err = resolveSliceIndex(ctx, stopVal, false)
+			if err != nil {
+				return 0, 0, 0, 0, err
 			}
-			stop = int(stopVal.AsInt64())
 			if stop < 0 {
 				stop += length
 				if stop < 0 {
@@ -2066,10 +2141,10 @@ func NormalizeSliceIndices(startVal, stopVal, stepVal Value, length int) (start,
 		if startVal.IsNone() || startVal.ptr == nil {
 			start = length - 1
 		} else {
-			if !startVal.IsInt64() {
-				return 0, 0, 0, 0, errors.New("TypeError: slice indices must be integers")
+			start, err = resolveSliceIndex(ctx, startVal, false)
+			if err != nil {
+				return 0, 0, 0, 0, err
 			}
-			start = int(startVal.AsInt64())
 			if start < 0 {
 				start += length
 				if start < -1 {
@@ -2083,10 +2158,10 @@ func NormalizeSliceIndices(startVal, stopVal, stepVal Value, length int) (start,
 		if stopVal.IsNone() || stopVal.ptr == nil {
 			stop = -1
 		} else {
-			if !stopVal.IsInt64() {
-				return 0, 0, 0, 0, errors.New("TypeError: slice indices must be integers")
+			stop, err = resolveSliceIndex(ctx, stopVal, false)
+			if err != nil {
+				return 0, 0, 0, 0, err
 			}
-			stop = int(stopVal.AsInt64())
 			if stop < 0 {
 				stop += length
 				if stop < -1 {
@@ -3017,11 +3092,16 @@ func formatStringModCtx(ctx *ExecContext, fmtStr string, arg Value) Value {
 		var val Value
 		if hasMapKey {
 			switch {
-			case argDict != nil:
+			case argDict != nil && arg.Type() == DictType:
 				var ok bool
 				val, ok = argDict.Get(InternString(mapKey))
 				if !ok {
 					ctx.Raise(NewKeyError(NewStringVal(mapKey)))
+					return NoneVal()
+				}
+			case argDict != nil:
+				val = GetItemCtx(ctx, arg, InternString(mapKey))
+				if ctx != nil && ctx.HasException() {
 					return NoneVal()
 				}
 			case arg.IsInstance():
@@ -3407,7 +3487,7 @@ func init() {
 		}
 		if key.IsSlice() {
 			sl := key.AsSlice()
-			start, stop, step, sliceLen, err := NormalizeSliceIndices(sl.Start, sl.Stop, sl.Step, len(ba.Bytes()))
+			start, stop, step, sliceLen, err := NormalizeSliceIndicesCtx(ctx, sl.Start, sl.Stop, sl.Step, len(ba.Bytes()))
 			if err != nil {
 				ctx.Raise(NewValueError(err.Error()))
 				return NoneVal()
