@@ -492,6 +492,7 @@ func installPosix(osMod *val.PyModule) {
 	set("uname", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		return unameResultVal(getUnameInfo())
 	})
+	installSysconf(osMod)
 	set("get_inheritable", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if len(args) != 1 {
 			ctx.Raise(val.NewException(val.TypeErrorType, "get_inheritable() takes exactly one argument"))

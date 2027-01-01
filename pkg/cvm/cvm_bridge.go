@@ -1004,6 +1004,12 @@ func (v *VM) goValToCvmWithSyncs(pv val.Value, modName, symName string, syncs []
 		}
 	}
 	if pv.Kind() == val.KindInstance && pv.HeaderPtr() != nil {
+		if cvmFuncProxyType != nil && pv.Type() == cvmFuncProxyType {
+			if fp := lookupCvmFuncProxy(pv); fp != nil && fp.vm == v && fp.handle != nil && !fp.handle.released.Load() {
+				C.cvm_incref(fp.handle.val)
+				return fp.handle.val
+			}
+		}
 		if v.mirrorActive.Load() {
 			v.pendingMu.Lock()
 			src, ok := v.mirrorBackrefs[instPtrOf(pv)]
@@ -1904,6 +1910,14 @@ func (v *VM) cvmValToGoVal(cv C.CvmValue, syncs *[]mutContainerSync) val.Value {
 						if v.goValHoldsCvRef(gv, cv) {
 							return v.storeGoValCache(cv, gv)
 						}
+						return gv
+					}
+					// Subclasses of Go-backed classes (e.g. RawIOBase,
+					// AbstractEventLoopPolicy, AbstractEventLoop) must cross
+					// as mirrors so Go consumers dispatch their Python-level
+					// methods rather than receiving the blank Go base.
+					if mr, ok := v.mirroredInstanceForGo(cv, syncs); ok {
+						return v.storeGoValCache(cv, mr)
 					}
 					return gv
 				}
@@ -3637,36 +3651,47 @@ func (v *VM) invokeCvmValueForGo(ctx *val.ExecContext, cv C.CvmValue, args []val
 	}
 
 	if C.cvm_vm_has_exc(v.cvm) != 0 {
-		excType := C.GoString(&v.cvm.exc_type[0])
-		excMsg := C.GoString(&v.cvm.exc_msg[0])
-		isOSError := bool(C.cvm_exc_is_oserror(v.cvm))
-		cvmExc := C.cvm_take_exc_val(v.cvm)
-		if cvmExc != C.cvm_val_unbound() {
-			var goExc val.Value
-			if int(C.cvm_val_kind_go(cvmExc)) == int(C.CVM_OBJ_GO_PROXY) {
-				goExc = v.cvmValToGoVal(cvmExc, nil)
-			}
-			if goExc.HeaderPtr() == nil || goExc.Type() == nil || !val.IsSubclass(goExc.Type(), val.BaseExceptionType) {
-				if isOSError {
-					excType = "OSError"
-				}
-				goExc = v.cvmExcToGoExc(cvmExc, excType, excMsg)
-			}
-			C.cvm_decref(v.cvm, cvmExc)
-			ctx.Raise(goExc)
-			return val.NoneVal()
-		}
-		C.cvm_clear_exception(v.cvm)
-		if isOSError {
-			excType = "OSError"
-		}
-		raiseGoExcByName(ctx, excType, excMsg)
+		v.propagateCvmExcToGoCtx(ctx)
 		return val.NoneVal()
 	}
 
 	goRes := v.cvmValToGoVal(res, nil)
 	C.cvm_decref(v.cvm, res)
 	return goRes
+}
+
+func (v *VM) propagateCvmExcToGoCtx(ctx *val.ExecContext) {
+	if C.cvm_vm_has_exc(v.cvm) == 0 {
+		return
+	}
+	excType := C.GoString(&v.cvm.exc_type[0])
+	excMsg := C.GoString(&v.cvm.exc_msg[0])
+	isOSError := bool(C.cvm_exc_is_oserror(v.cvm))
+	cvmExc := C.cvm_take_exc_val(v.cvm)
+	if cvmExc != C.cvm_val_unbound() {
+		var goExc val.Value
+		if int(C.cvm_val_kind_go(cvmExc)) == int(C.CVM_OBJ_GO_PROXY) {
+			goExc = v.cvmValToGoVal(cvmExc, nil)
+		}
+		if goExc.HeaderPtr() == nil || goExc.Type() == nil || !val.IsSubclass(goExc.Type(), val.BaseExceptionType) {
+			if isOSError {
+				excType = "OSError"
+			}
+			goExc = v.cvmExcToGoExc(cvmExc, excType, excMsg)
+		}
+		C.cvm_decref(v.cvm, cvmExc)
+		if ctx != nil {
+			ctx.Raise(goExc)
+		}
+		return
+	}
+	C.cvm_clear_exception(v.cvm)
+	if isOSError {
+		excType = "OSError"
+	}
+	if ctx != nil {
+		raiseGoExcByName(ctx, excType, excMsg)
+	}
 }
 
 // goValHoldsCvRef reports whether gv is linked back to cv through
@@ -3728,7 +3753,162 @@ func (v *VM) wrapCvmCallableCached(cv C.CvmValue) val.Value {
 	return v.storeGoValCache(cv, v.wrapCvmCallableForGo(cv))
 }
 
-// wrapCvmCallableForGo wraps a CVM callable in a Go val.BuiltinFunc holding an owned *Handle
+var (
+	cvmFuncProxyTypeOnce sync.Once
+	cvmFuncProxyType     *val.PyType
+)
+
+// cvmFuncProxy wraps an exported CVM_OBJ_FUNC for Go and C-API callers,
+// delegating call and attribute operations back to the underlying CVM function.
+// inst MUST be at offset 0 so ObjectHeader is at offset 0.
+type cvmFuncProxy struct {
+	inst   val.PyInstance
+	vm     *VM
+	handle *Handle
+	name   string
+}
+
+func lookupCvmFuncProxy(obj val.Value) *cvmFuncProxy {
+	if obj.HeaderPtr() == nil || cvmFuncProxyType == nil || obj.Type() != cvmFuncProxyType {
+		return nil
+	}
+	inst := obj.AsInstanceChecked()
+	if inst == nil {
+		return nil
+	}
+	return (*cvmFuncProxy)(unsafe.Pointer(inst))
+}
+
+func cvmFuncProxyCall(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+	fp := lookupCvmFuncProxy(callable)
+	if fp == nil {
+		val.RaiseTypeError(ctx, "invalid CVM function proxy")
+		return val.NoneVal()
+	}
+	if fp.vm == nil || fp.vm.closed || fp.vm.cvm == nil {
+		return val.NoneVal()
+	}
+	if owner := fp.vm.ownerTID.Load(); owner != 0 && uint64(C.cvm_current_tid()) != owner {
+		return val.NoneVal()
+	}
+	if fp.handle == nil || fp.handle.released.Load() {
+		val.RaiseRuntimeError(ctx, "CVM callback handle has been released")
+		return val.NoneVal()
+	}
+	return fp.vm.invokeCvmValueForGo(ctx, fp.handle.val, args, kwnames)
+}
+
+func cvmFuncProxyDescrGet(ctx *val.ExecContext, descr, obj val.Value, owner *val.PyType) val.Value {
+	if obj.IsUnbound() || obj.IsNone() {
+		return descr
+	}
+	return val.NewBoundMethodVal(obj, descr)
+}
+
+func getCvmFuncProxyType() *val.PyType {
+	cvmFuncProxyTypeOnce.Do(func() {
+		t := val.MustNewType("function", []*val.PyType{val.ObjectType}, nil)
+		t.Slots.TpCall = cvmFuncProxyCall
+		t.UsesDefaultTpCall = false
+		t.Slots.TpDescrGet = cvmFuncProxyDescrGet
+		t.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, nameVal val.Value) val.Value {
+			fp := lookupCvmFuncProxy(obj)
+			if fp == nil {
+				val.RaiseTypeError(ctx, "invalid CVM function proxy")
+				return val.NoneVal()
+			}
+			if fp.vm == nil || fp.vm.closed || fp.vm.cvm == nil || fp.handle == nil || fp.handle.released.Load() {
+				val.RaiseRuntimeError(ctx, "CVM callback handle has been released")
+				return val.NoneVal()
+			}
+			attr := nameVal.AsString()
+			cn := fp.vm.newCvmString(attr)
+			res := C.cvm_getattr(fp.vm.cvm, fp.handle.val, cn)
+			C.cvm_decref(fp.vm.cvm, cn)
+			if res == C.cvm_val_unbound() {
+				if C.cvm_vm_has_exc(fp.vm.cvm) != 0 {
+					fp.vm.propagateCvmExcToGoCtx(ctx)
+				} else if ctx != nil {
+					val.RaiseAttributeErrorMsg(ctx, "'function' object has no attribute '"+attr+"'")
+				}
+				return val.NoneVal()
+			}
+			goRes := fp.vm.cvmValToGoVal(res, nil)
+			C.cvm_decref(fp.vm.cvm, res)
+			return goRes
+		}
+		t.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, nameVal, value val.Value) val.Value {
+			fp := lookupCvmFuncProxy(obj)
+			if fp == nil {
+				val.RaiseTypeError(ctx, "invalid CVM function proxy")
+				return val.NoneVal()
+			}
+			if fp.vm == nil || fp.vm.closed || fp.vm.cvm == nil || fp.handle == nil || fp.handle.released.Load() {
+				val.RaiseRuntimeError(ctx, "CVM callback handle has been released")
+				return val.NoneVal()
+			}
+			attr := nameVal.AsString()
+			cn := fp.vm.newCvmString(attr)
+			var ok bool
+			if value.IsUnbound() {
+				ok = bool(C.cvm_delattr(fp.vm.cvm, fp.handle.val, cn))
+			} else {
+				cv := fp.vm.goValToCvm(value, "", "")
+				ok = bool(C.cvm_setattr(fp.vm.cvm, fp.handle.val, cn, cv))
+				C.cvm_decref(fp.vm.cvm, cv)
+			}
+			C.cvm_decref(fp.vm.cvm, cn)
+			if !ok || C.cvm_vm_has_exc(fp.vm.cvm) != 0 {
+				if C.cvm_vm_has_exc(fp.vm.cvm) != 0 {
+					fp.vm.propagateCvmExcToGoCtx(ctx)
+				} else if ctx != nil {
+					val.RaiseAttributeErrorMsg(ctx, "'function' object has no attribute '"+attr+"'")
+				}
+			}
+			return val.NoneVal()
+		}
+		t.Dict.Set(val.DunderGet, val.NewBuiltinFuncVal("function.__get__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+			if len(args) < 1 {
+				val.RaiseTypeError(ctx, "descriptor '__get__' of 'function' object needs an argument")
+				return val.NoneVal()
+			}
+			obj := val.NoneVal()
+			if len(args) > 1 {
+				obj = args[1]
+			}
+			var owner *val.PyType
+			if len(args) > 2 && args[2].IsType() {
+				owner = args[2].AsType()
+			}
+			return cvmFuncProxyDescrGet(ctx, args[0], obj, owner)
+		}))
+		t.Dict.Set(val.DunderCall, val.NewBuiltinFuncVal("function.__call__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
+			if len(args) < 1 {
+				val.RaiseTypeError(ctx, "function.__call__() missing required self argument")
+				return val.NoneVal()
+			}
+			return cvmFuncProxyCall(ctx, args[0], args[1:], kwnames)
+		}))
+		t.Dict.Set(val.InternString("__delattr__"), val.NewBuiltinFuncVal("function.__delattr__", func(ctx *val.ExecContext, _ val.Value, args []val.Value, _ []val.Value) val.Value {
+			if len(args) != 2 {
+				val.RaiseTypeError(ctx, "function.__delattr__() takes exactly 2 arguments")
+				return val.NoneVal()
+			}
+			return t.Slots.TpSetAttr(ctx, args[0], args[1], val.UnboundVal())
+		}))
+		t.InvalidateVersion()
+		t.Slots.TpDescrGet = cvmFuncProxyDescrGet
+		t.InstanceAlloc = func(cls *val.PyType) val.Value {
+			fp := &cvmFuncProxy{}
+			val.InitInstanceWithType(cls, &fp.inst)
+			return val.ObjectVal(&fp.inst.Header)
+		}
+		cvmFuncProxyType = t
+	})
+	return cvmFuncProxyType
+}
+
+// wrapCvmCallableForGo wraps a CVM callable in a Go value holding an owned *Handle
 // that safely re-enters CvmVM (C -> Go -> C), propagating exceptions in both directions.
 func (v *VM) wrapCvmCallableForGo(cv C.CvmValue) val.Value {
 	C.cvm_incref(cv)
@@ -3751,6 +3931,13 @@ func (v *VM) wrapCvmCallableForGo(cv C.CvmValue) val.Value {
 		} else {
 			C.cvm_clear_exception(v.cvm)
 		}
+		fp := &cvmFuncProxy{
+			vm:     v,
+			handle: h,
+			name:   cbName,
+		}
+		val.InitInstanceWithType(getCvmFuncProxyType(), &fp.inst)
+		return val.ObjectVal(&fp.inst.Header)
 	}
 	bfVal := val.NewBuiltinFuncVal(cbName, func(ctx *val.ExecContext, _ val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		if v.closed || v.cvm == nil {

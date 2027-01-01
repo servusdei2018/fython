@@ -20,6 +20,7 @@ type pyPartial struct {
 	Target   val.Value
 	Args     []val.Value
 	Keywords *val.PyDict
+	Attrs    *val.PyDict
 }
 
 type lruNode struct {
@@ -421,6 +422,51 @@ func initFunctoolsTypes() {
 
 			return ctx.Call(part.Target, mergedArgs, mergedKwNames)
 		}))
+		PartialType.Dict.Set(val.InternString("__doc__"), val.NewStringVal("Create a new function with partial application of the given arguments\nand keywords."))
+		PartialType.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, name val.Value) val.Value {
+			part := (*pyPartial)(unsafe.Pointer(obj.HeaderPtr()))
+			switch name.AsString() {
+			case "__dict__":
+				if part.Attrs == nil {
+					part.Attrs = val.NewDictVal(4).AsDict()
+				}
+				return val.ObjectVal(&part.Attrs.Header)
+			case "func":
+				return part.Target
+			case "args":
+				return val.NewTupleVal(part.Args...)
+			case "keywords":
+				if part.Keywords != nil {
+					return val.ObjectVal(&part.Keywords.Header)
+				}
+				return val.NewDictVal(0)
+			}
+			if part.Attrs != nil {
+				if v, ok := part.Attrs.Get(val.InternValue(name)); ok {
+					return v
+				}
+			}
+			return val.ObjectGetAttr(ctx, obj, name)
+		}
+		PartialType.Slots.TpSetAttr = func(ctx *val.ExecContext, obj, name, value val.Value) val.Value {
+			key := name.AsString()
+			if key == "func" || key == "args" || key == "keywords" {
+				ctx.Raise(val.NewException(val.AttributeErrorType, "attribute '"+key+"' of 'functools.partial' objects is not writable"))
+				return val.NoneVal()
+			}
+			part := (*pyPartial)(unsafe.Pointer(obj.HeaderPtr()))
+			if value.IsUnbound() {
+				if part.Attrs == nil || !part.Attrs.Delete(val.InternValue(name)) {
+					ctx.Raise(val.NewException(val.AttributeErrorType, "'partial' object has no attribute '"+key+"'"))
+				}
+				return val.NoneVal()
+			}
+			if part.Attrs == nil {
+				part.Attrs = val.NewDictVal(4).AsDict()
+			}
+			part.Attrs.Set(val.InternValue(name), value)
+			return val.NoneVal()
+		}
 
 		// 2. CacheWrapper. Instances are KindNative so attribute writes do not
 		// go through PyInstance's shape lock (this struct is not a PyInstance).

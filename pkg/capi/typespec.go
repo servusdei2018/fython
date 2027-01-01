@@ -1094,9 +1094,15 @@ func applySlotsToType(t *val.PyType, slots []typeSlotEntry) {
 			}))
 		case slot_tp_getattro:
 			cptr := s.pfunc
-			t.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, name val.Value) val.Value {
-				// getattrofunc: (obj, name_obj) -> obj
-				return callCBinary(ctx, cptr, obj, name)
+			if cptr != nil && uintptr(cptr) != genericGetAttrAddr {
+				t.Slots.TpGetAttr = func(ctx *val.ExecContext, obj, name val.Value) val.Value {
+					// getattrofunc: (obj, name_obj) -> obj
+					rel := AcquireGIL(ctx)
+					defer rel()
+					activeGetAttrStack = append(activeGetAttrStack, activeGetAttrFrame{obj: obj, name: name})
+					defer func() { activeGetAttrStack = activeGetAttrStack[:len(activeGetAttrStack)-1] }()
+					return callCBinary(ctx, cptr, obj, name)
+				}
 			}
 		case slot_tp_setattro:
 			cptr := s.pfunc

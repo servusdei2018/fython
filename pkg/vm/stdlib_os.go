@@ -741,3 +741,39 @@ func (e *Engine) createOSModule() val.Value {
 
 	return osModVal
 }
+
+func installSysconf(mod *val.PyModule) {
+	names := sysconfNamesMap()
+	namesDict := val.NewDictVal(len(names))
+	d := namesDict.AsDict()
+	for k, code := range names {
+		d.Set(val.InternString(k), val.Int64Val(code))
+	}
+	mod.Dict.Set(val.InternString("sysconf_names"), namesDict)
+	mod.Dict.Set(val.InternString("sysconf"), val.NewBuiltinFuncVal("sysconf", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
+		if len(kwnames) != 0 || len(args) != 1 {
+			ctx.Raise(val.NewException(val.TypeErrorType, "sysconf() takes exactly one argument"))
+			return val.NoneVal()
+		}
+		arg := args[0]
+		var code int64
+		if arg.IsAnyString() {
+			c, ok := names[arg.AsString()]
+			if !ok {
+				ctx.Raise(val.NewException(val.ValueErrorType, "unrecognized configuration name"))
+				return val.NoneVal()
+			}
+			code = c
+		} else if n, ok := intOf(ctx, arg); ok {
+			code = n
+		} else {
+			ctx.Raise(val.NewException(val.TypeErrorType, "configuration names must be strings or integers"))
+			return val.NoneVal()
+		}
+		v, err := sysconfByCode(code)
+		if err != nil {
+			return raiseOSError(ctx, err, "")
+		}
+		return val.Int64Val(v)
+	}))
+}

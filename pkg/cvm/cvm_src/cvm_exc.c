@@ -463,6 +463,7 @@ bool cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target) {
         }
         if (th->kind == CVM_OBJ_TUPLE) {
             const CvmTuple *t = (const CvmTuple *)th;
+            bool exc_is_proxy = cvm_is_obj(exc_val) && cvm_as_obj(exc_val)->kind == CVM_OBJ_GO_PROXY;
             for (uint32_t i = 0; i < t->len; i++) {
                 CvmValue elem = t->items[i];
                 if (cvm_is_obj(elem)) {
@@ -472,7 +473,9 @@ bool cvm_exc_matches(CvmVM *vm, CvmValue exc_val, CvmValue target) {
                         if (exc_tp == etp || cvm_type_is_subclass(exc_tp, etp)) {
                             return true;
                         }
-                        continue;
+                        if (!exc_is_proxy) {
+                            continue;
+                        }
                     }
                 }
                 if (cvm_exc_matches(vm, exc_val, elem)) {

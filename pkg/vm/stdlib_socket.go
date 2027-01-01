@@ -115,6 +115,7 @@ func (e *Engine) createSocketModule() val.Value {
 	mod.Dict.Set(val.InternString("AF_UNIX"), val.Int64Val(syscall.AF_UNIX))
 	mod.Dict.Set(val.InternString("AF_INET"), val.Int64Val(syscall.AF_INET))
 	mod.Dict.Set(val.InternString("AF_INET6"), val.Int64Val(syscall.AF_INET6))
+	installSocketPlatformConstants(mod)
 
 	// Socket types
 	mod.Dict.Set(val.InternString("SOCK_STREAM"), val.Int64Val(syscall.SOCK_STREAM))

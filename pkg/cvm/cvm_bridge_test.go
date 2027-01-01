@@ -424,7 +424,7 @@ sys.modules["probe_pkg.exceptions"] = mod
 		t.Fatal("mirror type has no CVM class backreference")
 	}
 	// Live view: a monkeypatched attribute is observed through the view.
-	if got := val.GetAttrCtx(ctx, gv, val.InternString("dynamic")); !got.IsBuiltinFunc() {
+	if got := val.GetAttrCtx(ctx, gv, val.InternString("dynamic")); !got.IsBuiltinFunc() && (got.Type() == nil || got.Type().Slots.TpCall == nil) {
 		t.Fatalf("dynamic is not callable: kind=%v", got.Kind())
 	}
 	if _, ok := v.cvmClassPtrForMirrorGoType(base.AsType()); !ok {

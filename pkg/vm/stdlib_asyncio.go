@@ -1148,7 +1148,7 @@ func (e *Engine) createAsyncioModule() val.Value {
 	mod.Dict.Set(val.InternString("all_tasks"), val.NewBuiltinFuncVal("all_tasks", func(ctx *val.ExecContext, callable val.Value, args []val.Value, kwnames []val.Value) val.Value {
 		var loop *EventLoop
 		if len(args) >= 1 && !args[0].IsNone() {
-			if val.IsInstance(args[0], EventLoopType) {
+			if args[0].HeaderPtr() != nil && args[0].Type() == EventLoopType {
 				loop = asEventLoopObj(args[0]).loop
 			}
 		}
@@ -1770,7 +1770,7 @@ func (e *Engine) createAsyncioModule() val.Value {
 			}
 			return val.NoneVal()
 		}
-		if val.IsInstance(loopVal, EventLoopType) {
+		if loopVal.HeaderPtr() != nil && loopVal.Type() == EventLoopType {
 			pe := (*pyEventLoop)(val.AsPointer(loopVal))
 			SetCurrentEventLoop(pe.loop)
 			if vmInst != nil {
@@ -1850,7 +1850,7 @@ func (e *Engine) createAsyncioModule() val.Value {
 					if cur := v.EventLoop(); cur != nil && !cur.IsRunning() {
 						v.SetEventLoop(nil)
 					}
-				case val.IsInstance(loopVal, EventLoopType):
+				case loopVal.HeaderPtr() != nil && loopVal.Type() == EventLoopType:
 					v.extEventLoop = val.NoneVal()
 					v.SetEventLoop((*pyEventLoop)(val.AsPointer(loopVal)).loop)
 				default:
@@ -2189,7 +2189,7 @@ func (e *Engine) createAsyncioModule() val.Value {
 			return val.NoneVal()
 		}
 		var loop *EventLoop
-		if val.IsInstance(args[1], EventLoopType) {
+		if args[1].HeaderPtr() != nil && args[1].Type() == EventLoopType {
 			loop = (*pyEventLoop)(val.AsPointer(args[1])).loop
 		}
 		if loop == nil {
